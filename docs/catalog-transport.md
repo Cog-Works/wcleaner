@@ -13,6 +13,7 @@
 - Update ordering that preserves offline usability: the signed index is validated first, every referenced bundle is downloaded and validated into immutable cache storage, and only then is the signed index installed. A failed bundle download therefore cannot replace the last-known-good index.
 - Coarse-grained cancellation through `download_and_install_with_cancellation`. The cancellation callback is checked before the index request, after index download, before/after each bundle response, and before index installation. Once cancellation is observed the update returns `TransportError::Cancelled` and never installs the new index. Cancellation cannot interrupt an already blocked synchronous HTTP read; it takes effect between network objects.
 - Object-level resumable updates. Before downloading each referenced bundle, the transport validates the existing content-addressed cache object and skips the network request when it already matches the signed descriptor. Corrupt cached objects fail closed instead of being silently overwritten. This is bundle-level reuse, not byte-range resume of a partially downloaded response.
+- Ordered mirror fallback through `download_and_install_from_mirrors` and its cancellation-aware variant. Mirrors are tried in configured order; a successful report records `source_base_url`; failures are aggregated when no mirror is usable. Cancellation is never treated as a mirror failure and stops the fallback immediately. Partially installed valid bundle objects from a failed mirror are content-addressed cache inputs only and cannot activate an index until a complete signed index/bundle set is validated.
 - Rollback protection remains enforced by `CatalogCache::install_signed_index`; disconnected startup continues through `load_last_known_good` with stale data explicitly marked.
 
 ## Operator update command
@@ -42,7 +43,7 @@ The schema-one pinning file has the form:
 }
 ```
 
-Exactly one trust source is required: either `--trusted-key-store` or one or more repeated operator-testing `--trusted-key <key-id>=<ed25519-verifying-key-hex>` arguments. Combining or omitting both forms fails closed. Optional limits are `--max-index-bytes`, `--max-bundle-bytes`, and deterministic-test `--now-epoch-seconds`. The command prints the installed index version, downloaded/reused bundle counts, index/bundle bytes, and cache index path.
+`--base-url` may be repeated to configure ordered mirrors; the successful source mirror is printed. Exactly one trust source is required: either `--trusted-key-store` or one or more repeated operator-testing `--trusted-key <key-id>=<ed25519-verifying-key-hex>` arguments. Combining or omitting both forms fails closed. Optional limits are `--max-index-bytes`, `--max-bundle-bytes`, and deterministic-test `--now-epoch-seconds`. The command prints the installed index version, downloaded/reused bundle counts, index/bundle bytes, source mirror, and cache index path.
 
 Passing trusted keys on the command line is an operator/testing convenience. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys. The pinning-file format is now validated infrastructure, but no production root key ceremony or distribution channel exists yet.
 
@@ -55,6 +56,6 @@ Passing trusted keys on the command line is an operator/testing convenience. Pro
 
 ## Current gaps
 
-- No update scheduler, CDN configuration, mirror selection, cancellation integration into a product workflow, byte-range resumable downloads, bandwidth policy, production key ceremony/distribution channel, or desktop/app-CLI integration exists yet. Cancellation and object-level cache reuse exist only as library/operator infrastructure.
+- No update scheduler, CDN configuration, production mirror configuration source, cancellation integration into a product workflow, byte-range resumable downloads, bandwidth policy, production key ceremony/distribution channel, or desktop/app-CLI integration exists yet. Cancellation, object-level cache reuse, and mirror fallback exist only as library/operator infrastructure.
 - Static base URLs are simple HTTP/HTTPS prefixes; no URL-signing, authentication, or private bucket support exists. Private distribution should be a separate decision because catalog authenticity is already signature-based.
 - Tests use loopback HTTP fixtures, not a real CDN or production catalog.

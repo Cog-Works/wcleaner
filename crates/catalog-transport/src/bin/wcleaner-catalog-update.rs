@@ -12,8 +12,8 @@ use wcleaner_catalog_transport::{
 #[derive(Parser)]
 #[command(about = "Download a signed static catalog into the validated offline cache")]
 struct Cli {
-    #[arg(long)]
-    base_url: String,
+    #[arg(long = "base-url", required = true)]
+    base_urls: Vec<String>,
     #[arg(long)]
     cache_dir: PathBuf,
     #[arg(long = "trusted-key")]
@@ -51,8 +51,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let downloader = CatalogDownloader::new(UreqTransport::default())
         .with_limits(cli.max_index_bytes, cli.max_bundle_bytes);
-    let report = downloader.download_and_install(
-        &cli.base_url,
+    let base_urls = cli.base_urls.iter().map(String::as_str).collect::<Vec<_>>();
+    let report = downloader.download_and_install_from_mirrors(
+        &base_urls,
         &CatalogCache::new(cli.cache_dir),
         &keys,
         now,
@@ -65,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.index_bytes,
         report.bundle_bytes_downloaded
     );
+    println!("source mirror: {}", report.source_base_url);
     println!("index path: {}", report.index_path.display());
     Ok(())
 }

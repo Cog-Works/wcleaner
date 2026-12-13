@@ -94,6 +94,52 @@ impl<T: StaticTransport> CatalogDownloader<T> {
         self
     }
 
+    pub fn download_and_install_from_mirrors(
+        &self,
+        base_urls: &[&str],
+        cache: &CatalogCache,
+        keys: &TrustedKeys,
+        now_epoch_seconds: u64,
+    ) -> Result<CatalogDownloadReport, TransportError> {
+        self.download_and_install_from_mirrors_with_cancellation(
+            base_urls,
+            cache,
+            keys,
+            now_epoch_seconds,
+            || false,
+        )
+    }
+
+    pub fn download_and_install_from_mirrors_with_cancellation(
+        &self,
+        base_urls: &[&str],
+        cache: &CatalogCache,
+        keys: &TrustedKeys,
+        now_epoch_seconds: u64,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<CatalogDownloadReport, TransportError> {
+        if base_urls.is_empty() {
+            return Err(TransportError::InvalidBaseUrl(
+                "at least one catalog mirror is required".into(),
+            ));
+        }
+        let mut failures = Vec::new();
+        for base_url in base_urls {
+            match self.download_and_install_with_cancellation(
+                base_url,
+                cache,
+                keys,
+                now_epoch_seconds,
+                &mut should_cancel,
+            ) {
+                Ok(report) => return Ok(report),
+                Err(TransportError::Cancelled) => return Err(TransportError::Cancelled),
+                Err(error) => failures.push(format!("{base_url}: {error}")),
+            }
+        }
+        Err(TransportError::NoUsableMirror(failures))
+    }
+
     pub fn download_and_install(
         &self,
         base_url: &str,
@@ -161,6 +207,7 @@ impl<T: StaticTransport> CatalogDownloader<T> {
             bundles_reused,
             index_bytes: index_bytes.len() as u64,
             bundle_bytes_downloaded,
+            source_base_url: base_url,
             index_path,
         })
     }
@@ -173,6 +220,7 @@ pub struct CatalogDownloadReport {
     pub bundles_reused: usize,
     pub index_bytes: u64,
     pub bundle_bytes_downloaded: u64,
+    pub source_base_url: String,
     pub index_path: PathBuf,
 }
 
@@ -194,6 +242,8 @@ pub enum TransportError {
     ResponseTooLarge { url: String, max_bytes: u64 },
     #[error("static catalog download was cancelled")]
     Cancelled,
+    #[error("no catalog mirror was usable: {}", .0.join("; "))]
+    NoUsableMirror(Vec<String>),
 }
 
 fn validate_base_url(base_url: &str) -> Result<String, TransportError> {
@@ -496,6 +546,80 @@ mod tests {
         assert_eq!(report.bundles_reused, 1);
         assert_eq!(report.bundle_bytes_downloaded, 0);
         assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mirrors_are_tried_in_order_and_success_reports_source() {
+        let (bytes, mut descriptor) = bundle_bytes();
+        descriptor.bytes = bytes.len() as u64;
+        let index = signed_index(&descriptor, 400);
+        let good_url = "http://good.test";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: BTreeMap::from([
+                (
+                    format!("{good_url}/index.json"),
+                    serde_json::to_vec(&index).unwrap(),
+                ),
+                (
+                    format!("{good_url}/bundles/{}.json", descriptor.sha256),
+                    bytes,
+                ),
+            ]),
+            calls: calls.clone(),
+            cancel_flag: None,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let report = CatalogDownloader::new(transport)
+            .download_and_install_from_mirrors(
+                &["http://bad.test", good_url],
+                &cache,
+                &trusted_keys(),
+                150,
+            )
+            .unwrap();
+        assert_eq!(report.source_base_url, good_url);
+        assert_eq!(report.bundles_installed, 1);
+        assert_eq!(
+            calls.lock().unwrap()[0],
+            "http://bad.test/index.json".to_string()
+        );
+    }
+
+    #[test]
+    fn cancellation_does_not_fall_over_to_another_mirror() {
+        let (bytes, mut descriptor) = bundle_bytes();
+        descriptor.bytes = bytes.len() as u64;
+        let index = signed_index(&descriptor, 400);
+        let good_url = "http://good.test";
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let transport = ScriptedTransport {
+            responses: BTreeMap::from([
+                (
+                    format!("{good_url}/index.json"),
+                    serde_json::to_vec(&index).unwrap(),
+                ),
+                (
+                    format!("{good_url}/bundles/{}.json", descriptor.sha256),
+                    bytes,
+                ),
+            ]),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            cancel_flag: Some(cancel_flag),
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        assert!(matches!(
+            CatalogDownloader::new(transport).download_and_install_from_mirrors_with_cancellation(
+                &["http://bad.test", good_url],
+                &cache,
+                &trusted_keys(),
+                150,
+                || true,
+            ),
+            Err(TransportError::Cancelled)
+        ));
     }
 
     #[test]
