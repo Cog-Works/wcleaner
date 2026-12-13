@@ -38,6 +38,8 @@ enum Command {
         etw_maximum_buffers: Option<u32>,
         #[arg(long)]
         script_first_launch: bool,
+        #[arg(long, conflicts_with = "script_first_launch")]
+        shell_first_launch: bool,
     },
     #[command(hide = true)]
     InspectTraceXml {
@@ -58,6 +60,17 @@ enum Command {
 }
 
 fn main() -> Result<(), CaptureBenchmarkError> {
+    if std::env::args_os().len() == 1
+        && std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                exe.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("first-run"))
+    {
+        return self_contained_first_run_write();
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::RunSynthetic {
@@ -69,12 +82,14 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             etw_minimum_buffers,
             etw_maximum_buffers,
             script_first_launch,
+            shell_first_launch,
         } => run_synthetic(
             &root,
             &output,
             bulk_files,
             include_registry,
             script_first_launch,
+            shell_first_launch,
             KernelCaptureBuffering {
                 buffer_size_kb: etw_buffer_size_kb,
                 minimum_buffers: etw_minimum_buffers,
@@ -117,6 +132,7 @@ fn run_synthetic(
     bulk_files: usize,
     include_registry: bool,
     script_first_launch: bool,
+    shell_first_launch: bool,
     buffering: KernelCaptureBuffering,
 ) -> Result<(), CaptureBenchmarkError> {
     if root.exists() && std::fs::read_dir(root)?.next().is_some() {
@@ -138,7 +154,13 @@ fn run_synthetic(
     std::fs::create_dir_all(&trace_dir)?;
 
     let (baseline_ms, baseline_result) = measure_wall_clock(|| {
-        perform_synthetic_operations(&baseline_target, bulk_files, script_first_launch).map(|_| ())
+        perform_synthetic_operations(
+            &baseline_target,
+            bulk_files,
+            script_first_launch,
+            shell_first_launch,
+        )
+        .map(|_| ())
     });
     baseline_result?;
 
@@ -156,6 +178,7 @@ fn run_synthetic(
                     &captured_target,
                     bulk_files,
                     script_first_launch,
+                    shell_first_launch,
                     &mut captured_ms,
                 )
             },
@@ -171,6 +194,7 @@ fn run_synthetic(
                     &captured_target,
                     bulk_files,
                     script_first_launch,
+                    shell_first_launch,
                     &mut captured_ms,
                 )
             },
@@ -230,10 +254,12 @@ fn timed_synthetic_operations(
     root: &Path,
     bulk_files: usize,
     script_first_launch: bool,
+    shell_first_launch: bool,
     captured_ms: &mut u128,
 ) -> Result<BTreeMap<u32, ProcessRole>, CaptureBenchmarkError> {
-    let (elapsed, result) =
-        measure_wall_clock(|| perform_synthetic_operations(root, bulk_files, script_first_launch));
+    let (elapsed, result) = measure_wall_clock(|| {
+        perform_synthetic_operations(root, bulk_files, script_first_launch, shell_first_launch)
+    });
     *captured_ms = elapsed;
     result
 }
@@ -242,6 +268,7 @@ fn perform_synthetic_operations(
     root: &Path,
     bulk_files: usize,
     script_first_launch: bool,
+    shell_first_launch: bool,
 ) -> Result<BTreeMap<u32, ProcessRole>, CaptureBenchmarkError> {
     std::fs::create_dir_all(root.join("app"))?;
     std::fs::write(root.join("app").join("app.exe"), b"synthetic-app")?;
@@ -262,6 +289,7 @@ fn perform_synthetic_operations(
         "child-state",
         true,
     )?;
+    let first_run_output = root.join("user").join("first-run.dat");
     let first = if script_first_launch {
         let script_path = root.join("app").join("first-run.cmd");
         let user_file = root.join("user").join("first-run.dat");
@@ -282,12 +310,18 @@ fn perform_synthetic_operations(
     } else {
         let first_launch_exe = root.join("app").join("first-run.exe");
         std::fs::copy(std::env::current_exe()?, &first_launch_exe)?;
-        spawn_helper_with_exe(
-            &first_launch_exe,
-            &root.join("user").join("first-run.dat"),
-            "first-run",
-            false,
-        )?
+        if shell_first_launch {
+            ProcessCommand::new("explorer.exe")
+                .arg(&first_launch_exe)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?
+        } else {
+            ProcessCommand::new(&first_launch_exe)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?
+        }
     };
     let noise = spawn_helper(
         &root.join("noise").join("background.tmp"),
@@ -300,7 +334,12 @@ fn perform_synthetic_operations(
         (noise.id(), ProcessRole::Unrelated),
     ]);
     wait_helper(child, "child")?;
-    wait_helper(first, "first launch")?;
+    if shell_first_launch && !script_first_launch {
+        first.wait_with_output()?;
+        wait_for_file(&first_run_output, "shell-launched first run")?;
+    } else {
+        wait_helper(first, "first launch")?;
+    }
     wait_helper(noise, "unrelated noise")?;
     Ok(roles)
 }
@@ -329,6 +368,35 @@ fn spawn_helper_with_exe(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()?)
+}
+
+fn wait_for_file(path: &Path, label: &str) -> Result<(), CaptureBenchmarkError> {
+    for _ in 0..1000 {
+        if path.is_file() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err(CaptureBenchmarkError::InvalidInput(format!(
+        "{label} did not produce {}",
+        path.display()
+    )))
+}
+
+fn self_contained_first_run_write() -> Result<(), CaptureBenchmarkError> {
+    let exe = std::env::current_exe()?;
+    let app_dir = exe.parent().ok_or_else(|| {
+        CaptureBenchmarkError::InvalidInput("first-run executable has no parent directory".into())
+    })?;
+    let install_root = app_dir.parent().ok_or_else(|| {
+        CaptureBenchmarkError::InvalidInput(
+            "first-run executable is not beneath an install root".into(),
+        )
+    })?;
+    let user_dir = install_root.join("user");
+    std::fs::create_dir_all(&user_dir)?;
+    std::fs::write(user_dir.join("first-run.dat"), b"first-run")?;
+    Ok(())
 }
 
 fn wait_helper(child: std::process::Child, label: &str) -> Result<(), CaptureBenchmarkError> {
