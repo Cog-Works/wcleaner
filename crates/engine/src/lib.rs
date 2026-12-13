@@ -632,9 +632,7 @@ mod tests {
     #[test]
     fn privileged_delete_operation_for_target_maps_exact_types() {
         let file = CleanupTarget::File {
-            path: r"C:\Fixture
-ile.txt"
-                .into(),
+            path: r"C:\Fixture\file.txt".into(),
         };
         assert!(matches!(
             privileged_delete_operation_for_target("op", &file),
