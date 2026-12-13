@@ -235,6 +235,10 @@ enum BackupCommand {
         #[arg(long)]
         include_targets: bool,
     },
+    RecoveryHelp {
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
     VerifyFile {
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -500,12 +504,14 @@ fn active_recovery_backup_ids(
     if !database.exists() {
         return Ok(ids);
     }
-    let store = wcleaner_storage::Store::open(database)
+    let store = wcleaner_storage::ReadOnlyStore::open_existing(database)
         .map_err(|error| anyhow::anyhow!("active operation database unavailable: {error}"))?;
     for (operation_id, _) in store.unfinished_operations()? {
-        for item in store.all_operation_items(&operation_id)? {
-            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&item.payload_json) {
-                collect_backup_id_strings(&payload, &mut ids);
+        if let Some(record) = store.operation_history_record(&operation_id)? {
+            for item in record.items {
+                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&item.payload_json) {
+                    collect_backup_id_strings(&payload, &mut ids);
+                }
             }
         }
         if let Some(plan) = store.operation_plan(&operation_id)? {
@@ -3289,6 +3295,44 @@ fn run() -> anyhow::Result<()> {
                     "file_backups": files.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
                     "registry_backups": registry.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
                     "vendor_changes_reversible": false,
+                    "read_only": true,
+                }))?
+            );
+        }
+        Command::Backup {
+            command: BackupCommand::RecoveryHelp { database },
+        } => {
+            let database_exists = database.is_file();
+            let (unfinished, active_backup_ids) = if database_exists {
+                let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
+                    .map_err(|error| target_invalid(error.to_string()))?;
+                (
+                    store.unfinished_operations()?,
+                    active_recovery_backup_ids(&database)?
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let mut active_backup_ids = active_backup_ids;
+            active_backup_ids.sort();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "database": database,
+                    "database_exists": database_exists,
+                    "unfinished_operations": unfinished.iter().map(|(operation_id, state)| serde_json::json!({
+                        "operation_id": operation_id,
+                        "state": state,
+                    })).collect::<Vec<_>>(),
+                    "active_recovery_backup_ids": active_backup_ids,
+                    "recovery_guidance": [
+                        "Use `recover plan --operation-id <id>` for read-only recovery review.",
+                        "Use `recover resume --operation-id <id> --approve` only after reviewing the plan and machine state.",
+                        "Backups referenced by unfinished operations are protected from manual and age-based purge.",
+                        "Restoring leftover backups does not reinstall or undo a vendor uninstaller."
+                    ],
                     "read_only": true,
                 }))?
             );
