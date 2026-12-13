@@ -11,7 +11,7 @@ WC-54 adds `wcleaner-catalog-pipeline`, plus the checked-in target selection in 
 - Validation that record/trace/capture/VM architecture agree, version and locale agree, capture precedes review/replay, redaction review is approved, independent replay passes in a separate clean-room VM, and cleanup verification is complete.
 - Validation that the normalized-trace evidence hash matches the embedded normalized trace. Only hashes are represented in the manifest schema; raw proprietary installers, installer payloads, and capture logs have no representation and are not publishable artifacts.
 - Conservative rejection of unredacted user-profile paths, user SIDs, email-like personal identifiers, credential assignments, data URIs, and long embedded base64 payloads anywhere in the target matrix or production manifest.
-- Static publishing into `index.json` plus immutable `bundles/<sha256>.json` objects. Publishing sorts records deterministically, validates the resulting WC-55 bundle, signs the index with an offline Ed25519 key, and writes through sibling temporary files.
+- Static publishing into `index.json` plus immutable `bundles/<sha256>.json` objects. Publishing sorts records deterministically, validates the resulting WC-55 bundle, carries signed `revoked_record_ids`, signs the index with an offline Ed25519 key, and writes through sibling temporary files.
 - CLI tools:
   - `wcleaner-catalog-target-matrix --matrix catalog/target-matrix.json`
   - `wcleaner-catalog-publisher --manifest production.json --output static-catalog --signing-key-file offline-seed.hex --key-id catalog-YYYY`

@@ -140,6 +140,8 @@ pub struct CatalogProductionManifest {
     pub generated_epoch_seconds: u64,
     pub expires_epoch_seconds: u64,
     pub records: Vec<CatalogProductionRecord>,
+    #[serde(default)]
+    pub revoked_record_ids: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -243,6 +245,15 @@ pub fn validate_manifest(manifest: &CatalogProductionManifest) -> Result<(), Pip
     if manifest.records.is_empty() {
         return Err(PipelineError::InvalidManifest(
             "production manifest contains no records".into(),
+        ));
+    }
+    if manifest
+        .revoked_record_ids
+        .iter()
+        .any(|record_id| !safe_identifier(record_id))
+    {
+        return Err(PipelineError::InvalidManifest(
+            "revoked record ids must be safe identifiers".into(),
         ));
     }
     let mut record_ids = BTreeSet::new();
@@ -423,7 +434,7 @@ pub fn publish_static_catalog(
             expires_epoch_seconds: manifest.expires_epoch_seconds,
             minimum_reader_schema_version: CATALOG_SCHEMA_VERSION,
             bundles: vec![descriptor],
-            revoked_record_ids: BTreeSet::new(),
+            revoked_record_ids: manifest.revoked_record_ids.clone(),
         },
         key_id,
         signing_key,
@@ -611,7 +622,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use wcleaner_catalog::{
-        StalePolicy, TrustedKeys, signing_key_from_seed_hex, trusted_key_from_hex, validate_index,
+        CatalogCache, CatalogFreshness, StalePolicy, TrustedKeys, signing_key_from_seed_hex,
+        trusted_key_from_hex, validate_index,
     };
     use wcleaner_core::Confidence;
     use wcleaner_tracing::{
@@ -625,6 +637,45 @@ mod tests {
 
     fn signing_key() -> CatalogSigningKey {
         signing_key_from_seed_hex(&encode_hex(&[9u8; 32])).unwrap()
+    }
+
+    fn trusted_keys() -> TrustedKeys {
+        let verifying = signing_key().verifying_key_bytes();
+        TrustedKeys::new(vec![
+            trusted_key_from_hex("catalog-2026", &encode_hex(&verifying), 0, None).unwrap(),
+        ])
+    }
+
+    fn refresh_normalized_trace_evidence(record: &mut CatalogProductionRecord) {
+        let sha256 = normalized_trace_sha256(&record.normalized_trace).unwrap();
+        record
+            .provenance
+            .evidence
+            .iter_mut()
+            .find(|evidence| evidence.artifact == EvidenceArtifact::NormalizedTrace)
+            .unwrap()
+            .sha256 = sha256;
+    }
+
+    fn install_static_output(
+        root: &Path,
+        cache: &CatalogCache,
+        keys: &TrustedKeys,
+        now_epoch_seconds: u64,
+    ) {
+        let index: SignedCatalogIndex =
+            serde_json::from_slice(&std::fs::read(root.join("index.json")).unwrap()).unwrap();
+        for descriptor in &index.payload.bundles {
+            let bytes = std::fs::read(
+                root.join("bundles")
+                    .join(format!("{}.json", descriptor.sha256)),
+            )
+            .unwrap();
+            cache.install_bundle_download(descriptor, &bytes).unwrap();
+        }
+        cache
+            .install_signed_index(&index, keys, now_epoch_seconds)
+            .unwrap();
     }
 
     fn normalized_trace() -> NormalizedTrace {
@@ -736,6 +787,7 @@ mod tests {
             generated_epoch_seconds: 200,
             expires_epoch_seconds: 400,
             records,
+            revoked_record_ids: BTreeSet::new(),
         }
     }
 
@@ -776,6 +828,50 @@ mod tests {
             publish_static_catalog(&second_manifest, temp.path(), "catalog-2026", &key).unwrap();
         assert_eq!(first.bundle_path, second.bundle_path);
         assert!(second.index_path.is_file());
+    }
+
+    #[test]
+    fn static_publish_and_revocation_drill_filters_revoked_records_offline() {
+        let publish_temp = tempfile::tempdir().unwrap();
+        let cache_temp = tempfile::tempdir().unwrap();
+        let key = signing_key();
+        let keys = trusted_keys();
+        let cache = CatalogCache::new(cache_temp.path());
+
+        let first = production_record();
+        let mut second = production_record();
+        second.record_id = "fixture-1-0-0-en-us-x64-second".into();
+        second.normalized_trace.trace_id = "trace-fixture-second".into();
+        refresh_normalized_trace_evidence(&mut second);
+
+        let initial_manifest = manifest(vec![first.clone(), second.clone()]);
+        publish_static_catalog(&initial_manifest, publish_temp.path(), "catalog-2026", &key)
+            .unwrap();
+        install_static_output(publish_temp.path(), &cache, &keys, 250);
+        let cached = cache.load_last_known_good(&keys, 250).unwrap();
+        assert_eq!(cached.records.len(), 2);
+
+        let mut revoked_manifest = initial_manifest;
+        revoked_manifest.index_version = 2;
+        revoked_manifest.generated_epoch_seconds = 210;
+        revoked_manifest.expires_epoch_seconds = 410;
+        revoked_manifest
+            .revoked_record_ids
+            .insert(second.record_id.clone());
+        publish_static_catalog(&revoked_manifest, publish_temp.path(), "catalog-2026", &key)
+            .unwrap();
+        install_static_output(publish_temp.path(), &cache, &keys, 260);
+
+        let disconnected = cache.load_last_known_good(&keys, 450).unwrap();
+        assert_eq!(disconnected.freshness, CatalogFreshness::Stale);
+        assert_eq!(disconnected.records.len(), 1);
+        assert_eq!(disconnected.records[0].record_id, first.record_id);
+        assert!(
+            disconnected
+                .records
+                .iter()
+                .all(|record| record.record_id != second.record_id)
+        );
     }
 
     #[test]
