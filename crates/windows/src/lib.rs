@@ -3725,25 +3725,152 @@ pub fn scheduled_task_protection_reason(task_path: &str, task_name: &str) -> Opt
     None
 }
 
+fn service_executable_path(path_name: &str) -> Option<std::path::PathBuf> {
+    let mut value = path_name.trim().trim_matches('"').to_string();
+    if value.is_empty() {
+        return None;
+    }
+    value = expand_profile_image_path(&value);
+    let lower = value.to_ascii_lowercase();
+    if let Some(index) = lower.find(".exe") {
+        value.truncate(index + 4);
+    } else if let Some(index) = value.find(char::is_whitespace) {
+        value.truncate(index);
+    }
+    let path = std::path::PathBuf::from(value.trim_matches('"'));
+    if path.is_file() { Some(path) } else { None }
+}
+
+fn utf16_query_string(block: &[u8], query: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::VerQueryValueW;
+    let query_wide = registry_wide(query);
+    let mut value_ptr = std::ptr::null_mut();
+    let mut value_len = 0u32;
+    // SAFETY: `block` is the live version-information buffer, `query_wide` is
+    // null-terminated UTF-16, and both output pointers are valid for the call.
+    let ok = unsafe {
+        VerQueryValueW(
+            block.as_ptr().cast(),
+            query_wide.as_ptr(),
+            &mut value_ptr,
+            &mut value_len,
+        )
+    };
+    if ok == 0 || value_ptr.is_null() || value_len == 0 {
+        return None;
+    }
+    // SAFETY: VerQueryValueW reports `value_len` UTF-16 code units inside the
+    // live version-information block for string values. Copy before returning.
+    let units = unsafe { std::slice::from_raw_parts(value_ptr.cast::<u16>(), value_len as usize) };
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16(&units[..end]).ok()
+}
+
+fn file_version_company_name(path: &std::path::Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let path_wide = registry_wide(&path.to_string_lossy());
+    let mut handle = 0u32;
+    // SAFETY: `path_wide` is null-terminated UTF-16 and `handle` is writable.
+    let size = unsafe { GetFileVersionInfoSizeW(path_wide.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut block = vec![0u8; size as usize];
+    // SAFETY: `block` is exactly `size` writable bytes and `path_wide` remains
+    // valid for the duration of the call.
+    if unsafe { GetFileVersionInfoW(path_wide.as_ptr(), handle, size, block.as_mut_ptr().cast()) }
+        == 0
+    {
+        return None;
+    }
+
+    let mut languages = vec!["040904b0".to_string()];
+    let translation_query = registry_wide(r"\VarFileInfo\Translation");
+    let mut translation_ptr = std::ptr::null_mut();
+    let mut translation_len = 0u32;
+    // SAFETY: pointers are valid as in `utf16_query_string`; the translation
+    // output remains borrowed from `block` and is only copied.
+    let ok = unsafe {
+        VerQueryValueW(
+            block.as_ptr().cast(),
+            translation_query.as_ptr(),
+            &mut translation_ptr,
+            &mut translation_len,
+        )
+    };
+    if ok != 0 && !translation_ptr.is_null() && translation_len >= 4 {
+        // SAFETY: translation values are at least four bytes inside `block`.
+        let bytes = unsafe { std::slice::from_raw_parts(translation_ptr.cast::<u8>(), 4) };
+        let language = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let codepage = u16::from_le_bytes([bytes[2], bytes[3]]);
+        languages.insert(0, format!("{language:04x}{codepage:04x}"));
+    }
+    languages.into_iter().find_map(|language| {
+        utf16_query_string(&block, &format!(r"\StringFileInfo\{language}\CompanyName"))
+            .filter(|company| !company.trim().is_empty())
+    })
+}
+
+fn enrich_service_publishers(entries: &mut [ServiceEntry]) {
+    fn enrich_chunk(entries: &mut [ServiceEntry]) {
+        for entry in entries {
+            if entry
+                .publisher
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                continue;
+            }
+            entry.publisher = entry
+                .path_name
+                .as_deref()
+                .and_then(service_executable_path)
+                .and_then(|path| file_version_company_name(&path));
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get().min(8))
+        .unwrap_or(1)
+        .min(entries.len());
+    if workers <= 1 {
+        enrich_chunk(entries);
+        return;
+    }
+    let chunk_size = entries.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for chunk in entries.chunks_mut(chunk_size) {
+            scope.spawn(|| enrich_chunk(chunk));
+        }
+    });
+}
+
 pub fn enumerate_services() -> Result<Vec<ServiceEntry>, String> {
     let value = run_readonly_powershell_json(
-        r#"Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,@{Name='Publisher';Expression={$path=$_.PathName; if ([string]::IsNullOrWhiteSpace($path)) { $null } else { $exe=$null; if ($path -match '^\s*"([^"]+)"') { $exe=$Matches[1] } elseif ($path -match '^\s*([^\s]+)') { $exe=$Matches[1] }; if ($exe) { $exe=[Environment]::ExpandEnvironmentVariables($exe) }; if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { (Get-Item -LiteralPath $exe).VersionInfo.CompanyName } else { $null } }}},StartName,ProcessId | ConvertTo-Json -Compress"#,
+        "Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,StartName,ProcessId | ConvertTo-Json -Compress",
         "service inventory",
     )?;
-    Ok(parse_service_entries_json(value))
+    let mut entries = parse_service_entries_json(value);
+    enrich_service_publishers(&mut entries);
+    Ok(entries)
 }
 
 pub fn enumerate_services_and_tasks() -> Result<(Vec<ServiceEntry>, Vec<ScheduledTaskEntry>), String>
 {
     let value = run_readonly_powershell_json(
-        r#"[pscustomobject]@{ services = @(Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,@{Name='Publisher';Expression={$path=$_.PathName; if ([string]::IsNullOrWhiteSpace($path)) { $null } else { $exe=$null; if ($path -match '^\s*"([^"]+)"') { $exe=$Matches[1] } elseif ($path -match '^\s*([^\s]+)') { $exe=$Matches[1] }; if ($exe) { $exe=[Environment]::ExpandEnvironmentVariables($exe) }; if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { (Get-Item -LiteralPath $exe).VersionInfo.CompanyName } else { $null } }}},StartName,ProcessId); tasks = @(Get-ScheduledTask | Select-Object TaskName,TaskPath,State,Author,Description) } | ConvertTo-Json -Compress -Depth 5"#,
+        r#"[pscustomobject]@{ services = @(Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,StartName,ProcessId); tasks = @(Get-ScheduledTask | Select-Object TaskName,TaskPath,State,Author,Description) } | ConvertTo-Json -Compress -Depth 5"#,
         "service and scheduled task inventory",
     )?;
-    let services = value
+    let mut services = value
         .get("services")
         .cloned()
         .map(parse_service_entries_json)
         .unwrap_or_default();
+    enrich_service_publishers(&mut services);
     let tasks = value
         .get("tasks")
         .cloned()
