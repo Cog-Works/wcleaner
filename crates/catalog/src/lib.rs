@@ -416,6 +416,27 @@ pub fn validate_index(
     UnparsedPublicKey::new(&ED25519, &key.verifying_key)
         .verify(&canonical_index_payload(payload)?, &signature_bytes)
         .map_err(|_| CatalogError::InvalidSignature)?;
+    let mut bundle_ids = BTreeSet::new();
+    let mut bundle_digests = BTreeSet::new();
+    for descriptor in &payload.bundles {
+        let digest = decode_hex(&descriptor.sha256, "bundle sha256")?;
+        if descriptor.bundle_id.trim().is_empty()
+            || descriptor.bundle_id.len() > 200
+            || descriptor
+                .bundle_id
+                .chars()
+                .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+            || digest.len() != 32
+            || descriptor.bytes == 0
+            || descriptor.record_count == 0
+            || !bundle_ids.insert(descriptor.bundle_id.clone())
+            || !bundle_digests.insert(descriptor.sha256.clone())
+        {
+            return Err(CatalogError::BundleDescriptorMismatch {
+                bundle_id: descriptor.bundle_id.clone(),
+            });
+        }
+    }
     let freshness = if now_epoch_seconds > payload.expires_epoch_seconds {
         CatalogFreshness::Stale
     } else {
@@ -619,6 +640,12 @@ impl CatalogCache {
             }
         }
         Ok(highest)
+    }
+
+    pub fn partial_bundle_path(&self, descriptor: &BundleDescriptor) -> PathBuf {
+        self.root
+            .join("bundles")
+            .join(format!("{}.partial", descriptor.sha256))
     }
 
     fn bundle_path(&self, sha256: &str) -> PathBuf {
@@ -892,6 +919,21 @@ mod tests {
         assert!(matches!(
             validate_index(&tampered, &trusted_keys(), 150, StalePolicy::Reject),
             Err(CatalogError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn signed_index_rejects_invalid_bundle_descriptor_digest() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let mut descriptor = cache
+            .install_bundle(&bundle(vec![record("record-a")]))
+            .unwrap();
+        descriptor.sha256 = "../not-a-hex-digest".into();
+        let index = signed_index(1, 200, vec![descriptor], BTreeSet::new());
+        assert!(matches!(
+            validate_index(&index, &trusted_keys(), 150, StalePolicy::Reject),
+            Err(CatalogError::InvalidHex { .. } | CatalogError::BundleDescriptorMismatch { .. })
         ));
     }
 

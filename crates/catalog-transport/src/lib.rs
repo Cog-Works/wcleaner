@@ -1,17 +1,39 @@
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use wcleaner_catalog::{
-    CatalogCache, CatalogError, SignedCatalogIndex, StalePolicy, TrustedKeys, validate_index,
+    BundleDescriptor, CatalogCache, CatalogError, SignedCatalogIndex, StalePolicy, TrustedKeys,
+    validate_index,
 };
 
 pub const DEFAULT_MAX_INDEX_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub trait StaticTransport {
-    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, TransportError>;
+    fn download(
+        &self,
+        url: &str,
+        max_bytes: u64,
+        resume_from: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), TransportError>,
+    ) -> Result<DownloadOutcome, TransportError>;
+
+    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, TransportError> {
+        let mut bytes = Vec::new();
+        self.download(url, max_bytes, 0, &mut |chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DownloadOutcome {
+    pub resumed: bool,
+    pub response_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -51,10 +73,24 @@ impl Default for UreqTransport {
 }
 
 impl StaticTransport for UreqTransport {
-    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, TransportError> {
-        let mut response = self.agent.get(url).call()?;
+    fn download(
+        &self,
+        url: &str,
+        max_bytes: u64,
+        resume_from: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), TransportError>,
+    ) -> Result<DownloadOutcome, TransportError> {
+        let mut request = self.agent.get(url);
+        if resume_from != 0 {
+            request = request.header("Range", format!("bytes={resume_from}-"));
+        }
+        let mut response = request.call()?;
         let status = response.status().as_u16();
-        if status != 200 {
+        let expected_status = if resume_from == 0 { 200 } else { 206 };
+        if resume_from != 0 && status == 200 {
+            return Err(TransportError::RangeRequestIgnored { url: url.into() });
+        }
+        if status != expected_status {
             return Err(TransportError::HttpStatus {
                 url: url.into(),
                 status,
@@ -68,7 +104,7 @@ impl StaticTransport for UreqTransport {
                 max_bytes,
             });
         }
-        let mut bytes = Vec::new();
+        let mut response_bytes = 0u64;
         let mut reader = response
             .body_mut()
             .as_reader()
@@ -80,22 +116,26 @@ impl StaticTransport for UreqTransport {
             if read == 0 {
                 break;
             }
-            bytes.extend_from_slice(&chunk[..read]);
+            response_bytes = response_bytes.saturating_add(read as u64);
+            sink(&chunk[..read])?;
             if let Some(rate) = self.max_bytes_per_second {
-                let expected = Duration::from_secs_f64(bytes.len() as f64 / rate as f64);
+                let expected = Duration::from_secs_f64(response_bytes as f64 / rate as f64);
                 let elapsed = started.elapsed();
                 if expected > elapsed {
                     std::thread::sleep(expected - elapsed);
                 }
             }
         }
-        if bytes.len() as u64 > max_bytes {
+        if response_bytes > max_bytes {
             return Err(TransportError::ResponseTooLarge {
                 url: url.into(),
                 max_bytes,
             });
         }
-        Ok(bytes)
+        Ok(DownloadOutcome {
+            resumed: resume_from != 0,
+            response_bytes,
+        })
     }
 }
 
@@ -213,14 +253,9 @@ impl<T: StaticTransport> CatalogDownloader<T> {
                 bundles_reused += 1;
                 continue;
             }
-            let bundle_url =
-                join_static_url(&base_url, &format!("bundles/{}.json", descriptor.sha256))?;
-            let bytes = self.transport.get(&bundle_url, self.max_bundle_bytes)?;
-            if should_cancel() {
-                return Err(TransportError::Cancelled);
-            }
-            bundle_bytes_downloaded = bundle_bytes_downloaded.saturating_add(bytes.len() as u64);
-            cache.install_bundle_download(descriptor, &bytes)?;
+            let response_bytes =
+                self.download_bundle_resumable(&base_url, descriptor, cache, &mut should_cancel)?;
+            bundle_bytes_downloaded = bundle_bytes_downloaded.saturating_add(response_bytes);
             bundles_installed += 1;
         }
         if should_cancel() {
@@ -236,6 +271,112 @@ impl<T: StaticTransport> CatalogDownloader<T> {
             source_base_url: base_url,
             index_path,
         })
+    }
+
+    fn download_bundle_resumable(
+        &self,
+        base_url: &str,
+        descriptor: &BundleDescriptor,
+        cache: &CatalogCache,
+        should_cancel: &mut impl FnMut() -> bool,
+    ) -> Result<u64, TransportError> {
+        if descriptor.bytes > self.max_bundle_bytes {
+            return Err(TransportError::ResponseTooLarge {
+                url: format!("bundle {}", descriptor.bundle_id),
+                max_bytes: self.max_bundle_bytes,
+            });
+        }
+        let bundle_url = join_static_url(base_url, &format!("bundles/{}.json", descriptor.sha256))?;
+        let partial_path = cache.partial_bundle_path(descriptor);
+        let mut partial = if partial_path.is_file() {
+            std::fs::read(&partial_path)?
+        } else {
+            Vec::new()
+        };
+        if partial.len() as u64 > descriptor.bytes {
+            let _ = std::fs::remove_file(&partial_path);
+            partial.clear();
+        }
+        if partial.len() as u64 == descriptor.bytes && !partial.is_empty() {
+            if cache.install_bundle_download(descriptor, &partial).is_ok() {
+                let _ = std::fs::remove_file(&partial_path);
+                return Ok(0);
+            }
+            let _ = std::fs::remove_file(&partial_path);
+            partial.clear();
+        }
+        if let Some(parent) = partial_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut response_bytes = 0u64;
+        let mut restarted = false;
+        loop {
+            let resume_from = partial.len() as u64;
+            let mut total_bytes = resume_from;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&partial_path)?;
+            let result = self.transport.download(
+                &bundle_url,
+                self.max_bundle_bytes,
+                resume_from,
+                &mut |chunk| {
+                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                    if total_bytes > descriptor.bytes {
+                        return Err(TransportError::ResponseTooLarge {
+                            url: bundle_url.clone(),
+                            max_bytes: descriptor.bytes,
+                        });
+                    }
+                    file.write_all(chunk)?;
+                    Ok(())
+                },
+            );
+            let outcome = match result {
+                Err(TransportError::RangeRequestIgnored { .. })
+                    if resume_from != 0 && !restarted =>
+                {
+                    drop(file);
+                    partial.clear();
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&partial_path)?;
+                    restarted = true;
+                    continue;
+                }
+                result => result?,
+            };
+            response_bytes = response_bytes.saturating_add(outcome.response_bytes);
+            file.sync_all()?;
+            drop(file);
+            break;
+        }
+
+        if should_cancel() {
+            return Err(TransportError::Cancelled);
+        }
+        let bytes = std::fs::read(&partial_path)?;
+        if bytes.len() as u64 != descriptor.bytes {
+            return Err(TransportError::IncompleteDownload {
+                url: bundle_url,
+                expected_bytes: descriptor.bytes,
+                actual_bytes: bytes.len() as u64,
+            });
+        }
+        let install_result = cache.install_bundle_download(descriptor, &bytes);
+        let corrupt_download = matches!(
+            &install_result,
+            Err(CatalogError::BundleDigestMismatch { .. } | CatalogError::BundleSizeMismatch { .. })
+        );
+        if install_result.is_ok() || corrupt_download {
+            let _ = std::fs::remove_file(&partial_path);
+        }
+        install_result?;
+        Ok(response_bytes)
     }
 }
 
@@ -266,6 +407,14 @@ pub enum TransportError {
     HttpStatus { url: String, status: u16 },
     #[error("static catalog response from {url} exceeds {max_bytes} bytes")]
     ResponseTooLarge { url: String, max_bytes: u64 },
+    #[error("static catalog endpoint ignored the resume range for {url}")]
+    RangeRequestIgnored { url: String },
+    #[error("static catalog download from {url} ended at {actual_bytes} of {expected_bytes} bytes")]
+    IncompleteDownload {
+        url: String,
+        expected_bytes: u64,
+        actual_bytes: u64,
+    },
     #[error("static catalog download was cancelled")]
     Cancelled,
     #[error("no catalog mirror was usable: {}", .0.join("; "))]
@@ -298,7 +447,7 @@ fn join_static_url(base_url: &str, path: &str) -> Result<String, TransportError>
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io::{Read, Write as _};
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -468,9 +617,19 @@ mod tests {
     }
 
     impl StaticTransport for ScriptedTransport {
-        fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, TransportError> {
-            self.calls.lock().unwrap().push(url.into());
-            let bytes =
+        fn download(
+            &self,
+            url: &str,
+            max_bytes: u64,
+            resume_from: u64,
+            sink: &mut dyn FnMut(&[u8]) -> Result<(), TransportError>,
+        ) -> Result<DownloadOutcome, TransportError> {
+            self.calls.lock().unwrap().push(if resume_from == 0 {
+                url.into()
+            } else {
+                format!("{url}#range={resume_from}")
+            });
+            let mut bytes =
                 self.responses
                     .get(url)
                     .cloned()
@@ -478,6 +637,13 @@ mod tests {
                         url: url.into(),
                         status: 404,
                     })?;
+            if resume_from as usize > bytes.len() {
+                return Err(TransportError::HttpStatus {
+                    url: url.into(),
+                    status: 416,
+                });
+            }
+            let bytes = bytes.split_off(resume_from as usize);
             if bytes.len() as u64 > max_bytes {
                 return Err(TransportError::ResponseTooLarge {
                     url: url.into(),
@@ -489,7 +655,14 @@ mod tests {
             {
                 flag.store(true, Ordering::SeqCst);
             }
-            Ok(bytes)
+            let response_bytes = bytes.len() as u64;
+            for chunk in bytes.chunks(4096) {
+                sink(chunk)?;
+            }
+            Ok(DownloadOutcome {
+                resumed: resume_from != 0,
+                response_bytes,
+            })
         }
     }
 
@@ -558,6 +731,115 @@ mod tests {
         assert!(matches!(result, Err(TransportError::Cancelled)));
         assert_eq!(calls.lock().unwrap().len(), 2);
         assert!(!temp.path().join("indexes").exists());
+    }
+
+    #[test]
+    fn interrupted_bundle_download_resumes_from_partial_response() {
+        let (bytes, mut descriptor) = bundle_bytes();
+        descriptor.bytes = bytes.len() as u64;
+        let index_bytes = serde_json::to_vec(&signed_index(&descriptor, 400)).unwrap();
+        let base_url = "http://catalog.test";
+        let bundle_url = format!("{base_url}/bundles/{}.json", descriptor.sha256);
+        let split = bytes.len() / 2;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let first_transport = ScriptedTransport {
+            responses: BTreeMap::from([
+                (format!("{base_url}/index.json"), index_bytes.clone()),
+                (bundle_url.clone(), bytes[..split].to_vec()),
+            ]),
+            calls: calls.clone(),
+            cancel_flag: None,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let partial_path = cache.partial_bundle_path(&descriptor);
+        let first = CatalogDownloader::new(first_transport).download_and_install(
+            base_url,
+            &cache,
+            &trusted_keys(),
+            150,
+        );
+        assert!(matches!(
+            first,
+            Err(TransportError::IncompleteDownload { .. })
+        ));
+        assert_eq!(std::fs::read(&partial_path).unwrap(), bytes[..split]);
+        assert!(!temp.path().join("indexes").exists());
+
+        let second_transport = ScriptedTransport {
+            responses: BTreeMap::from([
+                (format!("{base_url}/index.json"), index_bytes),
+                (bundle_url.clone(), bytes.clone()),
+            ]),
+            calls: calls.clone(),
+            cancel_flag: None,
+        };
+        let report = CatalogDownloader::new(second_transport)
+            .download_and_install(base_url, &cache, &trusted_keys(), 150)
+            .unwrap();
+        assert_eq!(report.bundles_installed, 1);
+        assert_eq!(report.bundle_bytes_downloaded, (bytes.len() - split) as u64);
+        assert!(cache.cached_bundle_download_is_valid(&descriptor).unwrap());
+        assert!(!partial_path.exists());
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            &format!("{bundle_url}#range={split}")
+        );
+    }
+
+    #[test]
+    fn ignored_range_restarts_partial_download_once() {
+        struct RangeIgnoringTransport {
+            responses: BTreeMap<String, Vec<u8>>,
+        }
+
+        impl StaticTransport for RangeIgnoringTransport {
+            fn download(
+                &self,
+                url: &str,
+                _max_bytes: u64,
+                resume_from: u64,
+                sink: &mut dyn FnMut(&[u8]) -> Result<(), TransportError>,
+            ) -> Result<DownloadOutcome, TransportError> {
+                if resume_from != 0 {
+                    return Err(TransportError::RangeRequestIgnored { url: url.into() });
+                }
+                let bytes = self.responses.get(url).unwrap().clone();
+                let response_bytes = bytes.len() as u64;
+                sink(&bytes)?;
+                Ok(DownloadOutcome {
+                    resumed: false,
+                    response_bytes,
+                })
+            }
+        }
+
+        let (bytes, mut descriptor) = bundle_bytes();
+        descriptor.bytes = bytes.len() as u64;
+        let index = signed_index(&descriptor, 400);
+        let base_url = "http://catalog.test";
+        let bundle_url = format!("{base_url}/bundles/{}.json", descriptor.sha256);
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let partial_path = cache.partial_bundle_path(&descriptor);
+        std::fs::create_dir_all(partial_path.parent().unwrap()).unwrap();
+        let split = bytes.len() / 2;
+        std::fs::write(&partial_path, &bytes[..split]).unwrap();
+        let transport = RangeIgnoringTransport {
+            responses: BTreeMap::from([
+                (
+                    format!("{base_url}/index.json"),
+                    serde_json::to_vec(&index).unwrap(),
+                ),
+                (bundle_url, bytes.clone()),
+            ]),
+        };
+        let report = CatalogDownloader::new(transport)
+            .download_and_install(base_url, &cache, &trusted_keys(), 150)
+            .unwrap();
+        assert_eq!(report.bundle_bytes_downloaded, bytes.len() as u64);
+        assert!(cache.cached_bundle_download_is_valid(&descriptor).unwrap());
+        assert!(!partial_path.exists());
     }
 
     #[test]
