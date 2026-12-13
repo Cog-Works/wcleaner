@@ -128,12 +128,29 @@ pub struct CaptureBenchmarkReport {
     pub overhead: CaptureOverhead,
     pub completeness: TraceCompleteness,
     pub fallback: IncompleteTraceFallback,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_measurement: Option<CapturePauseMeasurement>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CapturePauseMeasurement {
+    pub paused_ranges: usize,
+    pub kernel_events_in_paused_ranges: usize,
+    pub kernel_events_missing_timestamps: usize,
+    pub kernel_events_after_filtering: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapturePauseRange {
+    pub started_system_time: String,
+    pub ended_system_time: String,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct KernelFileEvent {
     pub provider: String,
     pub event_id: u32,
+    pub system_time: Option<String>,
     pub process_id: Option<u32>,
     pub thread_id: Option<u32>,
     pub task: String,
@@ -692,9 +709,13 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
         let process_token_is_elevated =
             event_data_u64(event_node, "ProcessTokenIsElevated").map(|value| value != 0);
         let image_name = event_data_text(event_node, "ImageName");
+        let system_time = child_element(system, "TimeCreated")
+            .and_then(|node| node.attribute("SystemTime"))
+            .map(str::to_string);
         parsed.events.push(KernelFileEvent {
             provider,
             event_id,
+            system_time,
             process_id,
             thread_id,
             task,
@@ -1112,6 +1133,7 @@ pub fn synthetic_ground_truth_with_bulk_mode(
 }
 
 pub struct CaptureComparisonInput<'a> {
+    pub pause_ranges: &'a [CapturePauseRange],
     pub root: &'a Path,
     pub ground_truth: &'a [KnownInstallOperation],
     pub events: &'a [KernelFileEvent],
@@ -1127,8 +1149,34 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
     let empty = wcleaner_scanner::FileSystemSnapshot::default();
     let diff = diff_file_snapshots(&empty, &after);
     let snapshot_observations = snapshot_observations(&diff);
-    let inferred_roles = infer_process_roles(input.events, input.process_roles, input.root);
-    let event_observations = kernel_file_observations(input.events, &inferred_roles, input.root);
+    let mut filtered_events = Vec::new();
+    let mut paused_event_count = 0usize;
+    let mut missing_timestamp_count = 0usize;
+    if !input.pause_ranges.is_empty() {
+        for event in input.events {
+            if event.system_time.is_none() {
+                missing_timestamp_count += 1;
+                filtered_events.push(event.clone());
+            } else if event_is_in_pause_range(event, input.pause_ranges) {
+                paused_event_count += 1;
+            } else {
+                filtered_events.push(event.clone());
+            }
+        }
+    }
+    let events = if input.pause_ranges.is_empty() {
+        input.events
+    } else {
+        filtered_events.as_slice()
+    };
+    let pause_measurement = (!input.pause_ranges.is_empty()).then_some(CapturePauseMeasurement {
+        paused_ranges: input.pause_ranges.len(),
+        kernel_events_in_paused_ranges: paused_event_count,
+        kernel_events_missing_timestamps: missing_timestamp_count,
+        kernel_events_after_filtering: events.len(),
+    });
+    let inferred_roles = infer_process_roles(events, input.process_roles, input.root);
+    let event_observations = kernel_file_observations(events, &inferred_roles, input.root);
     let snapshot_evaluation = evaluate_capture(input.ground_truth, &snapshot_observations);
     let event_evaluation = evaluate_capture(input.ground_truth, &event_observations);
     CaptureBenchmarkReport {
@@ -1159,7 +1207,78 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
         },
         completeness: input.completeness,
         fallback: incomplete_trace_fallback(input.completeness),
+        pause_measurement,
     }
+}
+
+fn normalized_capture_system_time(value: &str) -> Option<String> {
+    if value.len() < 19 || value.as_bytes().get(10) != Some(&b'T') {
+        return None;
+    }
+    let date_time = &value[..19];
+    let rest = &value[19..];
+    let fraction = if let Some(fraction) = rest.strip_suffix("+00:00") {
+        fraction.strip_prefix('.')?
+    } else {
+        rest.strip_suffix('Z')?.strip_prefix('.')?
+    };
+    if fraction.is_empty()
+        || fraction.len() > 9
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut normalized_fraction = fraction.to_string();
+    while normalized_fraction.len() < 9 {
+        normalized_fraction.push('0');
+    }
+    Some(format!("{date_time}.{normalized_fraction}+00:00"))
+}
+
+fn event_is_in_pause_range(event: &KernelFileEvent, ranges: &[CapturePauseRange]) -> bool {
+    let Some(system_time) = event
+        .system_time
+        .as_deref()
+        .and_then(normalized_capture_system_time)
+    else {
+        return false;
+    };
+    ranges.iter().any(|range| {
+        let Some(started) = normalized_capture_system_time(&range.started_system_time) else {
+            return false;
+        };
+        let Some(ended) = normalized_capture_system_time(&range.ended_system_time) else {
+            return false;
+        };
+        started.as_str() <= system_time.as_str() && system_time.as_str() <= ended.as_str()
+    })
+}
+
+pub fn format_capture_system_time(time: SystemTime) -> String {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_seconds = duration.as_secs() as i64;
+    let nanoseconds = duration.subsec_nanos();
+    let days = total_seconds.div_euclid(86_400);
+    let seconds_of_day = total_seconds.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    let hour = seconds_of_day / 3_600;
+    let minute = seconds_of_day % 3_600 / 60;
+    let second = seconds_of_day % 60;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanoseconds:09}+00:00"
+    )
 }
 
 pub fn measure_wall_clock<T, F>(operation: F) -> (u128, Result<T, CaptureBenchmarkError>)
@@ -1820,6 +1939,74 @@ mod tests {
             inspect_capture_session_state(&state_path).unwrap(),
             CaptureSessionRecovery::InterruptedRequiresSnapshotReconciliation
         );
+    }
+
+    #[test]
+    fn capture_system_time_formats_unix_epoch_and_pause_filters_are_inclusive() {
+        assert_eq!(
+            format_capture_system_time(UNIX_EPOCH),
+            "1970-01-01T00:00:00.000000000+00:00"
+        );
+        assert_eq!(
+            format_capture_system_time(UNIX_EPOCH + std::time::Duration::from_secs(1_704_067_200)),
+            "2024-01-01T00:00:00.000000000+00:00"
+        );
+        assert_eq!(
+            normalized_capture_system_time("2026-01-01T00:00:01.5Z").as_deref(),
+            Some("2026-01-01T00:00:01.500000000+00:00")
+        );
+        let range = CapturePauseRange {
+            started_system_time: "2026-01-01T00:00:01.000000000+00:00".into(),
+            ended_system_time: "2026-01-01T00:00:02.000000000+00:00".into(),
+        };
+        let inside = KernelFileEvent {
+            system_time: Some("2026-01-01T00:00:01.500000000+00:00".into()),
+            ..KernelFileEvent::default()
+        };
+        let outside = KernelFileEvent {
+            system_time: Some("2026-01-01T00:00:02.000000001+00:00".into()),
+            ..KernelFileEvent::default()
+        };
+        assert!(event_is_in_pause_range(
+            &inside,
+            std::slice::from_ref(&range)
+        ));
+        assert!(!event_is_in_pause_range(&outside, &[range]));
+    }
+
+    #[test]
+    fn paused_kernel_events_are_excluded_from_event_comparison() {
+        let directory = tempfile::tempdir().unwrap();
+        let paused_event = KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            system_time: Some("2026-01-01T00:00:01.500000000+00:00".into()),
+            process_id: Some(42),
+            task: "Create".into(),
+            file_name: Some(directory.path().join("paused.dat").display().to_string()),
+            ..KernelFileEvent::default()
+        };
+        let ranges = vec![CapturePauseRange {
+            started_system_time: "2026-01-01T00:00:01.000000000+00:00".into(),
+            ended_system_time: "2026-01-01T00:00:02.000000000+00:00".into(),
+        }];
+        let roles = BTreeMap::new();
+        let report = compare_snapshot_with_events(CaptureComparisonInput {
+            pause_ranges: &ranges,
+            root: directory.path(),
+            ground_truth: &[],
+            events: &[paused_event],
+            process_roles: &roles,
+            baseline_wall_clock_millis: 0,
+            captured_wall_clock_millis: 0,
+            trace_bytes: 0,
+            completeness: TraceCompleteness::Complete,
+        });
+        let measurement = report.pause_measurement.unwrap();
+        assert_eq!(measurement.kernel_events_in_paused_ranges, 1);
+        assert_eq!(measurement.kernel_events_missing_timestamps, 0);
+        assert_eq!(measurement.kernel_events_after_filtering, 0);
+        assert_eq!(report.event_tracing.observations, 0);
     }
 
     #[test]

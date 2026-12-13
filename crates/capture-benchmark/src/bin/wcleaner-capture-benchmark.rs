@@ -1,16 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
+use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
-    CaptureBenchmarkError, CaptureComparisonInput, CaptureSessionRecovery,
+    CaptureBenchmarkError, CaptureComparisonInput, CapturePauseRange, CaptureSessionRecovery,
     KERNEL_REGISTRY_PROVIDER, KernelCaptureBuffering, ProcessRole, TraceCompleteness,
     capture_kernel_file_and_registry_events_with_buffering,
     capture_kernel_file_events_with_buffering, capture_session_state_path,
-    compare_snapshot_with_events, inspect_capture_session_state, kernel_registry_observations,
-    measure_wall_clock, parse_tracerpt_xml_detailed, synthetic_ground_truth_with_bulk_mode,
-    synthetic_paths, validate_kernel_capture_buffering,
+    compare_snapshot_with_events, format_capture_system_time, inspect_capture_session_state,
+    kernel_registry_observations, measure_wall_clock, parse_tracerpt_xml_detailed,
+    synthetic_ground_truth_with_bulk_mode, synthetic_paths, validate_kernel_capture_buffering,
 };
 
 #[derive(Parser)]
@@ -28,6 +29,8 @@ enum Command {
         output: PathBuf,
         #[arg(long, default_value_t = 100)]
         bulk_files: usize,
+        #[arg(long, default_value_t = 0)]
+        paused_noise_files: usize,
         #[arg(long)]
         include_registry: bool,
         #[arg(long)]
@@ -77,6 +80,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             root,
             output,
             bulk_files,
+            paused_noise_files,
             include_registry,
             etw_buffer_size_kb,
             etw_minimum_buffers,
@@ -86,14 +90,17 @@ fn main() -> Result<(), CaptureBenchmarkError> {
         } => run_synthetic(
             &root,
             &output,
-            bulk_files,
-            include_registry,
-            script_first_launch,
-            shell_first_launch,
-            KernelCaptureBuffering {
-                buffer_size_kb: etw_buffer_size_kb,
-                minimum_buffers: etw_minimum_buffers,
-                maximum_buffers: etw_maximum_buffers,
+            SyntheticBenchmarkOptions {
+                bulk_files,
+                paused_noise_files,
+                include_registry,
+                script_first_launch,
+                shell_first_launch,
+                buffering: KernelCaptureBuffering {
+                    buffer_size_kb: etw_buffer_size_kb,
+                    minimum_buffers: etw_minimum_buffers,
+                    maximum_buffers: etw_maximum_buffers,
+                },
             },
         ),
         Command::InspectTraceXml { xml, registry_root } => {
@@ -126,15 +133,28 @@ fn main() -> Result<(), CaptureBenchmarkError> {
     }
 }
 
-fn run_synthetic(
-    root: &Path,
-    output: &Path,
+struct SyntheticBenchmarkOptions {
     bulk_files: usize,
+    paused_noise_files: usize,
     include_registry: bool,
     script_first_launch: bool,
     shell_first_launch: bool,
     buffering: KernelCaptureBuffering,
+}
+
+fn run_synthetic(
+    root: &Path,
+    output: &Path,
+    options: SyntheticBenchmarkOptions,
 ) -> Result<(), CaptureBenchmarkError> {
+    let SyntheticBenchmarkOptions {
+        bulk_files,
+        paused_noise_files,
+        include_registry,
+        script_first_launch,
+        shell_first_launch,
+        buffering,
+    } = options;
     if root.exists() && std::fs::read_dir(root)?.next().is_some() {
         return Err(CaptureBenchmarkError::InvalidInput(
             "synthetic capture root must be absent or empty".into(),
@@ -159,6 +179,7 @@ fn run_synthetic(
             bulk_files,
             script_first_launch,
             shell_first_launch,
+            0,
         )
         .map(|_| ())
     });
@@ -167,7 +188,7 @@ fn run_synthetic(
     let (etl_path, xml_path) = synthetic_paths(&trace_dir);
     let session_name = format!("wc-capture-{}", std::process::id());
     let mut captured_ms = 0u128;
-    let (roles, trace) = if include_registry {
+    let (operation_outcome, trace) = if include_registry {
         capture_kernel_file_and_registry_events_with_buffering(
             &session_name,
             &etl_path,
@@ -179,6 +200,7 @@ fn run_synthetic(
                     bulk_files,
                     script_first_launch,
                     shell_first_launch,
+                    paused_noise_files,
                     &mut captured_ms,
                 )
             },
@@ -195,11 +217,14 @@ fn run_synthetic(
                     bulk_files,
                     script_first_launch,
                     shell_first_launch,
+                    paused_noise_files,
                     &mut captured_ms,
                 )
             },
         )?
     };
+    let roles = operation_outcome.roles;
+    let pause_ranges = operation_outcome.pause_ranges;
     let trace_bytes = std::fs::metadata(&etl_path)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
@@ -223,6 +248,7 @@ fn run_synthetic(
     };
     let ground_truth = synthetic_ground_truth_with_bulk_mode(bulk_files, script_first_launch);
     let report = compare_snapshot_with_events(CaptureComparisonInput {
+        pause_ranges: &pause_ranges,
         root: &captured_target,
         ground_truth: &ground_truth,
         events: &trace.events,
@@ -250,15 +276,27 @@ fn run_synthetic(
     Ok(())
 }
 
+struct SyntheticOperationsOutcome {
+    roles: BTreeMap<u32, ProcessRole>,
+    pause_ranges: Vec<CapturePauseRange>,
+}
+
 fn timed_synthetic_operations(
     root: &Path,
     bulk_files: usize,
     script_first_launch: bool,
     shell_first_launch: bool,
+    paused_noise_files: usize,
     captured_ms: &mut u128,
-) -> Result<BTreeMap<u32, ProcessRole>, CaptureBenchmarkError> {
+) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
     let (elapsed, result) = measure_wall_clock(|| {
-        perform_synthetic_operations(root, bulk_files, script_first_launch, shell_first_launch)
+        perform_synthetic_operations(
+            root,
+            bulk_files,
+            script_first_launch,
+            shell_first_launch,
+            paused_noise_files,
+        )
     });
     *captured_ms = elapsed;
     result
@@ -269,7 +307,8 @@ fn perform_synthetic_operations(
     bulk_files: usize,
     script_first_launch: bool,
     shell_first_launch: bool,
-) -> Result<BTreeMap<u32, ProcessRole>, CaptureBenchmarkError> {
+    paused_noise_files: usize,
+) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
     std::fs::create_dir_all(root.join("app"))?;
     std::fs::write(root.join("app").join("app.exe"), b"synthetic-app")?;
     std::fs::write(root.join("app").join("config.ini"), b"synthetic-config")?;
@@ -341,7 +380,27 @@ fn perform_synthetic_operations(
         wait_helper(first, "first launch")?;
     }
     wait_helper(noise, "unrelated noise")?;
-    Ok(roles)
+    let mut pause_ranges = Vec::new();
+    if paused_noise_files > 0 {
+        let started_system_time = format_capture_system_time(SystemTime::now());
+        let paused_dir = root.join("paused-noise");
+        std::fs::create_dir_all(&paused_dir)?;
+        for index in 0..paused_noise_files {
+            let path = paused_dir.join(format!("paused-{index:03}.dat"));
+            std::fs::write(&path, b"paused-noise")?;
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::remove_dir(&paused_dir)?;
+        let ended_system_time = format_capture_system_time(SystemTime::now());
+        pause_ranges.push(CapturePauseRange {
+            started_system_time,
+            ended_system_time,
+        });
+    }
+    Ok(SyntheticOperationsOutcome {
+        roles,
+        pause_ranges,
+    })
 }
 
 fn spawn_helper(
