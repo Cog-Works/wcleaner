@@ -187,12 +187,16 @@ enum InventoryCommand {
     List {
         #[arg(long)]
         include_hidden: bool,
+        #[arg(long = "match")]
+        match_patterns: Vec<String>,
     },
     Export {
-        #[arg(long, value_enum, default_value_t = ExportFormat::Json)]
-        format: ExportFormat,
+        #[arg(long, value_enum, default_value_t = InventoryOutputFormat::Json)]
+        format: InventoryOutputFormat,
         #[arg(long)]
         output: PathBuf,
+        #[arg(long = "match")]
+        match_patterns: Vec<String>,
     },
 }
 
@@ -202,6 +206,25 @@ enum FixtureCommand {
         #[arg(long)]
         root: PathBuf,
     },
+}
+
+#[derive(Clone, ValueEnum)]
+enum InventoryOutputFormat {
+    Json,
+    Txt,
+    Html,
+    Xls,
+}
+
+fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|pattern| {
+            wcleaner_exporters::wildcard_matches(pattern, &entry.display_name)
+                || entry
+                    .product_id
+                    .as_deref()
+                    .is_some_and(|value| wcleaner_exporters::wildcard_matches(pattern, value))
+        })
 }
 
 #[derive(Clone, ValueEnum)]
@@ -309,12 +332,17 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Inventory {
-            command: InventoryCommand::List { include_hidden },
+            command:
+                InventoryCommand::List {
+                    include_hidden,
+                    match_patterns,
+                },
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?;
             for entry in entries
                 .iter()
                 .filter(|entry| include_hidden || !entry.hidden)
+                .filter(|entry| inventory_matches(entry, &match_patterns))
             {
                 println!(
                     "{}\t{}\t{}",
@@ -325,24 +353,32 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Command::Inventory {
-            command: InventoryCommand::Export { format, output },
+            command:
+                InventoryCommand::Export {
+                    format,
+                    output,
+                    match_patterns,
+                },
         } => {
-            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let entries = wcleaner_windows::discover_desktop_installs()?
+                .into_iter()
+                .filter(|entry| inventory_matches(entry, &match_patterns))
+                .collect::<Vec<_>>();
+            let rows = wcleaner_exporters::inventory_rows(&entries);
             let contents = match format {
-                ExportFormat::Json => serde_json::to_string_pretty(&entries)?,
-                ExportFormat::Txt => entries
-                    .iter()
-                    .map(|entry| {
-                        format!(
-                            "{}\t{}\t{}\t{}",
-                            entry.display_name,
-                            entry.version.as_deref().unwrap_or(""),
-                            entry.publisher.as_deref().unwrap_or(""),
-                            entry.install_location.as_deref().unwrap_or("")
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                InventoryOutputFormat::Json => serde_json::to_string_pretty(&entries)?,
+                InventoryOutputFormat::Txt => wcleaner_exporters::export_inventory(
+                    &rows,
+                    wcleaner_exporters::InventoryExportFormat::Txt,
+                ),
+                InventoryOutputFormat::Html => wcleaner_exporters::export_inventory(
+                    &rows,
+                    wcleaner_exporters::InventoryExportFormat::Html,
+                ),
+                InventoryOutputFormat::Xls => wcleaner_exporters::export_inventory(
+                    &rows,
+                    wcleaner_exporters::InventoryExportFormat::Xls,
+                ),
             };
             std::fs::write(&output, contents)
                 .with_context(|| format!("failed to write {}", output.display()))?;

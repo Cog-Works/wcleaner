@@ -3,6 +3,7 @@ members = [
     "crates/backup",
     "crates/browser",
     "crates/engine",
+    "crates/exporters",
     "apps/cli",
     "apps/desktop",
     "apps/elevated-worker",
@@ -26,6 +27,7 @@ wcleaner-backup = { path = "crates/backup" }
 wcleaner-browser = { path = "crates/browser" }
 wcleaner-core = { path = "crates/core" }
 wcleaner-engine = { path = "crates/engine" }
+wcleaner-exporters = { path = "crates/exporters" }
 wcleaner-fixtures = { path = "crates/fixtures" }
 wcleaner-scanner = { path = "crates/scanner" }
 wcleaner-storage = { path = "crates/storage" }

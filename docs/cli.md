@@ -1,0 +1,16 @@
+# CLI inventory and export foundation
+
+Implemented:
+
+- Installed-program inventory listing accepts repeated case-insensitive `--match` wildcard patterns using `*` and `?` against display names and product IDs.
+- Inventory export supports JSON, TXT, HTML, and SpreadsheetML `.xls` output.
+- TXT sanitizes embedded control characters; HTML XML-escapes untrusted values; spreadsheet cells prefix formula-leading `=`, `+`, `-`, and `@` values before XML encoding.
+- Export rows include name, version, publisher, install location, uninstall command, registry key, product ID, account scope, kind, size, hidden state, and system-component state.
+- Exporters live in `wcleaner-exporters` so the GUI can reuse the same escaping and field coverage.
+
+Explicit gaps:
+
+- Traced-program exports do not exist because the traced program library is not implemented yet.
+- Wildcard matching covers display names and product IDs, not every field.
+- Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package.
+- Paging, machine-readable operation exit codes, destructive CLI operations, and parity comparison against the reference manual remain incomplete.

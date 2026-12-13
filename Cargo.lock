@@ -3999,6 +3999,7 @@ dependencies = [
  "wcleaner-browser",
  "wcleaner-core",
  "wcleaner-engine",
+ "wcleaner-exporters",
  "wcleaner-fixtures",
  "wcleaner-scanner",
  "wcleaner-storage",
@@ -4050,6 +4051,14 @@ dependencies = [
  "wcleaner-core",
  "wcleaner-storage",
  "wcleaner-windows",
+]
+
+[[package]]
+name = "wcleaner-exporters"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "wcleaner-core",
 ]
 
 [[package]]

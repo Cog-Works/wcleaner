@@ -1,0 +1,242 @@
+use serde::Serialize;
+use wcleaner_core::InstallEntry;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InventoryExportFormat {
+    Txt,
+    Html,
+    Xls,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct InventoryExportRow {
+    pub display_name: String,
+    pub version: String,
+    pub publisher: String,
+    pub install_location: String,
+    pub uninstall_command: String,
+    pub registry_key: String,
+    pub product_id: String,
+    pub account_scope: String,
+    pub kind: String,
+    pub size_bytes: Option<u64>,
+    pub hidden: bool,
+    pub system_component: bool,
+}
+
+impl From<&InstallEntry> for InventoryExportRow {
+    fn from(entry: &InstallEntry) -> Self {
+        Self {
+            display_name: entry.display_name.clone(),
+            version: entry.version.clone().unwrap_or_default(),
+            publisher: entry.publisher.clone().unwrap_or_default(),
+            install_location: entry.install_location.clone().unwrap_or_default(),
+            uninstall_command: entry.uninstall_command.clone().unwrap_or_default(),
+            registry_key: entry.registry_key.clone().unwrap_or_default(),
+            product_id: entry.product_id.clone().unwrap_or_default(),
+            account_scope: format!("{:?}", entry.account_scope),
+            kind: format!("{:?}", entry.kind),
+            size_bytes: entry.size_bytes,
+            hidden: entry.hidden,
+            system_component: entry.system_component,
+        }
+    }
+}
+
+pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let text = text.to_lowercase().chars().collect::<Vec<_>>();
+    let pattern_lower = pattern.to_lowercase().chars().collect::<Vec<_>>();
+    let mut dp = vec![vec![false; text.len() + 1]; pattern_lower.len() + 1];
+    dp[0][0] = true;
+    for pattern_index in 1..=pattern_lower.len() {
+        if pattern_lower[pattern_index - 1] == '*' {
+            dp[pattern_index][0] = dp[pattern_index - 1][0];
+        }
+    }
+    for pattern_index in 1..=pattern_lower.len() {
+        for text_index in 1..=text.len() {
+            dp[pattern_index][text_index] = match pattern_lower[pattern_index - 1] {
+                '*' => dp[pattern_index - 1][text_index] || dp[pattern_index][text_index - 1],
+                '?' => dp[pattern_index - 1][text_index - 1],
+                character => {
+                    dp[pattern_index - 1][text_index - 1] && character == text[text_index - 1]
+                }
+            };
+        }
+    }
+    dp[pattern_lower.len()][text.len()]
+}
+
+pub fn inventory_rows(entries: &[InstallEntry]) -> Vec<InventoryExportRow> {
+    entries.iter().map(InventoryExportRow::from).collect()
+}
+
+pub fn export_inventory(rows: &[InventoryExportRow], format: InventoryExportFormat) -> String {
+    match format {
+        InventoryExportFormat::Txt => inventory_txt(rows),
+        InventoryExportFormat::Html => inventory_html(rows),
+        InventoryExportFormat::Xls => inventory_xls(rows),
+    }
+}
+
+const HEADERS: [&str; 12] = [
+    "Display Name",
+    "Version",
+    "Publisher",
+    "Install Location",
+    "Uninstall Command",
+    "Registry Key",
+    "Product ID",
+    "Account Scope",
+    "Kind",
+    "Size Bytes",
+    "Hidden",
+    "System Component",
+];
+
+fn row_values(row: &InventoryExportRow) -> Vec<String> {
+    vec![
+        row.display_name.clone(),
+        row.version.clone(),
+        row.publisher.clone(),
+        row.install_location.clone(),
+        row.uninstall_command.clone(),
+        row.registry_key.clone(),
+        row.product_id.clone(),
+        row.account_scope.clone(),
+        row.kind.clone(),
+        row.size_bytes
+            .map(|size| size.to_string())
+            .unwrap_or_default(),
+        row.hidden.to_string(),
+        row.system_component.to_string(),
+    ]
+}
+
+fn inventory_txt(rows: &[InventoryExportRow]) -> String {
+    let mut output = HEADERS.join("\t") + "\n";
+    for row in rows {
+        output.push_str(
+            &row_values(row)
+                .iter()
+                .map(|value| sanitize_text_cell(value))
+                .collect::<Vec<_>>()
+                .join("\t"),
+        );
+        output.push('\n');
+    }
+    output
+}
+
+fn inventory_html(rows: &[InventoryExportRow]) -> String {
+    let mut output = String::from(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>WCleaner inventory</title></head><body><table><thead><tr>",
+    );
+    for header in HEADERS {
+        output.push_str(&format!("<th>{}</th>", escape_html(header)));
+    }
+    output.push_str("</tr></thead><tbody>");
+    for row in rows {
+        output.push_str("<tr>");
+        for value in row_values(row) {
+            output.push_str(&format!("<td>{}</td>", escape_html(&value)));
+        }
+        output.push_str("</tr>");
+    }
+    output.push_str("</tbody></table></body></html>");
+    output
+}
+
+fn inventory_xls(rows: &[InventoryExportRow]) -> String {
+    let mut output = String::from(
+        r#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="Installed"><Table>"#,
+    );
+    output.push_str("<Row>");
+    for header in HEADERS {
+        output.push_str(&spreadsheet_cell(header));
+    }
+    output.push_str("</Row>");
+    for row in rows {
+        output.push_str("<Row>");
+        for value in row_values(row) {
+            output.push_str(&spreadsheet_cell(&formula_safe(&value)));
+        }
+        output.push_str("</Row>");
+    }
+    output.push_str("</Table></Worksheet></Workbook>");
+    output
+}
+
+fn spreadsheet_cell(value: &str) -> String {
+    format!(
+        "<Cell><Data ss:Type=\"String\">{}</Data></Cell>",
+        escape_html(value)
+    )
+}
+
+fn formula_safe(value: &str) -> String {
+    if matches!(value.chars().next(), Some('=' | '+' | '-' | '@')) {
+        format!("'{value}")
+    } else {
+        value.into()
+    }
+}
+
+fn sanitize_text_cell(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '\t' | '\r' | '\n' => ' ',
+            character if character.is_control() => ' ',
+            character => character,
+        })
+        .collect()
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_matching_is_case_insensitive_and_supports_star_question() {
+        assert!(wildcard_matches("*fire?ox*", "C:\\Firefox"));
+        assert!(wildcard_matches("fixture", "FIXTURE"));
+        assert!(!wildcard_matches("fixture", "other"));
+        assert!(wildcard_matches("*", ""));
+    }
+
+    #[test]
+    fn exports_escape_html_controls_and_spreadsheet_formulas() {
+        let row = InventoryExportRow {
+            display_name: "=cmd()\n<unicode-ー>".into(),
+            version: "1.0".into(),
+            publisher: "A&B".into(),
+            install_location: String::new(),
+            uninstall_command: String::new(),
+            registry_key: String::new(),
+            product_id: String::new(),
+            account_scope: "Machine".into(),
+            kind: "Exe".into(),
+            size_bytes: Some(42),
+            hidden: false,
+            system_component: false,
+        };
+        let html = export_inventory(std::slice::from_ref(&row), InventoryExportFormat::Html);
+        assert!(html.contains("&lt;unicode-ー&gt;"));
+        assert!(html.contains("A&amp;B"));
+        let xls = export_inventory(std::slice::from_ref(&row), InventoryExportFormat::Xls);
+        assert!(xls.contains("&#39;=cmd()"));
+        let txt = export_inventory(&[row], InventoryExportFormat::Txt);
+        assert!(!txt.contains("\n<unicode"));
+        assert!(txt.contains("unicode-ー"));
+    }
+}
