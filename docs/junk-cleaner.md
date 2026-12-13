@@ -14,3 +14,17 @@ Explicit gaps:
 - CLI deletion now exists behind approval fingerprints, exact target selection, journaled backup-before-delete recovery, cancellation, and protected-document filtering. Destructive rollback, locked-file interruption, and negative-control validation remain disposable-VM work; no zgx guided deletion workflow exists.
 - Drive-wide scan presets, browser/application-specific junk categories, size grouping UI, zgx guided review, and complete cleaning history integration remain incomplete. CLI custom roots/patterns, age filters, size/path sorting, exact item selection, and history journaling exist.
 - Default patterns are intentionally conservative and are not claimed to match the reference tool's full ruleset.
+
+
+## Live end-to-end evidence (Windows Server 2022 x64, elevated)
+
+Against a synthetic fixture lab (`wcleaner-fixture-lab`) with two junk files and protected/unrelated negative controls:
+
+- `junk scan` read-only identified exactly the two synthetic junk candidates.
+- `junk clean --approve --approve-automatic-cleanup --approval-fingerprint <scan fingerprint>` executed through the real elevated worker: `completed_items: 2, failed_items: 0`, both files quarantined into the vault with SHA-256 entries and captured security descriptors.
+- Negative controls (`NegativeControls/protected-document.txt` and unrelated fixture files) were byte-identical after execution.
+- `backup restore-file` round-tripped the exact original file contents.
+- Negative control: re-running clean with a stale fingerprint after adding a new matching file failed closed with exit 3 (`approval_required`, "target set changed since review") and no file was touched.
+- A process-lifetime bug was found and fixed through this evidence: registering the Ctrl-C cancellation token twice in one CLI process previously failed the entire cleanup with `Ctrl-C signal handler already registered`; tokens now share one process-wide handler.
+
+Elevated execution succeeded without an interactive UAC prompt because the shell itself was already elevated; standard-user UAC prompt/denial behavior remains separate evidence.

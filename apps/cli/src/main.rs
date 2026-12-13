@@ -1800,12 +1800,31 @@ fn print_operation_output(output: &impl serde::Serialize) -> anyhow::Result<()> 
 }
 
 fn cli_cancellation_token() -> anyhow::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handler_cancel = cancel.clone();
-    ctrlc::set_handler(move || {
-        handler_cancel.store(true, std::sync::atomic::Ordering::Release);
-    })?;
-    Ok(cancel)
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+    static TOKENS: OnceLock<Mutex<Vec<Weak<AtomicBool>>>> = OnceLock::new();
+    static HANDLER_INSTALLED: OnceLock<()> = OnceLock::new();
+
+    let registry = TOKENS.get_or_init(|| Mutex::new(Vec::new()));
+    if HANDLER_INSTALLED.get().is_none() {
+        ctrlc::set_handler(move || {
+            if let Some(registry) = TOKENS.get()
+                && let Ok(tokens) = registry.lock()
+            {
+                for token in tokens.iter().filter_map(Weak::upgrade) {
+                    token.store(true, Ordering::Release);
+                }
+            }
+        })?;
+        let _ = HANDLER_INSTALLED.set(());
+    }
+    let token = Arc::new(AtomicBool::new(false));
+    registry
+        .lock()
+        .map_err(|_| anyhow::anyhow!("cancellation token registry is poisoned"))?
+        .push(Arc::downgrade(&token));
+    Ok(token)
 }
 
 fn cli_error_class(code: u8) -> &'static str {
@@ -6380,6 +6399,14 @@ mod tests {
         attach_backup_links(&mut export, &vault).unwrap();
         assert_eq!(export[0].file_backup_ids, vec![manifest.backup_id]);
         assert_eq!(export[0].reclaimed_bytes, 5);
+    }
+
+    #[test]
+    fn cancellation_tokens_can_be_created_repeatedly_in_one_process() {
+        let first = cli_cancellation_token().unwrap();
+        let second = cli_cancellation_token().unwrap();
+        assert!(!first.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!second.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
