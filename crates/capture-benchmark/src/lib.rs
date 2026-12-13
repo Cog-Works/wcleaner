@@ -165,6 +165,13 @@ pub enum CaptureSessionStatus {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KernelCaptureBuffering {
+    pub buffer_size_kb: Option<u32>,
+    pub minimum_buffers: Option<u32>,
+    pub maximum_buffers: Option<u32>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CaptureSessionState {
     pub schema_version: u32,
@@ -716,6 +723,29 @@ pub fn cancel_capture_session_state(path: &Path) -> Result<bool, CaptureBenchmar
     Ok(true)
 }
 
+pub fn validate_kernel_capture_buffering(
+    buffering: &KernelCaptureBuffering,
+) -> Result<(), CaptureBenchmarkError> {
+    if buffering.buffer_size_kb == Some(0) {
+        return Err(CaptureBenchmarkError::InvalidInput(
+            "ETW buffer size must be greater than zero".into(),
+        ));
+    }
+    if buffering.minimum_buffers.is_none() != buffering.maximum_buffers.is_none() {
+        return Err(CaptureBenchmarkError::InvalidInput(
+            "ETW minimum and maximum buffer counts must be configured together".into(),
+        ));
+    }
+    if let (Some(minimum), Some(maximum)) = (buffering.minimum_buffers, buffering.maximum_buffers)
+        && (minimum == 0 || maximum < minimum)
+    {
+        return Err(CaptureBenchmarkError::InvalidInput(
+            "ETW buffer counts must be nonzero and maximum must be at least minimum".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn capture_kernel_file_events<T, F>(
     session_name: &str,
     etl_path: &Path,
@@ -725,14 +755,60 @@ pub fn capture_kernel_file_events<T, F>(
 where
     F: FnOnce() -> Result<T, CaptureBenchmarkError>,
 {
+    capture_kernel_file_events_with_buffering(
+        session_name,
+        etl_path,
+        xml_path,
+        KernelCaptureBuffering::default(),
+        operation,
+    )
+}
+
+pub fn capture_kernel_file_events_with_buffering<T, F>(
+    session_name: &str,
+    etl_path: &Path,
+    xml_path: &Path,
+    buffering: KernelCaptureBuffering,
+    operation: F,
+) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
+where
+    F: FnOnce() -> Result<T, CaptureBenchmarkError>,
+{
     let state_path = capture_session_state_path(etl_path);
-    capture_kernel_file_events_with_state(session_name, etl_path, xml_path, &state_path, operation)
+    capture_kernel_events_with_state(
+        session_name,
+        etl_path,
+        xml_path,
+        &state_path,
+        &[KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER],
+        buffering,
+        operation,
+    )
 }
 
 pub fn capture_kernel_file_and_registry_events<T, F>(
     session_name: &str,
     etl_path: &Path,
     xml_path: &Path,
+    operation: F,
+) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
+where
+    F: FnOnce() -> Result<T, CaptureBenchmarkError>,
+{
+    capture_kernel_file_and_registry_events_with_buffering(
+        session_name,
+        etl_path,
+        xml_path,
+        KernelCaptureBuffering::default(),
+        operation,
+    )
+}
+
+pub fn capture_kernel_file_and_registry_events_with_buffering<T, F>(
+    session_name: &str,
+    etl_path: &Path,
+    xml_path: &Path,
+    buffering: KernelCaptureBuffering,
     operation: F,
 ) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
 where
@@ -749,6 +825,7 @@ where
             KERNEL_PROCESS_PROVIDER,
             KERNEL_REGISTRY_PROVIDER,
         ],
+        buffering,
         operation,
     )
 }
@@ -769,6 +846,7 @@ where
         xml_path,
         state_path,
         &[KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER],
+        KernelCaptureBuffering::default(),
         operation,
     )
 }
@@ -779,12 +857,14 @@ fn capture_kernel_events_with_state<T, F>(
     xml_path: &Path,
     state_path: &Path,
     providers: &[&str],
+    buffering: KernelCaptureBuffering,
     operation: F,
 ) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
 where
     F: FnOnce() -> Result<T, CaptureBenchmarkError>,
 {
     validate_session_name(session_name)?;
+    validate_kernel_capture_buffering(&buffering)?;
     if let Some(parent) = etl_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -812,19 +892,27 @@ where
             status: CaptureSessionStatus::Active,
         },
     )?;
-    let create_result = run_command(
-        "logman",
-        &[
-            "create",
-            "trace",
-            session_name,
-            "-pf",
-            &providers_path.display().to_string(),
-            "-o",
-            &etl_path.display().to_string(),
-            "-ets",
-        ],
-    );
+    let mut create_args = vec![
+        "create".to_string(),
+        "trace".to_string(),
+        session_name.to_string(),
+        "-pf".to_string(),
+        providers_path.display().to_string(),
+        "-o".to_string(),
+        etl_path.display().to_string(),
+    ];
+    if let Some(buffer_size) = buffering.buffer_size_kb {
+        create_args.push("-bs".into());
+        create_args.push(buffer_size.to_string());
+    }
+    if let (Some(minimum), Some(maximum)) = (buffering.minimum_buffers, buffering.maximum_buffers) {
+        create_args.push("-nb".into());
+        create_args.push(minimum.to_string());
+        create_args.push(maximum.to_string());
+    }
+    create_args.push("-ets".into());
+    let create_arg_refs = create_args.iter().map(String::as_str).collect::<Vec<_>>();
+    let create_result = run_command("logman", &create_arg_refs);
     let _ = std::fs::remove_file(&providers_path);
     if let Err(error) = create_result {
         let _ = cancel_capture_session_state(state_path);
@@ -1187,6 +1275,39 @@ mod tests {
         assert_eq!(evaluation.first_launch_expected, 1);
         assert_eq!(evaluation.first_launch_attributed, 0);
         assert_eq!(evaluation.recall_milli, 500);
+    }
+
+    #[test]
+    fn capture_buffering_validation_requires_paired_nonzero_counts() {
+        validate_kernel_capture_buffering(&KernelCaptureBuffering::default()).unwrap();
+        validate_kernel_capture_buffering(&KernelCaptureBuffering {
+            buffer_size_kb: Some(64),
+            minimum_buffers: Some(16),
+            maximum_buffers: Some(256),
+        })
+        .unwrap();
+        assert!(
+            validate_kernel_capture_buffering(&KernelCaptureBuffering {
+                buffer_size_kb: Some(0),
+                ..KernelCaptureBuffering::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_kernel_capture_buffering(&KernelCaptureBuffering {
+                minimum_buffers: Some(16),
+                ..KernelCaptureBuffering::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_kernel_capture_buffering(&KernelCaptureBuffering {
+                minimum_buffers: Some(32),
+                maximum_buffers: Some(16),
+                ..KernelCaptureBuffering::default()
+            })
+            .is_err()
+        );
     }
 
     #[test]

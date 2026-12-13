@@ -5,11 +5,12 @@ use std::process::Command as ProcessCommand;
 use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
     CaptureBenchmarkError, CaptureComparisonInput, CaptureSessionRecovery,
-    KERNEL_REGISTRY_PROVIDER, ProcessRole, TraceCompleteness,
-    capture_kernel_file_and_registry_events, capture_kernel_file_events,
-    capture_session_state_path, compare_snapshot_with_events, inspect_capture_session_state,
-    kernel_registry_observations, measure_wall_clock, parse_tracerpt_xml_detailed,
-    synthetic_ground_truth_with_bulk, synthetic_paths,
+    KERNEL_REGISTRY_PROVIDER, KernelCaptureBuffering, ProcessRole, TraceCompleteness,
+    capture_kernel_file_and_registry_events_with_buffering,
+    capture_kernel_file_events_with_buffering, capture_session_state_path,
+    compare_snapshot_with_events, inspect_capture_session_state, kernel_registry_observations,
+    measure_wall_clock, parse_tracerpt_xml_detailed, synthetic_ground_truth_with_bulk,
+    synthetic_paths, validate_kernel_capture_buffering,
 };
 
 #[derive(Parser)]
@@ -29,6 +30,12 @@ enum Command {
         bulk_files: usize,
         #[arg(long)]
         include_registry: bool,
+        #[arg(long)]
+        etw_buffer_size_kb: Option<u32>,
+        #[arg(long)]
+        etw_minimum_buffers: Option<u32>,
+        #[arg(long)]
+        etw_maximum_buffers: Option<u32>,
     },
     #[command(hide = true)]
     InspectTraceXml {
@@ -56,7 +63,20 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             output,
             bulk_files,
             include_registry,
-        } => run_synthetic(&root, &output, bulk_files, include_registry),
+            etw_buffer_size_kb,
+            etw_minimum_buffers,
+            etw_maximum_buffers,
+        } => run_synthetic(
+            &root,
+            &output,
+            bulk_files,
+            include_registry,
+            KernelCaptureBuffering {
+                buffer_size_kb: etw_buffer_size_kb,
+                minimum_buffers: etw_minimum_buffers,
+                maximum_buffers: etw_maximum_buffers,
+            },
+        ),
         Command::InspectTraceXml { xml, registry_root } => {
             let parsed = parse_tracerpt_xml_detailed(&std::fs::read_to_string(xml)?)?;
             let registry_events = parsed
@@ -92,12 +112,14 @@ fn run_synthetic(
     output: &Path,
     bulk_files: usize,
     include_registry: bool,
+    buffering: KernelCaptureBuffering,
 ) -> Result<(), CaptureBenchmarkError> {
     if root.exists() && std::fs::read_dir(root)?.next().is_some() {
         return Err(CaptureBenchmarkError::InvalidInput(
             "synthetic capture root must be absent or empty".into(),
         ));
     }
+    validate_kernel_capture_buffering(&buffering)?;
     std::fs::create_dir_all(root)?;
     let canonical_root = std::fs::canonicalize(root)?;
     let root_text = canonical_root.display().to_string();
@@ -119,13 +141,21 @@ fn run_synthetic(
     let session_name = format!("wc-capture-{}", std::process::id());
     let mut captured_ms = 0u128;
     let (roles, trace) = if include_registry {
-        capture_kernel_file_and_registry_events(&session_name, &etl_path, &xml_path, || {
-            timed_synthetic_operations(&captured_target, bulk_files, &mut captured_ms)
-        })?
+        capture_kernel_file_and_registry_events_with_buffering(
+            &session_name,
+            &etl_path,
+            &xml_path,
+            buffering,
+            || timed_synthetic_operations(&captured_target, bulk_files, &mut captured_ms),
+        )?
     } else {
-        capture_kernel_file_events(&session_name, &etl_path, &xml_path, || {
-            timed_synthetic_operations(&captured_target, bulk_files, &mut captured_ms)
-        })?
+        capture_kernel_file_events_with_buffering(
+            &session_name,
+            &etl_path,
+            &xml_path,
+            buffering,
+            || timed_synthetic_operations(&captured_target, bulk_files, &mut captured_ms),
+        )?
     };
     let trace_bytes = std::fs::metadata(&etl_path)
         .map(|metadata| metadata.len())
