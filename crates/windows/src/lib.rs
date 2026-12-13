@@ -1,3 +1,5 @@
+use std::os::windows::ffi::OsStrExt;
+
 use thiserror::Error;
 use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView, stable_hex_digest};
 use windows::Win32::Foundation::{
@@ -21,6 +23,79 @@ const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstal
 pub enum WindowsAdapterError {
     #[error(transparent)]
     Registry(#[from] windows_result::Error),
+    #[error("disk space unavailable for {path}: {detail}")]
+    DiskSpace { path: String, detail: String },
+    #[error(
+        "insufficient free space at {path}: required {required_bytes} bytes, available {available_bytes} bytes"
+    )]
+    InsufficientDiskSpace {
+        path: String,
+        required_bytes: u64,
+        available_bytes: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiskSpace {
+    pub free_bytes_available: u64,
+    pub total_bytes: u64,
+    pub total_free_bytes: u64,
+}
+
+pub fn ensure_free_space(
+    path: &std::path::Path,
+    required_bytes: u64,
+) -> Result<DiskSpace, WindowsAdapterError> {
+    let space = disk_free_space(path)?;
+    if space.free_bytes_available < required_bytes {
+        return Err(WindowsAdapterError::InsufficientDiskSpace {
+            path: path.display().to_string(),
+            required_bytes,
+            available_bytes: space.free_bytes_available,
+        });
+    }
+    Ok(space)
+}
+
+pub fn disk_free_space(path: &std::path::Path) -> Result<DiskSpace, WindowsAdapterError> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return Err(WindowsAdapterError::DiskSpace {
+                path: path.display().to_string(),
+                detail: "no existing parent directory".into(),
+            });
+        }
+    }
+    let wide: Vec<u16> = probe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_bytes_available = 0u64;
+    let mut total_bytes = 0u64;
+    let mut total_free_bytes = 0u64;
+    // SAFETY: `wide` is a null-terminated UTF-16 buffer that outlives the call,
+    // and the three output pointers reference valid writable u64 values.
+    let result = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            &mut total_bytes,
+            &mut total_free_bytes,
+        )
+    };
+    if result == 0 {
+        return Err(WindowsAdapterError::DiskSpace {
+            path: probe.display().to_string(),
+            detail: std::io::Error::last_os_error().to_string(),
+        });
+    }
+    Ok(DiskSpace {
+        free_bytes_available,
+        total_bytes,
+        total_free_bytes,
+    })
 }
 
 pub fn discover_desktop_installs() -> Result<Vec<InstallEntry>, WindowsAdapterError> {
@@ -639,5 +714,23 @@ mod tests {
         let mut entries = vec![base.clone(), base];
         dedupe_entries(&mut entries);
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn disk_space_preflight_rejects_impossible_requirement_before_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let nested = temp.path().join("future").join("backup");
+        assert!(matches!(
+            ensure_free_space(&nested, u64::MAX),
+            Err(WindowsAdapterError::InsufficientDiskSpace { .. })
+        ));
+        assert!(!nested.exists());
+    }
+
+    #[test]
+    fn disk_space_preflight_accepts_zero_requirement_on_existing_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let space = ensure_free_space(temp.path(), 0).unwrap();
+        assert!(space.total_bytes > 0);
     }
 }
