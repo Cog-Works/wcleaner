@@ -9,6 +9,7 @@
 - Snapshot observation conversion from the existing deterministic file-tree differencer.
 - Windows Event Tracing capture through the built-in `logman` and `tracerpt` tools using `Microsoft-Windows-Kernel-File` plus `Microsoft-Windows-Kernel-Process`.
 - Parsing of tracerpt XML, including trace-header `EventsLost` and `BuffersLost` fields.
+- Kernel-registry event parsing primitives for create-key, delete-key, set-value, and delete-value events. Registry paths are normalized into machine/user-hive identities, failed operations are ignored, create-key events require the created-new-key disposition, and set-value events are conservatively reported as modifications because the event does not prove value creation. Open/query/enumerate events are never treated as mutations.
 - Conservative incomplete-trace fallback decisions.
 - Versioned capture-session state markers: the benchmark writes an active marker before starting ETW and finalizes it only after the trace is stopped, exported, and parsed. Missing, malformed, unsupported, or still-active markers are treated conservatively as interrupted captures requiring snapshot reconciliation.
 - A synthetic benchmark runner that uses the current process as the installer and separate helper processes as child, first-launch, and unrelated-noise writers. The child helper launches a nested grandchild writer to exercise process-tree attribution; the first-launch helper is copied beneath the install root and is classified from its process-start image path rather than a manually seeded role.
@@ -30,6 +31,8 @@ The smoke run on Windows Server 2022 x64 used eight expected logical operations:
 The same small run measured 61 ms baseline versus 58 ms captured wall-clock time, so overhead was below workload noise because copying the helper executable dominated the tiny workload. The trace required 237,568 bytes and produced 1,307 parsed system-wide events for that tiny install.
 
 A scale run with `--bulk-files 500` produced 509 expected logical operations: 500 installer bulk files plus the bulk directory and the eight base role operations. Both methods matched 509/509 operations, ETW attributed installer 505/505, child 2/2, and first launch 2/2, and no events or buffers were lost. Wall-clock time increased from 108 ms without capture to 297 ms during kernel ETW capture (189 ms added). The trace required 1,196,032 bytes and produced 6,622 parsed system-wide events. These numbers are prototype data points on one Windows Server 2022 x64 VM, not production overhead guarantees.
+
+A separate read-only kernel-registry probe used `Microsoft-Windows-Kernel-Registry` while running `reg query` against an existing HKLM value. The exported tracerpt XML parsed successfully as 1,453 events, including 1,230 registry-provider events, with no lost events or buffers. The scoped mutation count was zero as expected because no registry mutation was performed. This validates the real tracerpt registry-event shape only; it is not evidence of registry mutation recall.
 
 ## Interpretation and capture decision
 
@@ -58,7 +61,7 @@ The first form defaults to 100 installer bulk files. The root must be absent or 
 
 ## Remaining WC-06 gaps
 
-- Registry capture is not implemented; the prototype covers kernel file events only.
+- Registry mutation capture is not integrated into the synthetic benchmark runner and has no mutation-recall measurement. The parser is conservative: mutation events with unresolved/empty `KeyName`, missing status, failed status, relative paths without a resolvable base, or opened-existing-key dispositions are skipped. Real registry mutation evidence requires a disposable VM because registry mutations must not be tested on this developer machine.
 - No real nested installer, reboot/power-loss boundary, large installer workload, or high-load dropped-event run has been measured. The recovery marker logic is implemented and smoke-tested, but it is prototype state rather than a production crash-durable journal.
 - Wall-clock overhead now has a synthetic 500-file data point but still needs a real installer fixture corpus and repeated runs before it can guide production limits.
 - Event correlation uses kernel process-start parentage and image-path containment for the synthetic first launch, but does not yet distinguish install-phase execution from post-install first launch or handle process-id reuse, elevated broker boundaries, or script interpreters.

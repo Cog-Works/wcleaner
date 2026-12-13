@@ -4,9 +4,10 @@ use std::process::Command as ProcessCommand;
 
 use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
-    CaptureBenchmarkError, CaptureComparisonInput, CaptureSessionRecovery, ProcessRole,
-    TraceCompleteness, capture_kernel_file_events, capture_session_state_path,
-    compare_snapshot_with_events, inspect_capture_session_state, measure_wall_clock,
+    CaptureBenchmarkError, CaptureComparisonInput, CaptureSessionRecovery,
+    KERNEL_REGISTRY_PROVIDER, ProcessRole, TraceCompleteness, capture_kernel_file_events,
+    capture_session_state_path, compare_snapshot_with_events, inspect_capture_session_state,
+    kernel_registry_observations, measure_wall_clock, parse_tracerpt_xml_detailed,
     synthetic_ground_truth_with_bulk, synthetic_paths,
 };
 
@@ -27,6 +28,13 @@ enum Command {
         bulk_files: usize,
     },
     #[command(hide = true)]
+    InspectTraceXml {
+        #[arg(long)]
+        xml: PathBuf,
+        #[arg(long)]
+        registry_root: Option<String>,
+    },
+    #[command(hide = true)]
     HelperWrite {
         #[arg(long)]
         path: PathBuf,
@@ -45,6 +53,28 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             output,
             bulk_files,
         } => run_synthetic(&root, &output, bulk_files),
+        Command::InspectTraceXml { xml, registry_root } => {
+            let parsed = parse_tracerpt_xml_detailed(&std::fs::read_to_string(xml)?)?;
+            let registry_events = parsed
+                .events
+                .iter()
+                .filter(|event| event.provider == KERNEL_REGISTRY_PROVIDER)
+                .count();
+            let registry_mutations = registry_root.as_deref().map(|root| {
+                kernel_registry_observations(&parsed.events, &BTreeMap::new(), root).len()
+            });
+            println!(
+                "events={} registry-events={} registry-mutations={} events-lost={} buffers-lost={}",
+                parsed.events.len(),
+                registry_events,
+                registry_mutations
+                    .map(|count| count.to_string())
+                    .unwrap_or_else(|| "not-scoped".into()),
+                parsed.events_lost,
+                parsed.buffers_lost
+            );
+            Ok(())
+        }
         Command::HelperWrite {
             path,
             contents,

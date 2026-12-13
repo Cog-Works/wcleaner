@@ -10,6 +10,7 @@ use wcleaner_scanner::{FileSystemSnapshotDiff, diff_file_snapshots, snapshot_fil
 pub const CAPTURE_BENCHMARK_SCHEMA_VERSION: u32 = 1;
 pub const KERNEL_FILE_PROVIDER: &str = "Microsoft-Windows-Kernel-File";
 pub const KERNEL_PROCESS_PROVIDER: &str = "Microsoft-Windows-Kernel-Process";
+pub const KERNEL_REGISTRY_PROVIDER: &str = "Microsoft-Windows-Kernel-Registry";
 pub const CAPTURE_SESSION_STATE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -127,7 +128,7 @@ pub struct CaptureBenchmarkReport {
     pub fallback: IncompleteTraceFallback,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct KernelFileEvent {
     pub provider: String,
     pub event_id: u32,
@@ -138,6 +139,12 @@ pub struct KernelFileEvent {
     pub subject_process_id: Option<u32>,
     pub parent_process_id: Option<u32>,
     pub image_name: Option<String>,
+    pub status: Option<u32>,
+    pub disposition: Option<u32>,
+    pub base_name: Option<String>,
+    pub relative_name: Option<String>,
+    pub key_name: Option<String>,
+    pub value_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -330,6 +337,158 @@ pub fn kernel_file_observations(
     observations
 }
 
+pub fn registry_path_identity(path: &str) -> String {
+    let mut identity = path.trim().replace('/', "\\").to_lowercase();
+    while identity.contains("\\\\") {
+        identity = identity.replace("\\\\", "\\");
+    }
+    identity = identity.trim_end_matches('\\').to_string();
+    for (prefix, replacement) in [
+        ("\\registry\\machine\\", "hklm\\"),
+        ("\\registry\\machine", "hklm"),
+        ("\\registry\\user\\", "hkusers\\"),
+        ("\\registry\\user", "hkusers"),
+        ("hkey_local_machine\\", "hklm\\"),
+        ("hkey_local_machine", "hklm"),
+        ("hkey_users\\", "hkusers\\"),
+        ("hkey_users", "hkusers"),
+    ] {
+        if identity == replacement {
+            return replacement.trim_end_matches('\\').to_string();
+        }
+        if let Some(rest) = identity.strip_prefix(prefix) {
+            return format!("{}{}", replacement, rest);
+        }
+    }
+    identity
+}
+
+pub fn kernel_registry_observations(
+    events: &[KernelFileEvent],
+    process_roles: &BTreeMap<u32, ProcessRole>,
+    root_key: &str,
+) -> Vec<CaptureObservation> {
+    let root_identity = registry_path_identity(root_key);
+    let mut seen = BTreeSet::new();
+    let mut observations = Vec::new();
+    for event in events {
+        if event.provider != KERNEL_REGISTRY_PROVIDER || event.status != Some(0) {
+            continue;
+        }
+        let Some((target_kind, operation, full_path)) = registry_mutation(event) else {
+            continue;
+        };
+        let path_identity = registry_path_identity(&full_path);
+        let Some(relative_path) = strip_registry_root(&path_identity, &root_identity) else {
+            continue;
+        };
+        if relative_path.is_empty() {
+            continue;
+        }
+        let role = event
+            .process_id
+            .and_then(|pid| process_roles.get(&pid).copied())
+            .unwrap_or(ProcessRole::Unknown);
+        let key = (target_kind, relative_path.clone(), operation, role);
+        if !seen.insert(key) {
+            continue;
+        }
+        observations.push(CaptureObservation {
+            method: CaptureMethod::WindowsEventTracing,
+            target_kind,
+            observed_path: relative_path,
+            operation,
+            process_id: event.process_id,
+            process_role: role,
+        });
+    }
+    observations
+}
+
+fn registry_mutation(
+    event: &KernelFileEvent,
+) -> Option<(CaptureTargetKind, CaptureOperation, String)> {
+    match event.event_id {
+        1 => {
+            if event.disposition != Some(1) {
+                return None;
+            }
+            registry_create_key_path(event).map(|path| {
+                (
+                    CaptureTargetKind::RegistryKey,
+                    CaptureOperation::Create,
+                    path,
+                )
+            })
+        }
+        3 => event
+            .key_name
+            .as_ref()
+            .filter(|key| !key.trim().is_empty())
+            .map(|key| {
+                (
+                    CaptureTargetKind::RegistryKey,
+                    CaptureOperation::Delete,
+                    key.clone(),
+                )
+            }),
+        5 => registry_value_path(event).map(|path| {
+            (
+                CaptureTargetKind::RegistryValue,
+                CaptureOperation::Modify,
+                path,
+            )
+        }),
+        6 => registry_value_path(event).map(|path| {
+            (
+                CaptureTargetKind::RegistryValue,
+                CaptureOperation::Delete,
+                path,
+            )
+        }),
+        _ => None,
+    }
+}
+
+fn registry_create_key_path(event: &KernelFileEvent) -> Option<String> {
+    let relative = event.relative_name.as_deref()?.trim();
+    if relative.is_empty() {
+        return None;
+    }
+    if relative.to_lowercase().starts_with("\\registry\\") {
+        return Some(relative.to_string());
+    }
+    let base = event.base_name.as_deref()?.trim();
+    if base.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}\\{}",
+        base.trim_end_matches('\\'),
+        relative.trim_start_matches('\\')
+    ))
+}
+
+fn registry_value_path(event: &KernelFileEvent) -> Option<String> {
+    let key = event.key_name.as_deref()?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let value = event.value_name.as_deref().unwrap_or("").trim();
+    let value = if value.is_empty() { "(Default)" } else { value };
+    Some(format!("{}\\{}", key.trim_end_matches('\\'), value))
+}
+
+fn strip_registry_root(path_identity: &str, root_identity: &str) -> Option<String> {
+    if path_identity == root_identity {
+        return Some(String::new());
+    }
+    path_identity
+        .strip_prefix(root_identity)
+        .and_then(|rest| rest.strip_prefix('\\'))
+        .map(str::to_string)
+}
+
 pub fn infer_process_roles(
     events: &[KernelFileEvent],
     seed_roles: &BTreeMap<u32, ProcessRole>,
@@ -437,6 +596,12 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             subject_process_id,
             parent_process_id,
             image_name,
+            status: event_data_status(event_node, "Status"),
+            disposition: event_data_status(event_node, "Disposition"),
+            base_name: event_data_text(event_node, "BaseName"),
+            relative_name: event_data_text(event_node, "RelativeName"),
+            key_name: event_data_text(event_node, "KeyName"),
+            value_name: event_data_text(event_node, "ValueName"),
         });
     }
     Ok(parsed)
@@ -796,6 +961,16 @@ fn event_data_u64(node: roxmltree::Node<'_, '_>, name: &str) -> Option<u64> {
     event_data_text(node, name).and_then(|text| text.trim().parse::<u64>().ok())
 }
 
+fn event_data_status(node: roxmltree::Node<'_, '_>, name: &str) -> Option<u32> {
+    event_data_text(node, name).and_then(|text| {
+        let text = text.trim();
+        text.strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .or_else(|| text.parse::<u32>().ok())
+    })
+}
+
 fn child_element<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<roxmltree::Node<'a, 'a>> {
     node.children()
         .find(|child| child.is_element() && child.tag_name().name() == name)
@@ -933,6 +1108,7 @@ mod tests {
                 image_name: None,
                 task: "Create".into(),
                 file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
+                ..KernelFileEvent::default()
             },
             KernelFileEvent {
                 event_id: 30,
@@ -944,6 +1120,7 @@ mod tests {
                 image_name: None,
                 task: "Create".into(),
                 file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
+                ..KernelFileEvent::default()
             },
             KernelFileEvent {
                 event_id: 22,
@@ -955,6 +1132,7 @@ mod tests {
                 image_name: None,
                 task: "QueryInformation".into(),
                 file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
+                ..KernelFileEvent::default()
             },
         ];
         let roles = BTreeMap::from([(42, ProcessRole::Installer)]);
@@ -995,6 +1173,7 @@ mod tests {
             subject_process_id: Some(subject),
             parent_process_id: Some(parent),
             image_name: Some(image_name.into()),
+            ..KernelFileEvent::default()
         };
         let events = vec![
             process_start(42, 1, r"\Device\HarddiskVolume3\Windows\helper.exe"),
@@ -1008,6 +1187,129 @@ mod tests {
         );
         assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
         assert_eq!(roles.get(&44), Some(&ProcessRole::FirstLaunch));
+    }
+
+    #[test]
+    fn tracerpt_xml_extracts_registry_mutation_fields() {
+        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Kernel-Registry" /><EventID>1</EventID><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="Status">0x0</Data><Data Name="Disposition">       1</Data><Data Name="BaseName"></Data><Data Name="RelativeName">\Registry\Machine\Software\WCleanerBench\NewKey</Data></EventData></Event></Events>"##;
+        let events = parse_tracerpt_xml(xml).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].provider, KERNEL_REGISTRY_PROVIDER);
+        assert_eq!(events[0].status, Some(0));
+        assert_eq!(events[0].disposition, Some(1));
+        assert_eq!(
+            events[0].relative_name.as_deref(),
+            Some(r"\Registry\Machine\Software\WCleanerBench\NewKey")
+        );
+    }
+
+    #[test]
+    fn registry_mutations_are_conservatively_scoped_and_attributed() {
+        let registry_event =
+            |event_id,
+             status,
+             disposition,
+             key_name: Option<&str>,
+             value_name: Option<&str>,
+             relative_name: Option<&str>| KernelFileEvent {
+                provider: KERNEL_REGISTRY_PROVIDER.into(),
+                event_id,
+                process_id: Some(42),
+                thread_id: Some(1),
+                task: "Registry".into(),
+                status: Some(status),
+                disposition,
+                key_name: key_name.map(str::to_string),
+                value_name: value_name.map(str::to_string),
+                relative_name: relative_name.map(str::to_string),
+                ..KernelFileEvent::default()
+            };
+        let events = vec![
+            registry_event(
+                1,
+                0,
+                Some(1),
+                None,
+                None,
+                Some(r"\Registry\Machine\Software\WCleanerBench\NewKey"),
+            ),
+            registry_event(
+                1,
+                0,
+                Some(2),
+                None,
+                None,
+                Some(r"\Registry\Machine\Software\WCleanerBench\ExistingKey"),
+            ),
+            registry_event(
+                1,
+                0xc0000034,
+                Some(1),
+                None,
+                None,
+                Some(r"\Registry\Machine\Software\WCleanerBench\FailedKey"),
+            ),
+            registry_event(
+                5,
+                0,
+                None,
+                Some(r"\Registry\Machine\Software\WCleanerBench\NewKey"),
+                Some("InstalledValue"),
+                None,
+            ),
+            registry_event(
+                6,
+                0,
+                None,
+                Some(r"\Registry\Machine\Software\WCleanerBench\NewKey"),
+                Some("ObsoleteValue"),
+                None,
+            ),
+            registry_event(
+                7,
+                0,
+                None,
+                Some(r"\Registry\Machine\Software\WCleanerBench\NewKey"),
+                Some("ReadOnlyValue"),
+                None,
+            ),
+        ];
+        let roles = BTreeMap::from([(42, ProcessRole::Installer)]);
+        let observations =
+            kernel_registry_observations(&events, &roles, r"HKLM\Software\WCleanerBench");
+        assert_eq!(observations.len(), 3);
+        assert!(observations.iter().any(|observation| {
+            observation.target_kind == CaptureTargetKind::RegistryKey
+                && observation.operation == CaptureOperation::Create
+                && observation.observed_path == "newkey"
+                && observation.process_role == ProcessRole::Installer
+        }));
+        assert!(observations.iter().any(|observation| {
+            observation.target_kind == CaptureTargetKind::RegistryValue
+                && observation.operation == CaptureOperation::Modify
+                && observation.observed_path == "newkey\\installedvalue"
+        }));
+        assert!(observations.iter().any(|observation| {
+            observation.target_kind == CaptureTargetKind::RegistryValue
+                && observation.operation == CaptureOperation::Delete
+                && observation.observed_path == "newkey\\obsoletevalue"
+        }));
+    }
+
+    #[test]
+    fn registry_paths_are_normalized_to_machine_or_user_hive_identities() {
+        assert_eq!(
+            registry_path_identity(r"\Registry\Machine\Software\Example"),
+            "hklm\\software\\example"
+        );
+        assert_eq!(
+            registry_path_identity(r"HKEY_LOCAL_MACHINE\Software\Example"),
+            "hklm\\software\\example"
+        );
+        assert_eq!(
+            registry_path_identity(r"\Registry\User\S-1-5-18\Software\Example"),
+            "hkusers\\s-1-5-18\\software\\example"
+        );
     }
 
     #[test]
