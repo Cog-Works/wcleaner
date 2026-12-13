@@ -354,7 +354,7 @@ fn execute_vendor_uninstall_stage_with_mode(
             &plan.id,
             target,
             OperationItemState::InProgress,
-            &serde_json::json!({"stage":"vendor_uninstall","forced_msi":mode.forced_msi}),
+            &serde_json::json!({"stage":"vendor_uninstall","forced_msi":mode.forced_msi,"prefer_quiet":mode.prefer_quiet}),
             now_epoch_seconds + 1,
         )?;
         let CleanupTarget::InstallEntry { stable_id, .. } = target else {
@@ -742,6 +742,28 @@ pub fn resume_vendor_uninstall_operation(
             ));
         }
     };
+    let mut quiet_votes = operation_items
+        .iter()
+        .filter_map(|item| {
+            serde_json::from_str::<serde_json::Value>(&item.payload_json)
+                .ok()?
+                .get("prefer_quiet")?
+                .as_bool()
+        })
+        .collect::<Vec<_>>();
+    quiet_votes.sort_unstable();
+    quiet_votes.dedup();
+    let prefer_quiet = match quiet_votes.as_slice() {
+        [quiet] => *quiet,
+        [] if operation_id.contains("vendor-quiet-uninstall") => true,
+        [] if operation_id.contains("vendor-uninstall") => false,
+        [] => false,
+        _ => {
+            return Err(EngineError::InvalidResumeState(
+                "vendor uninstall quiet mode is ambiguous; manual review required".into(),
+            ));
+        }
+    };
     let completed_keys = operation_items
         .into_iter()
         .filter(|item| item.state == "completed")
@@ -779,7 +801,7 @@ pub fn resume_vendor_uninstall_operation(
             operation_id,
             target,
             OperationItemState::InProgress,
-            &serde_json::json!({"resumed": true,"stage":"vendor_uninstall","forced_msi":forced_msi}),
+            &serde_json::json!({"resumed": true,"stage":"vendor_uninstall","forced_msi":forced_msi,"prefer_quiet":prefer_quiet}),
             now_epoch_seconds + 1,
         )?;
         let CleanupTarget::InstallEntry { stable_id, .. } = target else {
@@ -789,6 +811,8 @@ pub fn resume_vendor_uninstall_operation(
         };
         let execution = if forced_msi {
             executor.run_forced_msi_uninstaller(stable_id)
+        } else if prefer_quiet {
+            executor.run_vendor_uninstaller_preferring_quiet(stable_id)
         } else {
             executor.run_vendor_uninstaller(stable_id)
         };
@@ -797,6 +821,7 @@ pub fn resume_vendor_uninstall_operation(
                 let mut result = result;
                 if let Some(object) = result.as_object_mut() {
                     object.insert("forced_msi".into(), serde_json::json!(forced_msi));
+                    object.insert("prefer_quiet".into(), serde_json::json!(prefer_quiet));
                 }
                 let reboot_required = json_contains_reboot_required(&result);
                 if reboot_required
@@ -1110,6 +1135,23 @@ mod tests {
                 )
             } else {
                 Ok(serde_json::json!({"vendor":"completed"}))
+            }
+        }
+
+        fn run_vendor_uninstaller_preferring_quiet(
+            &mut self,
+            stable_id: &str,
+        ) -> Result<serde_json::Value, String> {
+            self.stable_ids.push(format!("quiet:{stable_id}"));
+            self.calls += 1;
+            if self.fail || self.fail_on.as_deref() == Some(stable_id) {
+                Err("vendor failed".into())
+            } else if self.reboot_required {
+                Ok(
+                    serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"reboot_required"}]}}),
+                )
+            } else {
+                Ok(serde_json::json!({"vendor":"completed-quiet"}))
             }
         }
     }
@@ -1429,6 +1471,69 @@ mod tests {
         assert_eq!(
             store.operation_state(&plan.id).unwrap().as_deref(),
             Some("completed")
+        );
+    }
+
+    #[test]
+    fn vendor_quiet_mode_survives_reboot_resume() {
+        let mut store = Store::in_memory().unwrap();
+        let mut plan = vendor_plan("cli-vendor-quiet-uninstall-resume-fixture");
+        plan.targets.push(CleanupTarget::InstallEntry {
+            stable_id: "second-fixture".into(),
+            expected_identity_sha256: "second-identity".into(),
+        });
+        let mut executor = RecordingVendorExecutor {
+            calls: 0,
+            stable_ids: Vec::new(),
+            fail: false,
+            fail_on: None,
+            reboot_required: true,
+        };
+        let initial = execute_vendor_uninstall_stage_preferring_quiet(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert!(initial.pending_restart);
+        assert_eq!(
+            executor.stable_ids,
+            vec!["quiet:stable-fixture".to_string()]
+        );
+
+        executor.reboot_required = false;
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &plan.targets[0],
+                OperationItemState::Completed,
+                &serde_json::json!({
+                    "forced_msi": false,
+                    "prefer_quiet": true,
+                    "result": {"boot_time_epoch_seconds": 0}
+                }),
+                4,
+            )
+            .unwrap();
+        let resumed = resume_vendor_uninstall_operation(
+            &mut store,
+            &plan.id,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(resumed.completed_items, 1);
+        assert_eq!(
+            executor.stable_ids,
+            vec![
+                "quiet:stable-fixture".to_string(),
+                "quiet:second-fixture".to_string()
+            ]
         );
     }
 

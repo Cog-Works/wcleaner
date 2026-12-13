@@ -1955,6 +1955,8 @@ fn execute_vendor_uninstall_batch(
             "cli-{}-{}",
             if forced_msi {
                 "forced-msi-uninstall"
+            } else if prefer_quiet {
+                "vendor-quiet-uninstall"
             } else {
                 "vendor-uninstall"
             },
