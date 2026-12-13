@@ -317,6 +317,22 @@ fn privileged_delete_operation_for_target(
             registry_view: registry_view.clone(),
             enabled: *enabled,
         }),
+        CleanupTarget::StartupEntryRemoval {
+            startup_id,
+            name,
+            command,
+            source,
+            registry_view,
+            expected_enabled,
+        } => Ok(PrivilegedOperation::RemoveStartupEntry {
+            operation_id: operation_id.into(),
+            startup_id: startup_id.clone(),
+            name: name.clone(),
+            command: command.clone(),
+            source: source.clone(),
+            registry_view: registry_view.clone(),
+            expected_enabled: *expected_enabled,
+        }),
         CleanupTarget::InstallEntry { .. } => {
             Err("install entries require typed vendor uninstall orchestration".into())
         }
@@ -1050,6 +1066,18 @@ mod tests {
         assert!(matches!(
             privileged_delete_operation_for_target("op", &file),
             Ok(PrivilegedOperation::QuarantineFile { .. })
+        ));
+        let startup_removal = CleanupTarget::StartupEntryRemoval {
+            startup_id: "startup".into(),
+            name: "Fixture".into(),
+            command: r"C:\Fixture\fixture.exe".into(),
+            source: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            registry_view: wcleaner_core::RegistryView::X64,
+            expected_enabled: true,
+        };
+        assert!(matches!(
+            privileged_delete_operation_for_target("op", &startup_removal),
+            Ok(PrivilegedOperation::RemoveStartupEntry { .. })
         ));
         let install = CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),

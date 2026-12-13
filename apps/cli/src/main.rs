@@ -104,6 +104,16 @@ enum AutorunsCommand {
         disable: bool,
         #[arg(long)]
         approve: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
+    },
+    Remove {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
     },
 }
 
@@ -1714,6 +1724,7 @@ fn main() -> anyhow::Result<()> {
                     enable,
                     disable,
                     approve,
+                    database,
                 },
         } => {
             if enable == disable {
@@ -1752,7 +1763,7 @@ fn main() -> anyhow::Result<()> {
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::Autoruns,
                 vec![target],
-                &std::path::PathBuf::from("wcleaner-history.db"),
+                &database,
                 "startup-state",
                 account_scope,
             )?;
@@ -1761,6 +1772,59 @@ fn main() -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "startup_id": entry.id,
                     "desired_enabled": desired_enabled,
+                    "execution": report,
+                }))?
+            );
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::Remove {
+                    id,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                anyhow::bail!(
+                    "startup removal requires --approve after reviewing the exact startup entry"
+                );
+            }
+            let entry = wcleaner_windows::enumerate_startup_entries()
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("startup entry id was not found or was not unique")
+                })?;
+            let registry_view = entry.registry_view.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "only registry Run/RunOnce startup entries support reversible removal"
+                )
+            })?;
+            let target = wcleaner_core::CleanupTarget::StartupEntryRemoval {
+                startup_id: entry.id.clone(),
+                name: entry.name.clone(),
+                command: entry.command.clone(),
+                source: entry.source.clone(),
+                registry_view,
+                expected_enabled: entry.enabled,
+            };
+            let account_scope = if entry.source.to_ascii_uppercase().starts_with("HKLM\\") {
+                wcleaner_core::AccountScope::Machine
+            } else {
+                wcleaner_core::AccountScope::CurrentUser
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![target],
+                &database,
+                "startup-remove",
+                account_scope,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "startup_id": entry.id,
+                    "removed": true,
                     "execution": report,
                 }))?
             );

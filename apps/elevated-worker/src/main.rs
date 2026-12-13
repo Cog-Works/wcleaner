@@ -158,6 +158,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::DeleteRegistryValue { .. }
             | PrivilegedOperation::DeleteApprovedTargets { .. }
             | PrivilegedOperation::SetStartupEntryEnabled { .. }
+            | PrivilegedOperation::RemoveStartupEntry { .. }
     );
     if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
         return serde_json::json!({
@@ -545,8 +546,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                             })
                             .map_err(|error| error.to_string())
                     }
-                    CleanupTarget::StartupEntry { .. } => {
-                        Err("startup entries require the typed startup state operation".into())
+                    CleanupTarget::StartupEntry { .. }
+                    | CleanupTarget::StartupEntryRemoval { .. } => {
+                        Err("startup entries require typed startup state operations".into())
                     }
                     CleanupTarget::InstallEntry { .. } => unreachable!(),
                 };
@@ -629,6 +631,64 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 object.insert("startup_id".into(), serde_json::json!(target.startup_id));
             }
             Ok(result)
+        })(),
+        PrivilegedOperation::RemoveStartupEntry {
+            operation_id,
+            startup_id,
+            name,
+            command,
+            source,
+            registry_view,
+            expected_enabled,
+        } => (|| -> Result<serde_json::Value, String> {
+            let target = wcleaner_windows::resolve_startup_state_target(
+                startup_id,
+                name,
+                command,
+                source,
+                registry_view,
+            )?;
+            if target.currently_enabled != *expected_enabled {
+                return Err("startup enabled state changed since approval; removal refused".into());
+            }
+            let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+            let backup_value = |key_path: &str| -> Result<Option<String>, String> {
+                match wcleaner_windows::registry_key_exists(registry_view, key_path) {
+                    Ok(true) => Ok(Some(
+                        wcleaner_backup::registry::backup_registry_values(
+                            &registry_io,
+                            &vault,
+                            operation_id,
+                            registry_view,
+                            key_path,
+                            std::slice::from_ref(&target.name),
+                            request.now_epoch_seconds,
+                        )
+                        .map_err(|error| error.to_string())?
+                        .backup_id,
+                    )),
+                    Ok(false) => Ok(None),
+                    Err(error) => Err(format!(
+                        "startup registry revalidation failed before removal: {error}"
+                    )),
+                }
+            };
+            let run_backup_id = backup_value(&target.source)?;
+            let startup_approved_backup_id = backup_value(&target.approved_key_path)?;
+            wcleaner_windows::delete_registry_value(registry_view, &target.source, &target.name)
+                .map_err(|error| error.to_string())?;
+            wcleaner_windows::delete_registry_value(
+                registry_view,
+                &target.approved_key_path,
+                &target.name,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({
+                "removed": true,
+                "startup_id": target.startup_id,
+                "run_backup_id": run_backup_id,
+                "startup_approved_backup_id": startup_approved_backup_id,
+            }))
         })(),
         PrivilegedOperation::RunVendorUninstaller { .. } => {
             let install_targets = request
