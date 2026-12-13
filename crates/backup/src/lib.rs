@@ -42,6 +42,8 @@ pub enum BackupError {
     InsufficientSpace(String),
     #[error("security metadata backup failed: {0}")]
     SecurityMetadata(String),
+    #[error("invalid secure-erasure target: {0}")]
+    InvalidErasureTarget(String),
     #[error("restore selection matched no backup entries")]
     EmptySelection,
 }
@@ -620,6 +622,44 @@ fn reject_overlapping_paths(source: &Path, vault: &Path) -> Result<(), BackupErr
     Ok(())
 }
 
+pub fn securely_delete_file(path: &Path, passes: u8) -> Result<(), BackupError> {
+    if !(1..=7).contains(&passes) {
+        return Err(BackupError::InvalidErasureTarget(
+            "pass count must be between 1 and 7".into(),
+        ));
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(BackupError::InvalidErasureTarget(
+            path.display().to_string(),
+        ));
+    }
+    let length = metadata.len();
+    for pass in 0..passes {
+        let mut file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_len(length)?;
+        let pattern = match pass % 3 {
+            0 => 0x00,
+            1 => 0xff,
+            _ => 0x5a,
+        };
+        let block = vec![pattern; 64 * 1024];
+        let mut remaining = length;
+        while remaining > 0 {
+            let amount = remaining.min(block.len() as u64) as usize;
+            std::io::Write::write_all(&mut file, &block[..amount])?;
+            remaining -= amount as u64;
+        }
+        file.sync_all()?;
+    }
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.set_len(0)?;
+    file.sync_all()?;
+    drop(file);
+    fs::remove_file(path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +695,19 @@ mod tests {
         CleanupTarget::File {
             path: path.display().to_string(),
         }
+    }
+
+    #[test]
+    fn secure_erasure_removes_a_disposable_file_and_rejects_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("erase-me.txt");
+        fs::write(&file, "sensitive synthetic fixture").unwrap();
+        securely_delete_file(&file, 3).unwrap();
+        assert!(!file.exists());
+        assert!(matches!(
+            securely_delete_file(temp.path(), 1),
+            Err(BackupError::InvalidErasureTarget(_))
+        ));
     }
 
     #[test]
