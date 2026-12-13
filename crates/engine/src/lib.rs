@@ -51,6 +51,12 @@ impl ItemExecutor for QuarantineExecutor<'_> {
             CleanupTarget::File { path } | CleanupTarget::Directory { path } => path,
             _ => return Err("quarantine executor supports file and directory targets only".into()),
         };
+        if !std::path::Path::new(path).exists() {
+            return Ok(serde_json::json!({
+                "status": "already_absent",
+                "path": path,
+            }));
+        }
         let manifest = wcleaner_backup::quarantine_path_with_security(
             std::path::Path::new(path),
             self.vault,
@@ -806,6 +812,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "fixture");
+    }
+
+    #[test]
+    fn quarantine_executor_treats_already_absent_leftovers_as_noop() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("missing.txt");
+        let target = CleanupTarget::File {
+            path: source.display().to_string(),
+        };
+        let vault = temp.path().join("vault");
+        let mut executor = QuarantineExecutor {
+            vault: &vault,
+            operation_id: "op-missing",
+            now_epoch_seconds: 1,
+        };
+        let result = executor.execute(&target).unwrap();
+        assert_eq!(
+            result.get("status").and_then(serde_json::Value::as_str),
+            Some("already_absent")
+        );
     }
 
     #[test]

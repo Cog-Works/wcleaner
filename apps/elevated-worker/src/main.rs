@@ -206,18 +206,27 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             })
         }
         PrivilegedOperation::QuarantineFile { operation_id, path } => {
-            let target = file_target_for_path(path);
-            wcleaner_backup::quarantine_path_with_security(
-                std::path::Path::new(path),
-                &vault,
-                operation_id,
-                &target,
-                request.now_epoch_seconds,
-                &WorkerDiskSpaceProbe,
-                Some(&security_io),
-            )
-            .map(|manifest| serde_json::json!({"file_backup": manifest}))
-            .map_err(|error| error.to_string())
+            if !std::path::Path::new(path).exists() {
+                Ok(serde_json::json!({
+                    "file_backup": {
+                        "status": "already_absent",
+                        "path": path,
+                    }
+                }))
+            } else {
+                let target = file_target_for_path(path);
+                wcleaner_backup::quarantine_path_with_security(
+                    std::path::Path::new(path),
+                    &vault,
+                    operation_id,
+                    &target,
+                    request.now_epoch_seconds,
+                    &WorkerDiskSpaceProbe,
+                    Some(&security_io),
+                )
+                .map(|manifest| serde_json::json!({"file_backup": manifest}))
+                .map_err(|error| error.to_string())
+            }
         }
         PrivilegedOperation::RestoreQuarantinedFile {
             operation_id,
