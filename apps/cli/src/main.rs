@@ -718,6 +718,26 @@ enum PrivacyHistoryCommand {
 
 #[derive(Subcommand)]
 enum HistoryCommand {
+    List {
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        include_targets: bool,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    Details {
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        include_targets: bool,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
     PurgeOlderThan {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
@@ -4312,6 +4332,44 @@ fn run() -> anyhow::Result<()> {
         }
         Command::History {
             command:
+                HistoryCommand::List {
+                    database,
+                    limit,
+                    include_targets,
+                    vault,
+                },
+        } => {
+            let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
+                .map_err(|error| target_invalid(error.to_string()))?;
+            let history = store.operation_history(limit)?;
+            let mut output = export_history(&history, include_targets);
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            attach_backup_links(&mut output, &vault)?;
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+        Command::History {
+            command:
+                HistoryCommand::Details {
+                    database,
+                    operation_id,
+                    include_targets,
+                    vault,
+                },
+        } => {
+            let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
+                .map_err(|error| target_invalid(error.to_string()))?;
+            let record = store
+                .operation_history_record(&operation_id)?
+                .ok_or_else(|| {
+                    target_invalid(format!("operation id not found in history: {operation_id}"))
+                })?;
+            let mut output = export_history(&[record], include_targets);
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            attach_backup_links(&mut output, &vault)?;
+            println!("{}", serde_json::to_string_pretty(&output[0])?);
+        }
+        Command::History {
+            command:
                 HistoryCommand::Export {
                     database,
                     format,
@@ -4322,7 +4380,7 @@ fn run() -> anyhow::Result<()> {
                 },
         } => {
             let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                .map_err(|error| target_invalid(error.to_string()))?;
             let history = store.operation_history(limit)?;
             let mut export = export_history(&history, include_targets);
             let vault = vault.unwrap_or_else(default_backup_vault);

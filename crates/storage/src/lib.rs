@@ -204,6 +204,43 @@ impl ReadOnlyStore {
         Ok(history)
     }
 
+    pub fn operation_history_record(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<OperationHistoryRecord>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, module, account_scope, state, created_epoch_seconds, updated_epoch_seconds
+                 FROM operations
+                 WHERE id = ?1",
+                params![operation_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?.max(0) as u64,
+                        row.get::<_, i64>(5)?.max(0) as u64,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((operation_id, module, account_scope, state, created, updated)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(OperationHistoryRecord {
+            items: query_readonly_operation_items(&self.conn, &operation_id)?,
+            operation_id,
+            module,
+            account_scope,
+            state,
+            created_epoch_seconds: created,
+            updated_epoch_seconds: updated,
+        }))
+    }
+
     pub fn unfinished_operations(&self) -> Result<Vec<(String, String)>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, state FROM operations
@@ -721,6 +758,18 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].operation_id, "op-readonly");
         assert_eq!(history[0].items.len(), 1);
+        let exact = readonly
+            .operation_history_record("op-readonly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.operation_id, "op-readonly");
+        assert_eq!(exact.items.len(), 1);
+        assert!(
+            readonly
+                .operation_history_record("missing")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
