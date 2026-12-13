@@ -28,3 +28,9 @@ Against a synthetic fixture lab (`wcleaner-fixture-lab`) with two junk files and
 - A process-lifetime bug was found and fixed through this evidence: registering the Ctrl-C cancellation token twice in one CLI process previously failed the entire cleanup with `Ctrl-C signal handler already registered`; tokens now share one process-wide handler.
 
 Elevated execution succeeded without an interactive UAC prompt because the shell itself was already elevated; standard-user UAC prompt/denial behavior remains separate evidence.
+
+
+## Locked-file and link-traversal evidence (synthetic fixtures)
+
+- Locked file: a `.tmp` fixture opened with Windows sharing mode `None` was scanned and then cleaned with explicit approval. The clean reported `completed_items: 0, failed_items: 1`, exited 1 with a machine-readable operational failure, and the worker error carried the honest OS detail "being used by another process (os error 32)". The locked file survived in place — no false success, no partial deletion.
+- Link traversal: a symlink inside the scan root pointing at an outside victim directory was neither followed nor offered as a candidate; the victim file outside the root was unreachable through the link (`victim through link included: False`). Only the real file inside the root appeared as a candidate.
