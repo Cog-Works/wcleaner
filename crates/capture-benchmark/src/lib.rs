@@ -139,6 +139,8 @@ pub struct KernelFileEvent {
     pub file_name: Option<String>,
     pub subject_process_id: Option<u32>,
     pub parent_process_id: Option<u32>,
+    pub process_sequence_number: Option<u64>,
+    pub parent_process_sequence_number: Option<u64>,
     pub image_name: Option<String>,
     pub status: Option<u32>,
     pub disposition: Option<u32>,
@@ -490,13 +492,43 @@ fn strip_registry_root(path_identity: &str, root_identity: &str) -> Option<Strin
         .map(str::to_string)
 }
 
+pub fn process_ids_with_reuse(events: &[KernelFileEvent]) -> BTreeSet<u32> {
+    let mut starts: BTreeMap<u32, Vec<Option<u64>>> = BTreeMap::new();
+    for event in events {
+        if event.provider != KERNEL_PROCESS_PROVIDER || event.event_id != 1 {
+            continue;
+        }
+        let Some(subject) = event.subject_process_id else {
+            continue;
+        };
+        starts
+            .entry(subject)
+            .or_default()
+            .push(event.process_sequence_number);
+    }
+    starts
+        .into_iter()
+        .filter_map(|(process_id, sequences)| {
+            let unique_sequences = sequences.iter().flatten().copied().collect::<BTreeSet<_>>();
+            (sequences.len() > 1
+                && (unique_sequences.len() > 1 || sequences.iter().any(Option::is_none)))
+            .then_some(process_id)
+        })
+        .collect()
+}
+
 pub fn infer_process_roles(
     events: &[KernelFileEvent],
     seed_roles: &BTreeMap<u32, ProcessRole>,
     install_root: &Path,
 ) -> BTreeMap<u32, ProcessRole> {
     let root_identity = normalize_path_identity(&install_root.display().to_string());
-    let mut roles = seed_roles.clone();
+    let reused_process_ids = process_ids_with_reuse(events);
+    let mut roles = seed_roles
+        .iter()
+        .filter(|(process_id, _)| !reused_process_ids.contains(*process_id))
+        .map(|(process_id, role)| (*process_id, *role))
+        .collect::<BTreeMap<_, _>>();
     let mut changed = true;
     while changed {
         changed = false;
@@ -508,6 +540,9 @@ pub fn infer_process_roles(
             else {
                 continue;
             };
+            if reused_process_ids.contains(&subject) || reused_process_ids.contains(&parent) {
+                continue;
+            }
             if roles.contains_key(&subject) {
                 continue;
             }
@@ -586,6 +621,10 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             event_data_u64(event_node, "ProcessID").and_then(|value| u32::try_from(value).ok());
         let parent_process_id = event_data_u64(event_node, "ParentProcessID")
             .and_then(|value| u32::try_from(value).ok());
+        let process_sequence_number = event_data_u64(event_node, "ProcessSequenceNumber")
+            .or_else(|| event_data_u64(event_node, "SequenceNumber"));
+        let parent_process_sequence_number =
+            event_data_u64(event_node, "ParentProcessSequenceNumber");
         let image_name = event_data_text(event_node, "ImageName");
         parsed.events.push(KernelFileEvent {
             provider,
@@ -596,6 +635,8 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             file_name,
             subject_process_id,
             parent_process_id,
+            process_sequence_number,
+            parent_process_sequence_number,
             image_name,
             status: event_data_status(event_node, "Status"),
             disposition: event_data_status(event_node, "Disposition"),
@@ -1271,6 +1312,63 @@ mod tests {
         );
         assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
         assert_eq!(roles.get(&44), Some(&ProcessRole::FirstLaunch));
+    }
+
+    #[test]
+    fn tracerpt_xml_extracts_process_sequence_numbers() {
+        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Kernel-Process" /><EventID>1</EventID><Execution ProcessID="1" ThreadID="84" /></System><EventData><Data Name="ProcessID">       42</Data><Data Name="ParentProcessID">       1</Data><Data Name="ProcessSequenceNumber">       700</Data><Data Name="ParentProcessSequenceNumber">       100</Data><Data Name="ImageName">\Device\HarddiskVolume3\Fixture\app.exe</Data></EventData></Event></Events>"##;
+        let events = parse_tracerpt_xml(xml).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].subject_process_id, Some(42));
+        assert_eq!(events[0].parent_process_id, Some(1));
+        assert_eq!(events[0].process_sequence_number, Some(700));
+        assert_eq!(events[0].parent_process_sequence_number, Some(100));
+    }
+
+    #[test]
+    fn reused_process_ids_do_not_inherit_or_propagate_roles() {
+        let process_start = |subject, parent, sequence| KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            process_id: Some(parent),
+            thread_id: Some(1),
+            task: "ProcessStart".into(),
+            file_name: None,
+            subject_process_id: Some(subject),
+            parent_process_id: Some(parent),
+            process_sequence_number: sequence,
+            image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            process_start(42, 1, Some(700)),
+            process_start(42, 1, Some(701)),
+            process_start(43, 42, Some(702)),
+        ];
+        assert!(process_ids_with_reuse(&events).contains(&42));
+        assert!(!process_ids_with_reuse(&events).contains(&43));
+        let roles = infer_process_roles(
+            &events,
+            &BTreeMap::from([(1, ProcessRole::Installer), (42, ProcessRole::Installer)]),
+            Path::new("C:/Fixture"),
+        );
+        assert_eq!(roles.get(&1), Some(&ProcessRole::Installer));
+        assert!(!roles.contains_key(&42));
+        assert!(!roles.contains_key(&43));
+    }
+
+    #[test]
+    fn duplicated_process_start_export_with_same_sequence_is_not_reuse() {
+        let event = KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            subject_process_id: Some(42),
+            parent_process_id: Some(1),
+            process_sequence_number: Some(700),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![event.clone(), event];
+        assert!(!process_ids_with_reuse(&events).contains(&42));
     }
 
     #[test]
