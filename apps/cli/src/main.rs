@@ -2519,6 +2519,7 @@ fn run() -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "entry": entry,
                     "identity_sha256": wcleaner_core::install_entry_identity_hash(entry),
+                    "program_metadata": wcleaner_windows::program_details_metadata(entry),
                     "file_scan_roots": wcleaner_windows::file_scan_roots_for_install(entry),
                     "registry_scan_roots": wcleaner_windows::registry_scan_roots_for_install(entry),
                     "vendor_uninstall": wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id).ok(),

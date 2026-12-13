@@ -941,6 +941,82 @@ fn optional_string(key: &Key, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct ProgramDetailsMetadata {
+    pub registry_key_exists: bool,
+    pub registry_read_error: Option<String>,
+    pub install_location_exists: Option<bool>,
+    pub install_location_is_reparse_point: Option<bool>,
+    pub display_icon: Option<String>,
+    pub install_date: Option<String>,
+    pub install_source: Option<String>,
+    pub help_link: Option<String>,
+    pub url_info_about: Option<String>,
+    pub url_update_info: Option<String>,
+    pub modify_path: Option<String>,
+    pub comments: Option<String>,
+    pub contact: Option<String>,
+    pub readme: Option<String>,
+    pub no_modify: Option<bool>,
+    pub no_repair: Option<bool>,
+    pub no_remove: Option<bool>,
+    pub windows_installer: Option<bool>,
+}
+
+pub fn program_details_metadata(entry: &InstallEntry) -> ProgramDetailsMetadata {
+    let mut metadata = ProgramDetailsMetadata::default();
+    if let Some(location) = entry
+        .install_location
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        match std::fs::symlink_metadata(location) {
+            Ok(location_metadata) => {
+                metadata.install_location_exists = Some(location_metadata.is_dir());
+                metadata.install_location_is_reparse_point =
+                    Some(search_location_is_reparse_point(&location_metadata));
+            }
+            Err(_) => {
+                metadata.install_location_exists = Some(false);
+                metadata.install_location_is_reparse_point = None;
+            }
+        }
+    }
+    let Some(key_path) = entry
+        .registry_key
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return metadata;
+    };
+    let view = entry.registry_view.clone().unwrap_or(RegistryView::X64);
+    match open_registry_path(&view, key_path) {
+        Ok(key) => {
+            metadata.registry_key_exists = true;
+            metadata.display_icon = optional_string(&key, "DisplayIcon");
+            metadata.install_date = optional_string(&key, "InstallDate");
+            metadata.install_source = optional_string(&key, "InstallSource");
+            metadata.help_link = optional_string(&key, "HelpLink");
+            metadata.url_info_about = optional_string(&key, "URLInfoAbout");
+            metadata.url_update_info = optional_string(&key, "URLUpdateInfo");
+            metadata.modify_path = optional_string(&key, "ModifyPath");
+            metadata.comments = optional_string(&key, "Comments");
+            metadata.contact = optional_string(&key, "Contact");
+            metadata.readme = optional_string(&key, "Readme");
+            metadata.no_modify = key.get_u32("NoModify").ok().map(|value| value != 0);
+            metadata.no_repair = key.get_u32("NoRepair").ok().map(|value| value != 0);
+            metadata.no_remove = key.get_u32("NoRemove").ok().map(|value| value != 0);
+            metadata.windows_installer =
+                key.get_u32("WindowsInstaller").ok().map(|value| value != 0);
+        }
+        Err(error) => {
+            metadata.registry_key_exists = false;
+            metadata.registry_read_error = Some(error);
+        }
+    }
+    metadata
+}
+
 fn dedupe_entries(entries: &mut Vec<InstallEntry>) {
     let mut unique = Vec::<InstallEntry>::new();
     for entry in entries.drain(..) {
@@ -1616,6 +1692,34 @@ mod tests {
                 .count()
                 >= 4
         );
+    }
+
+    #[test]
+    fn program_details_metadata_reports_location_state_without_registry() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Fixture".into(),
+            version: None,
+            publisher: None,
+            install_location: Some(temp.path().display().to_string()),
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: AccountScope::CurrentUser,
+            kind: InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let metadata = program_details_metadata(&entry);
+        assert_eq!(metadata.install_location_exists, Some(true));
+        assert_eq!(metadata.install_location_is_reparse_point, Some(false));
+        assert!(!metadata.registry_key_exists);
+        assert!(metadata.registry_read_error.is_none());
     }
 
     #[test]

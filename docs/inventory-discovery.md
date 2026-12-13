@@ -21,6 +21,10 @@ Desktop inventory combines the Windows uninstall registry and Windows Installer 
 - The same product in different user SIDs remains separate.
 - Hidden/system-component flags are preserved and never used as deletion evidence by themselves.
 
+## Program details metadata
+
+`inventory details` also returns read-only maintenance metadata from the exact registered uninstall key: display icon, install date/source, publisher help/about/update links, modify path, comments/contact/readme values, `NoModify`/`NoRepair`/`NoRemove`/`WindowsInstaller` flags, registry readability, install-location existence, and reparse-point state. These fields are evidence for enabling or disabling future maintenance actions; they are never executed or trusted as ownership proof.
+
 ## Current qualification evidence
 
-On Windows Server 2022 x64, the CLI inventory smoke test returned 112 total exported records, including 107 MSI records. Export is local JSON and contains no telemetry upload. Fixture equality and repair-negative validation still require the disposable installer lab from WC-04.
+On Windows Server 2022 x64, the CLI inventory smoke test returned 112 total exported records, including 107 MSI records. Export is local JSON and contains no telemetry upload. Live Git for Windows detail output on the same platform reported an existing non-redirected install location, a readable exact registry key, publisher help/about links, `NoModify=true`, and no execution of maintenance actions. Fixture equality and repair-negative validation still require the disposable installer lab from WC-04.
