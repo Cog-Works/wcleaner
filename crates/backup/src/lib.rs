@@ -52,6 +52,10 @@ pub enum BackupError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BackupTimestamps {
+    #[serde(default)]
+    pub created_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub created_unix_nanos: Option<u32>,
     pub accessed_unix_seconds: i64,
     pub accessed_unix_nanos: u32,
     pub modified_unix_seconds: i64,
@@ -87,6 +91,7 @@ impl BackupTimestamps {
     }
 
     fn from_metadata(metadata: &fs::Metadata) -> Self {
+        let created = metadata.created().ok().map(Self::system_time_parts);
         let accessed = metadata
             .accessed()
             .map(Self::system_time_parts)
@@ -96,6 +101,8 @@ impl BackupTimestamps {
             .map(Self::system_time_parts)
             .unwrap_or((0, 0));
         Self {
+            created_unix_seconds: created.map(|parts| parts.0),
+            created_unix_nanos: created.map(|parts| parts.1),
             accessed_unix_seconds: accessed.0,
             accessed_unix_nanos: accessed.1,
             modified_unix_seconds: modified.0,
@@ -168,6 +175,80 @@ pub trait DiskSpaceProbe {
 pub trait SecurityMetadataIo {
     fn capture_security_descriptor(&self, path: &Path) -> Result<String, String>;
     fn apply_security_descriptor(&self, path: &Path, sddl: &str) -> Result<(), String>;
+}
+
+#[cfg(windows)]
+fn filetime_from_unix_parts(
+    seconds: i64,
+    nanos: u32,
+) -> Result<windows_sys::Win32::Foundation::FILETIME, BackupError> {
+    const UNIX_EPOCH_IN_FILETIME_TICKS: i128 = 116_444_736_000_000_000;
+    let ticks =
+        UNIX_EPOCH_IN_FILETIME_TICKS + i128::from(seconds) * 10_000_000 + i128::from(nanos / 100);
+    if !(0..=0xffff_ffff_ffff_ffff).contains(&ticks) {
+        return Err(BackupError::UnsupportedMetadata(
+            "creation timestamp is outside the Windows FILETIME range".into(),
+        ));
+    }
+    let ticks = ticks as u64;
+    Ok(windows_sys::Win32::Foundation::FILETIME {
+        dwLowDateTime: (ticks & 0xffff_ffff) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    })
+}
+
+#[cfg(windows)]
+fn apply_creation_time(path: &Path, timestamps: &BackupTimestamps) -> Result<(), BackupError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
+    };
+    let (Some(seconds), Some(nanos)) = (
+        timestamps.created_unix_seconds,
+        timestamps.created_unix_nanos,
+    ) else {
+        return Ok(());
+    };
+    let creation = filetime_from_unix_parts(seconds, nanos)?;
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: `wide` is null-terminated UTF-16. The handle requests only
+    // attribute writes, uses backup semantics so directories can be opened,
+    // and is closed exactly once before returning.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `handle` is valid and `creation` outlives the synchronous call.
+    let result = unsafe { SetFileTime(handle, &creation, std::ptr::null(), std::ptr::null()) };
+    // SAFETY: `handle` is a valid file handle closed exactly once.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if result == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn apply_creation_time(_path: &Path, _timestamps: &BackupTimestamps) -> Result<(), BackupError> {
+    Ok(())
 }
 
 fn capture_security_descriptor(
@@ -443,6 +524,7 @@ pub fn restore_backup_selective_with_security(
     }
     timestamp_restores.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
     for (path, timestamps) in timestamp_restores {
+        apply_creation_time(&path, &timestamps)?;
         fs::set_times(&path, timestamps.file_times())?;
     }
     if let Some(io) = security_io {
@@ -1428,6 +1510,7 @@ mod tests {
                 .set_modified(modified),
         )
         .unwrap();
+        let original_created = std::fs::metadata(&source).unwrap().created().unwrap();
         let manifest = quarantine_path(
             &source,
             &vault,
@@ -1438,20 +1521,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(manifest.entries.len(), 1);
-        assert_eq!(
-            manifest.entries[0]
-                .timestamps
-                .expect("timestamps captured")
-                .modified_unix_seconds,
-            1_600_000_123
-        );
+        let captured = manifest.entries[0].timestamps.expect("timestamps captured");
+        assert_eq!(captured.modified_unix_seconds, 1_600_000_123);
+        assert!(captured.created_unix_seconds.is_some());
         restore_backup(&vault, &manifest.backup_id, None).unwrap();
-        let restored = std::fs::metadata(&source).unwrap().modified().unwrap();
+        let restored_metadata = std::fs::metadata(&source).unwrap();
+        let restored = restored_metadata.modified().unwrap();
         let delta = restored
             .duration_since(modified)
             .or_else(|_| modified.duration_since(restored))
             .unwrap();
         assert!(delta < std::time::Duration::from_millis(1));
+        let restored_created = restored_metadata.created().unwrap();
+        let created_delta = restored_created
+            .duration_since(original_created)
+            .or_else(|_| original_created.duration_since(restored_created))
+            .unwrap();
+        assert!(created_delta < std::time::Duration::from_millis(1));
     }
 
     #[test]
