@@ -221,6 +221,10 @@ enum BackupCommand {
         #[arg(long)]
         vault: Option<PathBuf>,
     },
+    StorageInfo {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
     VerifyFile {
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -525,6 +529,9 @@ fn default_history_database() -> PathBuf {
 }
 
 fn default_backup_vault() -> PathBuf {
+    if let Some(path) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
+        return PathBuf::from(path);
+    }
     std::path::Path::new(r"C:\ProgramData")
         .join("WCleaner")
         .join("BackupVault")
@@ -3212,6 +3219,36 @@ fn run() -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&wcleaner_backup::registry::list_registry_backups(
                     &vault
                 )?)?
+            );
+        }
+        Command::Backup {
+            command: BackupCommand::StorageInfo { vault },
+        } => {
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            let files = wcleaner_backup::list_file_backups(&vault)?;
+            let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
+            let mut vault_bytes = 0u64;
+            if vault.is_dir() {
+                for entry in walkdir::WalkDir::new(&vault).follow_links(false) {
+                    let entry = entry?;
+                    if entry.file_type().is_file() {
+                        vault_bytes = vault_bytes.saturating_add(entry.metadata()?.len());
+                    }
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "vault": vault,
+                    "exists": vault.exists(),
+                    "read_only": true,
+                    "file_backup_count": files.backups.len(),
+                    "corrupt_file_backup_count": files.corrupt_backup_ids.len(),
+                    "registry_backup_count": registry.backups.len(),
+                    "corrupt_registry_backup_count": registry.corrupt_backup_ids.len(),
+                    "vault_file_bytes": vault_bytes,
+                    "configuration_environment_variable": "WCLEANER_BACKUP_VAULT",
+                }))?
             );
         }
         Command::Backup {

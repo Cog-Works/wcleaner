@@ -4374,6 +4374,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing-subscriber",
+ "walkdir",
  "wcleaner-backup",
  "wcleaner-browser",
  "wcleaner-core",

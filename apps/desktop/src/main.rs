@@ -1129,9 +1129,13 @@ struct BackupRow {
 }
 
 fn load_backup_rows() -> Vec<BackupRow> {
-    let vault = std::path::Path::new(r"C:\ProgramData")
-        .join("WCleaner")
-        .join("BackupVault");
+    let vault = std::env::var_os("WCLEANER_BACKUP_VAULT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(r"C:\ProgramData")
+                .join("WCleaner")
+                .join("BackupVault")
+        });
 
     let mut rows = Vec::new();
 
