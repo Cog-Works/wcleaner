@@ -340,7 +340,10 @@ impl<T: StaticTransport> CatalogDownloader<T> {
                 max_bytes: self.max_bundle_bytes,
             });
         }
-        let bundle_url = join_static_url(base_url, &format!("bundles/{}.json", descriptor.sha256))?;
+        let bundle_url = join_static_url(
+            base_url,
+            &format!("bundles/{}", descriptor.object_file_name()),
+        )?;
         let partial_path = cache.partial_bundle_path(descriptor);
         let mut partial = if partial_path.is_file() {
             std::fs::read(&partial_path)?
@@ -512,7 +515,8 @@ mod tests {
     use sha2::Digest as _;
     use wcleaner_catalog::{
         BundleDescriptor, CATALOG_SCHEMA_VERSION, CatalogBundle, CatalogIndexPayload,
-        CatalogRecord, sign_index_payload, signing_key_from_seed_hex, trusted_key_from_hex,
+        CatalogRecord, descriptor_for_bundle_bytes, encode_bundle_compressed, sign_index_payload,
+        signing_key_from_seed_hex, trusted_key_from_hex,
     };
     use wcleaner_core::Confidence;
     use wcleaner_tracing::{
@@ -581,13 +585,17 @@ mod tests {
         }
     }
 
-    fn bundle_bytes() -> (Vec<u8>, BundleDescriptor) {
-        let bundle = CatalogBundle {
+    fn fixture_bundle() -> CatalogBundle {
+        CatalogBundle {
             schema_version: CATALOG_SCHEMA_VERSION,
             bundle_id: "bundle-fixture".into(),
             created_epoch_seconds: 100,
             records: vec![record()],
-        };
+        }
+    }
+
+    fn bundle_bytes() -> (Vec<u8>, BundleDescriptor) {
+        let bundle = fixture_bundle();
         let bytes = serde_json::to_vec_pretty(&bundle).unwrap();
         let digest = sha2::Sha256::digest(&bytes);
         (
@@ -597,6 +605,7 @@ mod tests {
                 sha256: encode_hex(&digest),
                 bytes: 0,
                 record_count: 1,
+                compression: wcleaner_catalog::BundleCompression::None,
             },
         )
     }
@@ -805,7 +814,7 @@ mod tests {
         descriptor.bytes = bytes.len() as u64;
         let index = signed_index(&descriptor, 400);
         let base_url = "http://catalog.test";
-        let bundle_url = format!("{base_url}/bundles/{}.json", descriptor.sha256);
+        let bundle_url = format!("{base_url}/bundles/{}", descriptor.object_file_name());
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let transport = ScriptedTransport {
@@ -838,7 +847,7 @@ mod tests {
         descriptor.bytes = bytes.len() as u64;
         let index_bytes = serde_json::to_vec(&signed_index(&descriptor, 400)).unwrap();
         let base_url = "http://catalog.test";
-        let bundle_url = format!("{base_url}/bundles/{}.json", descriptor.sha256);
+        let bundle_url = format!("{base_url}/bundles/{}", descriptor.object_file_name());
         let split = bytes.len() / 2;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let first_transport = ScriptedTransport {
@@ -917,7 +926,7 @@ mod tests {
         descriptor.bytes = bytes.len() as u64;
         let index = signed_index(&descriptor, 400);
         let base_url = "http://catalog.test";
-        let bundle_url = format!("{base_url}/bundles/{}.json", descriptor.sha256);
+        let bundle_url = format!("{base_url}/bundles/{}", descriptor.object_file_name());
         let temp = tempfile::tempdir().unwrap();
         let cache = CatalogCache::new(temp.path());
         let partial_path = cache.partial_bundle_path(&descriptor);
@@ -982,7 +991,7 @@ mod tests {
                     serde_json::to_vec(&index).unwrap(),
                 ),
                 (
-                    format!("{good_url}/bundles/{}.json", descriptor.sha256),
+                    format!("{good_url}/bundles/{}", descriptor.object_file_name()),
                     bytes,
                 ),
             ]),
@@ -1021,7 +1030,7 @@ mod tests {
                     serde_json::to_vec(&index).unwrap(),
                 ),
                 (
-                    format!("{good_url}/bundles/{}.json", descriptor.sha256),
+                    format!("{good_url}/bundles/{}", descriptor.object_file_name()),
                     bytes,
                 ),
             ]),
@@ -1051,7 +1060,7 @@ mod tests {
         let base_url = start_server(
             vec![
                 ("/index.json".into(), index_bytes),
-                (format!("/bundles/{}.json", descriptor.sha256), bytes),
+                (format!("/bundles/{}", descriptor.object_file_name()), bytes),
             ],
             2,
         );
@@ -1068,6 +1077,32 @@ mod tests {
     }
 
     #[test]
+    fn compressed_signed_bundle_download_populates_offline_cache() {
+        let bytes = encode_bundle_compressed(&fixture_bundle()).unwrap();
+        assert!(bytes.starts_with(&[0x1f, 0x8b]));
+        let descriptor = descriptor_for_bundle_bytes("bundle-fixture", &bytes).unwrap();
+        let index = signed_index(&descriptor, 400);
+        let index_bytes = serde_json::to_vec(&index).unwrap();
+        let base_url = start_server(
+            vec![
+                ("/index.json".into(), index_bytes),
+                (format!("/bundles/{}", descriptor.object_file_name()), bytes),
+            ],
+            2,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let downloader = CatalogDownloader::new(UreqTransport::default());
+        let report = downloader
+            .download_and_install(&base_url, &cache, &trusted_keys(), 250)
+            .unwrap();
+        assert_eq!(report.bundles_installed, 1);
+        let cached = cache.load_last_known_good(&trusted_keys(), 250).unwrap();
+        assert_eq!(cached.records.len(), 1);
+        assert_eq!(cached.records[0].record_id, "fixture-1");
+    }
+
+    #[test]
     fn damaged_bundle_does_not_install_index_or_replace_offline_cache() {
         let (mut bytes, mut descriptor) = bundle_bytes();
         descriptor.bytes = bytes.len() as u64;
@@ -1077,7 +1112,7 @@ mod tests {
         let base_url = start_server(
             vec![
                 ("/index.json".into(), index_bytes),
-                (format!("/bundles/{}.json", descriptor.sha256), bytes),
+                (format!("/bundles/{}", descriptor.object_file_name()), bytes),
             ],
             2,
         );

@@ -11,11 +11,12 @@ WC-54 adds `wcleaner-catalog-pipeline`, plus the checked-in target selection in 
 - Validation that record/trace/capture/VM architecture agree, version and locale agree, capture precedes review/replay, redaction review is approved, independent replay passes in a separate clean-room VM, and cleanup verification is complete.
 - Validation that the normalized-trace evidence hash matches the embedded normalized trace. Only hashes are represented in the manifest schema; raw proprietary installers, installer payloads, and capture logs have no representation and are not publishable artifacts.
 - Conservative rejection of unredacted user-profile paths, user SIDs, email-like personal identifiers, credential assignments, data URIs, and long embedded base64 payloads anywhere in the target matrix or production manifest.
-- Static publishing into `index.json` plus immutable `bundles/<sha256>.json` objects. Publishing sorts records deterministically, validates the resulting WC-55 bundle, carries signed `revoked_record_ids`, signs the index with an offline Ed25519 key, and writes through sibling temporary files.
+- Static publishing into `index.json` plus immutable content-addressed bundle objects. Uncompressed objects use `bundles/<sha256>.json`; `--compress-bundle` publishes gzip objects as `bundles/<sha256>.json.gz` with the descriptor compression marker. The signed digest authenticates the exact compressed bytes, while cache validation decompresses only within the documented 64 MiB plaintext bound. Publishing sorts records deterministically, validates the resulting WC-55 bundle, carries signed `revoked_record_ids`, signs the index with an offline Ed25519 key, and writes through sibling temporary files.
 - CLI tools:
   - `wcleaner-catalog-target-matrix --matrix catalog/target-matrix.json`
   - `wcleaner-catalog-keygen --key-id catalog-YYYY --seed-out offline-seed.hex --public-out catalog-public-key.txt`
   - `wcleaner-catalog-publisher --manifest production.json --output static-catalog --signing-key-file offline-seed.hex --key-id catalog-YYYY`
+  - add `--compress-bundle` to publish a gzip catalog object. Host the `.json.gz` bytes literally; do not configure a second HTTP gzip content encoding for them.
 
 `wcleaner-catalog-keygen` generates a random 32-byte Ed25519 seed locally, writes it in the publisher-compatible hex format, refuses to overwrite existing key files, and writes a `key-id=verifying-key-hex` public line suitable for controlled trust distribution. The seed is private signing material and must remain offline.
 

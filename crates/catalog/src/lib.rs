@@ -1,6 +1,11 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
@@ -12,6 +17,7 @@ use wcleaner_tracing::{
 
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
 pub const TRUSTED_KEY_STORE_SCHEMA_VERSION: u32 = 1;
+pub const MAX_DECOMPRESSED_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogRecord {
@@ -32,12 +38,32 @@ pub struct CatalogBundle {
     pub records: Vec<CatalogRecord>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BundleCompression {
+    #[default]
+    None,
+    Gzip,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BundleDescriptor {
     pub bundle_id: String,
     pub sha256: String,
     pub bytes: u64,
     pub record_count: usize,
+    #[serde(default)]
+    pub compression: BundleCompression,
+}
+
+impl BundleDescriptor {
+    pub fn object_file_name(&self) -> String {
+        let extension = match self.compression {
+            BundleCompression::None => "json",
+            BundleCompression::Gzip => "json.gz",
+        };
+        format!("{}.{extension}", self.sha256)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -153,6 +179,12 @@ pub enum CatalogError {
     IndexRollback { cached: u64, candidate: u64 },
     #[error("bundle digest mismatch for {bundle_id}")]
     BundleDigestMismatch { bundle_id: String },
+    #[error("catalog bundle compression failed: {0}")]
+    BundleCompressionFailed(String),
+    #[error("catalog bundle {bundle_id} is invalid gzip data")]
+    BundleCompressionInvalid { bundle_id: String },
+    #[error("compressed catalog bundle {bundle_id} exceeds {max_bytes} bytes after decompression")]
+    BundleDecompressedTooLarge { bundle_id: String, max_bytes: usize },
     #[error("bundle size mismatch for {bundle_id}")]
     BundleSizeMismatch { bundle_id: String },
     #[error("bundle descriptor does not match payload for {bundle_id}")]
@@ -463,17 +495,75 @@ pub fn encode_bundle(bundle: &CatalogBundle) -> Result<Vec<u8>, CatalogError> {
     Ok(serde_json::to_vec(bundle)?)
 }
 
+pub fn encode_bundle_compressed(bundle: &CatalogBundle) -> Result<Vec<u8>, CatalogError> {
+    let plain = encode_bundle(bundle)?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&plain)
+        .map_err(|error| CatalogError::BundleCompressionFailed(error.to_string()))?;
+    encoder
+        .finish()
+        .map_err(|error| CatalogError::BundleCompressionFailed(error.to_string()))
+}
+
+pub fn bundle_payload_bytes<'a>(
+    bytes: &'a [u8],
+    bundle_id: &str,
+    compression: BundleCompression,
+) -> Result<Cow<'a, [u8]>, CatalogError> {
+    let gzip_bytes = bytes.starts_with(&[0x1f, 0x8b]);
+    let compressed = compression == BundleCompression::Gzip;
+    if compressed != gzip_bytes {
+        return Err(CatalogError::BundleDescriptorMismatch {
+            bundle_id: bundle_id.into(),
+        });
+    }
+    if !compressed {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let mut output = Vec::new();
+    let mut cursor = std::io::Cursor::new(bytes);
+    {
+        let mut decoder =
+            GzDecoder::new(&mut cursor).take(MAX_DECOMPRESSED_BUNDLE_BYTES as u64 + 1);
+        decoder
+            .read_to_end(&mut output)
+            .map_err(|_| CatalogError::BundleCompressionInvalid {
+                bundle_id: bundle_id.into(),
+            })?;
+    }
+    if cursor.position() != bytes.len() as u64 {
+        return Err(CatalogError::BundleCompressionInvalid {
+            bundle_id: bundle_id.into(),
+        });
+    }
+    if output.len() > MAX_DECOMPRESSED_BUNDLE_BYTES {
+        return Err(CatalogError::BundleDecompressedTooLarge {
+            bundle_id: bundle_id.into(),
+            max_bytes: MAX_DECOMPRESSED_BUNDLE_BYTES,
+        });
+    }
+    Ok(Cow::Owned(output))
+}
+
 pub fn descriptor_for_bundle_bytes(
     bundle_id: &str,
     bytes: &[u8],
 ) -> Result<BundleDescriptor, CatalogError> {
-    let bundle: CatalogBundle = serde_json::from_slice(bytes)?;
-    validate_bundle_shape(&bundle, bundle_id, bytes.len())?;
+    let compression = if bytes.starts_with(&[0x1f, 0x8b]) {
+        BundleCompression::Gzip
+    } else {
+        BundleCompression::None
+    };
+    let payload = bundle_payload_bytes(bytes, bundle_id, compression)?;
+    let bundle: CatalogBundle = serde_json::from_slice(&payload)?;
+    validate_bundle_shape(&bundle, bundle_id, payload.len())?;
     Ok(BundleDescriptor {
         bundle_id: bundle_id.to_string(),
         sha256: sha256_hex(bytes),
         bytes: bytes.len() as u64,
         record_count: bundle.records.len(),
+        compression,
     })
 }
 
@@ -617,8 +707,9 @@ impl CatalogCache {
     ) -> Result<CatalogBundle, CatalogError> {
         let bytes = std::fs::read(self.bundle_path(&descriptor.sha256))?;
         validate_downloaded_bundle(descriptor, &bytes)?;
-        let bundle: CatalogBundle = serde_json::from_slice(&bytes)?;
-        validate_bundle_shape(&bundle, &descriptor.bundle_id, bytes.len())?;
+        let payload = bundle_payload_bytes(&bytes, &descriptor.bundle_id, descriptor.compression)?;
+        let bundle: CatalogBundle = serde_json::from_slice(&payload)?;
+        validate_bundle_shape(&bundle, &descriptor.bundle_id, payload.len())?;
         Ok(bundle)
     }
 
@@ -673,8 +764,9 @@ fn validate_downloaded_bundle(
             bundle_id: descriptor.bundle_id.clone(),
         });
     }
-    let bundle: CatalogBundle = serde_json::from_slice(bytes)?;
-    validate_bundle_shape(&bundle, &descriptor.bundle_id, bytes.len())?;
+    let payload = bundle_payload_bytes(bytes, &descriptor.bundle_id, descriptor.compression)?;
+    let bundle: CatalogBundle = serde_json::from_slice(&payload)?;
+    validate_bundle_shape(&bundle, &descriptor.bundle_id, payload.len())?;
     if bundle.records.len() != descriptor.record_count {
         return Err(CatalogError::BundleDescriptorMismatch {
             bundle_id: descriptor.bundle_id.clone(),
@@ -934,6 +1026,29 @@ mod tests {
         assert!(matches!(
             validate_index(&index, &trusted_keys(), 150, StalePolicy::Reject),
             Err(CatalogError::InvalidHex { .. } | CatalogError::BundleDescriptorMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn compressed_bundles_validate_and_invalid_gzip_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let bundle = bundle(vec![record("record-a")]);
+        let compressed = encode_bundle_compressed(&bundle).unwrap();
+        assert!(compressed.starts_with(&[0x1f, 0x8b]));
+        let descriptor = descriptor_for_bundle_bytes(&bundle.bundle_id, &compressed).unwrap();
+        cache
+            .install_bundle_download(&descriptor, &compressed)
+            .unwrap();
+        assert!(cache.cached_bundle_download_is_valid(&descriptor).unwrap());
+
+        let invalid = vec![0x1f, 0x8b, 0];
+        let mut invalid_descriptor = descriptor.clone();
+        invalid_descriptor.bytes = invalid.len() as u64;
+        invalid_descriptor.sha256 = sha256_hex(&invalid);
+        assert!(matches!(
+            cache.install_bundle_download(&invalid_descriptor, &invalid),
+            Err(CatalogError::BundleCompressionInvalid { .. })
         ));
     }
 

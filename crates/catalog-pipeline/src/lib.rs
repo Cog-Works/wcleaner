@@ -6,7 +6,8 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use wcleaner_catalog::{
     BundleDescriptor, CATALOG_SCHEMA_VERSION, CatalogBundle, CatalogIndexPayload, CatalogRecord,
-    CatalogSigningKey, SignedCatalogIndex, sign_index_payload, validate_bundle,
+    CatalogSigningKey, SignedCatalogIndex, descriptor_for_bundle_bytes, encode_bundle_compressed,
+    sign_index_payload, validate_bundle,
 };
 use wcleaner_tracing::{NormalizedTrace, TraceArchitecture};
 
@@ -392,6 +393,16 @@ pub fn publish_static_catalog(
     key_id: impl Into<String>,
     signing_key: &CatalogSigningKey,
 ) -> Result<PublishedStaticCatalog, PipelineError> {
+    publish_static_catalog_with_compression(manifest, output_root, key_id, signing_key, false)
+}
+
+pub fn publish_static_catalog_with_compression(
+    manifest: &CatalogProductionManifest,
+    output_root: impl AsRef<Path>,
+    key_id: impl Into<String>,
+    signing_key: &CatalogSigningKey,
+    compress_bundle: bool,
+) -> Result<PublishedStaticCatalog, PipelineError> {
     validate_manifest(manifest)?;
     let mut records = manifest
         .records
@@ -418,14 +429,12 @@ pub fn publish_static_catalog(
         records,
     };
     validate_bundle(&bundle)?;
-    let bundle_bytes = serde_json::to_vec_pretty(&bundle)?;
-    let bundle_sha256 = sha256_hex(&bundle_bytes);
-    let descriptor = BundleDescriptor {
-        bundle_id: bundle.bundle_id.clone(),
-        sha256: bundle_sha256.clone(),
-        bytes: bundle_bytes.len() as u64,
-        record_count: bundle.records.len(),
+    let bundle_bytes = if compress_bundle {
+        encode_bundle_compressed(&bundle)?
+    } else {
+        serde_json::to_vec_pretty(&bundle)?
     };
+    let descriptor = descriptor_for_bundle_bytes(&bundle.bundle_id, &bundle_bytes)?;
     let index = sign_index_payload(
         CatalogIndexPayload {
             schema_version: CATALOG_SCHEMA_VERSION,
@@ -433,7 +442,7 @@ pub fn publish_static_catalog(
             generated_epoch_seconds: manifest.generated_epoch_seconds,
             expires_epoch_seconds: manifest.expires_epoch_seconds,
             minimum_reader_schema_version: CATALOG_SCHEMA_VERSION,
-            bundles: vec![descriptor],
+            bundles: vec![descriptor.clone()],
             revoked_record_ids: manifest.revoked_record_ids.clone(),
         },
         key_id,
@@ -444,7 +453,7 @@ pub fn publish_static_catalog(
         &index,
         &bundle,
         &bundle_bytes,
-        &bundle_sha256,
+        &descriptor,
     )
 }
 
@@ -453,11 +462,11 @@ fn write_signed_index(
     index: &SignedCatalogIndex,
     bundle: &CatalogBundle,
     bundle_bytes: &[u8],
-    bundle_sha256: &str,
+    descriptor: &BundleDescriptor,
 ) -> Result<PublishedStaticCatalog, PipelineError> {
     let bundle_path = output_root
         .join("bundles")
-        .join(format!("{bundle_sha256}.json"));
+        .join(descriptor.object_file_name());
     write_immutable(&bundle_path, bundle_bytes)?;
     let index_bytes = serde_json::to_vec_pretty(index)?;
     let index_path = output_root.join("index.json");
@@ -465,7 +474,7 @@ fn write_signed_index(
     Ok(PublishedStaticCatalog {
         index_version: index.payload.index_version,
         bundle_id: bundle.bundle_id.clone(),
-        bundle_sha256: bundle_sha256.to_string(),
+        bundle_sha256: descriptor.sha256.clone(),
         record_count: bundle.records.len(),
         index_path,
         bundle_path,
@@ -813,6 +822,36 @@ mod tests {
         ]);
         let validated = validate_index(&index, &keys, 250, StalePolicy::Reject).unwrap();
         assert_eq!(validated.payload.bundles[0].sha256, published.bundle_sha256);
+    }
+
+    #[test]
+    fn compressed_manifest_bundle_publishes_and_loads_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        let key = signing_key();
+        let published = publish_static_catalog_with_compression(
+            &manifest(vec![production_record()]),
+            temp.path(),
+            "catalog-2026",
+            &key,
+            true,
+        )
+        .unwrap();
+        let bundle_bytes = std::fs::read(&published.bundle_path).unwrap();
+        assert!(bundle_bytes.starts_with(&[0x1f, 0x8b]));
+        let index: SignedCatalogIndex =
+            serde_json::from_slice(&std::fs::read(&published.index_path).unwrap()).unwrap();
+        let verifying = key.verifying_key_bytes();
+        let keys = TrustedKeys::new(vec![
+            trusted_key_from_hex("catalog-2026", &encode_hex(&verifying), 0, None).unwrap(),
+        ]);
+        let cache_temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(cache_temp.path());
+        cache
+            .install_bundle_download(&index.payload.bundles[0], &bundle_bytes)
+            .unwrap();
+        cache.install_signed_index(&index, &keys, 250).unwrap();
+        let cached = cache.load_last_known_good(&keys, 250).unwrap();
+        assert_eq!(cached.records.len(), 1);
     }
 
     #[test]

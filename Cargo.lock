@@ -4295,6 +4295,7 @@ dependencies = [
 name = "wcleaner-catalog"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "ring",
  "serde",
  "serde_json",
