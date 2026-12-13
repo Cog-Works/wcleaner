@@ -1,5 +1,6 @@
 use std::io::Read as _;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use wcleaner_catalog::{
@@ -16,11 +17,20 @@ pub trait StaticTransport {
 #[derive(Clone)]
 pub struct UreqTransport {
     agent: ureq::Agent,
+    max_bytes_per_second: Option<u64>,
 }
 
 impl UreqTransport {
     pub fn new(agent: ureq::Agent) -> Self {
-        Self { agent }
+        Self {
+            agent,
+            max_bytes_per_second: None,
+        }
+    }
+
+    pub fn with_bandwidth_limit(mut self, bytes_per_second: u64) -> Self {
+        self.max_bytes_per_second = (bytes_per_second != 0).then_some(bytes_per_second);
+        self
     }
 }
 
@@ -35,6 +45,7 @@ impl Default for UreqTransport {
                 .tls_config(tls_config)
                 .build()
                 .new_agent(),
+            max_bytes_per_second: None,
         }
     }
 }
@@ -58,11 +69,26 @@ impl StaticTransport for UreqTransport {
             });
         }
         let mut bytes = Vec::new();
-        response
+        let mut reader = response
             .body_mut()
             .as_reader()
-            .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)?;
+            .take(max_bytes.saturating_add(1));
+        let started = Instant::now();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let read = reader.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(rate) = self.max_bytes_per_second {
+                let expected = Duration::from_secs_f64(bytes.len() as f64 / rate as f64);
+                let elapsed = started.elapsed();
+                if expected > elapsed {
+                    std::thread::sleep(expected - elapsed);
+                }
+            }
+        }
         if bytes.len() as u64 > max_bytes {
             return Err(TransportError::ResponseTooLarge {
                 url: url.into(),
@@ -465,6 +491,19 @@ mod tests {
             }
             Ok(bytes)
         }
+    }
+
+    #[test]
+    fn ureq_bandwidth_limit_throttles_loopback_downloads() {
+        let body = vec![42u8; 32 * 1024];
+        let base_url = start_server(vec![("/object".into(), body.clone())], 1);
+        let transport = UreqTransport::default().with_bandwidth_limit(32 * 1024);
+        let started = std::time::Instant::now();
+        let downloaded = transport
+            .get(&format!("{base_url}/object"), body.len() as u64)
+            .unwrap();
+        assert_eq!(downloaded, body);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(750));
     }
 
     #[test]

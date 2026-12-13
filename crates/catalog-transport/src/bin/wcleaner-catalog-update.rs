@@ -26,6 +26,8 @@ struct Cli {
     max_index_bytes: u64,
     #[arg(long, default_value_t = DEFAULT_MAX_BUNDLE_BYTES)]
     max_bundle_bytes: u64,
+    #[arg(long, default_value_t = 0)]
+    max_download_bytes_per_second: u64,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -49,8 +51,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|duration| duration.as_secs())
             .unwrap_or_default()
     });
-    let downloader = CatalogDownloader::new(UreqTransport::default())
-        .with_limits(cli.max_index_bytes, cli.max_bundle_bytes);
+    let downloader = CatalogDownloader::new(
+        UreqTransport::default().with_bandwidth_limit(cli.max_download_bytes_per_second),
+    )
+    .with_limits(cli.max_index_bytes, cli.max_bundle_bytes);
     let base_urls = cli.base_urls.iter().map(String::as_str).collect::<Vec<_>>();
     let report = downloader.download_and_install_from_mirrors(
         &base_urls,
