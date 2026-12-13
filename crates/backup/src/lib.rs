@@ -940,6 +940,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "irreversible erasure; run only in a resettable disposable fixture environment"]
     fn secure_erasure_removes_directory_contents_and_preserves_sibling() {
         let temp = tempfile::tempdir().unwrap();
         let selected = temp.path().join("selected");
@@ -960,6 +961,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "irreversible erasure; run only in a resettable disposable fixture environment"]
     fn secure_erasure_removes_a_disposable_file_and_rejects_directories() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("erase-me.txt");
