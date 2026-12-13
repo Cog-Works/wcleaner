@@ -7,6 +7,7 @@ members = [
     "crates/catalog-benchmark",
     "crates/catalog-pipeline",
     "crates/catalog-transport",
+    "crates/diagnostics",
     "crates/engine",
     "crates/exporters",
     "apps/cli",
@@ -44,6 +45,7 @@ wcleaner-windows = { path = "crates/windows" }
 
 anyhow = "1.0.100"
 clap = { version = "4.5.53", features = ["derive"] }
+regex = "1.12.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 same-file = "1.0.6"
