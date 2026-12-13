@@ -114,16 +114,28 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                 .iter()
                 .filter(|event| event.provider == KERNEL_REGISTRY_PROVIDER)
                 .count();
+            let rename_path_events = parsed
+                .events
+                .iter()
+                .filter(|event| event.task == "RenamePath")
+                .count();
+            let delete_path_events = parsed
+                .events
+                .iter()
+                .filter(|event| event.task == "DeletePath")
+                .count();
             let registry_mutations = registry_root.as_deref().map(|root| {
                 kernel_registry_observations(&parsed.events, &BTreeMap::new(), root).len()
             });
             println!(
-                "events={} registry-events={} registry-mutations={} events-lost={} buffers-lost={}",
+                "events={} registry-events={} registry-mutations={} rename-path-events={} delete-path-events={} events-lost={} buffers-lost={}",
                 parsed.events.len(),
                 registry_events,
                 registry_mutations
                     .map(|count| count.to_string())
                     .unwrap_or_else(|| "not-scoped".into()),
+                rename_path_events,
+                delete_path_events,
                 parsed.events_lost,
                 parsed.buffers_lost
             );

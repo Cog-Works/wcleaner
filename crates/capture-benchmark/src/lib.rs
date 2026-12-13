@@ -364,7 +364,7 @@ pub fn kernel_file_observations(
             .process_id
             .and_then(|pid| process_roles.get(&pid).copied())
             .unwrap_or(ProcessRole::Unknown);
-        let key = (relative_path.clone(), role);
+        let key = (relative_path.clone(), operation, role);
         if !seen.insert(key) {
             continue;
         }
@@ -700,14 +700,14 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
         let thread_id = execution
             .and_then(|node| node.attribute("ThreadID"))
             .and_then(|text| text.parse::<u32>().ok());
-        let task = event_node
-            .descendants()
-            .find(|node| node.is_element() && node.tag_name().name() == "Task")
-            .and_then(|node| node.text())
-            .unwrap_or("0")
+        let task = child_element(event_node, "RenderingInfo")
+            .and_then(|node| child_text(node, "Task"))
+            .or_else(|| child_text(system, "Task"))
+            .unwrap_or_else(|| "0".into())
             .trim()
             .to_string();
-        let file_name = event_data_text(event_node, "FileName");
+        let file_name = event_data_text(event_node, "FileName")
+            .or_else(|| event_data_text(event_node, "FilePath"));
         let subject_process_id =
             event_data_u64(event_node, "ProcessID").and_then(|value| u32::try_from(value).ok());
         let parent_process_id = event_data_u64(event_node, "ParentProcessID")
@@ -1403,8 +1403,8 @@ fn kernel_file_operation(event: &KernelFileEvent) -> Option<CaptureOperation> {
     match (event.event_id, event.task.as_str()) {
         (30, _) => Some(CaptureOperation::Create),
         (16, _) | (17, _) => Some(CaptureOperation::Modify),
-        (_, "Rename") => Some(CaptureOperation::Rename),
-        (_, "Delete") | (_, "DeleteFile") => Some(CaptureOperation::Delete),
+        (_, "Rename") | (_, "RenamePath") => Some(CaptureOperation::Rename),
+        (_, "Delete") | (_, "DeleteFile") | (_, "DeletePath") => Some(CaptureOperation::Delete),
         _ => None,
     }
 }
@@ -1685,13 +1685,57 @@ mod tests {
 
     #[test]
     fn tracerpt_xml_extracts_kernel_file_events() {
-        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>12</EventID><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FileName">\Device\HarddiskVolume3\Fixture\app.exe</Data></EventData><RenderingInfo><Task>Create</Task></RenderingInfo></Event></Events>"##;
+        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>12</EventID><Task>12</Task><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FileName">\Device\HarddiskVolume3\Fixture\app.exe</Data></EventData><RenderingInfo><Task>Create</Task></RenderingInfo></Event></Events>"##;
         let events = parse_tracerpt_xml(xml).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_id, 12);
         assert_eq!(events[0].process_id, Some(42));
         assert_eq!(events[0].task, "Create");
         assert!(events[0].file_name.as_deref().unwrap().ends_with("app.exe"));
+    }
+
+    #[test]
+    fn tracerpt_xml_extracts_real_rename_and_delete_path_events() {
+        let xml = r##"<Events>
+        <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>27</EventID><Task>27</Task><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FilePath">\Device\HarddiskVolume3\Fixture\renamed.txt</Data></EventData><RenderingInfo><Task>RenamePath</Task></RenderingInfo></Event>
+        <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>26</EventID><Task>26</Task><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FilePath">\Device\HarddiskVolume3\Fixture\deleted.txt</Data></EventData><RenderingInfo><Task>DeletePath</Task></RenderingInfo></Event>
+        </Events>"##;
+        let events = parse_tracerpt_xml(xml).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].task, "RenamePath");
+        assert_eq!(events[1].task, "DeletePath");
+        assert!(
+            events[0]
+                .file_name
+                .as_deref()
+                .unwrap()
+                .ends_with("renamed.txt")
+        );
+        assert!(
+            events[1]
+                .file_name
+                .as_deref()
+                .unwrap()
+                .ends_with("deleted.txt")
+        );
+
+        let roles = BTreeMap::from([(42, ProcessRole::Installer)]);
+        let observations = kernel_file_observations(
+            &events,
+            &roles,
+            Path::new(r"\Device\HarddiskVolume3\Fixture"),
+        );
+        assert_eq!(observations.len(), 2);
+        assert!(observations.iter().any(|observation| {
+            observation.operation == CaptureOperation::Rename
+                && observation.observed_path == "renamed.txt"
+                && observation.process_role == ProcessRole::Installer
+        }));
+        assert!(observations.iter().any(|observation| {
+            observation.operation == CaptureOperation::Delete
+                && observation.observed_path == "deleted.txt"
+                && observation.process_role == ProcessRole::Installer
+        }));
     }
 
     #[test]
@@ -1739,6 +1783,33 @@ mod tests {
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].operation, CaptureOperation::Create);
         assert_eq!(observations[0].process_role, ProcessRole::Installer);
+    }
+
+    #[test]
+    fn kernel_file_deduplication_preserves_distinct_operations_on_one_path() {
+        let event = |event_id, task: &str| KernelFileEvent {
+            event_id,
+            process_id: Some(42),
+            thread_id: Some(1),
+            provider: KERNEL_FILE_PROVIDER.into(),
+            task: task.into(),
+            file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![event(30, "CreateNewFile"), event(16, "Write")];
+        let roles = BTreeMap::from([(42, ProcessRole::Installer)]);
+        let observations = kernel_file_observations(&events, &roles, Path::new("C:/Fixture"));
+        assert_eq!(observations.len(), 2);
+        assert!(
+            observations
+                .iter()
+                .any(|observation| observation.operation == CaptureOperation::Create)
+        );
+        assert!(
+            observations
+                .iter()
+                .any(|observation| observation.operation == CaptureOperation::Modify)
+        );
     }
 
     #[test]
