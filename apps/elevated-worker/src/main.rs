@@ -1057,6 +1057,10 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
         }
         PrivilegedOperation::RunVendorUninstaller { stable_id, .. }
         | PrivilegedOperation::RunForcedMsiUninstaller { stable_id, .. } => {
+            let prefer_quiet = match &request.operation {
+                PrivilegedOperation::RunVendorUninstaller { prefer_quiet, .. } => *prefer_quiet,
+                _ => false,
+            };
             let install_targets = request
                 .plan
                 .targets
@@ -1084,9 +1088,17 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                             &entries, &targets,
                         )
                     } else {
-                        wcleaner_windows::resolve_revalidated_vendor_uninstall_invocations(
-                            &entries, &targets,
-                        )
+                        if prefer_quiet {
+                            wcleaner_windows::resolve_revalidated_vendor_uninstall_invocations_preferring_quiet(
+                                &entries,
+                                &targets,
+                            )
+                        } else {
+                            wcleaner_windows::resolve_revalidated_vendor_uninstall_invocations(
+                                &entries,
+                                &targets,
+                            )
+                        }
                     }
                     .map_err(|error| error.to_string())
                 });

@@ -2794,6 +2794,21 @@ pub fn resolve_vendor_uninstall_invocation(
     entries: &[InstallEntry],
     stable_id: &str,
 ) -> Result<VendorUninstallInvocation, VendorUninstallPlanError> {
+    resolve_vendor_uninstall_invocation_with_mode(entries, stable_id, false)
+}
+
+pub fn resolve_vendor_uninstall_invocation_preferring_quiet(
+    entries: &[InstallEntry],
+    stable_id: &str,
+) -> Result<VendorUninstallInvocation, VendorUninstallPlanError> {
+    resolve_vendor_uninstall_invocation_with_mode(entries, stable_id, true)
+}
+
+fn resolve_vendor_uninstall_invocation_with_mode(
+    entries: &[InstallEntry],
+    stable_id: &str,
+    prefer_quiet: bool,
+) -> Result<VendorUninstallInvocation, VendorUninstallPlanError> {
     let mut matches = entries.iter().filter(|entry| entry.stable_id == stable_id);
     let entry = matches
         .next()
@@ -2806,8 +2821,9 @@ pub fn resolve_vendor_uninstall_invocation(
     }
     let (command, quiet_command) = match (&entry.uninstall_command, &entry.quiet_uninstall_command)
     {
-        (Some(command), _) => (command.as_str(), false),
-        (None, Some(command)) => (command.as_str(), true),
+        (Some(command), _) if !prefer_quiet => (command.as_str(), false),
+        (_, Some(command)) => (command.as_str(), true),
+        (Some(command), None) => (command.as_str(), false),
         (None, None) => return Err(VendorUninstallPlanError::MissingCommand),
     };
     let parsed = parse_vendor_uninstall_command(command)?;
@@ -2926,6 +2942,21 @@ pub fn resolve_revalidated_vendor_uninstall_invocations(
     entries: &[InstallEntry],
     targets: &[(String, String)],
 ) -> Result<Vec<VendorUninstallInvocation>, VendorUninstallPlanError> {
+    resolve_revalidated_vendor_uninstall_invocations_with_mode(entries, targets, false)
+}
+
+pub fn resolve_revalidated_vendor_uninstall_invocations_preferring_quiet(
+    entries: &[InstallEntry],
+    targets: &[(String, String)],
+) -> Result<Vec<VendorUninstallInvocation>, VendorUninstallPlanError> {
+    resolve_revalidated_vendor_uninstall_invocations_with_mode(entries, targets, true)
+}
+
+fn resolve_revalidated_vendor_uninstall_invocations_with_mode(
+    entries: &[InstallEntry],
+    targets: &[(String, String)],
+    prefer_quiet: bool,
+) -> Result<Vec<VendorUninstallInvocation>, VendorUninstallPlanError> {
     targets
         .iter()
         .map(|(stable_id, expected_identity_sha256)| {
@@ -2936,7 +2967,7 @@ pub fn resolve_revalidated_vendor_uninstall_invocations(
             if wcleaner_core::install_entry_identity_hash(current) != *expected_identity_sha256 {
                 return Err(VendorUninstallPlanError::TargetChanged(stable_id.clone()));
             }
-            resolve_vendor_uninstall_invocation(entries, stable_id)
+            resolve_vendor_uninstall_invocation_with_mode(entries, stable_id, prefer_quiet)
         })
         .collect()
 }
@@ -5504,6 +5535,46 @@ mod registry_encoding_tests {
             resolve_vendor_uninstall_invocation(&[entry], "fixture"),
             Err(VendorUninstallPlanError::UnsafeCommand(_))
         ));
+    }
+
+    #[test]
+    fn vendor_resolution_can_prefer_documented_quiet_command() {
+        let entry = crate::InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Fixture".into(),
+            version: Some("1.0".into()),
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some("msiexec.exe /x{00000000-0000-0000-0000-000000000000}".into()),
+            quiet_uninstall_command: Some(
+                "msiexec.exe /qn /x{00000000-0000-0000-0000-000000000000}".into(),
+            ),
+            registry_key: None,
+            product_id: Some("{00000000-0000-0000-0000-000000000000}".into()),
+            owner_sid: None,
+            registry_view: None,
+            account_scope: crate::AccountScope::Machine,
+            kind: crate::InstallKind::Msi,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let interactive =
+            resolve_vendor_uninstall_invocation(std::slice::from_ref(&entry), "fixture").unwrap();
+        assert!(!interactive.quiet_command);
+        assert!(
+            !interactive
+                .arguments
+                .iter()
+                .any(|argument| argument == "/qn")
+        );
+        let quiet = resolve_vendor_uninstall_invocation_preferring_quiet(
+            std::slice::from_ref(&entry),
+            "fixture",
+        )
+        .unwrap();
+        assert!(quiet.quiet_command);
+        assert!(quiet.arguments.iter().any(|argument| argument == "/qn"));
     }
 
     #[test]

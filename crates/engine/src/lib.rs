@@ -125,20 +125,28 @@ impl ElevatedItemExecutor {
     }
 
     pub fn run_vendor_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String> {
-        self.run_install_entry_operation(false, stable_id)
+        self.run_install_entry_operation(false, stable_id, false)
+    }
+
+    pub fn run_vendor_uninstaller_preferring_quiet(
+        &mut self,
+        stable_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.run_install_entry_operation(false, stable_id, true)
     }
 
     pub fn run_forced_msi_uninstaller(
         &mut self,
         stable_id: &str,
     ) -> Result<serde_json::Value, String> {
-        self.run_install_entry_operation(true, stable_id)
+        self.run_install_entry_operation(true, stable_id, false)
     }
 
     fn run_install_entry_operation(
         &mut self,
         forced_msi: bool,
         stable_id: &str,
+        prefer_quiet: bool,
     ) -> Result<serde_json::Value, String> {
         if !self.plan.targets.iter().any(|target| {
             matches!(
@@ -163,6 +171,7 @@ impl ElevatedItemExecutor {
             PrivilegedOperation::RunVendorUninstaller {
                 operation_id: self.plan.id.clone(),
                 stable_id: stable_id.into(),
+                prefer_quiet,
             }
         };
         let request = PrivilegedRequest {
@@ -198,6 +207,13 @@ fn json_contains_reboot_required(value: &serde_json::Value) -> bool {
 pub trait VendorUninstallExecutor {
     fn run_vendor_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String>;
 
+    fn run_vendor_uninstaller_preferring_quiet(
+        &mut self,
+        stable_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.run_vendor_uninstaller(stable_id)
+    }
+
     fn run_forced_msi_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String> {
         let _ = stable_id;
         Err("forced MSI uninstall execution is not implemented".into())
@@ -209,9 +225,22 @@ impl VendorUninstallExecutor for ElevatedItemExecutor {
         ElevatedItemExecutor::run_vendor_uninstaller(self, stable_id)
     }
 
+    fn run_vendor_uninstaller_preferring_quiet(
+        &mut self,
+        stable_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        ElevatedItemExecutor::run_vendor_uninstaller_preferring_quiet(self, stable_id)
+    }
+
     fn run_forced_msi_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String> {
         ElevatedItemExecutor::run_forced_msi_uninstaller(self, stable_id)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VendorStageMode {
+    forced_msi: bool,
+    prefer_quiet: bool,
 }
 
 pub fn execute_vendor_uninstall_stage(
@@ -229,7 +258,32 @@ pub fn execute_vendor_uninstall_stage(
         executor,
         should_cancel,
         now_epoch_seconds,
-        false,
+        VendorStageMode {
+            forced_msi: false,
+            prefer_quiet: false,
+        },
+    )
+}
+
+pub fn execute_vendor_uninstall_stage_preferring_quiet(
+    store: &mut Store,
+    plan: &OperationPlan,
+    approval: &Approval,
+    executor: &mut dyn VendorUninstallExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+) -> Result<ExecutionReport, EngineError> {
+    execute_vendor_uninstall_stage_with_mode(
+        store,
+        plan,
+        approval,
+        executor,
+        should_cancel,
+        now_epoch_seconds,
+        VendorStageMode {
+            forced_msi: false,
+            prefer_quiet: true,
+        },
     )
 }
 
@@ -248,7 +302,10 @@ pub fn execute_forced_msi_uninstall_stage(
         executor,
         should_cancel,
         now_epoch_seconds,
-        true,
+        VendorStageMode {
+            forced_msi: true,
+            prefer_quiet: false,
+        },
     )
 }
 
@@ -259,7 +316,7 @@ fn execute_vendor_uninstall_stage_with_mode(
     executor: &mut dyn VendorUninstallExecutor,
     should_cancel: &mut dyn FnMut() -> bool,
     now_epoch_seconds: u64,
-    forced_msi: bool,
+    mode: VendorStageMode,
 ) -> Result<ExecutionReport, EngineError> {
     approval
         .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
@@ -297,7 +354,7 @@ fn execute_vendor_uninstall_stage_with_mode(
             &plan.id,
             target,
             OperationItemState::InProgress,
-            &serde_json::json!({"stage":"vendor_uninstall","forced_msi":forced_msi}),
+            &serde_json::json!({"stage":"vendor_uninstall","forced_msi":mode.forced_msi}),
             now_epoch_seconds + 1,
         )?;
         let CleanupTarget::InstallEntry { stable_id, .. } = target else {
@@ -305,8 +362,10 @@ fn execute_vendor_uninstall_stage_with_mode(
                 "vendor uninstall target changed shape after validation".into(),
             ));
         };
-        let execution = if forced_msi {
+        let execution = if mode.forced_msi {
             executor.run_forced_msi_uninstaller(stable_id)
+        } else if mode.prefer_quiet {
+            executor.run_vendor_uninstaller_preferring_quiet(stable_id)
         } else {
             executor.run_vendor_uninstaller(stable_id)
         };

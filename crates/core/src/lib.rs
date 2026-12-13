@@ -343,6 +343,7 @@ pub enum PrivilegedOperation {
     RunVendorUninstaller {
         operation_id: OperationId,
         stable_id: String,
+        prefer_quiet: bool,
     },
     RunForcedMsiUninstaller {
         operation_id: OperationId,
@@ -1420,6 +1421,7 @@ mod tests {
             PrivilegedOperation::RunVendorUninstaller {
                 operation_id: plan.id.clone(),
                 stable_id: "fixture".into(),
+                prefer_quiet: false,
             },
             100,
         );
@@ -1438,6 +1440,7 @@ mod tests {
             PrivilegedOperation::RunVendorUninstaller {
                 operation_id: install_plan.id.clone(),
                 stable_id: "fixture".into(),
+                prefer_quiet: false,
             },
             100,
         );
@@ -1456,6 +1459,7 @@ mod tests {
             PrivilegedOperation::RunVendorUninstaller {
                 operation_id: install_plan.id.clone(),
                 stable_id: "other-fixture".into(),
+                prefer_quiet: false,
             },
             100,
         );

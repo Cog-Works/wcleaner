@@ -842,6 +842,8 @@ enum UninstallCommand {
         #[arg(long)]
         forced_msi: bool,
         #[arg(long)]
+        prefer_quiet: bool,
+        #[arg(long)]
         allow_restore_point_unavailable: bool,
     },
     PlanVendorBatch {
@@ -849,6 +851,8 @@ enum UninstallCommand {
         stable_id: Vec<String>,
         #[arg(long)]
         forced_msi: bool,
+        #[arg(long)]
+        prefer_quiet: bool,
     },
     Plan {
         #[arg(long)]
@@ -1870,6 +1874,7 @@ fn resolve_vendor_batch_entries(
     entries: &[wcleaner_core::InstallEntry],
     stable_ids: &[String],
     forced_msi: bool,
+    prefer_quiet: bool,
 ) -> anyhow::Result<Vec<wcleaner_core::InstallEntry>> {
     let mut seen_stable_ids = std::collections::BTreeSet::new();
     let mut selected_entries = Vec::new();
@@ -1904,8 +1909,15 @@ fn resolve_vendor_batch_entries(
             wcleaner_windows::resolve_forced_msi_uninstall_invocation(entries, &entry.stable_id)
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         } else {
-            wcleaner_windows::resolve_vendor_uninstall_invocation(entries, &entry.stable_id)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            if prefer_quiet {
+                wcleaner_windows::resolve_vendor_uninstall_invocation_preferring_quiet(
+                    entries,
+                    &entry.stable_id,
+                )
+            } else {
+                wcleaner_windows::resolve_vendor_uninstall_invocation(entries, &entry.stable_id)
+            }
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
     }
     if selected_entries.is_empty() {
@@ -1920,6 +1932,7 @@ fn execute_vendor_uninstall_batch(
     database: &std::path::Path,
     approve: bool,
     forced_msi: bool,
+    prefer_quiet: bool,
     allow_restore_point_unavailable: bool,
 ) -> anyhow::Result<serde_json::Value> {
     if !approve {
@@ -1927,7 +1940,8 @@ fn execute_vendor_uninstall_batch(
             "vendor uninstall execution requires --approve after reviewing the exact target",
         ));
     }
-    let selected_entries = resolve_vendor_batch_entries(entries, stable_id, forced_msi)?;
+    let selected_entries =
+        resolve_vendor_batch_entries(entries, stable_id, forced_msi, prefer_quiet)?;
     let Some(first_entry) = selected_entries.first() else {
         return Err(target_invalid("at least one stable install ID is required"));
     };
@@ -1991,18 +2005,30 @@ fn execute_vendor_uninstall_batch(
             now,
         )?
     } else {
-        wcleaner_engine::execute_vendor_uninstall_stage(
-            &mut store,
-            &plan,
-            &approval,
-            &mut executor,
-            &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
-            now,
-        )?
+        if prefer_quiet {
+            wcleaner_engine::execute_vendor_uninstall_stage_preferring_quiet(
+                &mut store,
+                &plan,
+                &approval,
+                &mut executor,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                now,
+            )?
+        } else {
+            wcleaner_engine::execute_vendor_uninstall_stage(
+                &mut store,
+                &plan,
+                &approval,
+                &mut executor,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                now,
+            )?
+        }
     };
     Ok(serde_json::json!({
         "restore_point": restore_point,
         "forced_msi": forced_msi,
+        "prefer_quiet": prefer_quiet,
         "stable_ids": stable_id,
         "vendor": report,
     }))
@@ -2234,6 +2260,7 @@ fn run() -> anyhow::Result<()> {
                     database,
                     approve,
                     forced_msi,
+                    prefer_quiet,
                     allow_restore_point_unavailable,
                 },
         } => {
@@ -2244,6 +2271,7 @@ fn run() -> anyhow::Result<()> {
                 &database,
                 approve,
                 forced_msi,
+                prefer_quiet,
                 allow_restore_point_unavailable,
             )?;
             print_operation_output(&output)?;
@@ -2423,10 +2451,12 @@ fn run() -> anyhow::Result<()> {
                 UninstallCommand::PlanVendorBatch {
                     stable_id,
                     forced_msi,
+                    prefer_quiet,
                 },
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?;
-            let selected = resolve_vendor_batch_entries(&entries, &stable_id, forced_msi)?;
+            let selected =
+                resolve_vendor_batch_entries(&entries, &stable_id, forced_msi, prefer_quiet)?;
             let items = selected
                 .iter()
                 .map(|entry| {
@@ -2436,10 +2466,17 @@ fn run() -> anyhow::Result<()> {
                             &entry.stable_id,
                         )
                     } else {
-                        wcleaner_windows::resolve_vendor_uninstall_invocation(
-                            &entries,
-                            &entry.stable_id,
-                        )
+                        if prefer_quiet {
+                            wcleaner_windows::resolve_vendor_uninstall_invocation_preferring_quiet(
+                                &entries,
+                                &entry.stable_id,
+                            )
+                        } else {
+                            wcleaner_windows::resolve_vendor_uninstall_invocation(
+                                &entries,
+                                &entry.stable_id,
+                            )
+                        }
                     };
                     serde_json::json!({
                         "stable_id": entry.stable_id,
@@ -2459,6 +2496,7 @@ fn run() -> anyhow::Result<()> {
                     "scan_only": true,
                     "mutation_enabled": false,
                     "forced_msi": forced_msi,
+                    "prefer_quiet": prefer_quiet,
                     "batch_size": items.len(),
                     "items": items,
                 }))?
@@ -2707,6 +2745,7 @@ fn run() -> anyhow::Result<()> {
                 &database,
                 approve,
                 forced_msi,
+                false,
                 allow_restore_point_unavailable,
             )?;
             println!(
@@ -5026,6 +5065,7 @@ mod tests {
         let error = resolve_vendor_batch_entries(
             &[entry],
             &["fixture".to_string(), "fixture".to_string()],
+            false,
             false,
         )
         .unwrap_err();
