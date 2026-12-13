@@ -290,7 +290,7 @@ fn require_reviewed_target_set(
     Ok(())
 }
 
-fn resolve_removable_store_apps(
+fn resolve_exact_store_apps(
     entries: &[wcleaner_windows::StoreAppEntry],
     package_full_names: &[String],
 ) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
@@ -317,8 +317,28 @@ fn resolve_removable_store_apps(
     if selected.is_empty() {
         return Err(target_invalid("at least one package identity is required"));
     }
+    Ok(selected)
+}
+
+fn resolve_removable_store_apps(
+    entries: &[wcleaner_windows::StoreAppEntry],
+    package_full_names: &[String],
+) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
+    let selected = resolve_exact_store_apps(entries, package_full_names)?;
     wcleaner_windows::order_store_app_removal_batch(entries, &selected)
         .map_err(|error| target_invalid(format!("invalid package removal batch: {error}")))
+}
+
+fn resolve_resettable_store_apps(
+    entries: &[wcleaner_windows::StoreAppEntry],
+    package_full_names: &[String],
+) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
+    let selected = resolve_exact_store_apps(entries, package_full_names)?;
+    for entry in &selected {
+        wcleaner_windows::validate_store_app_removable(entry)
+            .map_err(|error| target_invalid(format!("{}: {error}", entry.package_full_name)))?;
+    }
+    Ok(selected)
 }
 
 fn automatic_junk_targets(
@@ -2920,7 +2940,7 @@ fn run() -> anyhow::Result<()> {
         } => {
             let entries =
                 wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
-            let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
+            let selected = resolve_resettable_store_apps(&entries, &package_full_name)?;
             let reset_available = wcleaner_windows::reset_appx_package_available();
             println!(
                 "{}",
@@ -2998,7 +3018,7 @@ fn run() -> anyhow::Result<()> {
             }
             let entries =
                 wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
-            let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
+            let selected = resolve_resettable_store_apps(&entries, &package_full_name)?;
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
             let now = std::time::SystemTime::now()
@@ -4238,6 +4258,42 @@ mod tests {
         let specific = temp.path().join("FixtureApp");
         std::fs::create_dir(&specific).unwrap();
         validate_forced_scan_path(&specific).unwrap();
+    }
+
+    #[test]
+    fn store_app_reset_resolution_does_not_apply_removal_dependency_blocking() {
+        let dependency = wcleaner_windows::StoreAppEntry {
+            name: "Dependency".into(),
+            package_full_name: "Dependency_1_x64__abc".into(),
+            publisher: String::new(),
+            version: String::new(),
+            install_location: None,
+            framework: false,
+            resource_package: false,
+            non_removable: false,
+            system_app: false,
+            signature_kind: 0,
+            dependencies: vec![],
+        };
+        let mut dependent = dependency.clone();
+        dependent.name = "Dependent".into();
+        dependent.package_full_name = "Dependent_1_x64__abc".into();
+        dependent.dependencies = vec![dependency.package_full_name.clone()];
+        let entries = vec![dependency.clone(), dependent];
+        assert!(
+            resolve_removable_store_apps(
+                &entries,
+                std::slice::from_ref(&dependency.package_full_name)
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_resettable_store_apps(
+                &entries,
+                std::slice::from_ref(&dependency.package_full_name)
+            )
+            .is_ok()
+        );
     }
 
     #[test]
