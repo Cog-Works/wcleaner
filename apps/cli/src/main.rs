@@ -92,7 +92,7 @@ enum Command {
         scan_only: bool,
         #[arg(long, required_unless_present = "scan_only")]
         approval_fingerprint: Option<String>,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
 }
@@ -118,7 +118,7 @@ enum WindowsAppsCommand {
         approve: bool,
         #[arg(long)]
         confirm_data_loss: bool,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
     Remove {
@@ -128,7 +128,7 @@ enum WindowsAppsCommand {
         approve: bool,
         #[arg(long)]
         scan_leftovers: bool,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
 }
@@ -156,7 +156,7 @@ enum AutorunsCommand {
         disable: bool,
         #[arg(long)]
         approve: bool,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
     Add {
@@ -172,7 +172,7 @@ enum AutorunsCommand {
         run_once: bool,
         #[arg(long)]
         approve: bool,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
     Remove {
@@ -180,7 +180,7 @@ enum AutorunsCommand {
         id: String,
         #[arg(long)]
         approve: bool,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
 }
@@ -242,7 +242,7 @@ enum BackupCommand {
         days: u64,
         #[arg(long)]
         confirm: bool,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
     PurgeFile {
@@ -252,7 +252,7 @@ enum BackupCommand {
         backup_id: String,
         #[arg(long)]
         confirm: bool,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
     PurgeRegistry {
@@ -262,7 +262,7 @@ enum BackupCommand {
         backup_id: String,
         #[arg(long)]
         confirm: bool,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
 }
@@ -439,6 +439,14 @@ fn infer_junk_account_scope(roots: &[PathBuf]) -> wcleaner_core::AccountScope {
     }
 }
 
+fn default_history_database() -> PathBuf {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(base).join("WCleaner").join("history.db")
+    } else {
+        PathBuf::from("wcleaner-history.db")
+    }
+}
+
 fn default_backup_vault() -> PathBuf {
     std::path::Path::new(r"C:\ProgramData")
         .join("WCleaner")
@@ -506,7 +514,7 @@ enum JunkCommand {
         max_entries: usize,
         #[arg(long)]
         min_age_days: Option<u64>,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
         #[arg(long)]
         approve: bool,
@@ -762,7 +770,7 @@ enum UninstallCommand {
         max_entries: usize,
         #[arg(long = "exclude")]
         exclusions: Vec<String>,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
         #[arg(long)]
         approve: bool,
@@ -791,7 +799,7 @@ enum HunterCommand {
         forced_msi: bool,
         #[arg(long)]
         allow_restore_point_unavailable: bool,
-        #[arg(long, default_value = "wcleaner-history.db")]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
 }
