@@ -1,6 +1,6 @@
 # Local storage contract
 
-Schema version: 2  
+Schema version: 3  
 Implementation: `crates/storage`
 
 WCleaner stores operational state locally in SQLite. Startup is offline-first and does not require an account, network service, or remote license check for core inventory and recovery behavior.
@@ -8,7 +8,8 @@ WCleaner stores operational state locally in SQLite. Startup is offline-first an
 ## Stored data
 
 - `operations`: stable operation identity, owning module, account scope, current state, canonical typed plan, and timestamps.
-- `journal_entries`: append-only operation transitions and payload snapshots used for interruption recovery.
+- `operation_items`: one durable row per approved plan target, including pending/in-progress/completed state, original typed target, latest transition payload, and timestamps.
+- `journal_entries`: append-only operation and item transitions used for interruption recovery.
 - `settings`: account-scoped settings. Sensitive consent, approval, or signing material must not be stored as ordinary settings.
 
 Backup payloads belong in a separate protected vault rather than the SQLite database. Exports and diagnostics must omit or redact sensitive values by default.
@@ -23,4 +24,4 @@ Backup payloads belong in a separate protected vault rather than the SQLite data
 
 ## Covered tests
 
-The storage test suite covers first-run creation, migration repeatability, interrupted migration rollback and restart, corrupt database fail-closed behavior, account-scoped settings, concurrent readers, offline startup, state transition journaling, and reopening unfinished operations.
+The storage test suite covers first-run creation, migration repeatability, interrupted migration rollback and restart, corrupt database fail-closed behavior, account-scoped settings, concurrent readers, offline startup, operation-level transition journaling, per-target pending rows, checkpoint rollback before commit, completed checkpoints surviving restart, and reopening unfinished operations.

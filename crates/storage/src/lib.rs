@@ -1,9 +1,9 @@
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use wcleaner_core::OperationPlan;
+use wcleaner_core::{CleanupTarget, OperationPlan, stable_hex_digest};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -17,6 +17,8 @@ pub enum StorageError {
     CorruptDatabase(String),
     #[error("injected migration failure")]
     InjectedMigrationFailure,
+    #[error("injected checkpoint failure")]
+    InjectedCheckpointFailure,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -29,6 +31,40 @@ pub enum OperationState {
     Completed,
     Failed,
     Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OperationItemState {
+    Pending,
+    InProgress,
+    Completed,
+    Skipped,
+    Failed,
+    Interrupted,
+    PendingRestart,
+}
+
+impl OperationItemState {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::PendingRestart => "pending_restart",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OperationItemRecord {
+    pub item_key: String,
+    pub state: String,
+    pub target_json: String,
+    pub payload_json: String,
+    pub updated_epoch_seconds: u64,
 }
 
 impl OperationState {
@@ -44,6 +80,10 @@ impl OperationState {
             Self::Cancelled => "cancelled",
         }
     }
+}
+
+pub fn operation_item_key(target: &CleanupTarget) -> Result<String, StorageError> {
+    Ok(stable_hex_digest(serde_json::to_string(target)?.as_bytes()))
 }
 
 pub struct Store {
@@ -138,6 +178,22 @@ impl Store {
                 ALTER TABLE settings_v2 RENAME TO settings;",
             )?;
         }
+        if version < 3 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS operation_items (
+                    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+                    item_key TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    target_json TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_epoch_seconds INTEGER NOT NULL,
+                    updated_epoch_seconds INTEGER NOT NULL,
+                    PRIMARY KEY (operation_id, item_key)
+                );
+                CREATE INDEX IF NOT EXISTS operation_items_state_idx
+                    ON operation_items(operation_id, state);",
+            )?;
+        }
         if inject_failure_before_commit {
             return Err(StorageError::InjectedMigrationFailure);
         }
@@ -177,6 +233,20 @@ impl Store {
                 i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX),
             ],
         )?;
+        for target in &plan.targets {
+            tx.execute(
+                "INSERT INTO operation_items (
+                    operation_id, item_key, state, target_json, payload_json,
+                    created_epoch_seconds, updated_epoch_seconds
+                ) VALUES (?1, ?2, 'pending', ?3, ?3, ?4, ?4)",
+                params![
+                    plan.id,
+                    operation_item_key(target)?,
+                    serde_json::to_string(target)?,
+                    i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX),
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -212,6 +282,95 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn record_item_checkpoint(
+        &mut self,
+        operation_id: &str,
+        target: &CleanupTarget,
+        state: OperationItemState,
+        payload: &serde_json::Value,
+        now_epoch_seconds: u64,
+    ) -> Result<(), StorageError> {
+        self.record_item_checkpoint_inner(
+            operation_id,
+            target,
+            state,
+            payload,
+            now_epoch_seconds,
+            false,
+        )
+    }
+
+    fn record_item_checkpoint_inner(
+        &mut self,
+        operation_id: &str,
+        target: &CleanupTarget,
+        state: OperationItemState,
+        payload: &serde_json::Value,
+        now_epoch_seconds: u64,
+        inject_failure_before_commit: bool,
+    ) -> Result<(), StorageError> {
+        let item_key = operation_item_key(target)?;
+        let now = i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX);
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE operation_items
+             SET state = ?3, payload_json = ?4, updated_epoch_seconds = ?5
+             WHERE operation_id = ?1 AND item_key = ?2",
+            params![
+                operation_id,
+                item_key,
+                state.as_str(),
+                serde_json::to_string(payload)?,
+                now,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        tx.execute(
+            "INSERT INTO journal_entries (operation_id, transition, payload_json, created_epoch_seconds)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                operation_id,
+                format!("item:{}", state.as_str()),
+                serde_json::to_string(&serde_json::json!({
+                    "item_key": item_key,
+                    "target": target,
+                    "payload": payload,
+                }))?,
+                now,
+            ],
+        )?;
+        if inject_failure_before_commit {
+            return Err(StorageError::InjectedCheckpointFailure);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn resumable_items(
+        &self,
+        operation_id: &str,
+    ) -> Result<Vec<OperationItemRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_key, state, target_json, payload_json, updated_epoch_seconds
+             FROM operation_items
+             WHERE operation_id = ?1
+               AND state IN ('pending', 'in_progress', 'interrupted', 'pending_restart')
+             ORDER BY item_key",
+        )?;
+        let rows = stmt.query_map(params![operation_id], |row| {
+            Ok(OperationItemRecord {
+                item_key: row.get(0)?,
+                state: row.get(1)?,
+                target_json: row.get(2)?,
+                payload_json: row.get(3)?,
+                updated_epoch_seconds: row.get::<_, i64>(4)?.max(0) as u64,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn set_setting(
@@ -416,6 +575,68 @@ mod tests {
             store.setting("current_user", "theme").unwrap(),
             Some(serde_json::json!("dark"))
         );
+    }
+
+    #[test]
+    fn operation_records_planned_items_and_restart_resume_state() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .record_operation(&plan("op-items"), OperationState::Running, 2)
+            .unwrap();
+        let items = store.resumable_items("op-items").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "pending");
+        let target: CleanupTarget = serde_json::from_str(&items[0].target_json).unwrap();
+        assert!(matches!(target, CleanupTarget::File { .. }));
+    }
+
+    #[test]
+    fn checkpoint_crash_rolls_back_without_double_execution_state() {
+        let mut store = Store::in_memory().unwrap();
+        let plan = plan("op-crash");
+        store
+            .record_operation(&plan, OperationState::Running, 2)
+            .unwrap();
+        assert!(matches!(
+            store.record_item_checkpoint_inner(
+                "op-crash",
+                &plan.targets[0],
+                OperationItemState::Completed,
+                &serde_json::json!({"result":"would-be-complete"}),
+                3,
+                true,
+            ),
+            Err(StorageError::InjectedCheckpointFailure)
+        ));
+        let items = store.resumable_items("op-crash").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "pending");
+        assert_eq!(store.journal_len("op-crash").unwrap(), 1);
+    }
+
+    #[test]
+    fn committed_checkpoint_is_not_resumable_and_survives_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("wcleaner.db");
+        let plan = plan("op-complete");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .record_operation(&plan, OperationState::Running, 2)
+                .unwrap();
+            store
+                .record_item_checkpoint(
+                    "op-complete",
+                    &plan.targets[0],
+                    OperationItemState::Completed,
+                    &serde_json::json!({"result":"complete"}),
+                    3,
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.resumable_items("op-complete").unwrap().is_empty());
+        assert_eq!(store.journal_len("op-complete").unwrap(), 2);
     }
 
     #[test]
