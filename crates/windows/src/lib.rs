@@ -1493,6 +1493,130 @@ pub fn launch_bundled_elevated_worker() -> Result<ElevatedWorkerLaunch, Elevated
     })
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VendorUninstallAction {
+    Uninstall,
+    RepairOrModify,
+    Ambiguous,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VendorUninstallCommand {
+    pub program: String,
+    pub arguments: Vec<String>,
+    pub action: VendorUninstallAction,
+    pub windows_installer: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VendorCommandError {
+    #[error("uninstall command is empty")]
+    Empty,
+    #[error("Windows command-line parsing failed: {0}")]
+    Parse(String),
+}
+
+pub fn parse_vendor_uninstall_command(
+    command: &str,
+) -> Result<VendorUninstallCommand, VendorCommandError> {
+    if command.trim().is_empty() {
+        return Err(VendorCommandError::Empty);
+    }
+    let arguments = windows_command_line_to_argv(command)?;
+    let program = arguments
+        .first()
+        .cloned()
+        .ok_or(VendorCommandError::Empty)?;
+    let arguments = arguments.into_iter().skip(1).collect::<Vec<_>>();
+    let executable_name = std::path::Path::new(&program)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| program.to_ascii_lowercase());
+    let windows_installer = executable_name == "msiexec.exe" || executable_name == "msiexec";
+    let action = if windows_installer {
+        let has_uninstall = arguments.iter().any(|argument| {
+            let normalized = argument.trim().to_ascii_lowercase();
+            normalized.starts_with("/x")
+                || normalized.starts_with("-x")
+                || normalized == "/uninstall"
+        });
+        let has_repair_or_modify = arguments.iter().any(|argument| {
+            let normalized = argument.trim().to_ascii_lowercase();
+            normalized.starts_with("/i")
+                || normalized.starts_with("-i")
+                || normalized.starts_with("/f")
+                || normalized.starts_with("-f")
+        });
+        if has_repair_or_modify {
+            VendorUninstallAction::RepairOrModify
+        } else if has_uninstall {
+            VendorUninstallAction::Uninstall
+        } else {
+            VendorUninstallAction::Ambiguous
+        }
+    } else {
+        VendorUninstallAction::Uninstall
+    };
+    Ok(VendorUninstallCommand {
+        program,
+        arguments,
+        action,
+        windows_installer,
+    })
+}
+
+fn windows_command_line_to_argv(command: &str) -> Result<Vec<String>, VendorCommandError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    let wide = registry_wide(command);
+    let mut count = 0i32;
+    // SAFETY: `wide` is null-terminated UTF-16 and outlives the call;
+    // `count` is a valid output pointer. The returned argv block is copied
+    // before being released exactly once with LocalFree below.
+    let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut count) };
+    if argv.is_null() {
+        // SAFETY: called immediately after CommandLineToArgvW failure before
+        // another Windows API can overwrite the thread error state.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return Err(VendorCommandError::Parse(
+            std::io::Error::from_raw_os_error(error as i32).to_string(),
+        ));
+    }
+    let mut output = Vec::new();
+    for index in 0..count.max(0) as isize {
+        // SAFETY: `argv` points to `count` valid null-terminated PWSTR entries.
+        // The index is bounded by count and each string is only read, then the
+        // containing argv allocation remains owned for LocalFree after the loop.
+        let value = unsafe {
+            let item = *argv.offset(index);
+            wide_pointer_to_string(item)
+        };
+        output.push(value);
+    }
+    // SAFETY: `argv` was returned by CommandLineToArgvW and is freed exactly once.
+    unsafe {
+        LocalFree(argv.cast());
+    }
+    Ok(output)
+}
+
+unsafe fn wide_pointer_to_string(value: windows_sys::core::PWSTR) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    let mut length = 0usize;
+    // SAFETY: the caller guarantees `value` is a null-terminated UTF-16 string.
+    // Walking stops at the terminator and never writes through the pointer.
+    unsafe {
+        while *value.add(length) != 0 {
+            length += 1;
+        }
+        let slice = std::slice::from_raw_parts(value, length);
+        String::from_utf16_lossy(slice)
+    }
+}
+
 #[cfg(test)]
 mod registry_encoding_tests {
     use super::*;
@@ -1517,6 +1641,29 @@ mod registry_encoding_tests {
     fn bundled_worker_path_uses_fixed_sibling_executable_name() {
         let path = bundled_elevated_worker_path().unwrap();
         assert_eq!(path.file_name().unwrap(), "wcleaner-elevated-worker.exe");
+    }
+
+    #[test]
+    fn vendor_command_parser_preserves_quoted_paths_and_flags_repair() {
+        let parsed = parse_vendor_uninstall_command(
+            r#""C:\Program Files\Fixture App\unins000.exe" /VERYSILENT"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.program, r"C:\Program Files\Fixture App\unins000.exe");
+        assert_eq!(parsed.arguments, vec!["/VERYSILENT"]);
+        assert_eq!(parsed.action, VendorUninstallAction::Uninstall);
+
+        let uninstall =
+            parse_vendor_uninstall_command(r#"msiexec.exe /x{FIXTURE-GUID} /qn"#).unwrap();
+        assert!(uninstall.windows_installer);
+        assert_eq!(uninstall.action, VendorUninstallAction::Uninstall);
+
+        let repair = parse_vendor_uninstall_command(r#"msiexec.exe /i{FIXTURE-GUID}"#).unwrap();
+        assert_eq!(repair.action, VendorUninstallAction::RepairOrModify);
+        let mixed = parse_vendor_uninstall_command(r#"msiexec.exe /x{FIXTURE-GUID} /f"#).unwrap();
+        assert_eq!(mixed.action, VendorUninstallAction::RepairOrModify);
+        let ambiguous = parse_vendor_uninstall_command(r#"msiexec.exe {FIXTURE-GUID}"#).unwrap();
+        assert_eq!(ambiguous.action, VendorUninstallAction::Ambiguous);
     }
 
     #[test]

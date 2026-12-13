@@ -1,0 +1,22 @@
+# Vendor uninstall command handling
+
+Implementation anchor: `wcleaner_windows::parse_vendor_uninstall_command`
+
+Vendor uninstall strings are parsed with the operating system's `CommandLineToArgvW` semantics rather than whitespace splitting or a shell. This preserves quoted paths containing spaces and gives the execution planner separate program and argument values.
+
+## Current guarantees
+
+- Empty uninstall commands are rejected.
+- Quoted executable paths round-trip using Windows command-line parsing rules.
+- Windows Installer commands are recognized by executable name.
+- MSI uninstall switches (`/x`, `-x`, `/uninstall`) are distinguished from install/repair/modify switches (`/i`, `-i`, `/f`, `-f`).
+- Mixed uninstall plus repair/modify switches fail closed as `RepairOrModify`.
+- Commands without a recognizable MSI uninstall intent are `Ambiguous`.
+- Parsing does not execute the vendor command and does not use `cmd.exe`.
+
+## Explicit gaps before WC-20 can close
+
+- No vendor uninstaller is launched yet, including in tests.
+- Detached launcher tracking, child-process observation, exit/reboot mapping, cancellation mapping, preflight integration, and post-uninstall outcome evidence are not implemented.
+- Environment-variable expansion, relative executable resolution, missing executable validation, and signer/trust policy are not implemented.
+- Real quoted-path, absent-command, detached-launcher, cancellation, failure, and reboot fixtures require the disposable VM lab.
