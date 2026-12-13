@@ -15,3 +15,4 @@ Explicit gaps:
 
 A read-only searchable zgx Windows apps page now shows name, package identity, version, and protected/framework metadata with results capped at 200. Removal/reset actions remain absent.
 Non-mutating CLI evidence: omitting `--approve` exits `3` before inventory or worker launch; a missing exact package with approval exits `4` before worker launch. Real package removal, reboot interaction, all-user/staged package handling, and negative-control validation require a resettable disposable Windows VM and are not claimed here.
+`windows-apps remove --scan-leftovers` performs a read-only scan of the removed package install locations after every approved package completes. The scan is journaled only as output context, remains cancellable/read-only, and never automatically deletes post-removal leftovers because there is no interactive post-scan review yet.

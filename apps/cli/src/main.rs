@@ -108,6 +108,8 @@ enum WindowsAppsCommand {
         package_full_name: Vec<String>,
         #[arg(long)]
         approve: bool,
+        #[arg(long)]
+        scan_leftovers: bool,
         #[arg(long, default_value = "wcleaner-history.db")]
         database: PathBuf,
     },
@@ -2346,6 +2348,7 @@ fn run() -> anyhow::Result<()> {
                 WindowsAppsCommand::Remove {
                     package_full_name,
                     approve,
+                    scan_leftovers,
                     database,
                 },
         } => {
@@ -2418,7 +2421,58 @@ fn run() -> anyhow::Result<()> {
                 &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            let leftover_scan = if scan_leftovers
+                && report.completed_items == selected.len()
+                && !report.cancelled
+                && report.failed_items == 0
+            {
+                let scan_cancel = cli_cancellation_token()?;
+                let roots = selected
+                    .iter()
+                    .filter_map(|entry| {
+                        entry.install_location.as_ref().map(|path| {
+                            wcleaner_scanner::FileScanRoot::owned_install_path(
+                                path,
+                                format!("removed store app package {}", entry.package_full_name),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let scan = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                    roots,
+                    intensity: wcleaner_core::ScanIntensity::Safe,
+                    custom_exclusions: Vec::new(),
+                    max_depth: 8,
+                    max_entries: 10_000,
+                    cancel_after_entries: None,
+                    cancel_requested: Some(scan_cancel),
+                });
+                serde_json::json!({
+                    "requested": true,
+                    "read_only": true,
+                    "candidates": scan.candidates,
+                    "issues": scan.issues,
+                    "truncated": scan.truncated,
+                    "cancelled": scan.cancelled,
+                })
+            } else {
+                serde_json::json!({
+                    "requested": scan_leftovers,
+                    "skipped": scan_leftovers,
+                    "reason": if scan_leftovers {
+                        "scan runs only after every approved package removal completes"
+                    } else {
+                        "not requested"
+                    }
+                })
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "removal": report,
+                    "leftover_scan": leftover_scan,
+                }))?
+            );
         }
         Command::Autoruns {
             command: AutorunsCommand::List { match_patterns },
