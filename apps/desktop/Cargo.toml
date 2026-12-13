@@ -1,0 +1,14 @@
+[package]
+name = "wcleaner-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wcleaner-core.workspace = true
+wcleaner-windows.workspace = true
+zgx.workspace = true
+zgx-desktop.workspace = true
+tracing-subscriber.workspace = true

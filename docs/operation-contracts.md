@@ -1,0 +1,73 @@
+# Operation contracts and privilege boundaries
+
+Contract version: `2026-12-13.1`  
+Implementation anchor: `wcleaner-core` typed records in `crates/core/src/lib.rs`
+
+WCleaner separates discovery, preview, approval, execution, and recovery. GUI and CLI must use the same contracts. No interface accepts or forwards an arbitrary elevated command line, script path, shell fragment, or executable argument list.
+
+## Identity and scope
+
+| Field | Rule |
+| --- | --- |
+| `OperationPlan.id` | Stable unique operation identifier used in approval, journal, recovery, history, and worker requests. |
+| `OperationPlan.module` | Feature module that owns policy; mixed-module plans are not executable as one approval. |
+| `OperationPlan.account_scope` | `CurrentUser`, `AllUsers`, or `Machine`. Changing scope is a new plan and invalidates approval. |
+| `OperationPlan.targets` | Typed file, directory, registry key/value, or install-entry records only. Parent context visible in review is not implicitly selected. |
+| `OperationPlan.requested_by_sid` | Interactive user who requested the plan. Worker execution for another user fails closed. |
+| `OperationPlan.fingerprint()` | Canonical invalidation fingerprint. Any target, scope, module, or requesting-user change invalidates prior approval. |
+| `Approval` | Short-lived, user-bound approval for exactly one plan fingerprint. It is not reusable after expiry, cancellation, restart, mutation, or scope change. |
+
+## Privilege decision table
+
+| Workflow | Normal UI privilege | Elevated worker allowed | Consent required before mutation | Recovery required before mutation |
+| --- | --- | --- | --- | --- |
+| Inventory, search, filter, export of non-sensitive metadata | Standard user | No | No | No |
+| Open install folder, registry key, publisher link, properties | Standard user shell action | No | No | No |
+| Vendor uninstall launch | Standard user first when vendor supports it | Only if the selected vendor operation requires elevation | Yes, after target identity and recovery preflight | Required according to policy; explicit fallback may be interactive-only |
+| Registry/file leftover deletion | Never directly in UI | Typed approved target batch only | Yes, item-level or reviewed select-all approval | Per-item backup/quarantine or operation blocked |
+| Full registry backup/restore | Never directly in UI | Typed backup/restore operation only | Yes | Verified backup integrity and machine identity |
+| File quarantine/restore | Never directly in UI | Typed approved path operation only | Yes for deletion; conflicts reviewed on restore | Verified copy, ACL/hash metadata, original path journal |
+| Windows app reset/removal | Supported deployment APIs unelevated when possible | Narrow deployment operation only if required | Yes, with current/all-user scope and data-loss warning | Package state and history journal |
+| Autorun add/enable/disable/remove | Standard user for current-user locations only | Narrow typed location operation only if required | Yes | Original value/state snapshot |
+| Junk/history cleanup | Never directly in UI when protected locations are involved | Typed approved target batch only | Yes, category/item selection | Recoverable removal unless user separately enters irreversible workflow |
+| Permanent deletion/free-space privacy cleanup | Never as part of routine cleanup | Dedicated typed irreversible operation only | Distinct explicit confirmation after target/media review | Not recoverable by design; interruption temporary-space recovery still required |
+| Catalog download/cache/update | Standard user | No | No for download; yes before applying a log to cleanup | Signature, revocation and last-known-good validation |
+| Settings import/export | Standard user | No | Import validation prompt | Imported settings cannot carry prior destructive consent |
+
+## Execution contract
+
+1. Discover using read-only adapters.
+2. Build a typed `OperationPlan` with evidence and exclusions already applied.
+3. Preview target identity, ownership evidence, account scope, protected/skipped items, size, and recovery availability.
+4. Obtain a short-lived typed `Approval` from the requesting user.
+5. Journal the approved plan before mutation and reserve required backup space.
+6. Revalidate target identity and approval fingerprint immediately before each mutating batch.
+7. Execute through the narrowest adapter. Use the elevated worker only for operations that cannot be performed safely as the user.
+8. Journal per-item checkpoints exactly once. Ambiguous, changed, shared, protected, redirected, or unreadable items are skipped and reported, never guessed.
+9. Cancellation leaves an explicit interrupted state. It is never reported as success and never triggers automatic cleanup.
+10. Restart recovery resumes only unfinished items and cannot replay completed checkpoints.
+
+## Worker boundary
+
+The elevated worker is a short-lived process bound to one requesting user and one approved operation. Its input is a typed `PrivilegedOperation` such as `CreateRestorePoint`, `BackupRegistryKey`, `QuarantineFile`, or `DeleteApprovedTargets`. It has no representation for a command shell and therefore cannot become a generic elevated execution service.
+
+Worker requests must fail closed when:
+
+- approval is expired, missing, for another operation, or for another user;
+- account scope changed after preview;
+- target path, registry view, file identity, or package identity changed after approval;
+- the operation would mutate outside the approved target set;
+- recovery metadata is required but absent or unverified;
+- the caller cannot authenticate over the local IPC channel.
+
+## Untrusted data rules
+
+Inventory display names, publisher metadata, install paths, catalog records, browser-extension metadata, and imported trace logs are data. They are never concatenated into shell commands or interpreted as executable instructions. Vendor uninstall commands are launched only through parsed executable/argument representations after ownership and trust checks; maintenance operations supported by Windows Installer use product identity rather than arbitrary command mutation.
+
+## Cancellation and restart
+
+Cancellation is a first-class terminal state for the current batch. Already completed item checkpoints remain completed; incomplete items become `Interrupted` or `PendingRestart` as appropriate. A reboot requested by a vendor uninstaller suspends the plan before scanning. On next start, the journal offers continue/postpone/cancel semantics and invalidates approval if any scope or target state changed.
+
+## Storage and privacy
+
+Plans, journal entries, settings, history, and recovery metadata are stored locally in SQLite. Backup payloads live separately in the protected vault. Inventory and traces are never uploaded by default. Exports omit sensitive values by default and escape untrusted names in spreadsheet formats.

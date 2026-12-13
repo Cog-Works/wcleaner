@@ -1,11 +1,42 @@
 # WCleaner
 
-An offline-first Windows uninstaller and cleanup suite planned in Rust with zgx. This repository contains the implementation plan, not a working cleaner. The target is workflow parity with Revo Uninstaller Pro 5.5.6, measured against reproducible Windows fixtures.
+WCleaner is an offline-first Windows uninstaller and cleanup suite written in Rust with a pinned [`zeronsh/zgx`](https://github.com/zeronsh/zgx) desktop UI. The target is workflow parity with Revo Uninstaller Pro 5.5.6, measured against reproducible Windows fixtures. The repository currently contains the bootstrap workspace, safety contracts, a manual-derived parity matrix, read-only inventory discovery, local journaling foundations, and non-destructive fixture generation; destructive workflows are not enabled yet.
 
-- [Roadmap and release criteria](PLAN.md)
-- [Milestones](https://github.com/suryavamsi6/wcleaner/milestones) · [Implementation issues](https://github.com/suryavamsi6/wcleaner/issues)
-- [Planning snapshot](backlog.tsv) — stable WC identifiers, prerequisites, scope and acceptance tests. GitHub issues track live progress.
+## Layout
 
-Start with M0 (feasibility and test fixtures). M1 delivers inventory and recovery before M2 enables standard uninstall. Later milestones cover advanced removal, Windows apps and extensions, installation tracing, cleanup tools and release qualification. Laravel is optional for services that cannot be handled by signed static catalogs.
+- `apps/desktop` — zgx desktop shell and inventory UI
+- `apps/cli` — command-line inventory, export, and fixture commands
+- `apps/elevated-worker` — typed-operation worker boundary; no arbitrary elevated command execution
+- `crates/core` — shared typed contracts, approval invalidation, ownership and protection policy
+- `crates/windows` — narrow Windows adapters, currently registry uninstall discovery
+- `crates/storage` — SQLite migrations, operation journal, and recovery state
+- `crates/fixtures` — resettable synthetic fixture generation
+- `docs/parity-matrix.tsv` — versioned Revo Pro 5.5.6 behavioral checklist
+- `docs/operation-contracts.md` — privilege, approval, cancellation, and recovery boundaries
+- `PLAN.md` — milestone roadmap and release criteria
 
-Run destructive tests only on disposable fixtures. Do not commit machine inventories, private traces, signing keys or backups.
+## Build and test
+
+The toolchain is pinned in `rust-toolchain.toml`.
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace --release --target x86_64-pc-windows-msvc
+```
+
+Useful commands:
+
+```powershell
+cargo run -p wcleaner-cli -- inventory list
+cargo run -p wcleaner-cli -- inventory export --format json --output inventory.json
+cargo run -p wcleaner-cli -- fixture create --root C:\path\to\disposable-fixture
+cargo run -p wcleaner-desktop
+```
+
+Destructive integration tests must remain opt-in and run only on resettable Windows VMs or disposable volumes. Never test real uninstall, registry mutation, startup mutation, free-space cleaning, or permanent deletion on a development machine.
+
+## Roadmap
+
+Start with M0 in [PLAN.md](PLAN.md). Live scope and dependencies are tracked in [GitHub issues](https://github.com/suryavamsi6/wcleaner/issues); [backlog.tsv](backlog.tsv) is the stable planning snapshot. Laravel is optional and must not be introduced unless the signed static catalog/publishing decision in WC-57 requires dynamic service state.
