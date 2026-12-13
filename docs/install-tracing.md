@@ -6,11 +6,14 @@ Implemented:
 - Deterministic added/removed/modified file snapshot diffing.
 - Read-only typed registry snapshot capture and recursive diffing across keys and string/expand-string/multi-string/DWORD/QWORD/binary/unknown typed values, with case-insensitive path normalization.
 - CLI snapshot capture and diff commands for disposable fixture validation.
+- WC-51 schema-one normalized trace records in `wcleaner-tracing`: create, modify, delete, and rename operations; file, registry-key, and registry-value targets; before-state digests; ownership confidence; architecture; OS product/version/build; capture completeness; and scoped path placeholders.
+- Deterministic trace normalization sorts by sequence, rejects duplicate sequences and unsupported schema versions, redacts operator profile paths and user SIDs, preserves only non-private metadata keys, and emits machine-readable automatic/review/blocked replay dispositions.
+- Shared resources, low-confidence ownership, unscoped paths, mismatched before-state or rename target kinds, and missing mutation before-state require review. Incomplete captures or records are blocked and cannot auto-apply.
 
-Verified locally with a synthetic temporary tree and a read-only `HKCU\Environment` registry capture: `one.txt` removal and `two.txt` addition were reported exactly, with no mutation outside the disposable directory.
+Verified locally with a synthetic temporary tree and a read-only `HKCU\Environment` registry capture: `one.txt` removal and `two.txt` addition were reported exactly, with no mutation outside the disposable directory. WC-51 unit tests verify deterministic repeated normalization, scoped `<ProgramFiles>`/`<UserProfile>` output without operator names, `<UserSid>` registry redaction, metadata redaction, duplicate/schema rejection, review-only shared or missing-before-state records, and blocked incomplete records.
 
 Explicit gaps:
 
-- Service/task/driver state, process attribution, installer child-process correlation, snapshot compression, trace import validation, trace export formats, and traced-program inventory are not yet implemented.
+- Service/task/driver state, process attribution, installer child-process correlation, snapshot compression, trace import validation commands, trace export formats, and traced-program inventory are not yet implemented.
 - Snapshots currently cover one caller-selected tree at a time and do not coordinate system-wide rollback or filter unrelated concurrent changes.
-- No installer monitoring workflow or zgx tracing UI exists.
+- No installer monitoring workflow, production capture adapter emitting schema-one records, or zgx tracing UI exists. The WC-51 normalizer is a data-contract library; real-time capture qualification remains WC-50.

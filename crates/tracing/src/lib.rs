@@ -1,0 +1,744 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use wcleaner_core::{Confidence, RegistryView, stable_hex_digest};
+
+pub const TRACE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TraceArchitecture {
+    X86,
+    X64,
+    Arm64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraceOs {
+    pub product: String,
+    pub version: String,
+    pub build: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CaptureCompleteness {
+    Complete,
+    Truncated,
+    DroppedEvents,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TracePathScope {
+    ProgramFiles,
+    ProgramFilesX86,
+    ProgramData,
+    UserProfile,
+    UserAppData,
+    UserLocalAppData,
+    Windows,
+    System,
+    Other,
+    Unmapped,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PathScopeMapping {
+    pub placeholder: String,
+    pub root: String,
+    pub scope: TracePathScope,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TraceTarget {
+    File {
+        path: String,
+        is_dir: bool,
+    },
+    RegistryKey {
+        key_path: String,
+        view: RegistryView,
+    },
+    RegistryValue {
+        key_path: String,
+        value_name: String,
+        view: RegistryView,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TraceOperation {
+    Create,
+    Modify,
+    Delete,
+    Rename { to: TraceTarget },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TraceBeforeState {
+    Absent,
+    File {
+        len_bytes: u64,
+        sha256: String,
+        readonly: bool,
+        is_dir: bool,
+    },
+    RegistryKey,
+    RegistryValue {
+        data_type: String,
+        sha256: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraceRecord {
+    pub sequence: u64,
+    pub operation: TraceOperation,
+    pub target: TraceTarget,
+    pub before_state: Option<TraceBeforeState>,
+    pub ownership_confidence: Confidence,
+    pub shared_resource: bool,
+    pub complete: bool,
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraceCapture {
+    pub schema_version: u32,
+    pub trace_id: String,
+    pub architecture: TraceArchitecture,
+    pub os: TraceOs,
+    pub completeness: CaptureCompleteness,
+    pub path_scopes: Vec<PathScopeMapping>,
+    pub user_sid: Option<String>,
+    pub records: Vec<TraceRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScopedPath {
+    pub scope: TracePathScope,
+    pub placeholder: String,
+    pub relative_path: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NormalizedTarget {
+    File {
+        path: ScopedPath,
+        is_dir: bool,
+    },
+    RegistryKey {
+        key_path: String,
+        view: RegistryView,
+    },
+    RegistryValue {
+        key_path: String,
+        value_name: String,
+        view: RegistryView,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NormalizedOperation {
+    Create,
+    Modify,
+    Delete,
+    Rename { to: NormalizedTarget },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ReplayDisposition {
+    Automatic,
+    RequiresReview,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum ReviewReason {
+    CaptureIncomplete,
+    RecordIncomplete,
+    MissingBeforeState,
+    UnexpectedBeforeState,
+    BeforeStateKindMismatch,
+    SharedModification,
+    LowOwnershipConfidence,
+    UnscopedPath,
+    RenameTargetKindMismatch,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedTraceRecord {
+    pub sequence: u64,
+    pub operation: NormalizedOperation,
+    pub target: NormalizedTarget,
+    pub before_state: Option<TraceBeforeState>,
+    pub ownership_confidence: Confidence,
+    pub shared_resource: bool,
+    pub metadata: BTreeMap<String, String>,
+    pub disposition: ReplayDisposition,
+    pub review_reasons: Vec<ReviewReason>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReplaySummary {
+    pub automatic: usize,
+    pub requires_review: usize,
+    pub blocked: usize,
+    pub can_auto_apply: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedTrace {
+    pub schema_version: u32,
+    pub trace_id: String,
+    pub architecture: TraceArchitecture,
+    pub os: TraceOs,
+    pub records: Vec<NormalizedTraceRecord>,
+    pub replay: ReplaySummary,
+}
+
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
+pub enum TraceValidationError {
+    #[error("unsupported trace schema version {0}")]
+    UnsupportedSchemaVersion(u32),
+    #[error("trace id is empty")]
+    EmptyTraceId,
+    #[error("duplicate trace record sequence {0}")]
+    DuplicateSequence(u64),
+}
+
+pub fn parse_trace_capture(json: &str) -> Result<TraceCapture, serde_json::Error> {
+    serde_json::from_str(json)
+}
+
+pub fn normalized_trace_json(trace: &NormalizedTrace) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(trace)
+}
+
+pub fn normalize_trace(capture: &TraceCapture) -> Result<NormalizedTrace, TraceValidationError> {
+    if capture.schema_version != TRACE_SCHEMA_VERSION {
+        return Err(TraceValidationError::UnsupportedSchemaVersion(
+            capture.schema_version,
+        ));
+    }
+    if capture.trace_id.trim().is_empty() {
+        return Err(TraceValidationError::EmptyTraceId);
+    }
+    let mut sequences = BTreeSet::new();
+    for record in &capture.records {
+        if !sequences.insert(record.sequence) {
+            return Err(TraceValidationError::DuplicateSequence(record.sequence));
+        }
+    }
+
+    let mut records = capture.records.clone();
+    records.sort_by(|left, right| {
+        left.sequence
+            .cmp(&right.sequence)
+            .then_with(|| target_sort_key(&left.target).cmp(&target_sort_key(&right.target)))
+    });
+    let records = records
+        .iter()
+        .map(|record| normalize_record(capture, record))
+        .collect::<Vec<_>>();
+    let mut replay = ReplaySummary::default();
+    for record in &records {
+        match record.disposition {
+            ReplayDisposition::Automatic => replay.automatic += 1,
+            ReplayDisposition::RequiresReview => replay.requires_review += 1,
+            ReplayDisposition::Blocked => replay.blocked += 1,
+        }
+    }
+    replay.can_auto_apply =
+        !records.is_empty() && replay.requires_review == 0 && replay.blocked == 0;
+    Ok(NormalizedTrace {
+        schema_version: capture.schema_version,
+        trace_id: capture.trace_id.clone(),
+        architecture: capture.architecture.clone(),
+        os: capture.os.clone(),
+        records,
+        replay,
+    })
+}
+
+fn normalize_record(capture: &TraceCapture, record: &TraceRecord) -> NormalizedTraceRecord {
+    let mut review_reasons = Vec::new();
+    if capture.completeness != CaptureCompleteness::Complete {
+        review_reasons.push(ReviewReason::CaptureIncomplete);
+    }
+    if !record.complete {
+        review_reasons.push(ReviewReason::RecordIncomplete);
+    }
+    if record.shared_resource {
+        review_reasons.push(ReviewReason::SharedModification);
+    }
+    if record.ownership_confidence == Confidence::Low {
+        review_reasons.push(ReviewReason::LowOwnershipConfidence);
+    }
+
+    let before_required = matches!(
+        record.operation,
+        TraceOperation::Modify | TraceOperation::Delete | TraceOperation::Rename { .. }
+    );
+    if before_required {
+        match &record.before_state {
+            None | Some(TraceBeforeState::Absent) => {
+                review_reasons.push(ReviewReason::MissingBeforeState);
+            }
+            Some(before_state) if !before_state_matches_target(before_state, &record.target) => {
+                review_reasons.push(ReviewReason::BeforeStateKindMismatch);
+            }
+            Some(_) => {}
+        }
+    } else if record
+        .before_state
+        .as_ref()
+        .is_some_and(|state| !matches!(state, TraceBeforeState::Absent))
+    {
+        review_reasons.push(ReviewReason::UnexpectedBeforeState);
+    }
+
+    let (target, target_unscoped) = normalize_target(&record.target, capture);
+    if target_unscoped {
+        review_reasons.push(ReviewReason::UnscopedPath);
+    }
+    let operation = match &record.operation {
+        TraceOperation::Create => NormalizedOperation::Create,
+        TraceOperation::Modify => NormalizedOperation::Modify,
+        TraceOperation::Delete => NormalizedOperation::Delete,
+        TraceOperation::Rename { to } => {
+            if !same_target_kind(&record.target, to) {
+                review_reasons.push(ReviewReason::RenameTargetKindMismatch);
+            }
+            let (to, rename_unscoped) = normalize_target(to, capture);
+            if rename_unscoped {
+                review_reasons.push(ReviewReason::UnscopedPath);
+            }
+            NormalizedOperation::Rename { to }
+        }
+    };
+    review_reasons.sort();
+    review_reasons.dedup();
+    let blocked = review_reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            ReviewReason::CaptureIncomplete | ReviewReason::RecordIncomplete
+        )
+    });
+    let disposition = if blocked {
+        ReplayDisposition::Blocked
+    } else if review_reasons.is_empty() {
+        ReplayDisposition::Automatic
+    } else {
+        ReplayDisposition::RequiresReview
+    };
+    NormalizedTraceRecord {
+        sequence: record.sequence,
+        operation,
+        target,
+        before_state: record.before_state.clone(),
+        ownership_confidence: record.ownership_confidence,
+        shared_resource: record.shared_resource,
+        metadata: redacted_metadata(&record.metadata),
+        disposition,
+        review_reasons,
+    }
+}
+
+fn normalize_target(target: &TraceTarget, capture: &TraceCapture) -> (NormalizedTarget, bool) {
+    match target {
+        TraceTarget::File { path, is_dir } => {
+            let (path, unscoped) = scoped_file_path(path, &capture.path_scopes);
+            (
+                NormalizedTarget::File {
+                    path,
+                    is_dir: *is_dir,
+                },
+                unscoped,
+            )
+        }
+        TraceTarget::RegistryKey { key_path, view } => (
+            NormalizedTarget::RegistryKey {
+                key_path: redact_registry_identity(key_path, capture.user_sid.as_deref()),
+                view: view.clone(),
+            },
+            false,
+        ),
+        TraceTarget::RegistryValue {
+            key_path,
+            value_name,
+            view,
+        } => (
+            NormalizedTarget::RegistryValue {
+                key_path: redact_registry_identity(key_path, capture.user_sid.as_deref()),
+                value_name: value_name.clone(),
+                view: view.clone(),
+            },
+            false,
+        ),
+    }
+}
+
+fn scoped_file_path(path: &str, mappings: &[PathScopeMapping]) -> (ScopedPath, bool) {
+    let normalized_path = normalize_path_text(path);
+    let mut mappings = mappings.iter().collect::<Vec<_>>();
+    mappings.sort_by_key(|mapping| std::cmp::Reverse(normalize_path_text(&mapping.root).len()));
+    for mapping in mappings {
+        let root = normalize_path_text(&mapping.root)
+            .trim_end_matches('\\')
+            .to_string();
+        if normalized_path.eq_ignore_ascii_case(&root) {
+            return (
+                ScopedPath {
+                    scope: mapping.scope.clone(),
+                    placeholder: mapping.placeholder.clone(),
+                    relative_path: ".".into(),
+                },
+                false,
+            );
+        }
+        let prefix = format!("{}\\", root);
+        if normalized_path.len() > prefix.len()
+            && normalized_path
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+        {
+            return (
+                ScopedPath {
+                    scope: mapping.scope.clone(),
+                    placeholder: mapping.placeholder.clone(),
+                    relative_path: normalized_path[prefix.len()..].to_string(),
+                },
+                false,
+            );
+        }
+    }
+    (
+        ScopedPath {
+            scope: TracePathScope::Unmapped,
+            placeholder: "<Unmapped>".into(),
+            relative_path: format!(
+                "<redacted:{}>",
+                stable_hex_digest(normalized_path.as_bytes())
+            ),
+        },
+        true,
+    )
+}
+
+fn redact_registry_identity(key_path: &str, user_sid: Option<&str>) -> String {
+    let normalized = normalize_path_text(key_path);
+    if let Some(user_sid) = user_sid.filter(|sid| !sid.trim().is_empty()) {
+        normalized
+            .split('\\')
+            .map(|component| {
+                if component.eq_ignore_ascii_case(user_sid) {
+                    "<UserSid>"
+                } else {
+                    component
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\\")
+    } else {
+        normalized
+    }
+}
+
+fn redacted_metadata(metadata: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    metadata
+        .iter()
+        .filter(|(key, _)| retained_metadata_key(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn retained_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "display_name"
+            | "installer_id"
+            | "locale"
+            | "package_id"
+            | "product_id"
+            | "publisher"
+            | "version"
+    )
+}
+
+fn before_state_matches_target(before_state: &TraceBeforeState, target: &TraceTarget) -> bool {
+    matches!(
+        (before_state, target),
+        (TraceBeforeState::File { .. }, TraceTarget::File { .. })
+            | (
+                TraceBeforeState::RegistryKey,
+                TraceTarget::RegistryKey { .. }
+            )
+            | (
+                TraceBeforeState::RegistryValue { .. },
+                TraceTarget::RegistryValue { .. }
+            )
+    )
+}
+
+fn same_target_kind(left: &TraceTarget, right: &TraceTarget) -> bool {
+    matches!(
+        (left, right),
+        (TraceTarget::File { .. }, TraceTarget::File { .. })
+            | (
+                TraceTarget::RegistryKey { .. },
+                TraceTarget::RegistryKey { .. }
+            )
+            | (
+                TraceTarget::RegistryValue { .. },
+                TraceTarget::RegistryValue { .. }
+            )
+    )
+}
+
+fn normalize_path_text(path: &str) -> String {
+    path.replace('/', "\\").trim_end_matches('\\').to_string()
+}
+
+fn target_sort_key(target: &TraceTarget) -> String {
+    match target {
+        TraceTarget::File { path, is_dir } => format!("file:{path}:{is_dir}"),
+        TraceTarget::RegistryKey { key_path, view } => format!("key:{key_path}:{view:?}"),
+        TraceTarget::RegistryValue {
+            key_path,
+            value_name,
+            view,
+        } => format!("value:{key_path}:{value_name}:{view:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture(records: Vec<TraceRecord>) -> TraceCapture {
+        TraceCapture {
+            schema_version: TRACE_SCHEMA_VERSION,
+            trace_id: "trace-fixture".into(),
+            architecture: TraceArchitecture::X64,
+            os: TraceOs {
+                product: "Windows Server 2022".into(),
+                version: "10.0".into(),
+                build: 20348,
+            },
+            completeness: CaptureCompleteness::Complete,
+            path_scopes: vec![
+                PathScopeMapping {
+                    placeholder: "<ProgramFiles>".into(),
+                    root: r"C:\Program Files".into(),
+                    scope: TracePathScope::ProgramFiles,
+                },
+                PathScopeMapping {
+                    placeholder: "<UserProfile>".into(),
+                    root: r"C:\Users\Ada".into(),
+                    scope: TracePathScope::UserProfile,
+                },
+            ],
+            user_sid: Some("S-1-5-21-fixture".into()),
+            records,
+        }
+    }
+
+    fn file_record(
+        sequence: u64,
+        operation: TraceOperation,
+        before: Option<TraceBeforeState>,
+    ) -> TraceRecord {
+        TraceRecord {
+            sequence,
+            operation,
+            target: TraceTarget::File {
+                path: r"C:\Users\Ada\AppData\Roaming\Fixture\config.ini".into(),
+                is_dir: false,
+            },
+            before_state: before,
+            ownership_confidence: Confidence::High,
+            shared_resource: false,
+            complete: true,
+            metadata: BTreeMap::from([
+                ("product_id".into(), "{FIXTURE}".into()),
+                ("command_line".into(), "secret setup invocation".into()),
+                ("operator_profile".into(), r"C:\Users\Ada".into()),
+            ]),
+        }
+    }
+
+    fn file_before() -> TraceBeforeState {
+        TraceBeforeState::File {
+            len_bytes: 12,
+            sha256: "abc123".into(),
+            readonly: false,
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn normalization_is_deterministic_scoped_and_redacted() {
+        let input = capture(vec![
+            file_record(2, TraceOperation::Delete, Some(file_before())),
+            file_record(1, TraceOperation::Create, Some(TraceBeforeState::Absent)),
+        ]);
+        let first = normalize_trace(&input).unwrap();
+        let second = normalize_trace(&input).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.records[0].sequence, 1);
+        assert!(first.replay.can_auto_apply);
+        let encoded = serde_json::to_string(&first).unwrap();
+        assert!(encoded.contains("<UserProfile>"));
+        assert!(!encoded.contains("Ada"));
+        assert!(!encoded.contains("command_line"));
+        assert!(!encoded.contains("operator_profile"));
+    }
+
+    #[test]
+    fn shared_low_confidence_unscoped_and_missing_before_state_require_review() {
+        let mut shared = file_record(1, TraceOperation::Modify, None);
+        shared.shared_resource = true;
+        shared.ownership_confidence = Confidence::Low;
+        shared.target = TraceTarget::File {
+            path: r"C:\Outside\shared.dll".into(),
+            is_dir: false,
+        };
+        let normalized = normalize_trace(&capture(vec![shared])).unwrap();
+        assert_eq!(
+            normalized.records[0].disposition,
+            ReplayDisposition::RequiresReview
+        );
+        for reason in [
+            ReviewReason::MissingBeforeState,
+            ReviewReason::SharedModification,
+            ReviewReason::LowOwnershipConfidence,
+            ReviewReason::UnscopedPath,
+        ] {
+            assert!(normalized.records[0].review_reasons.contains(&reason));
+        }
+        assert!(!normalized.replay.can_auto_apply);
+    }
+
+    #[test]
+    fn incomplete_records_are_blocked_not_auto_applied() {
+        let mut capture = capture(vec![file_record(
+            1,
+            TraceOperation::Delete,
+            Some(file_before()),
+        )]);
+        capture.completeness = CaptureCompleteness::DroppedEvents;
+        capture.records[0].complete = false;
+        let normalized = normalize_trace(&capture).unwrap();
+        assert_eq!(
+            normalized.records[0].disposition,
+            ReplayDisposition::Blocked
+        );
+        assert!(
+            normalized.records[0]
+                .review_reasons
+                .contains(&ReviewReason::CaptureIncomplete)
+        );
+        assert!(
+            normalized.records[0]
+                .review_reasons
+                .contains(&ReviewReason::RecordIncomplete)
+        );
+        assert!(!normalized.replay.can_auto_apply);
+    }
+
+    #[test]
+    fn rename_and_registry_identities_are_scoped_and_redacted() {
+        let rename = TraceRecord {
+            sequence: 1,
+            operation: TraceOperation::Rename {
+                to: TraceTarget::File {
+                    path: r"C:\Program Files\Fixture\new.exe".into(),
+                    is_dir: false,
+                },
+            },
+            target: TraceTarget::File {
+                path: r"C:\Users\Ada\AppData\Roaming\Fixture\old.exe".into(),
+                is_dir: false,
+            },
+            before_state: Some(file_before()),
+            ownership_confidence: Confidence::Medium,
+            shared_resource: false,
+            complete: true,
+            metadata: BTreeMap::new(),
+        };
+        let registry = TraceRecord {
+            sequence: 2,
+            operation: TraceOperation::Modify,
+            target: TraceTarget::RegistryValue {
+                key_path: r"HKU\S-1-5-21-fixture\Software\Fixture".into(),
+                value_name: "InstallPath".into(),
+                view: RegistryView::X64,
+            },
+            before_state: Some(TraceBeforeState::RegistryValue {
+                data_type: "string".into(),
+                sha256: "abc123".into(),
+            }),
+            ownership_confidence: Confidence::Medium,
+            shared_resource: false,
+            complete: true,
+            metadata: BTreeMap::new(),
+        };
+        let normalized = normalize_trace(&capture(vec![rename, registry])).unwrap();
+        assert_eq!(normalized.replay.automatic, 2);
+        let NormalizedOperation::Rename { to } = &normalized.records[0].operation else {
+            panic!("expected rename");
+        };
+        let NormalizedTarget::File { path, .. } = to else {
+            panic!("expected file target");
+        };
+        assert_eq!(path.placeholder, "<ProgramFiles>");
+        assert_eq!(path.relative_path, r"Fixture\new.exe");
+        let NormalizedTarget::RegistryValue { key_path, .. } = &normalized.records[1].target else {
+            panic!("expected registry value");
+        };
+        assert!(key_path.contains("<UserSid>"));
+        assert!(!key_path.contains("S-1-5-21-fixture"));
+    }
+
+    #[test]
+    fn absent_before_state_and_rename_kind_mismatch_require_review() {
+        let mut absent_before =
+            file_record(1, TraceOperation::Delete, Some(TraceBeforeState::Absent));
+        absent_before.operation = TraceOperation::Rename {
+            to: TraceTarget::RegistryKey {
+                key_path: r"HKCU\Software\Fixture".into(),
+                view: RegistryView::X64,
+            },
+        };
+        let normalized = normalize_trace(&capture(vec![absent_before])).unwrap();
+        let record = &normalized.records[0];
+        assert_eq!(record.disposition, ReplayDisposition::RequiresReview);
+        assert!(
+            record
+                .review_reasons
+                .contains(&ReviewReason::MissingBeforeState)
+        );
+        assert!(
+            record
+                .review_reasons
+                .contains(&ReviewReason::RenameTargetKindMismatch)
+        );
+    }
+
+    #[test]
+    fn duplicate_sequences_and_wrong_schema_are_rejected() {
+        let record = file_record(1, TraceOperation::Create, Some(TraceBeforeState::Absent));
+        let duplicate = capture(vec![record.clone(), record]);
+        assert_eq!(
+            normalize_trace(&duplicate),
+            Err(TraceValidationError::DuplicateSequence(1))
+        );
+        let mut wrong_schema = capture(vec![]);
+        wrong_schema.schema_version = 99;
+        assert_eq!(
+            normalize_trace(&wrong_schema),
+            Err(TraceValidationError::UnsupportedSchemaVersion(99))
+        );
+    }
+}

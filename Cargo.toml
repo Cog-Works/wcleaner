@@ -11,6 +11,7 @@ members = [
     "crates/fixtures",
     "crates/scanner",
     "crates/storage",
+    "crates/tracing",
     "crates/windows",
 ]
 resolver = "2"
