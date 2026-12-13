@@ -173,6 +173,21 @@ enum BackupCommand {
     },
 }
 
+fn infer_junk_account_scope(roots: &[PathBuf]) -> wcleaner_core::AccountScope {
+    let machine_roots = [r"C:\Windows", r"C:\ProgramData"];
+    if roots.iter().any(|root| {
+        let normalized = root.display().to_string().replace('/', "\\").to_lowercase();
+        machine_roots.iter().any(|machine| {
+            let machine = machine.to_lowercase();
+            normalized == machine || normalized.starts_with(&format!("{machine}\\"))
+        })
+    }) {
+        wcleaner_core::AccountScope::Machine
+    } else {
+        wcleaner_core::AccountScope::CurrentUser
+    }
+}
+
 fn default_backup_vault() -> PathBuf {
     std::path::Path::new(r"C:\ProgramData")
         .join("WCleaner")
@@ -1645,7 +1660,7 @@ fn main() -> anyhow::Result<()> {
                     )
                 ),
                 module: wcleaner_core::Module::JunkFiles,
-                account_scope: wcleaner_core::AccountScope::CurrentUser,
+                account_scope: infer_junk_account_scope(&roots),
                 scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
                 targets,
                 requested_by_sid: user_sid.clone(),
