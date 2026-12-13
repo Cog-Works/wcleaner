@@ -9,7 +9,7 @@
 - Deterministic module lookup and token-based search.
 - A repository test verifies every linked document exists.
 - Initial index coverage spans inventory, uninstall, leftovers, ownership, backups, selective restore, registry rollback, restore points, recovery, startup recovery, history, tracing, Hunter mode, Windows apps, browser cleanup, privacy history, junk cleanup, startup management, Windows Tools, irreversible erasure, CLI, diagnostics, and licensing.
-- Added task-oriented guides for programs inventory/export, file/registry leftover review, standard uninstall review/execution, browser extension review, browser privacy cleanup, Windows/Office privacy history, junk cleanup, Windows Apps reset/removal, selective restore, irreversible actions, backup verification/retention, startup recovery, and reviewed support diagnostics under `docs/help/`.
+- Added task-oriented guides for programs inventory/export, file/registry leftover review, operation history/recovery, Windows Tools, standard uninstall review/execution, browser extension review, browser privacy cleanup, Windows/Office privacy history, junk cleanup, Windows Apps reset/removal, selective restore, irreversible actions, backup verification/retention, startup recovery, and reviewed support diagnostics under `docs/help/`.
 
 ## Boundary
 

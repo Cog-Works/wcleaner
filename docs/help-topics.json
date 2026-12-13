@@ -164,16 +164,17 @@
       "module": "recovery",
       "title": "Interrupted operation recovery",
       "summary": "Resume or roll back journaled work safely after cancellation, crash, or reboot.",
-      "document": "docs/execution-recovery.md",
+      "document": "docs/help/operation-recovery.md",
       "keywords": [
         "recovery",
         "interrupted",
         "restart",
-        "rollback"
+        "rollback",
+        "reconcile"
       ],
-      "destructive": false,
+      "destructive": true,
       "requires_elevation": true,
-      "cli_command": null
+      "cli_command": "wcleaner-cli recover reconcile --database <DATABASE>"
     },
     {
       "topic_id": "startup-recovery",
@@ -196,15 +197,16 @@
       "module": "history",
       "title": "Operation history",
       "summary": "Find operation summaries, failures, and recovery evidence in local history.",
-      "document": "docs/operation-history.md",
+      "document": "docs/help/operation-recovery.md",
       "keywords": [
         "history",
         "operation",
-        "failure details"
+        "failure details",
+        "export history"
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli history export --database <DATABASE> --output history.json"
     },
     {
       "topic_id": "traced-programs",
@@ -354,15 +356,16 @@
       "module": "windows-tools",
       "title": "Windows Tools",
       "summary": "Search and launch Windows administrative tools while understanding launch versus completion.",
-      "document": "docs/windows-tools.md",
+      "document": "docs/help/windows-tools.md",
       "keywords": [
         "windows tools",
         "launcher",
-        "administrative tools"
+        "administrative tools",
+        "state changing"
       ],
-      "destructive": false,
+      "destructive": true,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli tools list"
     },
     {
       "topic_id": "evidence-erasure",
