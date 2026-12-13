@@ -786,14 +786,25 @@ fn measure_privacy_categories(
 }
 
 fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
-    patterns.is_empty()
-        || patterns.iter().any(|pattern| {
-            wcleaner_exporters::wildcard_matches(pattern, &entry.display_name)
-                || entry
-                    .product_id
-                    .as_deref()
-                    .is_some_and(|value| wcleaner_exporters::wildcard_matches(pattern, value))
-        })
+    if patterns.is_empty() {
+        return true;
+    }
+    let optional_fields = [
+        entry.version.as_deref(),
+        entry.publisher.as_deref(),
+        entry.install_location.as_deref(),
+        entry.uninstall_command.as_deref(),
+        entry.registry_key.as_deref(),
+        entry.product_id.as_deref(),
+    ];
+    patterns.iter().any(|pattern| {
+        wcleaner_exporters::wildcard_matches(pattern, &entry.stable_id)
+            || wcleaner_exporters::wildcard_matches(pattern, &entry.display_name)
+            || optional_fields
+                .iter()
+                .flatten()
+                .any(|value| wcleaner_exporters::wildcard_matches(pattern, value))
+    })
 }
 
 #[derive(Clone, ValueEnum)]

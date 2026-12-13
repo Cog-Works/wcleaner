@@ -2,7 +2,7 @@
 
 Implemented:
 
-- Installed-program inventory listing accepts repeated case-insensitive `--match` wildcard patterns using `*` and `?` against display names and product IDs.
+- Installed-program inventory listing accepts repeated case-insensitive `--match` wildcard patterns using `*` and `?` against stable IDs, display names, versions, publishers, install locations, uninstall commands, registry keys, and product IDs.
 - Inventory export supports JSON, TXT, HTML, and SpreadsheetML `.xls` output.
 - TXT sanitizes embedded control characters; HTML XML-escapes untrusted values; spreadsheet cells prefix formula-leading `=`, `+`, `-`, and `@` values before XML encoding.
 - Export rows include name, version, publisher, install location, uninstall command, registry key, product ID, account scope, kind, size, hidden state, and system-component state.
@@ -11,7 +11,7 @@ Implemented:
 Explicit gaps:
 
 - Traced-program exports do not exist because the traced program library is not implemented yet.
-- Wildcard matching covers display names and product IDs, not every field.
+- Wildcard matching covers the installed-inventory string metadata listed above, but not numeric/size fields or traced-program metadata.
 - Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package.
 - Paging exists. Machine-readable exit codes are implemented for the categories below but do not yet cover every command-specific failure. Destructive CLI operations and parity comparison against the reference manual remain incomplete.
 
@@ -21,7 +21,7 @@ Explicit gaps:
 
 Typed staged execution exists behind explicit approval and recovery preflight, but real destructive validation remains limited to disposable VMs; guided selection/review and interactive cancellation are still incomplete.
 
-Inventory list/export now support `--offset` and `--limit` paging and include stable IDs in text/HTML/XLS exports. Locally verified: listing with `--limit 2` returned two rows, and a limited TXT export included the `Stable ID` header. Wildcard matching remains available through repeated `--match` patterns.
+Inventory list/export now support `--offset` and `--limit` paging and include stable IDs in text/HTML/XLS exports. Locally verified: listing with `--limit 2` returned two rows, a limited TXT export included the `Stable ID` header, `--match '*msiexec*'` matched uninstall-command metadata in 4 rows, and `--match '*docker*'` matched the Docker display name in 1 row. Wildcard matching remains available through repeated `--match` patterns.
 
 Uninstall planning now embeds automatically selected leftover file/registry targets in the proposed operation plan before computing the approval fingerprint, so the previewed approval covers both the vendor uninstall target and the exact proposed cleanup scope. Locally verified with Docker Desktop: one install target plus four automatic cleanup targets were included in the read-only plan. Interactive guided selection/review remains incomplete.
 
