@@ -6,10 +6,10 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use wcleaner_catalog::{
     BundleDescriptor, CATALOG_SCHEMA_VERSION, CatalogBundle, CatalogIndexPayload, CatalogRecord,
-    CatalogSigningKey, SignedCatalogIndex, descriptor_for_bundle_bytes, encode_bundle_compressed,
-    sign_index_payload, validate_bundle,
+    CatalogSigningKey, MAX_CATALOG_TRACE_RECORDS, SignedCatalogIndex, descriptor_for_bundle_bytes,
+    encode_bundle_compressed, sign_index_payload, validate_bundle,
 };
-use wcleaner_tracing::{NormalizedTrace, TraceArchitecture};
+use wcleaner_tracing::{NormalizedTrace, TraceArchitecture, validate_normalized_trace};
 
 pub const PIPELINE_SCHEMA_VERSION: u32 = 1;
 pub const REQUIRED_TARGET_COUNT: usize = 25;
@@ -364,6 +364,12 @@ pub fn validate_record(record: &CatalogProductionRecord) -> Result<(), PipelineE
             return Err(invalid("required provenance evidence is missing"));
         }
     }
+    validate_normalized_trace(&record.normalized_trace, MAX_CATALOG_TRACE_RECORDS).map_err(
+        |error| PipelineError::InvalidRecord {
+            record_id: record.record_id.clone(),
+            detail: error.to_string(),
+        },
+    )?;
     let normalized_hash = provenance
         .evidence
         .iter()
@@ -951,6 +957,25 @@ mod tests {
             .sha256 = "c".repeat(64);
         assert!(matches!(
             validate_record(&record),
+            Err(PipelineError::InvalidRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn malformed_normalized_trace_is_rejected_before_publication() {
+        let mut record = production_record();
+        let NormalizedTarget::File { path, .. } = &mut record.normalized_trace.records[0].target
+        else {
+            panic!("fixture target must be a file");
+        };
+        path.relative_path = r"Fixture\app.exe".into();
+        refresh_normalized_trace_evidence(&mut record);
+        assert!(matches!(
+            validate_record(&record),
+            Err(PipelineError::InvalidRecord { .. })
+        ));
+        assert!(matches!(
+            validate_manifest(&manifest(vec![record])),
             Err(PipelineError::InvalidRecord { .. })
         ));
     }
