@@ -362,22 +362,32 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             for target in &request.plan.targets {
                 let item = match target {
                     CleanupTarget::File { path } | CleanupTarget::Directory { path } => {
-                        wcleaner_backup::quarantine_path_with_security(
-                            std::path::Path::new(path),
-                            &vault,
-                            operation_id,
-                            target,
-                            request.now_epoch_seconds,
-                            &WorkerDiskSpaceProbe,
-                            Some(&security_io),
-                        )
-                        .map(|manifest| {
-                            serde_json::json!({
+                        if !std::path::Path::new(path).exists() {
+                            Ok(serde_json::json!({
                                 "target": target,
-                                "file_backup_id": manifest.backup_id
+                                "file_backup": {
+                                    "status": "already_absent",
+                                    "path": path,
+                                }
+                            }))
+                        } else {
+                            wcleaner_backup::quarantine_path_with_security(
+                                std::path::Path::new(path),
+                                &vault,
+                                operation_id,
+                                target,
+                                request.now_epoch_seconds,
+                                &WorkerDiskSpaceProbe,
+                                Some(&security_io),
+                            )
+                            .map(|manifest| {
+                                serde_json::json!({
+                                    "target": target,
+                                    "file_backup_id": manifest.backup_id
+                                })
                             })
-                        })
-                        .map_err(|error| error.to_string())
+                            .map_err(|error| error.to_string())
+                        }
                     }
                     CleanupTarget::RegistryKey { path, view } => {
                         let backup_key = (path.to_ascii_lowercase(), format!("{view:?}"));

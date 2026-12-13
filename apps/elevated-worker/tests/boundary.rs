@@ -96,6 +96,20 @@ fn worker_validates_typed_request_shape() {
     assert!(!output.contains("rejected"), "{output}");
 }
 
+#[test]
+fn worker_treats_already_absent_batch_file_as_noop() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("already-absent.txt");
+    let vault = temp.path().join("vault");
+    let input = serde_json::to_string(&valid_request(&missing)).unwrap()
+        + "
+";
+    let output = worker_output(&input, &vault);
+    assert!(output.contains(r#""status":"completed""#), "{output}");
+    assert!(output.contains("already_absent"), "{output}");
+    assert!(!missing.exists(), "missing target must not be created");
+}
+
 fn wait_for_port(secret_path: &std::path::Path) -> u16 {
     for _ in 0..80 {
         if let Ok(contents) = std::fs::read_to_string(secret_path)
