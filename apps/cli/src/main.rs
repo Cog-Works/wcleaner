@@ -565,6 +565,8 @@ enum JunkCommand {
         min_age_days: Option<u64>,
         #[arg(long, value_enum, default_value_t = JunkScanSort::Size)]
         sort: JunkScanSort,
+        #[arg(long = "cleanup-target")]
+        selected_cleanup_targets: Vec<String>,
     },
     Clean {
         #[arg(long)]
@@ -587,6 +589,8 @@ enum JunkCommand {
         approve_automatic_cleanup: bool,
         #[arg(long)]
         approval_fingerprint: String,
+        #[arg(long = "cleanup-target")]
+        selected_cleanup_targets: Vec<String>,
     },
 }
 
@@ -3757,6 +3761,7 @@ fn run() -> anyhow::Result<()> {
                     approve,
                     approve_automatic_cleanup,
                     approval_fingerprint,
+                    selected_cleanup_targets,
                 },
         } => {
             if !approve || !approve_automatic_cleanup {
@@ -3821,7 +3826,10 @@ fn run() -> anyhow::Result<()> {
                         .iter()
                         .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
             });
-            let targets = automatic_junk_targets(&filtered);
+            let targets = select_automatic_cleanup_targets(
+                &automatic_junk_targets(&filtered),
+                &selected_cleanup_targets,
+            )?;
             require_reviewed_target_set(&targets, &approval_fingerprint, "junk cleanup")?;
             if targets.is_empty() {
                 println!(
@@ -3891,6 +3899,7 @@ fn run() -> anyhow::Result<()> {
                     max_entries,
                     min_age_days,
                     sort,
+                    selected_cleanup_targets,
                 },
         } => {
             let roots = if root.is_empty() {
@@ -3972,6 +3981,8 @@ fn run() -> anyhow::Result<()> {
                 cancelled: report.cancelled,
             };
             let automatic_targets = automatic_junk_targets(&filtered_report);
+            let selected_targets =
+                select_automatic_cleanup_targets(&automatic_targets, &selected_cleanup_targets)?;
             let protected_documents_excluded = report
                 .candidates
                 .iter()
@@ -3995,8 +4006,11 @@ fn run() -> anyhow::Result<()> {
                     "min_age_days": min_age_days,
                     "exclusions": exclusions,
                     "candidates": candidates,
-                    "approval_fingerprint": cleanup_target_set_fingerprint(&automatic_targets),
+                    "approval_fingerprint": cleanup_target_set_fingerprint(&selected_targets),
                     "automatic_candidate_count": automatic_targets.len(),
+                    "target_identity_preview": automatic_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
+                    "selected_target_count": selected_targets.len(),
+                    "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
                     "candidate_count": candidates.len(),
                     "protected_documents_excluded": protected_documents_excluded,
                     "reclaimable_bytes": candidates.iter().map(|candidate| candidate.reclaimable_bytes).sum::<u64>(),

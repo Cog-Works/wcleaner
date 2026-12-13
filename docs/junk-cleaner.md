@@ -11,6 +11,6 @@ Verified locally with a disposable `C:\tmp\testjunk.tmp` fixture; the fixture wa
 
 Explicit gaps:
 
-- No deletion workflow is exposed. It requires review selection, protected-path policy, backups/Recycle-Bin behavior, cancellation, journaling, and disposable-volume tests.
-- No drive-wide scan presets, browser/application-specific junk categories, age filters, size grouping, zgx UI, or cleaning history integration exists yet.
+- CLI deletion now exists behind approval fingerprints, exact target selection, journaled backup-before-delete recovery, cancellation, and protected-document filtering. Destructive rollback, locked-file interruption, and negative-control validation remain disposable-VM work; no zgx guided deletion workflow exists.
+- Drive-wide scan presets, browser/application-specific junk categories, size grouping UI, zgx guided review, and complete cleaning history integration remain incomplete. CLI custom roots/patterns, age filters, size/path sorting, exact item selection, and history journaling exist.
 - Default patterns are intentionally conservative and are not claimed to match the reference tool's full ruleset.
