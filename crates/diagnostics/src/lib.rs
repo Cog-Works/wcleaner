@@ -161,11 +161,46 @@ pub fn write_approved_export(
         .unwrap_or("diagnostics.json");
     let temporary = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
     std::fs::write(&temporary, &prepared.canonical_json)?;
+    replace_temporary_file(&temporary, path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let source = wide(temporary);
+    let destination = wide(path);
+    // SAFETY: both pointers reference null-terminated UTF-16 buffers that live for the call.
+    // Same-directory replacement uses the documented replace-existing and write-through flags.
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
     if path.exists() {
         std::fs::remove_file(path)?;
     }
-    std::fs::rename(&temporary, path)?;
-    Ok(())
+    std::fs::rename(temporary, path)
 }
 
 pub fn operation_history_section_from_store(
@@ -513,6 +548,10 @@ mod tests {
         let directory = tempdir().unwrap();
         let path = directory.path().join("diagnostics.json");
         let prepared = prepare_export(input()).unwrap();
+        write_approved_export(&path, &prepared, &prepared.approval()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), prepared.canonical_json());
+
+        std::fs::write(&path, b"previous export").unwrap();
         write_approved_export(&path, &prepared, &prepared.approval()).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), prepared.canonical_json());
     }
