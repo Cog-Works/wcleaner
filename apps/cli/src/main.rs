@@ -367,6 +367,7 @@ fn default_backup_vault() -> PathBuf {
 
 #[derive(Subcommand)]
 enum BrowserCommand {
+    Profiles,
     Extensions,
     ExtensionPlan {
         #[arg(long)]
@@ -2435,6 +2436,42 @@ fn run() -> anyhow::Result<()> {
                         "browser-native uninstall completion is not yet brokered",
                         "residue cleanup requires separate review"
                     ]
+                }))?
+            );
+        }
+        Command::Browser {
+            command: BrowserCommand::Profiles,
+        } => {
+            let roots = wcleaner_windows::browser_profile_roots_for_current_user();
+            let inventory = wcleaner_browser::inventory_browser_profiles(&roots);
+            let profiles = roots
+                .iter()
+                .map(|root| {
+                    let extension_count = inventory
+                        .extensions
+                        .iter()
+                        .filter(|extension| {
+                            extension.browser == root.browser
+                                && extension.profile_id == root.profile_id
+                        })
+                        .count();
+                    serde_json::json!({
+                        "browser": root.browser,
+                        "profile_id": root.profile_id,
+                        "profile_name": root.profile_name,
+                        "root": root.root,
+                        "exists": root.root.exists(),
+                        "extension_count": extension_count,
+                        "running_processes": wcleaner_windows::browser_processes_running(&root.browser),
+                    })
+                })
+                .collect::<Vec<_>>();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "profiles": profiles,
+                    "inventory_issues": inventory.issues,
+                    "read_only": true,
                 }))?
             );
         }
