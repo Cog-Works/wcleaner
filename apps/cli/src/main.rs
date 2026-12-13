@@ -147,6 +147,14 @@ enum BackupCommand {
         #[arg(long)]
         backup_id: String,
     },
+    PurgeOlderThan {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        days: u64,
+        #[arg(long)]
+        confirm: bool,
+    },
     PurgeFile {
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -1167,6 +1175,55 @@ fn main() -> anyhow::Result<()> {
             let snapshot =
                 wcleaner_backup::registry::restore_registry_backup(&mut io, &vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        }
+        Command::Backup {
+            command:
+                BackupCommand::PurgeOlderThan {
+                    vault,
+                    days,
+                    confirm,
+                },
+        } => {
+            if !confirm {
+                anyhow::bail!("purging backups by age requires --confirm");
+            }
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let cutoff = now.saturating_sub(days.saturating_mul(86_400));
+            let files = wcleaner_backup::list_file_backups(&vault)?;
+            let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
+            let mut purged_files = Vec::new();
+            for backup in files
+                .backups
+                .iter()
+                .filter(|backup| backup.created_epoch_seconds < cutoff)
+            {
+                if wcleaner_backup::purge_file_backup(&vault, &backup.backup_id)? {
+                    purged_files.push(backup.backup_id.clone());
+                }
+            }
+            let mut purged_registry = Vec::new();
+            for backup in registry
+                .backups
+                .iter()
+                .filter(|backup| backup.created_epoch_seconds < cutoff)
+            {
+                if wcleaner_backup::registry::purge_registry_backup(&vault, &backup.backup_id)? {
+                    purged_registry.push(backup.backup_id.clone());
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "cutoff_epoch_seconds": cutoff,
+                    "purged_files": purged_files,
+                    "purged_registry": purged_registry,
+                    "corrupt_file_backup_ids_retained": files.corrupt_backup_ids,
+                    "corrupt_registry_backup_ids_retained": registry.corrupt_backup_ids,
+                }))?
+            );
         }
         Command::Backup {
             command:

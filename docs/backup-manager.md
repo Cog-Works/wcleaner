@@ -20,3 +20,5 @@ Explicit gaps:
 A read-only zgx Backup Manager catalog page now lists file and registry backups, corrupt backup IDs, operation IDs, source paths, entry counts, and registry snapshot hashes. Restore/purge actions remain unavailable in the GUI pending confirmation and recovery workflow wiring.
 
 CLI verification commands now expose the same hash/manifest validation used before restore: `backup verify-file` and `backup verify-registry`. They are read-only and fail closed for missing/corrupt/invalid backups.
+
+`backup purge-older-than --days N --confirm` now implements explicit age-based retention for file and registry backup catalogs. Corrupt backup IDs are retained and reported rather than guessed or silently discarded. Omitting `--confirm` was locally verified to fail before vault access or mutation. GUI retention controls remain absent.
