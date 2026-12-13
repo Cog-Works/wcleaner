@@ -1134,6 +1134,7 @@ fn measure_privacy_categories(
     max_depth: usize,
     max_entries: usize,
     selected_cleanup_targets: &[String],
+    cancel_requested: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     categories
         .into_iter()
@@ -1148,7 +1149,7 @@ fn measure_privacy_categories(
                 max_depth,
                 max_entries,
                 cancel_after_entries: None,
-                cancel_requested: None,
+                cancel_requested: cancel_requested.clone(),
             });
             let exact_targets = cleanup_targets_for_path(&path).unwrap_or_default();
             let selected_targets = select_automatic_cleanup_targets(
@@ -1168,6 +1169,7 @@ fn measure_privacy_categories(
                 "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
                 "issues": report.issues,
                 "truncated": report.truncated,
+                "cancelled": report.cancelled,
                 "content_enumerated": true,
                 "read_only": true
             }))
@@ -4343,13 +4345,15 @@ fn run() -> anyhow::Result<()> {
                 definitions.retain(|(name, _, _)| *name == filter);
             }
             let categories = privacy_categories(&definitions);
+            let cancel_requested = cli_cancellation_token()?;
             let output = measure_privacy_categories(
                 categories,
                 max_depth,
                 max_entries,
                 &selected_cleanup_targets,
+                Some(cancel_requested),
             )?;
-            println!("{}", serde_json::to_string_pretty(&output)?);
+            print_operation_output(&output)?;
         }
         Command::OfficeHistory {
             command:
@@ -4389,8 +4393,14 @@ fn run() -> anyhow::Result<()> {
             } else {
                 Vec::new()
             };
-            let file_categories =
-                measure_privacy_categories(categories, max_depth, max_entries, file_selections)?;
+            let cancel_requested = cli_cancellation_token()?;
+            let file_categories = measure_privacy_categories(
+                categories,
+                max_depth,
+                max_entries,
+                file_selections,
+                Some(cancel_requested),
+            )?;
             let registry_mru_keys = if include_file_mru {
                 wcleaner_windows::discover_office_mru_registry_keys()
             } else {
@@ -4406,24 +4416,21 @@ fn run() -> anyhow::Result<()> {
             } else {
                 file_mru_targets.clone()
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "file_categories": file_categories,
-                    "registry_mru_keys": registry_mru_keys,
-                    "file_mru_approval_fingerprint": cleanup_target_set_fingerprint(&selected_file_mru_targets),
-                    "file_mru_target_count": selected_file_mru_targets.len(),
-                    "file_mru_automatic_candidate_count": file_mru_targets.len(),
-                    "file_mru_target_identity_preview": file_mru_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
-                    "file_mru_selected_target_identities": selected_file_mru_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
-                    "office_running": !wcleaner_windows::office_processes_running().is_empty(),
-                    "running_process_ids": wcleaner_windows::office_processes_running().iter().map(|process| process.process_id).collect::<Vec<_>>(),
-                    "delete_blocked_when_running": true,
-                    "registry_values_enumerated": true,
-                    "content_enumerated": false,
-                    "read_only": true,
-                }))?
-            );
+            print_operation_output(&serde_json::json!({
+                "file_categories": file_categories,
+                "registry_mru_keys": registry_mru_keys,
+                "file_mru_approval_fingerprint": cleanup_target_set_fingerprint(&selected_file_mru_targets),
+                "file_mru_target_count": selected_file_mru_targets.len(),
+                "file_mru_automatic_candidate_count": file_mru_targets.len(),
+                "file_mru_target_identity_preview": file_mru_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
+                "file_mru_selected_target_identities": selected_file_mru_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
+                "office_running": !wcleaner_windows::office_processes_running().is_empty(),
+                "running_process_ids": wcleaner_windows::office_processes_running().iter().map(|process| process.process_id).collect::<Vec<_>>(),
+                "delete_blocked_when_running": true,
+                "registry_values_enumerated": true,
+                "content_enumerated": false,
+                "read_only": true,
+            }))?;
         }
         Command::History {
             command:
