@@ -2401,6 +2401,97 @@ fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
     Some(xml[start..end].trim().to_string())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StoreAppEntry {
+    pub name: String,
+    pub package_full_name: String,
+    pub version: String,
+    pub publisher: String,
+    pub install_location: Option<String>,
+    pub framework: bool,
+    pub resource_package: bool,
+    pub non_removable: bool,
+    pub system_app: bool,
+    pub signature_kind: u32,
+}
+
+pub fn discover_store_apps() -> Result<Vec<StoreAppEntry>, String> {
+    let output = std::process::Command::new(
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    )
+    .args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-AppxPackage | Select-Object Name,PackageFullName,Version,Publisher,InstallLocation,IsFramework,IsResourcePackage,SignatureKind,NonRemovable | ConvertTo-Json -Compress",
+    ])
+    .output()
+    .map_err(|error| format!("failed to start PowerShell package inventory: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "PowerShell package inventory failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    parse_store_apps_json(&output.stdout)
+}
+
+fn parse_store_apps_json(bytes: &[u8]) -> Result<Vec<StoreAppEntry>, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| format!("invalid package JSON: {error}"))?;
+    let values = match value {
+        serde_json::Value::Array(values) => values,
+        serde_json::Value::Null => vec![],
+        single => vec![single],
+    };
+    let mut entries = values
+        .iter()
+        .map(|value| {
+            let install_location = json_string(value, "InstallLocation");
+            let system_app = install_location
+                .as_deref()
+                .map(|path| {
+                    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+                    normalized.starts_with(r"c:\windows\systemapps")
+                })
+                .unwrap_or(false);
+            Ok(StoreAppEntry {
+                name: json_string(value, "Name").unwrap_or_default(),
+                package_full_name: json_string(value, "PackageFullName").unwrap_or_default(),
+                version: json_string(value, "Version").unwrap_or_default(),
+                publisher: json_string(value, "Publisher").unwrap_or_default(),
+                install_location,
+                framework: json_bool(value, "IsFramework"),
+                resource_package: json_bool(value, "IsResourcePackage"),
+                non_removable: json_bool(value, "NonRemovable"),
+                system_app,
+                signature_kind: value
+                    .get("SignatureKind")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default() as u32,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    entries.retain(|entry| !entry.package_full_name.is_empty());
+    entries.sort_by_key(|entry| entry.name.to_lowercase());
+    Ok(entries)
+}
+
+fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .filter(|text| !text.is_empty())
+}
+
+fn json_bool(value: &serde_json::Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct WindowsToolSpec {
     pub id: &'static str,
@@ -2987,6 +3078,15 @@ mod registry_encoding_tests {
     fn bundled_worker_path_uses_fixed_sibling_executable_name() {
         let path = bundled_elevated_worker_path().unwrap();
         assert_eq!(path.file_name().unwrap(), "wcleaner-elevated-worker.exe");
+    }
+
+    #[test]
+    fn store_app_json_parse_classifies_system_apps() {
+        let json = br#"[{"Name":"System","PackageFullName":"system_1","Version":"1","Publisher":"MS","InstallLocation":"C:/Windows/SystemApps/system","IsFramework":false,"IsResourcePackage":false,"SignatureKind":4,"NonRemovable":true}]"#;
+        let entries = parse_store_apps_json(json).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].system_app);
+        assert!(entries[0].non_removable);
     }
 
     #[test]
