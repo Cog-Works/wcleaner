@@ -22,3 +22,5 @@ Explicit gaps:
 Execution remains unavailable in the CLI until guided recovery selection, review, journaling, and interactive cancellation are complete.
 
 Inventory list/export now support `--offset` and `--limit` paging and include stable IDs in text/HTML/XLS exports. Locally verified: listing with `--limit 2` returned two rows, and a limited TXT export included the `Stable ID` header. Wildcard matching remains available through repeated `--match` patterns.
+
+Uninstall planning now embeds automatically selected leftover file/registry targets in the proposed operation plan before computing the approval fingerprint, so the previewed approval covers both the vendor uninstall target and the exact proposed cleanup scope. Locally verified with Docker Desktop: one install target plus four automatic cleanup targets were included in the read-only plan. Execution remains disabled pending guided selection/review.

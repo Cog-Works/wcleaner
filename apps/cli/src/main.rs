@@ -573,7 +573,7 @@ fn main() -> anyhow::Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
             let target = wcleaner_core::install_entry_cleanup_target(entry);
-            let plan = wcleaner_core::OperationPlan {
+            let mut plan = wcleaner_core::OperationPlan {
                 id: format!(
                     "cli-uninstall-{}",
                     wcleaner_core::stable_hex_digest(
@@ -586,13 +586,6 @@ fn main() -> anyhow::Result<()> {
                 targets: vec![target],
                 requested_by_sid: user_sid.clone(),
                 created_epoch_seconds: now,
-            };
-            let approval = wcleaner_core::Approval {
-                operation_id: plan.id.clone(),
-                plan_fingerprint: plan.fingerprint(),
-                account_scope: plan.account_scope.clone(),
-                granted_by_sid: user_sid,
-                expires_epoch_seconds: now + 900,
             };
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
             let file_report =
@@ -616,6 +609,15 @@ fn main() -> anyhow::Result<()> {
             );
             let automatic_cleanup_targets =
                 wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
+            plan.targets
+                .extend(automatic_cleanup_targets.iter().cloned());
+            let approval = wcleaner_core::Approval {
+                operation_id: plan.id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 900,
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
