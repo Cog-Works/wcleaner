@@ -1304,6 +1304,32 @@ impl wcleaner_backup::registry::RegistryBackupIo for WindowsRegistryBackupIo {
         write_registry_snapshot(&key, snapshot, access, &transaction)?;
         transaction.commit().map_err(|error| error.to_string())
     }
+
+    fn restore_selected_values(
+        &mut self,
+        snapshot: &wcleaner_backup::registry::RegistryKeySnapshot,
+        value_names: &[String],
+    ) -> Result<(), String> {
+        let transaction =
+            windows_registry::Transaction::new().map_err(|error| error.to_string())?;
+        let (root, relative) = registry_root_parts(&snapshot.key_path)?;
+        let access = registry_view_access(&snapshot.view);
+        let key = create_registry_key_transacted(root, &relative, access, &transaction)?;
+        for value_name in value_names {
+            if let Some(value) = snapshot
+                .values
+                .iter()
+                .find(|value| value.name.eq_ignore_ascii_case(value_name))
+            {
+                write_registry_value(&key, value)?;
+            } else if let Err(error) = key.remove_value(value_name)
+                && !registry_error_is_not_found(&error)
+            {
+                return Err(error.to_string());
+            }
+        }
+        transaction.commit().map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1370,6 +1396,21 @@ pub fn delete_registry_key(view: &RegistryView, key_path: &str) -> Result<(), Re
             RegistryDeleteError::Delete(error.to_string())
         }
     })
+}
+
+pub fn registry_value_exists(
+    view: &RegistryView,
+    key_path: &str,
+    value_name: &str,
+) -> Result<bool, String> {
+    validate_registry_delete_path(key_path).map_err(|error| error.to_string())?;
+    let key = match open_registry_path_raw(view, key_path, false) {
+        Ok(key) => key,
+        Err(error) if registry_error_is_not_found(&error) => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut values = key.values().map_err(|error| error.to_string())?;
+    Ok(values.any(|(name, _)| name.eq_ignore_ascii_case(value_name)))
 }
 
 pub fn delete_registry_value(

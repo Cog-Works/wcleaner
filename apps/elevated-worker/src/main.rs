@@ -316,23 +316,36 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             Err(error) => Err(format!(
                 "registry target revalidation failed before mutation: {error}"
             )),
-            Ok(true) => {
-                let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
-                wcleaner_backup::registry::backup_registry_key(
-                    &registry_io,
-                    &vault,
-                    operation_id,
-                    view,
-                    key_path,
-                    request.now_epoch_seconds,
-                )
-                .map_err(|error| error.to_string())
-                .and_then(|manifest| {
-                    wcleaner_windows::delete_registry_value(view, key_path, value_name)
-                        .map(|()| serde_json::json!({"registry_backup_id": manifest.backup_id}))
-                        .map_err(|error| error.to_string())
-                })
-            }
+            Ok(true) => match wcleaner_windows::registry_value_exists(view, key_path, value_name) {
+                Ok(false) => Ok(serde_json::json!({
+                    "registry_delete": {
+                        "status": "already_absent",
+                        "key_path": key_path,
+                        "value_name": value_name,
+                    }
+                })),
+                Err(error) => Err(format!(
+                    "registry value revalidation failed before mutation: {error}"
+                )),
+                Ok(true) => {
+                    let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+                    wcleaner_backup::registry::backup_registry_values(
+                        &registry_io,
+                        &vault,
+                        operation_id,
+                        view,
+                        key_path,
+                        std::slice::from_ref(value_name),
+                        request.now_epoch_seconds,
+                    )
+                    .map_err(|error| error.to_string())
+                    .and_then(|manifest| {
+                        wcleaner_windows::delete_registry_value(view, key_path, value_name)
+                            .map(|()| serde_json::json!({"registry_backup_id": manifest.backup_id}))
+                            .map_err(|error| error.to_string())
+                    })
+                }
+            },
         },
         PrivilegedOperation::DeleteApprovedTargets { operation_id } => {
             if request
@@ -349,21 +362,63 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             }
 
             let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
-            let mut registry_backups = std::collections::BTreeMap::new();
+            let mut full_key_backups = std::collections::BTreeSet::new();
+            let mut selected_value_backups: std::collections::BTreeMap<
+                (String, String),
+                std::collections::BTreeSet<String>,
+            > = std::collections::BTreeMap::new();
             for target in &request.plan.targets {
-                let (key_path, view) = match target {
-                    CleanupTarget::RegistryKey { path, view } => (path, view),
-                    CleanupTarget::RegistryValue { key_path, view, .. } => (key_path, view),
-                    _ => continue,
-                };
-                let backup_key = (key_path.to_ascii_lowercase(), format!("{view:?}"));
-                if registry_backups.contains_key(&backup_key) {
-                    continue;
+                match target {
+                    CleanupTarget::RegistryKey { path, view } => {
+                        let backup_key = (path.to_ascii_lowercase(), format!("{view:?}"));
+                        full_key_backups.insert(backup_key.clone());
+                        selected_value_backups.remove(&backup_key);
+                    }
+                    CleanupTarget::RegistryValue {
+                        key_path,
+                        value_name,
+                        view,
+                    } => {
+                        let backup_key = (key_path.to_ascii_lowercase(), format!("{view:?}"));
+                        if !full_key_backups.contains(&backup_key) {
+                            selected_value_backups
+                                .entry(backup_key)
+                                .or_default()
+                                .insert(value_name.clone());
+                        }
+                    }
+                    _ => {}
                 }
-                match wcleaner_windows::registry_key_exists(view, key_path) {
+            }
+            let backup_keys = full_key_backups
+                .iter()
+                .cloned()
+                .chain(selected_value_backups.keys().cloned())
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut registry_backups = std::collections::BTreeMap::new();
+            for backup_key in backup_keys {
+                let Some((key_path_original, view)) =
+                    request.plan.targets.iter().find_map(|target| match target {
+                        CleanupTarget::RegistryKey { path, view }
+                            if (path.to_ascii_lowercase(), format!("{view:?}")) == backup_key =>
+                        {
+                            Some((path.as_str(), view))
+                        }
+                        CleanupTarget::RegistryValue { key_path, view, .. }
+                            if (key_path.to_ascii_lowercase(), format!("{view:?}"))
+                                == backup_key =>
+                        {
+                            Some((key_path.as_str(), view))
+                        }
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                match wcleaner_windows::registry_key_exists(view, key_path_original) {
                     Ok(true) => {}
                     Ok(false) => {
-                        registry_backups.insert(backup_key, "already_absent".to_string());
+                        registry_backups.insert(backup_key.clone(), "already_absent".to_string());
                         continue;
                     }
                     Err(error) => {
@@ -374,14 +429,52 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                         });
                     }
                 }
-                let backup = wcleaner_backup::registry::backup_registry_key(
-                    &registry_io,
-                    &vault,
-                    operation_id,
-                    view,
-                    key_path,
-                    request.now_epoch_seconds,
-                );
+                let backup = if full_key_backups.contains(&backup_key) {
+                    wcleaner_backup::registry::backup_registry_key(
+                        &registry_io,
+                        &vault,
+                        operation_id,
+                        view,
+                        key_path_original,
+                        request.now_epoch_seconds,
+                    )
+                } else {
+                    let wanted = selected_value_backups
+                        .get(&backup_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut existing = Vec::new();
+                    for value_name in wanted {
+                        match wcleaner_windows::registry_value_exists(
+                            view,
+                            key_path_original,
+                            &value_name,
+                        ) {
+                            Ok(true) => existing.push(value_name),
+                            Ok(false) => {}
+                            Err(error) => {
+                                return serde_json::json!({
+                                    "status": "failed",
+                                    "operation": request.operation,
+                                    "detail": format!("registry value revalidation failed before mutation: {error}")
+                                });
+                            }
+                        }
+                    }
+                    if existing.is_empty() {
+                        registry_backups.insert(backup_key.clone(), "already_absent".to_string());
+                        continue;
+                    }
+                    wcleaner_backup::registry::backup_registry_values(
+                        &registry_io,
+                        &vault,
+                        operation_id,
+                        view,
+                        key_path_original,
+                        &existing,
+                        request.now_epoch_seconds,
+                    )
+                };
                 match backup {
                     Ok(manifest) => {
                         registry_backups.insert(backup_key, manifest.backup_id);
@@ -395,7 +488,6 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     }
                 }
             }
-
             let mut results = Vec::new();
             for target in &request.plan.targets {
                 let item = match target {
@@ -508,12 +600,13 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 Ok(true) => {
                     let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
                     Some(
-                        wcleaner_backup::registry::backup_registry_key(
+                        wcleaner_backup::registry::backup_registry_values(
                             &registry_io,
                             &vault,
                             operation_id,
                             registry_view,
                             &target.approved_key_path,
+                            std::slice::from_ref(&target.name),
                             request.now_epoch_seconds,
                         )
                         .map_err(|error| error.to_string())?

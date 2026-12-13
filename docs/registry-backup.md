@@ -26,3 +26,5 @@ The worker also has an exact registry deletion path that refuses root or broad h
 - ACLs, ownership, security descriptors, key classes, and hive-level files are not yet captured.
 - Transactional restoration is implemented but not yet validated against real disposable-registry fixtures.
 - Offline WinRE/hive recovery documentation and wrong-machine override UX remain future work.
+
+Selective registry-value backups are now format version 2 records. They store only approved value snapshots inside the parent key identity, including an explicit distinction between present values and approved values absent at backup time. Selective restore writes present values and deletes values that were absent originally, without deleting sibling values or subkeys. Version-1 full-key backups remain readable; older builds reject format version 2 rather than misinterpreting selective records as full-key backups. Registry backup creation is retry-safe: an existing verified backup for the same operation/key is reused and never overwritten by a later partial state.

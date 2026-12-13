@@ -141,8 +141,18 @@ pub fn quarantine_path_with_security(
     let item_key = operation_item_key(item_key_seed)?;
     let backup_id = stable_hex_digest(format!("{operation_id}:{item_key}").as_bytes());
     let final_root = backup_root(vault, &backup_id);
-    if final_root.join("manifest.json").exists() && !source.exists() {
-        return BackupManifest::load(vault, &backup_id);
+    if final_root.join("manifest.json").exists() {
+        let manifest = BackupManifest::load(vault, &backup_id)?;
+        verify_backup_entries(&final_root, &manifest.entries)?;
+        if source.exists() {
+            let source_meta = fs::symlink_metadata(source)?;
+            if source_meta.is_dir() {
+                fs::remove_dir_all(source)?;
+            } else {
+                fs::remove_file(source)?;
+            }
+        }
+        return Ok(manifest);
     }
     if !source.exists() {
         return Err(BackupError::MissingBackup);
@@ -195,9 +205,6 @@ pub fn quarantine_path_with_security(
     fs::write(staging.join("manifest.json"), manifest_json)?;
     verify_backup_entries(&staging, &manifest.entries)?;
 
-    if final_root.exists() {
-        fs::remove_dir_all(&final_root)?;
-    }
     if let Some(parent) = final_root.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -762,6 +769,39 @@ mod tests {
         verify_backup(&vault, &manifest.backup_id).unwrap();
         restore_backup(&vault, &manifest.backup_id, None).unwrap();
         assert_eq!(fs::read_to_string(&source).unwrap(), "important fixture");
+    }
+
+    #[test]
+    fn retry_uses_existing_backup_instead_of_overwriting_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("retry.txt");
+        fs::write(&source, "original fixture").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-retry",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+        restore_backup(&vault, &manifest.backup_id, None).unwrap();
+        fs::write(&source, "partially mutated retry state").unwrap();
+        let retried = quarantine_path(
+            &source,
+            &vault,
+            "op-retry",
+            &target(&source),
+            11,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+        assert_eq!(retried.backup_id, manifest.backup_id);
+        assert_eq!(retried.created_epoch_seconds, 10);
+        assert!(!source.exists());
+        restore_backup(&vault, &manifest.backup_id, None).unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), "original fixture");
     }
 
     #[test]
