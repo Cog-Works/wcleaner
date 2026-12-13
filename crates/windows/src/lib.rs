@@ -181,6 +181,36 @@ pub fn profile_search_locations_from_roots(
     report
 }
 
+fn replace_ascii_case_insensitive(value: &str, needle: &str, replacement: &str) -> String {
+    let mut result = String::new();
+    let mut remaining = value;
+    while let Some(index) = remaining.to_ascii_lowercase().find(needle) {
+        result.push_str(&remaining[..index]);
+        result.push_str(replacement);
+        remaining = &remaining[index + needle.len()..];
+    }
+    result.push_str(remaining);
+    result
+}
+
+fn expand_profile_image_path(path: &str) -> String {
+    let mut expanded = path.to_string();
+    for (variable, env_name) in [
+        ("%systemroot%", "SystemRoot"),
+        ("%systemdrive%", "SystemDrive"),
+        ("%windir%", "SystemRoot"),
+    ] {
+        if let Some(value) = std::env::var_os(env_name) {
+            expanded = replace_ascii_case_insensitive(
+                &expanded,
+                variable,
+                &value.to_string_lossy().replace('/', "\\"),
+            );
+        }
+    }
+    expanded
+}
+
 pub fn all_user_profile_search_locations() -> ProfileSearchLocationReport {
     let mut roots = Vec::new();
     let mut skipped = Vec::new();
@@ -195,9 +225,14 @@ pub fn all_user_profile_search_locations() -> ProfileSearchLocationReport {
                     .open(&sid)
                     .and_then(|key| key.get_string("ProfileImagePath"))
                 {
-                    Ok(path) if !path.contains('%') => roots.push(std::path::PathBuf::from(path)),
                     Ok(path) => {
-                        skipped.push(format!("{path} skipped: environment expansion unavailable"))
+                        let expanded = expand_profile_image_path(&path);
+                        if expanded.contains('%') {
+                            skipped
+                                .push(format!("{path} skipped: environment expansion unavailable"));
+                        } else {
+                            roots.push(std::path::PathBuf::from(expanded));
+                        }
                     }
                     Err(error) => skipped.push(format!("profile {sid} unavailable: {error}")),
                 }
@@ -1382,6 +1417,21 @@ mod tests {
         assert_eq!(
             users_profile_name(std::path::Path::new(r"\server\users\alice")),
             None
+        );
+    }
+
+    #[test]
+    fn profile_image_path_expansion_is_ascii_case_insensitive() {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(|value| value.to_string_lossy().replace('/', "\\"))
+            .unwrap_or_else(|| r"C:\Windows".into());
+        assert_eq!(
+            expand_profile_image_path(r"%SYSTEMROOT%\system32"),
+            format!(r"{system_root}\system32")
+        );
+        assert_eq!(
+            expand_profile_image_path(r"%systemroot%\system32"),
+            format!(r"{system_root}\system32")
         );
     }
 
