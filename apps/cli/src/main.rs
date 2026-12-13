@@ -1097,6 +1097,10 @@ struct HistoryExportOperation {
     file_backup_ids: Vec<String>,
     registry_backup_ids: Vec<String>,
     reclaimed_bytes: u64,
+    total_items: usize,
+    failed_items: usize,
+    unfinished_items: usize,
+    item_state_counts: std::collections::BTreeMap<String, usize>,
     items: Vec<HistoryExportItem>,
 }
 
@@ -1106,28 +1110,43 @@ fn export_history(
 ) -> Vec<HistoryExportOperation> {
     history
         .iter()
-        .map(|operation| HistoryExportOperation {
-            operation_id: operation.operation_id.clone(),
-            module: operation.module.clone(),
-            account_scope: operation.account_scope.clone(),
-            state: operation.state.clone(),
-            created_epoch_seconds: operation.created_epoch_seconds,
-            updated_epoch_seconds: operation.updated_epoch_seconds,
-            file_backup_ids: Vec::new(),
-            registry_backup_ids: Vec::new(),
-            reclaimed_bytes: 0,
-            items: operation
-                .items
+        .map(|operation| {
+            let mut item_state_counts = std::collections::BTreeMap::new();
+            for item in &operation.items {
+                *item_state_counts.entry(item.state.clone()).or_insert(0) += 1;
+            }
+            let failed_items = item_state_counts.get("failed").copied().unwrap_or(0);
+            let unfinished_items = ["pending", "in_progress", "interrupted", "pending_restart"]
                 .iter()
-                .map(|item| HistoryExportItem {
-                    item_key: item.item_key.clone(),
-                    state: item.state.clone(),
-                    updated_epoch_seconds: item.updated_epoch_seconds,
-                    target: include_targets
-                        .then(|| serde_json::from_str(&item.target_json).ok())
-                        .flatten(),
-                })
-                .collect(),
+                .map(|state| item_state_counts.get(*state).copied().unwrap_or(0))
+                .sum();
+            HistoryExportOperation {
+                operation_id: operation.operation_id.clone(),
+                module: operation.module.clone(),
+                account_scope: operation.account_scope.clone(),
+                state: operation.state.clone(),
+                created_epoch_seconds: operation.created_epoch_seconds,
+                updated_epoch_seconds: operation.updated_epoch_seconds,
+                file_backup_ids: Vec::new(),
+                registry_backup_ids: Vec::new(),
+                reclaimed_bytes: 0,
+                total_items: operation.items.len(),
+                failed_items,
+                unfinished_items,
+                item_state_counts,
+                items: operation
+                    .items
+                    .iter()
+                    .map(|item| HistoryExportItem {
+                        item_key: item.item_key.clone(),
+                        state: item.state.clone(),
+                        updated_epoch_seconds: item.updated_epoch_seconds,
+                        target: include_targets
+                            .then(|| serde_json::from_str(&item.target_json).ok())
+                            .flatten(),
+                    })
+                    .collect(),
+            }
         })
         .collect()
 }
@@ -1189,6 +1208,11 @@ fn history_text(operations: &[HistoryExportOperation]) -> String {
                 operation.reclaimed_bytes,
             ));
         }
+        output.push_str(&format!(
+            "  items_total={} items_failed={} items_unfinished={}
+",
+            operation.total_items, operation.failed_items, operation.unfinished_items,
+        ));
         for item in &operation.items {
             output.push_str(&format!(
                 "  item={} state={} updated={}
@@ -4590,6 +4614,10 @@ ixture.exe"
             file_backup_ids: Vec::new(),
             registry_backup_ids: Vec::new(),
             reclaimed_bytes: 0,
+            total_items: 0,
+            failed_items: 0,
+            unfinished_items: 0,
+            item_state_counts: std::collections::BTreeMap::new(),
             items: Vec::new(),
         }];
         attach_backup_links(&mut export, &vault).unwrap();
@@ -4662,6 +4690,10 @@ ixture.exe"
         }];
         let export = export_history(&history, false);
         assert!(export[0].items[0].target.is_none());
+        assert_eq!(export[0].total_items, 1);
+        assert_eq!(export[0].failed_items, 1);
+        assert_eq!(export[0].unfinished_items, 0);
+        assert_eq!(export[0].item_state_counts.get("failed"), Some(&1));
         let export = export_history(&history, true);
         assert!(export[0].items[0].target.is_some());
     }
