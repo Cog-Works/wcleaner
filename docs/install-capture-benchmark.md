@@ -40,7 +40,15 @@ The synthetic runner can now include the kernel-registry provider explicitly wit
 
 A post-sequence-parser smoke run with `--bulk-files 1` on the same VM matched 10/10 operations under both methods and retained first-launch 2/2 plus child 2/2 attribution. Its real tracerpt XML contained five kernel process-start events, all with process sequence numbers and no reused PID in that short run.
 
-A higher-load run with `--bulk-files 5000` produced 5,009 expected logical operations. Snapshot matching remained 5,009/5,009, while ETW matched 4,918/5,009 because the trace recorded 935 dropped events. Installer attribution was 4,914/5,005, child 2/2, and first launch 2/2. Wall-clock time increased from 508 ms baseline to 1,274 ms captured (766 ms added), the trace required 9,920,512 bytes, and tracerpt produced 54,689 parsed system-wide events. The report correctly chose `require-snapshot-reconciliation` rather than normalized-trace candidacy. This is the first real synthetic dropped-event measurement, not a production throughput limit.
+Three higher-load runs with `--bulk-files 5000` each produced 5,009 expected logical operations. Snapshot matching remained 5,009/5,009 in every run. ETW recall and dropped events varied substantially on the same Windows Server 2022 x64 VM:
+
+| 5,000-file run | ETW matched | Dropped events | Installer attributed | Added wall-clock | ETL bytes | Parsed events | Fallback decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| First | 4,918/5,009 | 935 | 4,914/5,005 | 766 ms | 9,920,512 | 54,689 | require snapshot reconciliation |
+| Second | 5,009/5,009 | 0 | 5,005/5,005 | 323 ms | 9,617,408 | 54,330 | normalized-trace candidate |
+| Third | 4,886/5,009 | 1,270 | 4,882/5,005 | 426 ms | 9,388,032 | 53,206 | require snapshot reconciliation |
+
+Child and first-launch attribution remained 2/2 in all three runs. The second run proves that the workload can complete without loss under favorable conditions, while the first and third prove that loss is repeatable enough that a completeness signal and snapshot reconciliation are mandatory. These are real synthetic measurements on one VM, not production throughput limits.
 
 ## Interpretation and capture decision
 
@@ -72,7 +80,7 @@ The first form defaults to 100 installer bulk files. The root must be absent or 
 ## Remaining WC-06 gaps
 
 - Registry mutation capture has no mutation-recall measurement and registry observations are not yet part of benchmark ground truth/reports. The parser is conservative: mutation events with unresolved/empty `KeyName`, missing status, failed status, relative paths without a resolvable base, or opened-existing-key dispositions are skipped. Real registry mutation evidence requires a disposable VM because registry mutations must not be tested on this developer machine.
-- No real nested installer, reboot/power-loss boundary, or large real installer workload has been measured. A synthetic 5,000-file dropped-event run exists, but repeated runs, concurrent system-load variation, production buffer limits, and large real installer evidence are still missing. The recovery marker logic is implemented and smoke-tested, but it is prototype state rather than a production crash-durable journal.
-- Wall-clock overhead now has a synthetic 500-file data point but still needs a real installer fixture corpus and repeated runs before it can guide production limits.
+- No real nested installer, reboot/power-loss boundary, or large real installer workload has been measured. Three synthetic 5,000-file runs now exist with varying dropped-event outcomes, but concurrent system-load variation, production buffer limits, and large real installer evidence are still missing. The recovery marker logic is implemented and smoke-tested, but it is prototype state rather than a production crash-durable journal.
+- Wall-clock overhead now has synthetic repeated high-load data points but still needs a real installer fixture corpus before it can guide production limits.
 - Event correlation uses kernel process-start parentage and image-path containment for the synthetic first launch, but does not yet distinguish install-phase execution from post-install first launch or handle elevated broker boundaries or script interpreters. PID-reuse handling is conservative loss of attribution, not positive identity correlation; production design still needs sequence-aware identity propagation through the full capture pipeline.
 - No production capture session, ETW parser, cancellation integration, privilege model, or WC-51 normalization integration exists. The cancellation-marker primitive and failure cleanup are prototype measurement behavior only.
