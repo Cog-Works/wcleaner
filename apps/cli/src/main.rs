@@ -324,6 +324,22 @@ enum RecoverCommand {
 
 #[derive(Subcommand)]
 enum UninstallCommand {
+    Execute {
+        #[arg(long)]
+        stable_id: String,
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        approve_automatic_cleanup: bool,
+        #[arg(long, value_enum, default_value_t = ScanLevel::Moderate)]
+        intensity: ScanLevel,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 10_000)]
+        max_entries: usize,
+    },
     ExecuteVendor {
         #[arg(long)]
         stable_id: String,
@@ -551,6 +567,173 @@ fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        Command::Uninstall {
+            command:
+                UninstallCommand::Execute {
+                    stable_id,
+                    database,
+                    approve,
+                    approve_automatic_cleanup,
+                    intensity,
+                    max_depth,
+                    max_entries,
+                },
+        } => {
+            if !approve {
+                anyhow::bail!(
+                    "uninstall execution requires --approve after reviewing the exact target"
+                );
+            }
+            if !approve_automatic_cleanup {
+                anyhow::bail!(
+                    "full uninstall execution requires --approve-automatic-cleanup; use execute-vendor for vendor-only"
+                );
+            }
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let matches = entries
+                .iter()
+                .filter(|entry| entry.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                anyhow::bail!(
+                    "stable install ID must resolve to exactly one entry, found {}",
+                    matches.len()
+                );
+            }
+            let entry = matches[0];
+            wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let vendor_plan = wcleaner_core::OperationPlan {
+                id: format!(
+                    "cli-vendor-uninstall-{}",
+                    wcleaner_core::stable_hex_digest(
+                        format!("{}|{now}|{user_sid}", entry.stable_id).as_bytes()
+                    )
+                ),
+                module: wcleaner_core::Module::DesktopUninstall,
+                account_scope: entry.account_scope.clone(),
+                scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+                targets: vec![wcleaner_core::install_entry_cleanup_target(entry)],
+                requested_by_sid: user_sid.clone(),
+                created_epoch_seconds: now,
+            };
+            let vendor_approval = wcleaner_core::Approval {
+                operation_id: vendor_plan.id.clone(),
+                plan_fingerprint: vendor_plan.fingerprint(),
+                account_scope: vendor_plan.account_scope.clone(),
+                granted_by_sid: user_sid.clone(),
+                expires_epoch_seconds: now + 900,
+            };
+            let mut vendor_executor =
+                wcleaner_engine::ElevatedItemExecutor::connect(&vendor_plan, &vendor_approval, now)
+                    .map_err(anyhow::Error::msg)?;
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let vendor_report = wcleaner_engine::execute_vendor_uninstall_stage(
+                &mut store,
+                &vendor_plan,
+                &vendor_approval,
+                &mut vendor_executor,
+                &mut || false,
+                now,
+            )?;
+            if vendor_report.failed_items > 0 || vendor_report.cancelled {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "vendor": vendor_report,
+                        "cleanup": serde_json::Value::Null,
+                        "cleanup_skipped": true,
+                    }))?
+                );
+                return Ok(());
+            }
+
+            let scan_level: wcleaner_core::ScanIntensity = intensity.into();
+            let file_report =
+                wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                    roots: wcleaner_windows::file_scan_roots_for_install(entry),
+                    intensity: scan_level.clone(),
+                    custom_exclusions: vec![],
+                    max_depth,
+                    max_entries,
+                });
+            let registry_report = wcleaner_scanner::scan_registry_roots(
+                &wcleaner_windows::WindowsRegistryProvider,
+                &wcleaner_scanner::RegistryScanOptions {
+                    roots: wcleaner_windows::registry_scan_roots_for_install(entry),
+                    intensity: scan_level.clone(),
+                    custom_exclusions: vec![],
+                    max_depth,
+                    max_entries,
+                    cancel_after_entries: None,
+                },
+            );
+            let cleanup_targets =
+                wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
+            let cleanup_target_count = cleanup_targets.len();
+            let cleanup_report = if cleanup_targets.is_empty() {
+                None
+            } else {
+                let cleanup_now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs();
+                let cleanup_plan = wcleaner_core::OperationPlan {
+                    id: format!(
+                        "cli-leftover-cleanup-{}",
+                        wcleaner_core::stable_hex_digest(
+                            format!("{}|{cleanup_now}|{user_sid}", entry.stable_id).as_bytes()
+                        )
+                    ),
+                    module: wcleaner_core::Module::DesktopUninstall,
+                    account_scope: entry.account_scope.clone(),
+                    scan_intensity: Some(scan_level),
+                    targets: cleanup_targets,
+                    requested_by_sid: user_sid.clone(),
+                    created_epoch_seconds: cleanup_now,
+                };
+                let cleanup_approval = wcleaner_core::Approval {
+                    operation_id: cleanup_plan.id.clone(),
+                    plan_fingerprint: cleanup_plan.fingerprint(),
+                    account_scope: cleanup_plan.account_scope.clone(),
+                    granted_by_sid: user_sid,
+                    expires_epoch_seconds: cleanup_now + 900,
+                };
+                let mut cleanup_executor = wcleaner_engine::ElevatedItemExecutor::connect(
+                    &cleanup_plan,
+                    &cleanup_approval,
+                    cleanup_now,
+                )
+                .map_err(anyhow::Error::msg)?;
+                Some(wcleaner_engine::execute_plan(
+                    &mut store,
+                    &cleanup_plan,
+                    &cleanup_approval,
+                    &mut cleanup_executor,
+                    &mut || false,
+                    cleanup_now,
+                )?)
+            };
+            let cleanup_executed = cleanup_report.is_some();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "vendor": vendor_report,
+                    "cleanup": cleanup_report,
+                    "cleanup_skipped": false,
+                    "post_uninstall_scan": {
+                        "file_candidates": file_report.candidates.len(),
+                        "registry_candidates": registry_report.candidates.len(),
+                        "automatic_target_count": cleanup_target_count,
+                        "automatic_targets_executed": cleanup_executed,
+                    }
+                }))?
+            );
+        }
         Command::Uninstall {
             command:
                 UninstallCommand::ExecuteVendor {
