@@ -9,6 +9,7 @@ use wcleaner_scanner::{FileSystemSnapshotDiff, diff_file_snapshots, snapshot_fil
 
 pub const CAPTURE_BENCHMARK_SCHEMA_VERSION: u32 = 1;
 pub const KERNEL_FILE_PROVIDER: &str = "Microsoft-Windows-Kernel-File";
+pub const KERNEL_PROCESS_PROVIDER: &str = "Microsoft-Windows-Kernel-Process";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -127,11 +128,15 @@ pub struct CaptureBenchmarkReport {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct KernelFileEvent {
+    pub provider: String,
     pub event_id: u32,
     pub process_id: Option<u32>,
     pub thread_id: Option<u32>,
     pub task: String,
     pub file_name: Option<String>,
+    pub subject_process_id: Option<u32>,
+    pub parent_process_id: Option<u32>,
+    pub image_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -298,6 +303,39 @@ pub fn kernel_file_observations(
     observations
 }
 
+pub fn infer_process_roles(
+    events: &[KernelFileEvent],
+    seed_roles: &BTreeMap<u32, ProcessRole>,
+) -> BTreeMap<u32, ProcessRole> {
+    let mut roles = seed_roles.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for event in events {
+            if event.provider != KERNEL_PROCESS_PROVIDER || event.event_id != 1 {
+                continue;
+            }
+            let (Some(subject), Some(parent)) = (event.subject_process_id, event.parent_process_id)
+            else {
+                continue;
+            };
+            if roles.contains_key(&subject) {
+                continue;
+            }
+            let Some(parent_role) = roles.get(&parent).copied() else {
+                continue;
+            };
+            let inherited = match parent_role {
+                ProcessRole::Installer => ProcessRole::ChildProcess,
+                other => other,
+            };
+            roles.insert(subject, inherited);
+            changed = true;
+        }
+    }
+    roles
+}
+
 pub fn parse_tracerpt_xml(xml: &str) -> Result<Vec<KernelFileEvent>, CaptureBenchmarkError> {
     Ok(parse_tracerpt_xml_detailed(xml)?.events)
 }
@@ -324,6 +362,10 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
                 parsed.buffers_lost = parsed.buffers_lost.max(buffers_lost);
             }
         }
+        let provider = child_element(system, "Provider")
+            .and_then(|node| node.attribute("Name"))
+            .unwrap_or("")
+            .to_string();
         let execution = child_element(system, "Execution");
         let process_id = execution
             .and_then(|node| node.attribute("ProcessID"))
@@ -339,12 +381,21 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             .trim()
             .to_string();
         let file_name = event_data_text(event_node, "FileName");
+        let subject_process_id =
+            event_data_u64(event_node, "ProcessID").and_then(|value| u32::try_from(value).ok());
+        let parent_process_id = event_data_u64(event_node, "ParentProcessID")
+            .and_then(|value| u32::try_from(value).ok());
+        let image_name = event_data_text(event_node, "ImageName");
         parsed.events.push(KernelFileEvent {
+            provider,
             event_id,
             process_id,
             thread_id,
             task,
             file_name,
+            subject_process_id,
+            parent_process_id,
+            image_name,
         });
     }
     Ok(parsed)
@@ -366,19 +417,26 @@ where
     if let Some(parent) = xml_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    run_command(
+    let providers_path = etl_path.with_extension("providers.txt");
+    std::fs::write(
+        &providers_path,
+        format!("{KERNEL_FILE_PROVIDER}\n{KERNEL_PROCESS_PROVIDER}\n"),
+    )?;
+    let create_result = run_command(
         "logman",
         &[
             "create",
             "trace",
             session_name,
-            "-p",
-            KERNEL_FILE_PROVIDER,
+            "-pf",
+            &providers_path.display().to_string(),
             "-o",
             &etl_path.display().to_string(),
             "-ets",
         ],
-    )?;
+    );
+    let _ = std::fs::remove_file(&providers_path);
+    create_result?;
     let operation_result = operation();
     let stop_result = run_command("logman", &["stop", session_name, "-ets"]);
     let _ = run_command("logman", &["delete", session_name]);
@@ -427,6 +485,12 @@ pub fn synthetic_ground_truth() -> Vec<KnownInstallOperation> {
             ProcessRole::ChildProcess,
         ),
         (
+            "grandchild-write-state",
+            r"app\grandchild-state.dat",
+            CaptureOperation::Create,
+            ProcessRole::ChildProcess,
+        ),
+        (
             "first-create-user-dir",
             r"user",
             CaptureOperation::Create,
@@ -468,8 +532,8 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
     let empty = wcleaner_scanner::FileSystemSnapshot::default();
     let diff = diff_file_snapshots(&empty, &after);
     let snapshot_observations = snapshot_observations(&diff);
-    let event_observations =
-        kernel_file_observations(input.events, input.process_roles, input.root);
+    let inferred_roles = infer_process_roles(input.events, input.process_roles);
+    let event_observations = kernel_file_observations(input.events, &inferred_roles, input.root);
     let snapshot_evaluation = evaluate_capture(input.ground_truth, &snapshot_observations);
     let event_evaluation = evaluate_capture(input.ground_truth, &event_observations);
     CaptureBenchmarkReport {
@@ -717,6 +781,10 @@ mod tests {
                 event_id: 30,
                 process_id: Some(42),
                 thread_id: Some(1),
+                provider: KERNEL_FILE_PROVIDER.into(),
+                subject_process_id: None,
+                parent_process_id: None,
+                image_name: None,
                 task: "Create".into(),
                 file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
             },
@@ -724,6 +792,10 @@ mod tests {
                 event_id: 30,
                 process_id: Some(42),
                 thread_id: Some(1),
+                provider: KERNEL_FILE_PROVIDER.into(),
+                subject_process_id: None,
+                parent_process_id: None,
+                image_name: None,
                 task: "Create".into(),
                 file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
             },
@@ -731,6 +803,10 @@ mod tests {
                 event_id: 22,
                 process_id: Some(42),
                 thread_id: Some(1),
+                provider: KERNEL_FILE_PROVIDER.into(),
+                subject_process_id: None,
+                parent_process_id: None,
+                image_name: None,
                 task: "QueryInformation".into(),
                 file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
             },
@@ -740,5 +816,34 @@ mod tests {
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].operation, CaptureOperation::Create);
         assert_eq!(observations[0].process_role, ProcessRole::Installer);
+    }
+
+    #[test]
+    fn tracerpt_header_extracts_event_and_buffer_loss() {
+        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>0</EventID></System><EventData><Data Name="EventsLost">       2</Data><Data Name="BuffersLost">       1</Data></EventData></Event></Events>"##;
+        let parsed = parse_tracerpt_xml_detailed(xml).unwrap();
+        assert_eq!(parsed.events_lost, 2);
+        assert_eq!(parsed.buffers_lost, 1);
+    }
+
+    #[test]
+    fn process_start_events_infer_descendant_roles() {
+        let process_start = |subject, parent| KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            process_id: Some(parent),
+            thread_id: Some(1),
+            task: "ProcessStart".into(),
+            file_name: None,
+            subject_process_id: Some(subject),
+            parent_process_id: Some(parent),
+            image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+        };
+        let events = vec![process_start(42, 1), process_start(43, 42)];
+        let roles = infer_process_roles(
+            &events,
+            &BTreeMap::from([(1, ProcessRole::Installer), (42, ProcessRole::ChildProcess)]),
+        );
+        assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
     }
 }

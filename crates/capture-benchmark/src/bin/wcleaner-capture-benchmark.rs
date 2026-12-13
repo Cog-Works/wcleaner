@@ -29,6 +29,8 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         contents: String,
+        #[arg(long)]
+        spawn_grandchild: bool,
     },
 }
 
@@ -36,7 +38,11 @@ fn main() -> Result<(), CaptureBenchmarkError> {
     let cli = Cli::parse();
     match cli.command {
         Command::RunSynthetic { root, output } => run_synthetic(&root, &output),
-        Command::HelperWrite { path, contents } => helper_write(&path, &contents),
+        Command::HelperWrite {
+            path,
+            contents,
+            spawn_grandchild,
+        } => helper_write(&path, &contents, spawn_grandchild),
     }
 }
 
@@ -111,11 +117,16 @@ fn perform_synthetic_operations(
     std::fs::write(root.join("app").join("app.exe"), b"synthetic-app")?;
     std::fs::write(root.join("app").join("config.ini"), b"synthetic-config")?;
 
-    let child = spawn_helper(&root.join("app").join("child-state.dat"), "child-state")?;
-    let first = spawn_helper(&root.join("user").join("first-run.dat"), "first-run")?;
+    let child = spawn_helper(
+        &root.join("app").join("child-state.dat"),
+        "child-state",
+        true,
+    )?;
+    let first = spawn_helper(&root.join("user").join("first-run.dat"), "first-run", false)?;
     let noise = spawn_helper(
         &root.join("noise").join("background.tmp"),
         "background-noise",
+        false,
     )?;
     let roles = BTreeMap::from([
         (std::process::id(), ProcessRole::Installer),
@@ -129,13 +140,18 @@ fn perform_synthetic_operations(
     Ok(roles)
 }
 
-fn spawn_helper(path: &Path, contents: &str) -> Result<std::process::Child, CaptureBenchmarkError> {
+fn spawn_helper(
+    path: &Path,
+    contents: &str,
+    spawn_grandchild: bool,
+) -> Result<std::process::Child, CaptureBenchmarkError> {
     Ok(ProcessCommand::new(std::env::current_exe()?)
         .arg("helper-write")
         .arg("--path")
         .arg(path)
         .arg("--contents")
         .arg(contents)
+        .args(spawn_grandchild.then_some("--spawn-grandchild"))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()?)
@@ -152,9 +168,21 @@ fn wait_helper(child: std::process::Child, label: &str) -> Result<(), CaptureBen
     )))
 }
 
-fn helper_write(path: &Path, contents: &str) -> Result<(), CaptureBenchmarkError> {
+fn helper_write(
+    path: &Path,
+    contents: &str,
+    spawn_grandchild: bool,
+) -> Result<(), CaptureBenchmarkError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+    if spawn_grandchild {
+        let grandchild_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("grandchild-state.dat");
+        let grandchild = spawn_helper(&grandchild_path, "grandchild-state", false)?;
+        wait_helper(grandchild, "grandchild")?;
     }
     std::fs::write(path, contents.as_bytes())?;
     Ok(())
