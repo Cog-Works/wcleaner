@@ -1193,6 +1193,49 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn validate_forced_scan_path(path: &std::path::Path) -> anyhow::Result<()> {
+    let normalized = path
+        .display()
+        .to_string()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let user_profile = std::env::var("USERPROFILE")
+        .unwrap_or_default()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let mut broad_roots = vec![
+        "c:".to_string(),
+        r"c:\users".to_string(),
+        r"c:\program files".to_string(),
+        r"c:\program files (x86)".to_string(),
+        r"c:\programdata".to_string(),
+        r"c:\windows".to_string(),
+    ];
+    if !user_profile.is_empty() {
+        broad_roots.push(user_profile);
+    }
+    if broad_roots.contains(&normalized) {
+        return Err(target_invalid(format!(
+            "forced scan path is too broad and must identify a specific application remnant: {}",
+            path.display()
+        )));
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        target_invalid(format!(
+            "forced scan path metadata unavailable before scan: {error}"
+        ))
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(target_invalid(format!(
+            "forced scan path must not be a link or reparse target: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn exact_install_matches<'a>(
     entries: &'a [wcleaner_core::InstallEntry],
     exact_name: &str,
@@ -1277,6 +1320,7 @@ fn scan_forced_removal_target(
                     path.display()
                 )));
             }
+            validate_forced_scan_path(&path)?;
             let confidence = if path.is_dir() {
                 wcleaner_core::Confidence::High
             } else {
@@ -3780,6 +3824,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forced_scan_path_rejects_broad_roots_and_accepts_specific_remnants() {
+        for path in [
+            std::path::Path::new(r"C:\"),
+            std::path::Path::new(r"C:\Program Files"),
+            std::path::Path::new(r"C:\ProgramData"),
+            std::path::Path::new(r"C:\Windows"),
+        ] {
+            assert!(
+                validate_forced_scan_path(path).is_err(),
+                "{}",
+                path.display()
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let specific = temp.path().join("FixtureApp");
+        std::fs::create_dir(&specific).unwrap();
+        validate_forced_scan_path(&specific).unwrap();
+    }
+
+    #[test]
     fn exact_install_matching_can_require_registry_bitness() {
         let entry =
             |stable_id: &str, view: wcleaner_core::RegistryView| wcleaner_core::InstallEntry {
@@ -3828,7 +3892,11 @@ mod tests {
             hwnd: 1,
             title: "Fixture".into(),
             process_id: 42,
-            process_path: Some(r"C:\Fixtureixture.exe".into()),
+            process_path: Some(
+                r"C:\Fixture
+ixture.exe"
+                    .into(),
+            ),
             install_matches: vec![install("one"), install("two")],
             ambiguous: true,
         };
