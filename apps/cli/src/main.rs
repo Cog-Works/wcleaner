@@ -341,6 +341,71 @@ fn resolve_resettable_store_apps(
     Ok(selected)
 }
 
+fn cleanup_target_identity(target: &wcleaner_core::CleanupTarget) -> String {
+    match target {
+        wcleaner_core::CleanupTarget::File { path } => {
+            format!("file:{}", wcleaner_core::normalize_path(path))
+        }
+        wcleaner_core::CleanupTarget::Directory { path } => {
+            format!("directory:{}", wcleaner_core::normalize_path(path))
+        }
+        wcleaner_core::CleanupTarget::RegistryKey { path, view } => format!(
+            "registry-key:{}:{}",
+            format!("{view:?}").to_ascii_lowercase(),
+            wcleaner_core::normalize_path(path)
+        ),
+        wcleaner_core::CleanupTarget::RegistryValue {
+            key_path,
+            value_name,
+            view,
+        } => format!(
+            "registry-value:{}:{}::{}",
+            format!("{view:?}").to_ascii_lowercase(),
+            wcleaner_core::normalize_path(key_path),
+            value_name.to_ascii_lowercase()
+        ),
+        other => format!(
+            "target:{}",
+            wcleaner_core::stable_hex_digest(
+                serde_json::to_string(other).unwrap_or_default().as_bytes()
+            )
+        ),
+    }
+}
+
+fn select_automatic_cleanup_targets(
+    targets: &[wcleaner_core::CleanupTarget],
+    selections: &[String],
+) -> anyhow::Result<Vec<wcleaner_core::CleanupTarget>> {
+    if selections.is_empty() {
+        return Ok(targets.to_vec());
+    }
+    let mut selected = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for selection in selections {
+        let normalized = selection.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(target_invalid("cleanup target selection must not be empty"));
+        }
+        if !seen.insert(normalized.clone()) {
+            continue;
+        }
+        let matches = targets
+            .iter()
+            .filter(|target| cleanup_target_identity(target) == normalized)
+            .cloned()
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(target_invalid(format!(
+                "cleanup target selection must match exactly one automatic candidate, found {}: {selection}",
+                matches.len()
+            )));
+        }
+        selected.extend(matches);
+    }
+    Ok(selected)
+}
+
 fn automatic_junk_targets(
     report: &wcleaner_scanner::FileScanReport,
 ) -> Vec<wcleaner_core::CleanupTarget> {
@@ -716,6 +781,8 @@ enum UninstallCommand {
         all_user_profiles: bool,
         #[arg(long = "search-location")]
         search_locations: Vec<PathBuf>,
+        #[arg(long = "cleanup-target")]
+        selected_cleanup_targets: Vec<String>,
     },
     ExecuteVendor {
         #[arg(long, required = true)]
@@ -1829,6 +1896,7 @@ fn run() -> anyhow::Result<()> {
                     exclusions,
                     all_user_profiles,
                     search_locations,
+                    selected_cleanup_targets,
                 },
         } => {
             if !approve {
@@ -1959,9 +2027,17 @@ fn run() -> anyhow::Result<()> {
                     "post-uninstall scan was cancelled; cleanup mutation was not started",
                 ));
             }
-            let cleanup_targets =
+            let automatic_cleanup_targets =
                 wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
+            let cleanup_targets = select_automatic_cleanup_targets(
+                &automatic_cleanup_targets,
+                &selected_cleanup_targets,
+            )?;
             let cleanup_target_count = cleanup_targets.len();
+            let selected_target_identities = cleanup_targets
+                .iter()
+                .map(cleanup_target_identity)
+                .collect::<Vec<_>>();
             let cleanup_report = if cleanup_targets.is_empty() {
                 None
             } else {
@@ -2011,7 +2087,9 @@ fn run() -> anyhow::Result<()> {
                     "skipped_search_locations": skipped_search_locations,
                     "file_candidates": file_report.candidates.len(),
                     "registry_candidates": registry_report.candidates.len(),
-                    "automatic_target_count": cleanup_target_count,
+                    "automatic_target_count": automatic_cleanup_targets.len(),
+                    "selected_target_count": cleanup_target_count,
+                    "selected_target_identities": selected_target_identities,
                     "automatic_targets_executed": cleanup_executed,
                 }
             }))?;
@@ -2355,6 +2433,7 @@ fn run() -> anyhow::Result<()> {
                     "automatic_cleanup": {
                         "target_count": automatic_cleanup_targets.len(),
                         "target_preview": automatic_cleanup_targets.iter().take(100).collect::<Vec<_>>(),
+                        "target_identity_preview": automatic_cleanup_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
                         "manual_review_count": file_report.candidates.iter().filter(|candidate| candidate.assessment.disposition == wcleaner_core::CandidateDisposition::ManualReview).count()
                             + registry_report.candidates.iter().filter(|candidate| candidate.assessment.disposition == wcleaner_core::CandidateDisposition::ManualReview).count(),
                     },
@@ -4684,6 +4763,29 @@ mod tests {
         ));
         let cli_error = error.downcast_ref::<CliExitError>().unwrap();
         assert_eq!(cli_error.code, EXIT_CANCELLED);
+    }
+
+    #[test]
+    fn cleanup_target_selection_is_exact_and_fail_closed() {
+        let file = wcleaner_core::CleanupTarget::File {
+            path: "/Fixture/One.tmp".into(),
+        };
+        let registry = wcleaner_core::CleanupTarget::RegistryValue {
+            key_path: "HKLM/Software/Fixture".into(),
+            value_name: "FixtureValue".into(),
+            view: wcleaner_core::RegistryView::X64,
+        };
+        let targets = vec![file.clone(), registry];
+        assert_eq!(cleanup_target_identity(&file), r"file:\fixture\one.tmp");
+        let selected =
+            select_automatic_cleanup_targets(&targets, &[r"FILE:\FIXTURE\ONE.TMP".into()]).unwrap();
+        assert_eq!(selected, vec![file]);
+        let error =
+            select_automatic_cleanup_targets(&targets, &["file:/missing".into()]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CliExitError>().unwrap().code,
+            EXIT_TARGET_INVALID
+        );
     }
 
     #[test]
