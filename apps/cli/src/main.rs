@@ -216,6 +216,24 @@ enum JunkCommand {
         #[arg(long, default_value_t = 50_000)]
         max_entries: usize,
     },
+    Clean {
+        #[arg(long)]
+        root: Vec<PathBuf>,
+        #[arg(long = "pattern")]
+        patterns: Vec<String>,
+        #[arg(long = "exclude")]
+        exclusions: Vec<String>,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 50_000)]
+        max_entries: usize,
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        approve_automatic_cleanup: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1520,6 +1538,139 @@ fn main() -> anyhow::Result<()> {
                     "tool": launched
                 }))?
             );
+        }
+        Command::Junk {
+            command:
+                JunkCommand::Clean {
+                    root,
+                    patterns,
+                    exclusions,
+                    max_depth,
+                    max_entries,
+                    database,
+                    approve,
+                    approve_automatic_cleanup,
+                },
+        } => {
+            if !approve || !approve_automatic_cleanup {
+                anyhow::bail!(
+                    "junk cleanup requires --approve and --approve-automatic-cleanup after reviewing scan output"
+                );
+            }
+            let roots = if root.is_empty() {
+                let mut roots = Vec::new();
+                if let Some(temp) = std::env::var_os("TEMP") {
+                    roots.push(PathBuf::from(temp));
+                }
+                roots.push(PathBuf::from(r"C:\Windows\Temp"));
+                roots
+            } else {
+                root
+            };
+            let patterns = if patterns.is_empty() {
+                vec![
+                    "*.tmp".into(),
+                    "*.dmp".into(),
+                    "*.chk".into(),
+                    "~*.*".into(),
+                ]
+            } else {
+                patterns
+            };
+            let scan_roots = roots
+                .iter()
+                .map(|path| {
+                    wcleaner_scanner::FileScanRoot::owned_install_path(
+                        path,
+                        "explicit junk cleanup root",
+                    )
+                })
+                .collect();
+            let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                roots: scan_roots,
+                intensity: wcleaner_core::ScanIntensity::Safe,
+                custom_exclusions: exclusions,
+                max_depth,
+                max_entries,
+            });
+            let mut filtered = report.clone();
+            filtered.candidates.retain(|candidate| {
+                let name = std::path::Path::new(&candidate.path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_default();
+                candidate.logical_bytes > 0
+                    && patterns
+                        .iter()
+                        .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
+            });
+            let targets = wcleaner_scanner::automatic_cleanup_targets(
+                &filtered,
+                &wcleaner_scanner::RegistryScanReport {
+                    candidates: Vec::new(),
+                    issues: Vec::new(),
+                    truncated: false,
+                    cancelled: false,
+                },
+            );
+            if targets.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "no_automatic_candidates",
+                        "candidates_after_pattern_filter": filtered.candidates.len(),
+                        "manual_review_candidates": filtered.candidates.iter().filter(|candidate| candidate.assessment.disposition == wcleaner_core::CandidateDisposition::ManualReview).count(),
+                    }))?
+                );
+                return Ok(());
+            }
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let plan = wcleaner_core::OperationPlan {
+                id: format!(
+                    "cli-junk-clean-{}",
+                    wcleaner_core::stable_hex_digest(
+                        format!(
+                            "{}|{now}|{user_sid}",
+                            roots
+                                .iter()
+                                .map(|path| path.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(";")
+                        )
+                        .as_bytes()
+                    )
+                ),
+                module: wcleaner_core::Module::JunkFiles,
+                account_scope: wcleaner_core::AccountScope::CurrentUser,
+                scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+                targets,
+                requested_by_sid: user_sid.clone(),
+                created_epoch_seconds: now,
+            };
+            let approval = wcleaner_core::Approval {
+                operation_id: plan.id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 300,
+            };
+            let mut executor =
+                wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
+                    .map_err(anyhow::Error::msg)?;
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let report = wcleaner_engine::execute_plan(
+                &mut store,
+                &plan,
+                &approval,
+                &mut executor,
+                &mut || false,
+                now,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Junk {
             command:

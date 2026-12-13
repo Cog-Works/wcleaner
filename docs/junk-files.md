@@ -1,0 +1,3 @@
+# Junk Files
+
+`junk clean` now scans the explicit/default roots, applies wildcard and exclusion rules first, selects only automatic candidates, and executes those exact paths through the journaled backup-before-delete engine. It requires both `--approve` and `--approve-automatic-cleanup`; omitting either fails before worker launch, database mutation, backup creation, or deletion. Empty results are explicit no-ops. Locally verified fail-closed approval behavior against the disposable fixture root. Real deletion/rollback, cancellation, locked-file, and negative-control validation remain for disposable fixture integration tests.
