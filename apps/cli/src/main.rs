@@ -699,10 +699,14 @@ impl From<ScanLevel> for wcleaner_core::ScanIntensity {
 #[derive(Subcommand)]
 enum PrivacyHistoryCommand {
     Scan {
+        #[arg(long)]
+        category: Option<String>,
         #[arg(long, default_value_t = 6)]
         max_depth: usize,
         #[arg(long, default_value_t = 20_000)]
         max_entries: usize,
+        #[arg(long = "cleanup-target")]
+        selected_cleanup_targets: Vec<String>,
     },
     Clean {
         #[arg(long)]
@@ -713,6 +717,8 @@ enum PrivacyHistoryCommand {
         approve: bool,
         #[arg(long)]
         approval_fingerprint: String,
+        #[arg(long = "cleanup-target")]
+        selected_cleanup_targets: Vec<String>,
     },
 }
 
@@ -1127,10 +1133,11 @@ fn measure_privacy_categories(
     categories: Vec<(&'static str, PathBuf)>,
     max_depth: usize,
     max_entries: usize,
-) -> Vec<serde_json::Value> {
+    selected_cleanup_targets: &[String],
+) -> anyhow::Result<Vec<serde_json::Value>> {
     categories
         .into_iter()
-        .map(|(category, path)| {
+        .map(|(category, path)| -> anyhow::Result<serde_json::Value> {
             let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                 roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
                     &path,
@@ -1144,21 +1151,28 @@ fn measure_privacy_categories(
                 cancel_requested: None,
             });
             let exact_targets = cleanup_targets_for_path(&path).unwrap_or_default();
-            serde_json::json!({
+            let selected_targets = select_automatic_cleanup_targets(
+                &exact_targets,
+                selected_cleanup_targets,
+            )?;
+            Ok(serde_json::json!({
                 "category": category,
                 "path": path,
                 "logical_bytes": report.candidates.iter().map(|candidate| candidate.logical_bytes).sum::<u64>(),
                 "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&report),
                 "entries": report.candidates.len(),
-                "approval_fingerprint": cleanup_target_set_fingerprint(&exact_targets),
-                "approved_target_count": exact_targets.len(),
+                "approval_fingerprint": cleanup_target_set_fingerprint(&selected_targets),
+                "approved_target_count": selected_targets.len(),
+                "automatic_candidate_count": exact_targets.len(),
+                "target_identity_preview": exact_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
+                "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
                 "issues": report.issues,
                 "truncated": report.truncated,
                 "content_enumerated": true,
                 "read_only": true
-            })
+            }))
         })
-        .collect::<Vec<_>>()
+        .collect::<anyhow::Result<Vec<_>>>()
 }
 
 fn office_history_targets(category: &str) -> anyhow::Result<Vec<wcleaner_core::CleanupTarget>> {
@@ -4181,6 +4195,7 @@ fn run() -> anyhow::Result<()> {
                     database,
                     approve,
                     approval_fingerprint,
+                    selected_cleanup_targets,
                 },
         } => {
             if !approve {
@@ -4213,7 +4228,10 @@ fn run() -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            let targets = cleanup_targets_for_path(&path)?;
+            let targets = select_automatic_cleanup_targets(
+                &cleanup_targets_for_path(&path)?,
+                &selected_cleanup_targets,
+            )?;
             require_reviewed_target_set(
                 &targets,
                 &approval_fingerprint,
@@ -4246,6 +4264,7 @@ fn run() -> anyhow::Result<()> {
                     database,
                     approve,
                     approval_fingerprint,
+                    selected_cleanup_targets,
                 },
         } => {
             if !approve {
@@ -4263,7 +4282,10 @@ fn run() -> anyhow::Result<()> {
                         .collect::<Vec<_>>()
                 )));
             }
-            let targets = office_history_targets(&category)?;
+            let targets = select_automatic_cleanup_targets(
+                &office_history_targets(&category)?,
+                &selected_cleanup_targets,
+            )?;
             require_reviewed_target_set(&targets, &approval_fingerprint, "Office history cleanup")?;
             if targets.is_empty() {
                 println!(
@@ -4300,33 +4322,100 @@ fn run() -> anyhow::Result<()> {
         Command::WindowsHistory {
             command:
                 PrivacyHistoryCommand::Scan {
+                    category,
                     max_depth,
                     max_entries,
+                    selected_cleanup_targets,
                 },
         } => {
-            let categories = privacy_categories(&windows_privacy_category_definitions());
-            let output = measure_privacy_categories(categories, max_depth, max_entries);
+            if category.is_none() && !selected_cleanup_targets.is_empty() {
+                return Err(target_invalid(
+                    "--cleanup-target requires --category so the reviewed target set is unambiguous",
+                ));
+            }
+            let mut definitions = windows_privacy_category_definitions();
+            if let Some(filter) = category.as_deref() {
+                if !definitions.iter().any(|(name, _, _)| *name == filter) {
+                    return Err(target_invalid(format!(
+                        "unsupported Windows history category: {filter}"
+                    )));
+                }
+                definitions.retain(|(name, _, _)| *name == filter);
+            }
+            let categories = privacy_categories(&definitions);
+            let output = measure_privacy_categories(
+                categories,
+                max_depth,
+                max_entries,
+                &selected_cleanup_targets,
+            )?;
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
         Command::OfficeHistory {
             command:
                 PrivacyHistoryCommand::Scan {
+                    category,
                     max_depth,
                     max_entries,
+                    selected_cleanup_targets,
                 },
         } => {
-            let categories =
-                privacy_categories(&[("office-recent", "APPDATA", r"Microsoft\Office\Recent")]);
-            let file_categories = measure_privacy_categories(categories, max_depth, max_entries);
-            let registry_mru_keys = wcleaner_windows::discover_office_mru_registry_keys();
-            let file_mru_targets = office_history_targets("file-mru")?;
+            if category.is_none() && !selected_cleanup_targets.is_empty() {
+                return Err(target_invalid(
+                    "--cleanup-target requires --category so the reviewed target set is unambiguous",
+                ));
+            }
+            if let Some(filter) = category.as_deref()
+                && !matches!(filter, "office-recent" | "file-mru")
+            {
+                return Err(target_invalid(format!(
+                    "unsupported Office history category: {filter}"
+                )));
+            }
+            let include_file_category = category
+                .as_deref()
+                .is_none_or(|filter| filter == "office-recent");
+            let include_file_mru = category
+                .as_deref()
+                .is_none_or(|filter| filter == "file-mru");
+            let empty_selections = Vec::new();
+            let file_selections = if category.as_deref() == Some("office-recent") {
+                selected_cleanup_targets.as_slice()
+            } else {
+                empty_selections.as_slice()
+            };
+            let categories = if include_file_category {
+                privacy_categories(&[("office-recent", "APPDATA", r"Microsoft\Office\Recent")])
+            } else {
+                Vec::new()
+            };
+            let file_categories =
+                measure_privacy_categories(categories, max_depth, max_entries, file_selections)?;
+            let registry_mru_keys = if include_file_mru {
+                wcleaner_windows::discover_office_mru_registry_keys()
+            } else {
+                Vec::new()
+            };
+            let file_mru_targets = if include_file_mru {
+                office_history_targets("file-mru")?
+            } else {
+                Vec::new()
+            };
+            let selected_file_mru_targets = if category.as_deref() == Some("file-mru") {
+                select_automatic_cleanup_targets(&file_mru_targets, &selected_cleanup_targets)?
+            } else {
+                file_mru_targets.clone()
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "file_categories": file_categories,
                     "registry_mru_keys": registry_mru_keys,
-                    "file_mru_approval_fingerprint": cleanup_target_set_fingerprint(&file_mru_targets),
-                    "file_mru_target_count": file_mru_targets.len(),
+                    "file_mru_approval_fingerprint": cleanup_target_set_fingerprint(&selected_file_mru_targets),
+                    "file_mru_target_count": selected_file_mru_targets.len(),
+                    "file_mru_automatic_candidate_count": file_mru_targets.len(),
+                    "file_mru_target_identity_preview": file_mru_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
+                    "file_mru_selected_target_identities": selected_file_mru_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
                     "office_running": !wcleaner_windows::office_processes_running().is_empty(),
                     "running_process_ids": wcleaner_windows::office_processes_running().iter().map(|process| process.process_id).collect::<Vec<_>>(),
                     "delete_blocked_when_running": true,

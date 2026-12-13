@@ -10,7 +10,7 @@ Verified locally in read-only mode on Windows Server 2022: Windows recent/jump-l
 
 Explicit gaps:
 
-- No deletion/consent workflow, negative-control proof, locked-file handling, application-running checks, zgx UI, or operation-history integration exists yet.
+- zgx UI, negative-control proof, locked-file handling, and complete application-running coverage remain incomplete. CLI deletion/consent, exact target selection, operation history, and Office process blocking exist.
 - Windows event logs, Prefetch, thumbnail/icon caches, shell bags, activity timeline, typed paths, RunMRU, and Office version-specific registry/file locations are not yet covered.
 - Office measurement requires fixture VMs with real supported Office versions before coverage can be claimed.
 
@@ -23,3 +23,5 @@ Office scan output is now structured as precise file categories plus `registry_m
 Office scans now report running Office process IDs, and cleanup refuses to run when WinWord/Excel/PowerPoint/Outlook/OneNote/Access/Visio/Project processes are present, with a second check immediately before execution. Local evidence: no Office processes were running and the empty cleanup remained `already_clear`; locked-file behavior still needs a populated disposable fixture.
 
 Windows and Office scans now bind exact reviewed target sets to cleanup through SHA-256 approval fingerprints. Windows file categories fingerprint direct-child file/directory targets; Office `office-recent` uses the same file-set binding and `file-mru` fingerprints exact registry key/value targets. `windows-history scan` emitted fingerprints for all three local categories; `office-history scan` enumerated zero local MRU targets and still emitted the deterministic empty-set fingerprint. Wrong-fingerprint negative controls exited `3` before worker launch or mutation for both Windows and Office cleanup. Correct-fingerprint destructive round-trips remain intentionally unverified outside a disposable fixture VM.
+
+Windows and Office scans now accept optional `--category` plus repeatable exact `--cleanup-target <identity>` selections. A category-specific read-only scan emits target identity previews and the fingerprint for the selected subset; cleanup rescans and requires every selection to match exactly one current target before mutation. Omitting `--category` with selections exits target-invalid because Windows/Office scans otherwise combine independent target sets. Synthetic APPDATA evidence on Windows Server 2022 x64: two Recent-file targets produced one full-set fingerprint, selecting only `one.lnk` produced one selected target and a different fingerprint, and omitting `--category` exited 4 as structured `target_invalid`. Correct-fingerprint destructive validation remains disposable-VM-only.
