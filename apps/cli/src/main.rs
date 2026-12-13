@@ -249,6 +249,8 @@ enum ScanCommand {
         max_depth: usize,
         #[arg(long, default_value_t = 10_000)]
         max_entries: usize,
+        #[arg(long = "exclude")]
+        exclusions: Vec<String>,
     },
     Registry {
         #[arg(long)]
@@ -263,6 +265,8 @@ enum ScanCommand {
         max_depth: usize,
         #[arg(long, default_value_t = 10_000)]
         max_entries: usize,
+        #[arg(long = "exclude")]
+        exclusions: Vec<String>,
     },
 }
 
@@ -361,6 +365,8 @@ enum UninstallCommand {
         max_depth: usize,
         #[arg(long, default_value_t = 10_000)]
         max_entries: usize,
+        #[arg(long = "exclude")]
+        exclusions: Vec<String>,
     },
     ExecuteVendor {
         #[arg(long)]
@@ -381,6 +387,8 @@ enum UninstallCommand {
         max_depth: usize,
         #[arg(long, default_value_t = 10_000)]
         max_entries: usize,
+        #[arg(long = "exclude")]
+        exclusions: Vec<String>,
     },
 }
 
@@ -608,6 +616,7 @@ fn main() -> anyhow::Result<()> {
                     intensity,
                     max_depth,
                     max_entries,
+                    exclusions,
                 },
         } => {
             if !approve {
@@ -705,7 +714,7 @@ fn main() -> anyhow::Result<()> {
                 wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                     roots: wcleaner_windows::file_scan_roots_for_install(entry),
                     intensity: scan_level.clone(),
-                    custom_exclusions: vec![],
+                    custom_exclusions: exclusions.clone(),
                     max_depth,
                     max_entries,
                 });
@@ -714,7 +723,7 @@ fn main() -> anyhow::Result<()> {
                 &wcleaner_scanner::RegistryScanOptions {
                     roots: wcleaner_windows::registry_scan_roots_for_install(entry),
                     intensity: scan_level.clone(),
-                    custom_exclusions: vec![],
+                    custom_exclusions: exclusions.clone(),
                     max_depth,
                     max_entries,
                     cancel_after_entries: None,
@@ -876,6 +885,7 @@ fn main() -> anyhow::Result<()> {
                     intensity,
                     max_depth,
                     max_entries,
+                    exclusions,
                 },
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?;
@@ -918,7 +928,7 @@ fn main() -> anyhow::Result<()> {
                 wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                     roots: wcleaner_windows::file_scan_roots_for_install(entry),
                     intensity: scan_level.clone(),
-                    custom_exclusions: vec![],
+                    custom_exclusions: exclusions.clone(),
                     max_depth,
                     max_entries,
                 });
@@ -927,7 +937,7 @@ fn main() -> anyhow::Result<()> {
                 &wcleaner_scanner::RegistryScanOptions {
                     roots: wcleaner_windows::registry_scan_roots_for_install(entry),
                     intensity: scan_level,
-                    custom_exclusions: vec![],
+                    custom_exclusions: exclusions.clone(),
                     max_depth,
                     max_entries,
                     cancel_after_entries: None,
@@ -1500,6 +1510,7 @@ fn main() -> anyhow::Result<()> {
                     intensity,
                     max_depth,
                     max_entries,
+                    exclusions,
                 },
         } => {
             let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
@@ -1508,7 +1519,7 @@ fn main() -> anyhow::Result<()> {
                     "explicit CLI scan root",
                 )],
                 intensity: intensity.into(),
-                custom_exclusions: vec![],
+                custom_exclusions: exclusions.clone(),
                 max_depth,
                 max_entries,
             });
@@ -1523,6 +1534,7 @@ fn main() -> anyhow::Result<()> {
                     match_terms,
                     max_depth,
                     max_entries,
+                    exclusions,
                 },
         } => {
             let report = wcleaner_scanner::scan_registry_roots(
@@ -1540,7 +1552,7 @@ fn main() -> anyhow::Result<()> {
                         match_terms,
                     }],
                     intensity: wcleaner_core::ScanIntensity::Safe,
-                    custom_exclusions: vec![],
+                    custom_exclusions: exclusions.clone(),
                     max_depth,
                     max_entries,
                     cancel_after_entries: None,

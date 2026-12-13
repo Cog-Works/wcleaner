@@ -26,3 +26,5 @@ Inventory list/export now support `--offset` and `--limit` paging and include st
 Uninstall planning now embeds automatically selected leftover file/registry targets in the proposed operation plan before computing the approval fingerprint, so the previewed approval covers both the vendor uninstall target and the exact proposed cleanup scope. Locally verified with Docker Desktop: one install target plus four automatic cleanup targets were included in the read-only plan. Execution remains disabled pending guided selection/review.
 
 `inventory details --stable-id` now returns read-only entry metadata, identity hash, derived file/registry scan roots, and vendor-uninstall resolution when safe. Locally verified against Docker Desktop on Windows Server 2022. Entry editing and maintenance/repair actions remain absent.
+
+File/registry scan, uninstall planning, and staged uninstall execution now accept repeated `--exclude` rules and thread them into ownership/exclusion assessment. Commands were locally checked for argument wiring; exclusion semantics remain conservative and manual-review oriented rather than silent deletion guarantees.
