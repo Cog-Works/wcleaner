@@ -17,3 +17,6 @@ The execution engine is the shared planning/checkpoint/recovery layer intended f
 ## Remaining safety gates
 
 The engine does not yet run vendor uninstallers, delete files, alter registry data, or change startup entries. Real executors must first enforce exact approved-target revalidation, backup verification, low-disk preflight, cancellation propagation, account scoping, and the typed elevated-worker boundary.
+
+
+The engine includes an `ElevatedItemExecutor` that maps exact targets to typed worker operations while retaining per-item checkpoints outside the worker.

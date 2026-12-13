@@ -88,3 +88,6 @@ Vendor uninstall execution is typed to approved install-entry stable IDs, re-res
 
 
 DeleteApprovedTargets now stages and verifies registry backups for all approved registry targets before any mutation, then executes approved file quarantines and exact registry key/value deletions in order. Install-entry targets are rejected in this operation and must use the separate typed vendor uninstall operation first. A failure stops later targets and reports the completed prefix. `WCLEANER_BACKUP_VAULT` exists only as a local test harness override so integration tests can use disposable vaults; production launchers must not set it.
+
+
+The contract now has exact per-item registry delete operations in addition to the batch operation. `DeleteRegistryKey` and `DeleteRegistryValue` must exactly match an approved registry target; a value inside a shared key does not authorize deleting its parent key. The engine can connect these operations through the authenticated elevated session so per-item journaling remains outside the worker.

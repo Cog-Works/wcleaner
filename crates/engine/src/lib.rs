@@ -1,6 +1,8 @@
 use serde::Serialize;
 use thiserror::Error;
-use wcleaner_core::{Approval, ApprovalError, CleanupTarget, OperationPlan};
+use wcleaner_core::{
+    Approval, ApprovalError, CleanupTarget, OperationPlan, PrivilegedOperation, PrivilegedRequest,
+};
 use wcleaner_storage::{OperationItemState, OperationState, StorageError, Store};
 
 #[derive(Debug, Error)]
@@ -56,6 +58,84 @@ impl ItemExecutor for QuarantineExecutor<'_> {
         )
         .map_err(|error| error.to_string())?;
         serde_json::to_value(&manifest).map_err(|error| error.to_string())
+    }
+}
+
+pub struct ElevatedItemExecutor {
+    session: wcleaner_windows::ElevatedIpcSession,
+    plan: OperationPlan,
+    approval: Approval,
+    now_epoch_seconds: u64,
+}
+
+impl ElevatedItemExecutor {
+    pub fn connect(
+        plan: &OperationPlan,
+        approval: &Approval,
+        now_epoch_seconds: u64,
+    ) -> Result<Self, String> {
+        let session = wcleaner_windows::launch_authenticated_worker_session(&plan.id)
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            session,
+            plan: plan.clone(),
+            approval: approval.clone(),
+            now_epoch_seconds,
+        })
+    }
+}
+
+fn privileged_delete_operation_for_target(
+    operation_id: &str,
+    target: &CleanupTarget,
+) -> Result<PrivilegedOperation, String> {
+    match target {
+        CleanupTarget::File { path } | CleanupTarget::Directory { path } => {
+            Ok(PrivilegedOperation::QuarantineFile {
+                operation_id: operation_id.into(),
+                path: path.clone(),
+            })
+        }
+        CleanupTarget::RegistryKey { path, view } => Ok(PrivilegedOperation::DeleteRegistryKey {
+            operation_id: operation_id.into(),
+            key_path: path.clone(),
+            view: view.clone(),
+        }),
+        CleanupTarget::RegistryValue {
+            key_path,
+            value_name,
+            view,
+        } => Ok(PrivilegedOperation::DeleteRegistryValue {
+            operation_id: operation_id.into(),
+            key_path: key_path.clone(),
+            value_name: value_name.clone(),
+            view: view.clone(),
+        }),
+        CleanupTarget::InstallEntry { .. } => {
+            Err("install entries require typed vendor uninstall orchestration".into())
+        }
+    }
+}
+
+impl ItemExecutor for ElevatedItemExecutor {
+    fn execute(&mut self, target: &CleanupTarget) -> Result<serde_json::Value, String> {
+        let operation = privileged_delete_operation_for_target(&self.plan.id, target)?;
+        let request = PrivilegedRequest {
+            plan: self.plan.clone(),
+            approval: self.approval.clone(),
+            operation,
+            executing_user_sid: self.plan.requested_by_sid.clone(),
+            now_epoch_seconds: self.now_epoch_seconds,
+        };
+        let response = self
+            .session
+            .send_request(&request)
+            .map_err(|error| error.to_string())?;
+        if response.get("status").and_then(serde_json::Value::as_str) == Some("completed") {
+            Ok(response)
+        } else {
+            Err(format!("elevated worker failed approved item: {response}"))
+        }
     }
 }
 
@@ -364,5 +444,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "fixture");
+    }
+
+    #[test]
+    fn privileged_delete_operation_for_target_maps_exact_types() {
+        let file = CleanupTarget::File {
+            path: r"C:\Fixture
+ile.txt"
+                .into(),
+        };
+        assert!(matches!(
+            privileged_delete_operation_for_target("op", &file),
+            Ok(PrivilegedOperation::QuarantineFile { .. })
+        ));
+        let install = CleanupTarget::InstallEntry {
+            stable_id: "fixture".into(),
+        };
+        assert!(privileged_delete_operation_for_target("op", &install).is_err());
     }
 }

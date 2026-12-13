@@ -182,6 +182,17 @@ pub enum PrivilegedOperation {
         operation_id: OperationId,
         backup_id: String,
     },
+    DeleteRegistryKey {
+        operation_id: OperationId,
+        key_path: String,
+        view: RegistryView,
+    },
+    DeleteRegistryValue {
+        operation_id: OperationId,
+        key_path: String,
+        value_name: String,
+        view: RegistryView,
+    },
     DeleteApprovedTargets {
         operation_id: OperationId,
     },
@@ -198,6 +209,8 @@ impl PrivilegedOperation {
             | Self::RestoreRegistryKey { operation_id, .. }
             | Self::QuarantineFile { operation_id, .. }
             | Self::RestoreQuarantinedFile { operation_id, .. }
+            | Self::DeleteRegistryKey { operation_id, .. }
+            | Self::DeleteRegistryValue { operation_id, .. }
             | Self::DeleteApprovedTargets { operation_id }
             | Self::RunVendorUninstaller { operation_id } => operation_id,
         }
@@ -256,6 +269,41 @@ pub fn validate_privileged_request(
                     normalized == approved || normalized.starts_with(&(approved + "\\"))
                 }
                 _ => false,
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::DeleteRegistryKey { key_path, view, .. } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::RegistryKey { path, view: approved_view }
+                        if path.eq_ignore_ascii_case(key_path) && approved_view == view
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::DeleteRegistryValue {
+            key_path,
+            value_name,
+            view,
+            ..
+        } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::RegistryValue {
+                        key_path: approved_key,
+                        value_name: approved_value,
+                        view: approved_view
+                    }
+                        if approved_key.eq_ignore_ascii_case(key_path)
+                            && approved_value == value_name
+                            && approved_view == view
+                )
             });
             if !approved {
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
@@ -601,6 +649,41 @@ mod tests {
         assert_eq!(
             validate_privileged_request(&changed),
             Err(PrivilegedRequestError::Approval(ApprovalError::ChangedPlan))
+        );
+    }
+
+    #[test]
+    fn exact_registry_delete_operations_must_match_approved_targets() {
+        let mut plan = plan(AccountScope::Machine);
+        plan.targets = vec![CleanupTarget::RegistryValue {
+            key_path: r"HKCU\Software\Vendor".into(),
+            value_name: "Owned".into(),
+            view: RegistryView::X64,
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::DeleteRegistryValue {
+                operation_id: plan.id.clone(),
+                key_path: r"HKCU\Software\Vendor".into(),
+                value_name: "Owned".into(),
+                view: RegistryView::X64,
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+
+        let invalid = request_for(
+            &plan,
+            PrivilegedOperation::DeleteRegistryKey {
+                operation_id: plan.id.clone(),
+                key_path: r"HKCU\Software\Vendor".into(),
+                view: RegistryView::X64,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
         );
     }
 
