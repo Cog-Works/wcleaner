@@ -27,12 +27,12 @@ cargo run -p wcleaner-fixtures --bin wcleaner-fixture-lab -- reset C:\wcleaner-f
 cargo run -p wcleaner-fixtures --bin wcleaner-fixture-lab -- delta C:\reference-lab C:\candidate-lab C:\candidate-lab\delta.json
 ```
 
-`reset` first validates the marker in `wcleaner-fixture-lab.json` and refuses unmarked or broad roots. It deletes only the marked disposable lab root before recreating pristine state. Keep each lab in its own empty directory.
+`create` requires an empty directory or an already marked fixture lab; it refuses a populated unmarked directory so pre-existing files cannot later be exposed to reset. `reset` first validates the marker in `wcleaner-fixture-lab.json`, rejects symlink/junction redirection before deleting anything, and refuses unmarked or broad roots. It deletes only the marked disposable lab root before recreating pristine state. Keep each lab in its own empty directory.
 
 ## Manifests, snapshots, and deltas
 
 - `wcleaner-fixture-lab.json` is the schema-2 lab manifest: package identities, synthetic registry ground truth, file roles, and pristine snapshot.
-- `fixture-manifest.json` is the schema-1 compatibility manifest used by the original fixture API.
+- `fixture-manifest.json` is the schema-1 compatibility manifest used by the original fixture API. It retains the original absolute `path` and `sha256_like_digest` fields for existing readers and contains only the legacy file-fixture subset; new consumers should use the schema-2 lab manifest instead.
 - `pristine-snapshot.json` contains sorted relative paths, sizes, and SHA-256 digests for payload files.
 - Delta exports contain only relative paths, fixture roles, digests, and change counts. They intentionally omit absolute roots so exports do not disclose user profile paths or other personal machine data.
 - `NegativeControls` and `SharedRuntime` changes are counted separately so tests fail loudly when protected or shared data is affected.
@@ -41,4 +41,4 @@ Lab metadata files are excluded from payload snapshots. Registry state is repres
 
 ## Verification contract
 
-The fixture tests verify that repeated generation is byte-for-byte deterministic, reset restores the pristine manifest after modification/deletion/addition, MSI/EXE/broken/shared-runtime/multi-user/Unicode/side-by-side cases are represented, delta exports count protected and shared-runtime changes, and reset refuses an unmarked directory.
+The fixture tests verify that repeated generation is byte-for-byte deterministic, reset restores the pristine manifest after modification/deletion/addition, MSI/EXE/broken/shared-runtime/multi-user/Unicode/side-by-side cases are represented, schema-1 readers keep their original field shape, delta exports count protected and shared-runtime changes without counting a previous report, creation refuses populated unmarked directories, and reset refuses unmarked or redirected directories before deletion.

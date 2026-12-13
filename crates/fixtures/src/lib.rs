@@ -33,8 +33,20 @@ pub enum FixtureRole {
     UnrelatedNegativeControl,
 }
 
+/// Schema-one fixture file retained for the original fixture API.
+///
+/// New schema-two lab manifests use `FixtureLabFile` instead so exported data does
+/// not contain operator-specific absolute paths.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FixtureFile {
+    pub path: PathBuf,
+    pub sha256_like_digest: String,
+    pub bytes: u64,
+    pub role: FixtureRole,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FixtureLabFile {
     /// Path relative to the fixture lab root. Keeping this relative is deliberate:
     /// exported manifests and deltas must not disclose the operator's profile path.
     pub relative_path: PathBuf,
@@ -122,7 +134,7 @@ pub struct FixtureLabManifest {
     pub lab_kind: String,
     pub packages: Vec<FixturePackage>,
     pub registry: Vec<FixtureRegistryValue>,
-    pub files: Vec<FixtureFile>,
+    pub files: Vec<FixtureLabFile>,
     pub pristine_snapshot: Vec<FixtureFileState>,
 }
 
@@ -168,7 +180,7 @@ pub fn create_file_fixture(root: &Path) -> Result<FileFixtureManifest, FixtureEr
     let lab = create_fixture_lab(root)?;
     Ok(FileFixtureManifest {
         schema_version: 1,
-        files: lab.files,
+        files: legacy_files(root, &lab.files)?,
     })
 }
 
@@ -179,6 +191,7 @@ pub fn create_file_fixture(root: &Path) -> Result<FileFixtureManifest, FixtureEr
 /// state is represented directly so tests do not execute unknown setup code.
 pub fn create_fixture_lab(root: &Path) -> Result<FixtureLabManifest, FixtureError> {
     std::fs::create_dir_all(root)?;
+    validate_create_root(root)?;
 
     let seeds = file_seeds();
     for seed in &seeds {
@@ -199,7 +212,7 @@ pub fn create_fixture_lab(root: &Path) -> Result<FixtureLabManifest, FixtureErro
     let snapshot = capture_file_state(root)?;
     let files = snapshot
         .iter()
-        .map(|state| FixtureFile {
+        .map(|state| FixtureLabFile {
             relative_path: state.relative_path.clone(),
             sha256_digest: state.sha256_digest.clone(),
             bytes: state.bytes,
@@ -229,7 +242,7 @@ pub fn create_fixture_lab(root: &Path) -> Result<FixtureLabManifest, FixtureErro
         Path::new(LEGACY_FILE_MANIFEST_FILE),
         &serde_json::to_vec_pretty(&FileFixtureManifest {
             schema_version: 1,
-            files,
+            files: legacy_files(root, &files)?,
         })?,
     )?;
     write_bytes_checked(
@@ -246,14 +259,15 @@ pub fn create_fixture_lab(root: &Path) -> Result<FixtureLabManifest, FixtureErro
 /// unmarked roots so tests cannot accidentally treat a normal directory as disposable.
 pub fn reset_fixture_lab(root: &Path) -> Result<FixtureLabManifest, FixtureError> {
     validate_reset_root(root)?;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            return Err(FixtureError::UnsafeRoot(path.display().to_string()));
+    let entries = std::fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()?;
+    for entry in &entries {
+        if is_reparse_point(&entry.path())? {
+            return Err(FixtureError::UnsafeRoot(entry.path().display().to_string()));
         }
-        if file_type.is_dir() {
+    }
+    for entry in entries {
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
             std::fs::remove_dir_all(path)?;
         } else {
             std::fs::remove_file(path)?;
@@ -292,8 +306,10 @@ pub fn export_reference_candidate_delta(
     output: &Path,
 ) -> Result<FixtureDelta, FixtureError> {
     let reference_manifest = read_fixture_lab_manifest(reference_root).ok();
-    let reference = capture_file_state(reference_root)?;
-    let candidate = capture_file_state(candidate_root)?;
+    let mut reference = capture_file_state(reference_root)?;
+    let mut candidate = capture_file_state(candidate_root)?;
+    exclude_output_state(reference_root, output, &mut reference)?;
+    exclude_output_state(candidate_root, output, &mut candidate)?;
     let reference_map = states_by_path(reference);
     let candidate_map = states_by_path(candidate);
     let role_by_path = reference_manifest
@@ -379,10 +395,58 @@ pub fn export_reference_candidate_delta(
     Ok(delta)
 }
 
+fn is_reparse_point(path: &Path) -> Result<bool, FixtureError> {
+    let metadata = path.symlink_metadata()?;
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        Ok(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+fn exclude_output_state(
+    root: &Path,
+    output: &Path,
+    states: &mut Vec<FixtureFileState>,
+) -> Result<(), FixtureError> {
+    let root_absolute = std::path::absolute(root)?;
+    let output_absolute = std::path::absolute(output)?;
+    if let Ok(relative_output) = output_absolute.strip_prefix(&root_absolute) {
+        states.retain(|state| state.relative_path.as_path() != relative_output);
+    }
+    Ok(())
+}
+
+fn validate_create_root(root: &Path) -> Result<(), FixtureError> {
+    let mut entries = std::fs::read_dir(root)?;
+    if entries.next().is_none() {
+        return Ok(());
+    }
+    match read_fixture_lab_manifest(root) {
+        Ok(_) => Ok(()),
+        Err(FixtureError::MissingLab(_)) => Err(FixtureError::UnsafeRoot(format!(
+            "{} is not empty and is not a marked disposable fixture lab",
+            root.display()
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
 fn validate_reset_root(root: &Path) -> Result<(), FixtureError> {
     read_fixture_lab_manifest(root)?;
-    if root.symlink_metadata()?.file_type().is_symlink() {
-        return Err(FixtureError::UnsafeRoot(root.display().to_string()));
+    for ancestor in root.ancestors() {
+        if is_reparse_point(ancestor)? {
+            return Err(FixtureError::UnsafeRoot(ancestor.display().to_string()));
+        }
     }
     let component_count = root.components().count();
     if component_count < 3 || root.parent().is_none() {
@@ -463,6 +527,37 @@ fn sha256_hex(bytes: &[u8]) -> String {
         write!(&mut hex, "{byte:02x}").expect("writing to a string cannot fail");
     }
     format!("sha256-{hex}")
+}
+
+fn legacy_files(root: &Path, files: &[FixtureLabFile]) -> Result<Vec<FixtureFile>, FixtureError> {
+    files
+        .iter()
+        .filter(|file| {
+            !matches!(
+                file.role,
+                FixtureRole::InstallerMedia | FixtureRole::RegistryGroundTruth
+            )
+        })
+        .map(|file| {
+            let path = root.join(&file.relative_path);
+            let bytes = std::fs::read(&path)?;
+            Ok(FixtureFile {
+                path,
+                sha256_like_digest: stable_fixture_digest(&bytes),
+                bytes: file.bytes,
+                role: file.role.clone(),
+            })
+        })
+        .collect()
+}
+
+fn stable_fixture_digest(bytes: &[u8]) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("fnv1a64-{hash:016x}")
 }
 
 fn installer_media(kind: &str, package_id: &str, version: &str) -> Vec<u8> {
@@ -807,11 +902,13 @@ mod tests {
         let first = create_file_fixture(temp.path()).unwrap();
         let second = create_file_fixture(temp.path()).unwrap();
         assert_eq!(first, second);
+        assert!(first.files.iter().all(|file| file.path.exists()));
+        assert!(first.files.iter().all(|file| file.path.is_absolute()));
         assert!(
             first
                 .files
                 .iter()
-                .all(|file| temp.path().join(&file.relative_path).exists())
+                .all(|file| file.sha256_like_digest.starts_with("fnv1a64-"))
         );
         assert!(
             first
@@ -907,9 +1004,104 @@ mod tests {
         assert_eq!(delta.modified, 1);
         assert_eq!(delta.protected_control_changes, 1);
         assert_eq!(delta.shared_runtime_changes, 1);
-        let exported = std::fs::read_to_string(output).unwrap();
+        let exported = std::fs::read_to_string(&output).unwrap();
         assert!(!exported.contains(&reference.path().display().to_string()));
         assert!(!exported.contains(&candidate.path().display().to_string()));
+
+        let repeated =
+            export_reference_candidate_delta(reference.path(), candidate.path(), &output).unwrap();
+        assert_eq!(delta, repeated);
+    }
+
+    #[test]
+    fn create_refuses_a_populated_unmarked_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("keep.txt");
+        std::fs::write(&existing, b"pre-existing user data").unwrap();
+
+        let error = create_fixture_lab(temp.path()).unwrap_err();
+        assert!(matches!(error, FixtureError::UnsafeRoot(_)));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"pre-existing user data");
+    }
+
+    #[test]
+    fn schema_one_manifest_keeps_original_fields_and_roles() {
+        let temp = tempfile::tempdir().unwrap();
+        create_fixture_lab(temp.path()).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(temp.path().join(LEGACY_FILE_MANIFEST_FILE)).unwrap(),
+        )
+        .unwrap();
+        let files = manifest["files"].as_array().unwrap();
+        assert!(!files.is_empty());
+        for file in files {
+            let object = file.as_object().unwrap();
+            assert_eq!(object.len(), 4);
+            for key in ["path", "sha256_like_digest", "bytes", "role"] {
+                assert!(object.contains_key(key), "missing schema-one key {key}");
+            }
+            assert!(
+                file["path"]
+                    .as_str()
+                    .unwrap()
+                    .contains(temp.path().to_string_lossy().as_ref())
+            );
+            assert!(
+                file["sha256_like_digest"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("fnv1a64-")
+            );
+            assert!(!matches!(
+                file["role"].as_str().unwrap(),
+                "InstallerMedia" | "RegistryGroundTruth"
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reset_rejects_redirected_parents_and_links_before_deleting() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual_parent = temp.path().join("actual");
+        std::fs::create_dir_all(&actual_parent).unwrap();
+        let lab = actual_parent.join("lab");
+        create_fixture_lab(&lab).unwrap();
+
+        let linked_parent = temp.path().join("linked-parent");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &linked_parent.to_string_lossy(),
+                &actual_parent.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let redirected_lab = linked_parent.join("lab");
+        let error = reset_fixture_lab(&redirected_lab).unwrap_err();
+        assert!(matches!(error, FixtureError::UnsafeRoot(_)));
+        assert!(lab.join(LAB_MANIFEST_FILE).exists());
+
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let child_link = lab.join("redirected-child");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &child_link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let error = reset_fixture_lab(&lab).unwrap_err();
+        assert!(matches!(error, FixtureError::UnsafeRoot(_)));
+        assert!(lab.join(LAB_MANIFEST_FILE).exists());
     }
 
     #[test]
