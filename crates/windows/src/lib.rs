@@ -949,6 +949,62 @@ pub fn enumerate_hunter_window_identities(entries: &[InstallEntry]) -> Vec<Hunte
         .collect()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct RunningProcess {
+    pub process_id: u32,
+    pub executable_name: String,
+    pub executable_path: Option<String>,
+}
+
+pub fn enumerate_running_processes() -> Vec<RunningProcess> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp;
+    unsafe {
+        let snapshot = ToolHelp::CreateToolhelp32Snapshot(ToolHelp::TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() {
+            return Vec::new();
+        }
+        let mut processes = Vec::new();
+        let mut entry = ToolHelp::PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<ToolHelp::PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut has_entry = ToolHelp::Process32FirstW(snapshot, &mut entry) != 0;
+        while has_entry {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|character| *character == 0)
+                .unwrap_or(entry.szExeFile.len());
+            processes.push(RunningProcess {
+                process_id: entry.th32ProcessID,
+                executable_name: String::from_utf16_lossy(&entry.szExeFile[..end]),
+                executable_path: hunter_process_path(entry.th32ProcessID),
+            });
+            entry = ToolHelp::PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<ToolHelp::PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            has_entry = ToolHelp::Process32NextW(snapshot, &mut entry) != 0;
+        }
+        windows_sys::Win32::Foundation::CloseHandle(snapshot);
+        processes
+    }
+}
+
+pub fn browser_processes_running(browser: &wcleaner_browser::BrowserKind) -> Vec<RunningProcess> {
+    let executable = match browser {
+        wcleaner_browser::BrowserKind::Chrome => "chrome.exe",
+        wcleaner_browser::BrowserKind::Edge => "msedge.exe",
+        wcleaner_browser::BrowserKind::Firefox => "firefox.exe",
+        wcleaner_browser::BrowserKind::Opera => "opera.exe",
+        wcleaner_browser::BrowserKind::InternetExplorer => "iexplore.exe",
+    };
+    enumerate_running_processes()
+        .into_iter()
+        .filter(|process| process.executable_name.eq_ignore_ascii_case(executable))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

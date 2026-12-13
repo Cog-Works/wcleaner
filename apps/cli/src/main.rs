@@ -378,6 +378,8 @@ enum InventoryCommand {
         limit: Option<usize>,
     },
     Export {
+        #[arg(long)]
+        include_hidden: bool,
         #[arg(long, value_enum, default_value_t = InventoryOutputFormat::Json)]
         format: InventoryOutputFormat,
         #[arg(long)]
@@ -948,6 +950,7 @@ fn main() -> anyhow::Result<()> {
         Command::Inventory {
             command:
                 InventoryCommand::Export {
+                    include_hidden,
                     format,
                     output,
                     match_patterns,
@@ -957,6 +960,7 @@ fn main() -> anyhow::Result<()> {
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?
                 .into_iter()
+                .filter(|entry| include_hidden || !entry.hidden)
                 .filter(|entry| inventory_matches(entry, &match_patterns))
                 .skip(offset)
                 .take(limit.unwrap_or(usize::MAX))
@@ -990,6 +994,12 @@ fn main() -> anyhow::Result<()> {
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
             let mut categories = Vec::new();
             for root in roots {
+                let running_processes = wcleaner_windows::browser_processes_running(&root.browser);
+                let running_process_ids = running_processes
+                    .iter()
+                    .map(|process| process.process_id)
+                    .collect::<Vec<_>>();
+                let browser_running = !running_processes.is_empty();
                 let relative = match root.browser {
                     wcleaner_browser::BrowserKind::Chrome
                     | wcleaner_browser::BrowserKind::Edge
@@ -1036,7 +1046,10 @@ fn main() -> anyhow::Result<()> {
                         "issues": report.issues,
                         "truncated": report.truncated,
                         "content_enumerated": false,
-                        "read_only": true
+                        "read_only": true,
+                        "browser_running": browser_running,
+                        "running_process_ids": running_process_ids,
+                        "delete_blocked_when_running": browser_running
                     }));
                 }
             }
