@@ -334,6 +334,9 @@ fn automatic_junk_targets(
             cancelled: false,
         },
     )
+    .into_iter()
+    .filter(|target| matches!(target, wcleaner_core::CleanupTarget::File { .. }))
+    .collect()
 }
 
 fn junk_candidate_meets_age(
@@ -3643,7 +3646,8 @@ fn run() -> anyhow::Result<()> {
                         .file_name()
                         .map(|name| name.to_string_lossy())
                         .unwrap_or_default();
-                    candidate.logical_bytes > 0
+                    !candidate.is_directory
+                        && candidate.logical_bytes > 0
                         && !wcleaner_core::is_protected_user_document_name(&name)
                         && junk_candidate_meets_age(candidate, min_age_days)
                         && patterns
