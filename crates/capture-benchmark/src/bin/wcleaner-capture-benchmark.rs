@@ -31,6 +31,8 @@ enum Command {
         bulk_files: usize,
         #[arg(long, default_value_t = 0)]
         paused_noise_files: usize,
+        #[arg(long, default_value_t = 0)]
+        excluded_noise_files: usize,
         #[arg(long)]
         include_registry: bool,
         #[arg(long)]
@@ -81,6 +83,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             output,
             bulk_files,
             paused_noise_files,
+            excluded_noise_files,
             include_registry,
             etw_buffer_size_kb,
             etw_minimum_buffers,
@@ -93,6 +96,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             SyntheticBenchmarkOptions {
                 bulk_files,
                 paused_noise_files,
+                excluded_noise_files,
                 include_registry,
                 script_first_launch,
                 shell_first_launch,
@@ -136,6 +140,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
 struct SyntheticBenchmarkOptions {
     bulk_files: usize,
     paused_noise_files: usize,
+    excluded_noise_files: usize,
     include_registry: bool,
     script_first_launch: bool,
     shell_first_launch: bool,
@@ -150,6 +155,7 @@ fn run_synthetic(
     let SyntheticBenchmarkOptions {
         bulk_files,
         paused_noise_files,
+        excluded_noise_files,
         include_registry,
         script_first_launch,
         shell_first_launch,
@@ -180,6 +186,7 @@ fn run_synthetic(
             script_first_launch,
             shell_first_launch,
             0,
+            0,
         )
         .map(|_| ())
     });
@@ -201,6 +208,7 @@ fn run_synthetic(
                     script_first_launch,
                     shell_first_launch,
                     paused_noise_files,
+                    excluded_noise_files,
                     &mut captured_ms,
                 )
             },
@@ -218,6 +226,7 @@ fn run_synthetic(
                     script_first_launch,
                     shell_first_launch,
                     paused_noise_files,
+                    excluded_noise_files,
                     &mut captured_ms,
                 )
             },
@@ -225,6 +234,7 @@ fn run_synthetic(
     };
     let roles = operation_outcome.roles;
     let pause_ranges = operation_outcome.pause_ranges;
+    let excluded_paths = operation_outcome.excluded_paths;
     let trace_bytes = std::fs::metadata(&etl_path)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
@@ -249,6 +259,7 @@ fn run_synthetic(
     let ground_truth = synthetic_ground_truth_with_bulk_mode(bulk_files, script_first_launch);
     let report = compare_snapshot_with_events(CaptureComparisonInput {
         pause_ranges: &pause_ranges,
+        excluded_paths: &excluded_paths,
         root: &captured_target,
         ground_truth: &ground_truth,
         events: &trace.events,
@@ -279,6 +290,7 @@ fn run_synthetic(
 struct SyntheticOperationsOutcome {
     roles: BTreeMap<u32, ProcessRole>,
     pause_ranges: Vec<CapturePauseRange>,
+    excluded_paths: Vec<PathBuf>,
 }
 
 fn timed_synthetic_operations(
@@ -287,6 +299,7 @@ fn timed_synthetic_operations(
     script_first_launch: bool,
     shell_first_launch: bool,
     paused_noise_files: usize,
+    excluded_noise_files: usize,
     captured_ms: &mut u128,
 ) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
     let (elapsed, result) = measure_wall_clock(|| {
@@ -296,6 +309,7 @@ fn timed_synthetic_operations(
             script_first_launch,
             shell_first_launch,
             paused_noise_files,
+            excluded_noise_files,
         )
     });
     *captured_ms = elapsed;
@@ -308,6 +322,7 @@ fn perform_synthetic_operations(
     script_first_launch: bool,
     shell_first_launch: bool,
     paused_noise_files: usize,
+    excluded_noise_files: usize,
 ) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
     std::fs::create_dir_all(root.join("app"))?;
     std::fs::write(root.join("app").join("app.exe"), b"synthetic-app")?;
@@ -380,6 +395,16 @@ fn perform_synthetic_operations(
         wait_helper(first, "first launch")?;
     }
     wait_helper(noise, "unrelated noise")?;
+    let mut excluded_paths = Vec::new();
+    if excluded_noise_files > 0 {
+        let excluded_dir = root.join("excluded-noise");
+        std::fs::create_dir_all(&excluded_dir)?;
+        for index in 0..excluded_noise_files {
+            let path = excluded_dir.join(format!("excluded-{index:03}.dat"));
+            std::fs::write(&path, b"excluded-noise")?;
+        }
+        excluded_paths.push(excluded_dir);
+    }
     let mut pause_ranges = Vec::new();
     if paused_noise_files > 0 {
         let started_system_time = format_capture_system_time(SystemTime::now());
@@ -400,6 +425,7 @@ fn perform_synthetic_operations(
     Ok(SyntheticOperationsOutcome {
         roles,
         pause_ranges,
+        excluded_paths,
     })
 }
 

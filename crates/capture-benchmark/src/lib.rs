@@ -130,6 +130,17 @@ pub struct CaptureBenchmarkReport {
     pub fallback: IncompleteTraceFallback,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_measurement: Option<CapturePauseMeasurement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusion_measurement: Option<CaptureExclusionMeasurement>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureExclusionMeasurement {
+    pub excluded_paths: usize,
+    pub kernel_events_in_excluded_paths: usize,
+    pub kernel_events_after_filtering: usize,
+    pub snapshot_observations_in_excluded_paths: usize,
+    pub snapshot_observations_after_filtering: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1134,6 +1145,7 @@ pub fn synthetic_ground_truth_with_bulk_mode(
 
 pub struct CaptureComparisonInput<'a> {
     pub pause_ranges: &'a [CapturePauseRange],
+    pub excluded_paths: &'a [PathBuf],
     pub root: &'a Path,
     pub ground_truth: &'a [KnownInstallOperation],
     pub events: &'a [KernelFileEvent],
@@ -1148,12 +1160,56 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
     let after = snapshot_file_tree(input.root, 100_000);
     let empty = wcleaner_scanner::FileSystemSnapshot::default();
     let diff = diff_file_snapshots(&empty, &after);
-    let snapshot_observations = snapshot_observations(&diff);
+    let unfiltered_snapshot_observations = snapshot_observations(&diff);
+    let snapshot_excluded_count = unfiltered_snapshot_observations
+        .iter()
+        .filter(|observation| {
+            path_is_excluded_observation(
+                &observation.observed_path,
+                input.root,
+                input.excluded_paths,
+            )
+        })
+        .count();
+    let snapshot_observations = unfiltered_snapshot_observations
+        .into_iter()
+        .filter(|observation| {
+            !path_is_excluded_observation(
+                &observation.observed_path,
+                input.root,
+                input.excluded_paths,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut exclusion_filtered_events = Vec::new();
+    let mut excluded_event_count = 0usize;
+    if !input.excluded_paths.is_empty() {
+        for event in input.events {
+            if event_is_in_excluded_path(event, input.excluded_paths) {
+                excluded_event_count += 1;
+            } else {
+                exclusion_filtered_events.push(event.clone());
+            }
+        }
+    }
+    let events_before_pause = if input.excluded_paths.is_empty() {
+        input.events
+    } else {
+        exclusion_filtered_events.as_slice()
+    };
+    let exclusion_measurement =
+        (!input.excluded_paths.is_empty()).then_some(CaptureExclusionMeasurement {
+            excluded_paths: input.excluded_paths.len(),
+            kernel_events_in_excluded_paths: excluded_event_count,
+            kernel_events_after_filtering: events_before_pause.len(),
+            snapshot_observations_in_excluded_paths: snapshot_excluded_count,
+            snapshot_observations_after_filtering: snapshot_observations.len(),
+        });
     let mut filtered_events = Vec::new();
     let mut paused_event_count = 0usize;
     let mut missing_timestamp_count = 0usize;
     if !input.pause_ranges.is_empty() {
-        for event in input.events {
+        for event in events_before_pause {
             if event.system_time.is_none() {
                 missing_timestamp_count += 1;
                 filtered_events.push(event.clone());
@@ -1165,7 +1221,7 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
         }
     }
     let events = if input.pause_ranges.is_empty() {
-        input.events
+        events_before_pause
     } else {
         filtered_events.as_slice()
     };
@@ -1208,7 +1264,48 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
         completeness: input.completeness,
         fallback: incomplete_trace_fallback(input.completeness),
         pause_measurement,
+        exclusion_measurement,
     }
+}
+
+fn event_is_in_excluded_path(event: &KernelFileEvent, excluded_paths: &[PathBuf]) -> bool {
+    event
+        .file_name
+        .as_deref()
+        .is_some_and(|file_name| path_is_excluded(file_name, excluded_paths))
+}
+
+fn path_is_excluded(file_name: &str, excluded_paths: &[PathBuf]) -> bool {
+    let event_path = normalize_path_identity(file_name);
+    excluded_paths.iter().any(|path| {
+        let excluded = normalize_path_identity(&path.display().to_string());
+        let excluded = excluded.trim_end_matches('\\');
+        !excluded.is_empty()
+            && (event_path == excluded
+                || event_path
+                    .strip_prefix(excluded)
+                    .is_some_and(|suffix| suffix.starts_with('\\')))
+    })
+}
+
+fn path_is_excluded_observation(
+    observed_path: &str,
+    root: &Path,
+    excluded_paths: &[PathBuf],
+) -> bool {
+    let observed = normalize_path_identity(observed_path);
+    let root_identity = normalize_path_identity(&root.display().to_string());
+    excluded_paths.iter().any(|path| {
+        let excluded = normalize_path_identity(&path.display().to_string());
+        let Some(relative_exclusion) = relative_event_path(&excluded, &root_identity) else {
+            return false;
+        };
+        relative_exclusion.is_empty()
+            || observed == relative_exclusion
+            || observed
+                .strip_prefix(&relative_exclusion)
+                .is_some_and(|suffix| suffix.starts_with('\\'))
+    })
 }
 
 fn normalized_capture_system_time(value: &str) -> Option<String> {
@@ -1975,6 +2072,63 @@ mod tests {
     }
 
     #[test]
+    fn excluded_paths_filter_file_events_without_path_prefix_confusion() {
+        let directory = tempfile::tempdir().unwrap();
+        let excluded = directory.path().join("excluded-noise");
+        let inside_event = KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            process_id: Some(42),
+            task: "Create".into(),
+            file_name: Some(excluded.join("one.dat").display().to_string()),
+            ..KernelFileEvent::default()
+        };
+        let sibling_event = KernelFileEvent {
+            file_name: Some(
+                directory
+                    .path()
+                    .join("excluded-noise-other")
+                    .join("one.dat")
+                    .display()
+                    .to_string(),
+            ),
+            ..inside_event.clone()
+        };
+        let process_event = KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            file_name: None,
+            ..inside_event.clone()
+        };
+        std::fs::create_dir_all(&excluded).unwrap();
+        std::fs::write(excluded.join("one.dat"), b"excluded").unwrap();
+        let sibling_dir = directory.path().join("excluded-noise-other");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::write(sibling_dir.join("one.dat"), b"sibling").unwrap();
+        let excluded_paths = vec![excluded];
+        let roles = BTreeMap::new();
+        let events = vec![inside_event, sibling_event, process_event];
+        let report = compare_snapshot_with_events(CaptureComparisonInput {
+            pause_ranges: &[],
+            excluded_paths: &excluded_paths,
+            root: directory.path(),
+            ground_truth: &[],
+            events: &events,
+            process_roles: &roles,
+            baseline_wall_clock_millis: 0,
+            captured_wall_clock_millis: 0,
+            trace_bytes: 0,
+            completeness: TraceCompleteness::Complete,
+        });
+        let measurement = report.exclusion_measurement.unwrap();
+        assert_eq!(measurement.kernel_events_in_excluded_paths, 1);
+        assert_eq!(measurement.kernel_events_after_filtering, 2);
+        assert_eq!(measurement.snapshot_observations_in_excluded_paths, 2);
+        assert_eq!(measurement.snapshot_observations_after_filtering, 2);
+        assert_eq!(report.snapshot.observations, 2);
+    }
+
+    #[test]
     fn paused_kernel_events_are_excluded_from_event_comparison() {
         let directory = tempfile::tempdir().unwrap();
         let paused_event = KernelFileEvent {
@@ -1993,6 +2147,7 @@ mod tests {
         let roles = BTreeMap::new();
         let report = compare_snapshot_with_events(CaptureComparisonInput {
             pause_ranges: &ranges,
+            excluded_paths: &[],
             root: directory.path(),
             ground_truth: &[],
             events: &[paused_event],
