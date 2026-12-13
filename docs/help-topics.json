@@ -271,15 +271,16 @@
       "module": "browser",
       "title": "Browser extensions",
       "summary": "Review browser profiles and extensions with profile isolation before removal.",
-      "document": "docs/browser-extensions.md",
+      "document": "docs/help/browser-extension-review.md",
       "keywords": [
         "browser extensions",
         "profiles",
-        "remove extension"
+        "remove extension",
+        "managed policy"
       ],
       "destructive": true,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli browser extensions"
     },
     {
       "topic_id": "browser-history",
@@ -302,15 +303,17 @@
       "module": "privacy",
       "title": "Windows and Office history",
       "summary": "Review Windows and Office usage-history cleanup categories and privacy effects.",
-      "document": "docs/privacy-history.md",
+      "document": "docs/help/privacy-history-cleanup.md",
       "keywords": [
         "office history",
         "windows history",
-        "privacy"
+        "privacy",
+        "jump lists",
+        "file mru"
       ],
       "destructive": true,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli windows-history scan"
     },
     {
       "topic_id": "junk-cleaner",
