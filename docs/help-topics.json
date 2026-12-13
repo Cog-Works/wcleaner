@@ -213,46 +213,49 @@
       "module": "traced-programs",
       "title": "Traced programs library",
       "summary": "Import, search, rename, export, and delete validated installation trace logs.",
-      "document": "docs/trace-library.md",
+      "document": "docs/help/traced-programs.md",
       "keywords": [
         "traced programs",
         "logs",
         "library",
-        "export"
+        "export",
+        "archive exchange"
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-trace-archive inspect --archive <ARCHIVE>"
     },
     {
       "topic_id": "install-tracing",
       "module": "traced-programs",
       "title": "Installation tracing",
       "summary": "Understand normalized installation traces, redaction, incomplete captures, and replay review.",
-      "document": "docs/install-tracing.md",
+      "document": "docs/help/traced-programs.md",
       "keywords": [
         "install tracing",
         "monitor setup",
-        "trace"
+        "trace",
+        "snapshot diff"
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli trace snapshot --root <PATH> --output <OUTPUT>"
     },
     {
       "topic_id": "hunter-mode",
       "module": "hunter",
       "title": "Hunter mode",
       "summary": "Identify a window or application target before choosing an action; ambiguous targets fail closed.",
-      "document": "docs/hunter-mode.md",
+      "document": "docs/help/hunter-mode.md",
       "keywords": [
         "hunter",
         "picker",
-        "window target"
+        "window target",
+        "ambiguous target"
       ],
       "destructive": true,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli hunter windows"
     },
     {
       "topic_id": "windows-apps",
@@ -341,15 +344,17 @@
       "module": "startup",
       "title": "Autorun Manager",
       "summary": "Review and reversibly change startup entries without damaging unrelated values.",
-      "document": "docs/autoruns.md",
+      "document": "docs/help/startup-management.md",
       "keywords": [
         "autoruns",
         "startup",
-        "enable disable"
+        "enable disable",
+        "services",
+        "scheduled tasks"
       ],
       "destructive": true,
       "requires_elevation": true,
-      "cli_command": null
+      "cli_command": "wcleaner-cli autoruns list"
     },
     {
       "topic_id": "windows-tools",
