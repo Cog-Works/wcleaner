@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-13.1`  
+Evidence version: `2026-12-13.2`  
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -11,9 +11,9 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | --- | --- | --- |
 | Rust/zgx Windows x64 build | Pass | `cargo check`, tests, and release build complete locally. |
 | Desktop process startup | Partial | `wcleaner-desktop.exe` starts and remains running. |
-| Accessibility tree | Partial | UI Automation exposes the window title and composed controls in a minimal zgx hello diagnostic. |
-| Visual presentation on this VM | **Blocked** | zgx windows present as black/empty in both Direct3D and software-raster attempts. This may be a VM/display-driver/DirectComposition limitation rather than application logic, but it is not yet evidence of rendering success. |
-| 10k-row virtual list performance | Not yet measured | Requires visible rendering or a validated headless rendering probe. |
+| Accessibility tree | Partial | The smoke inventory node is a `ScrollView` with `size_of_set=10000` and non-empty bounds in the 10k-row fixture. Narrator behavior remains untested. |
+| Visual presentation on this VM | **Blocked** | zgx reports `raster window made` and `first frame presented`, but the window remains visually blank/transparent and preserves pixels from windows behind it. This may be a VM/display-driver/DirectComposition limitation rather than application logic, but it is not evidence of rendering success. |
+| 10k-row virtual list performance | Partial structural measurement | `ZGX_RENDERER=raster ZGX_PROFILE=1 wcleaner-desktop --smoke-test --fixture-rows=10000`: 150 paced frames over 2.5 s, 60.0 fps, max frame gap 16.67 ms, working set 54.1 to 56.1 MiB. This measures scheduling/scene structure while scrolling; because visible presentation is blocked, it is not full rendering evidence. |
 | Narrator at 100–200% DPI | Not yet measured | Requires interactive Windows client VMs with controlled DPI. |
 | Legacy Windows 7/8/8.1 and Server matrix | Not yet measured | Requires resettable VM lab. |
 

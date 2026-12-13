@@ -29,6 +29,8 @@ pub enum WindowsAdapterError {
     Registry(#[from] windows_result::Error),
     #[error("disk space unavailable for {path}: {detail}")]
     DiskSpace { path: String, detail: String },
+    #[error("Windows API failure in {operation}: {detail}")]
+    Os { operation: String, detail: String },
     #[error(
         "insufficient free space at {path}: required {required_bytes} bytes, available {available_bytes} bytes"
     )]
@@ -254,6 +256,40 @@ pub fn registry_scan_roots_for_install(entry: &InstallEntry) -> Vec<RegistryScan
         left.key_path.eq_ignore_ascii_case(&right.key_path) && left.view == right.view
     });
     roots
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcessMemoryUsage {
+    pub working_set_bytes: u64,
+    pub peak_working_set_bytes: u64,
+    pub pagefile_bytes: u64,
+}
+
+pub fn current_process_memory_usage() -> Result<ProcessMemoryUsage, WindowsAdapterError> {
+    let mut counters =
+        windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS::default();
+    counters.cb = std::mem::size_of_val(&counters) as u32;
+    // SAFETY: `counters` is a valid writable PROCESS_MEMORY_COUNTERS whose
+    // cb field matches its size, and the process handle is borrowed only for
+    // the duration of the call.
+    let result = unsafe {
+        windows_sys::Win32::System::ProcessStatus::GetProcessMemoryInfo(
+            GetCurrentProcess().0,
+            &mut counters,
+            counters.cb,
+        )
+    };
+    if result == 0 {
+        return Err(WindowsAdapterError::Os {
+            operation: "GetProcessMemoryInfo".into(),
+            detail: std::io::Error::last_os_error().to_string(),
+        });
+    }
+    Ok(ProcessMemoryUsage {
+        working_set_bytes: counters.WorkingSetSize as u64,
+        peak_working_set_bytes: counters.PeakWorkingSetSize as u64,
+        pagefile_bytes: counters.PagefileUsage as u64,
+    })
 }
 
 pub fn discover_desktop_installs() -> Result<Vec<InstallEntry>, WindowsAdapterError> {
