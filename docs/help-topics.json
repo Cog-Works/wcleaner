@@ -1,0 +1,385 @@
+{
+  "schema_version": 1,
+  "topics": [
+    {
+      "topic_id": "programs-inventory",
+      "module": "programs",
+      "title": "Programs inventory",
+      "summary": "Find installed desktop applications and inspect identity, versions, publishers, sizes, and visibility flags.",
+      "document": "docs/inventory-discovery.md",
+      "keywords": [
+        "programs",
+        "inventory",
+        "installed apps"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "uninstall-wizard",
+      "module": "uninstaller",
+      "title": "Standard uninstall wizard",
+      "summary": "Start a vendor uninstaller only after identity revalidation, preview, approval, and recovery preflight.",
+      "document": "docs/vendor-uninstall.md",
+      "keywords": [
+        "uninstall",
+        "vendor wizard",
+        "remove program"
+      ],
+      "destructive": true,
+      "requires_elevation": true,
+      "cli_command": null
+    },
+    {
+      "topic_id": "file-leftovers",
+      "module": "leftovers",
+      "title": "File and folder leftovers",
+      "summary": "Review bounded file leftover evidence across install and profile locations before cleanup.",
+      "document": "docs/file-scanning.md",
+      "keywords": [
+        "leftovers",
+        "files",
+        "folders",
+        "scan"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "registry-leftovers",
+      "module": "leftovers",
+      "title": "Registry leftovers",
+      "summary": "Review registry leftovers in both registry views without guessing shared keys.",
+      "document": "docs/registry-scanning.md",
+      "keywords": [
+        "registry",
+        "leftovers",
+        "scan"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "ownership-review",
+      "module": "leftovers",
+      "title": "Ownership and exclusions",
+      "summary": "Understand why shared, protected, ambiguous, or excluded items are skipped rather than guessed.",
+      "document": "docs/ownership-policy.md",
+      "keywords": [
+        "ownership",
+        "exclude",
+        "shared",
+        "protected"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "backup-manager",
+      "module": "backup-manager",
+      "title": "Backup Manager",
+      "summary": "Inspect backup integrity, retention, size, and restore options before changing leftovers.",
+      "document": "docs/backup-manager.md",
+      "keywords": [
+        "backup",
+        "manager",
+        "restore backup"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "selective-restore",
+      "module": "backup-manager",
+      "title": "Selective restore",
+      "summary": "Restore selected backed-up files or registry values while preserving unrelated current state.",
+      "document": "docs/help/selective-restore.md",
+      "keywords": [
+        "selective restore",
+        "restore backup",
+        "rollback"
+      ],
+      "destructive": false,
+      "requires_elevation": true,
+      "cli_command": null
+    },
+    {
+      "topic_id": "registry-backup",
+      "module": "backup-manager",
+      "title": "Registry backup and rollback",
+      "summary": "Understand typed registry backup, selective value rollback, and recovery limits.",
+      "document": "docs/registry-backup.md",
+      "keywords": [
+        "registry backup",
+        "restore backup",
+        "rollback"
+      ],
+      "destructive": false,
+      "requires_elevation": true,
+      "cli_command": null
+    },
+    {
+      "topic_id": "restore-points",
+      "module": "recovery",
+      "title": "Restore point preflight",
+      "summary": "Check whether Windows restore points are available before destructive cleanup.",
+      "document": "docs/restore-points.md",
+      "keywords": [
+        "restore point",
+        "preflight",
+        "recovery"
+      ],
+      "destructive": false,
+      "requires_elevation": true,
+      "cli_command": null
+    },
+    {
+      "topic_id": "operation-recovery",
+      "module": "recovery",
+      "title": "Interrupted operation recovery",
+      "summary": "Resume or roll back journaled work safely after cancellation, crash, or reboot.",
+      "document": "docs/execution-recovery.md",
+      "keywords": [
+        "recovery",
+        "interrupted",
+        "restart",
+        "rollback"
+      ],
+      "destructive": false,
+      "requires_elevation": true,
+      "cli_command": null
+    },
+    {
+      "topic_id": "operation-history",
+      "module": "history",
+      "title": "Operation history",
+      "summary": "Find operation summaries, failures, and recovery evidence in local history.",
+      "document": "docs/operation-history.md",
+      "keywords": [
+        "history",
+        "operation",
+        "failure details"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "traced-programs",
+      "module": "traced-programs",
+      "title": "Traced programs library",
+      "summary": "Import, search, rename, export, and delete validated installation trace logs.",
+      "document": "docs/trace-library.md",
+      "keywords": [
+        "traced programs",
+        "logs",
+        "library",
+        "export"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "install-tracing",
+      "module": "traced-programs",
+      "title": "Installation tracing",
+      "summary": "Understand normalized installation traces, redaction, incomplete captures, and replay review.",
+      "document": "docs/install-tracing.md",
+      "keywords": [
+        "install tracing",
+        "monitor setup",
+        "trace"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "hunter-mode",
+      "module": "hunter",
+      "title": "Hunter mode",
+      "summary": "Identify a window or application target before choosing an action; ambiguous targets fail closed.",
+      "document": "docs/hunter-mode.md",
+      "keywords": [
+        "hunter",
+        "picker",
+        "window target"
+      ],
+      "destructive": true,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "windows-apps",
+      "module": "windows-apps",
+      "title": "Windows apps",
+      "summary": "Inventory, reset, or remove Store and preinstalled Windows apps with account-scope awareness.",
+      "document": "docs/windows-apps.md",
+      "keywords": [
+        "windows apps",
+        "store apps",
+        "reset",
+        "remove"
+      ],
+      "destructive": true,
+      "requires_elevation": true,
+      "cli_command": null
+    },
+    {
+      "topic_id": "browser-extensions",
+      "module": "browser",
+      "title": "Browser extensions",
+      "summary": "Review browser profiles and extensions with profile isolation before removal.",
+      "document": "docs/browser-extensions.md",
+      "keywords": [
+        "browser extensions",
+        "profiles",
+        "remove extension"
+      ],
+      "destructive": true,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "browser-history",
+      "module": "browser",
+      "title": "Browser history cleanup",
+      "summary": "Clean per-profile browser history only after understanding privacy and profile scope.",
+      "document": "docs/browser-history.md",
+      "keywords": [
+        "browser history",
+        "privacy",
+        "profiles"
+      ],
+      "destructive": true,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "privacy-history",
+      "module": "privacy",
+      "title": "Windows and Office history",
+      "summary": "Review Windows and Office usage-history cleanup categories and privacy effects.",
+      "document": "docs/privacy-history.md",
+      "keywords": [
+        "office history",
+        "windows history",
+        "privacy"
+      ],
+      "destructive": true,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "junk-cleaner",
+      "module": "junk",
+      "title": "Junk file cleanup",
+      "summary": "Configure junk categories, age filters, and exclusions before reversible cleanup.",
+      "document": "docs/junk-cleaner.md",
+      "keywords": [
+        "junk files",
+        "cleanup",
+        "configure"
+      ],
+      "destructive": true,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "autoruns",
+      "module": "startup",
+      "title": "Autorun Manager",
+      "summary": "Review and reversibly change startup entries without damaging unrelated values.",
+      "document": "docs/autoruns.md",
+      "keywords": [
+        "autoruns",
+        "startup",
+        "enable disable"
+      ],
+      "destructive": true,
+      "requires_elevation": true,
+      "cli_command": null
+    },
+    {
+      "topic_id": "windows-tools",
+      "module": "windows-tools",
+      "title": "Windows Tools",
+      "summary": "Search and launch Windows administrative tools while understanding launch versus completion.",
+      "document": "docs/windows-tools.md",
+      "keywords": [
+        "windows tools",
+        "launcher",
+        "administrative tools"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "evidence-erasure",
+      "module": "erasure",
+      "title": "Irreversible evidence erasure",
+      "summary": "Understand separate permanent deletion and why it is isolated from routine recoverable cleanup.",
+      "document": "docs/help/irreversible-actions.md",
+      "keywords": [
+        "erase irreversible",
+        "permanent deletion",
+        "evidence erasure"
+      ],
+      "destructive": true,
+      "requires_elevation": true,
+      "cli_command": null
+    },
+    {
+      "topic_id": "cli",
+      "module": "cli",
+      "title": "Command line",
+      "summary": "Use CLI inventory, export, preview, and machine-readable output without bypassing approval policy.",
+      "document": "docs/cli.md",
+      "keywords": [
+        "cli",
+        "command line",
+        "export"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "diagnostics",
+      "module": "support",
+      "title": "Support diagnostics",
+      "summary": "Review a redacted diagnostic export before sharing it; nothing is uploaded automatically.",
+      "document": "docs/diagnostics.md",
+      "keywords": [
+        "diagnostics",
+        "support",
+        "redacted export"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "licensing",
+      "module": "support",
+      "title": "Licensing and distribution",
+      "summary": "Understand the free MIT distribution model and absence of activation or entitlement gates.",
+      "document": "docs/licensing-decision.md",
+      "keywords": [
+        "license",
+        "activation",
+        "commercial"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    }
+  ]
+}

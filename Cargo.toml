@@ -15,6 +15,7 @@ members = [
     "apps/elevated-worker",
     "crates/core",
     "crates/fixtures",
+    "crates/help",
     "crates/licensing",
     "crates/scanner",
     "crates/storage",
