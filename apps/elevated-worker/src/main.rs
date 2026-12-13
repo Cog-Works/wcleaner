@@ -2,37 +2,158 @@ use anyhow::Context;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use wcleaner_core::{
-    PRIVILEGED_IPC_PROTOCOL_VERSION, PrivilegedOperation, PrivilegedRequest,
+    CleanupTarget, PRIVILEGED_IPC_PROTOCOL_VERSION, PrivilegedOperation, PrivilegedRequest,
     PrivilegedSessionHello, validate_privileged_request,
 };
 
+struct WorkerDiskSpaceProbe;
+
+impl wcleaner_backup::DiskSpaceProbe for WorkerDiskSpaceProbe {
+    fn ensure_free_space(
+        &self,
+        vault: &std::path::Path,
+        required_bytes: u64,
+    ) -> Result<(), String> {
+        wcleaner_windows::ensure_free_space(vault, required_bytes)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
+fn backup_vault_path() -> std::path::PathBuf {
+    std::path::Path::new(r"C:\ProgramData")
+        .join("WCleaner")
+        .join("BackupVault")
+}
+
+fn file_target_for_path(path: &str) -> CleanupTarget {
+    if std::path::Path::new(path).is_dir() {
+        CleanupTarget::Directory { path: path.into() }
+    } else {
+        CleanupTarget::File { path: path.into() }
+    }
+}
+
 fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
-    match &request.operation {
+    let vault = backup_vault_path();
+    let needs_vault = matches!(
+        request.operation,
+        PrivilegedOperation::BackupRegistryKey { .. }
+            | PrivilegedOperation::RestoreRegistryKey { .. }
+            | PrivilegedOperation::QuarantineFile { .. }
+            | PrivilegedOperation::RestoreQuarantinedFile { .. }
+    );
+    if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
+        return serde_json::json!({
+            "status": "failed",
+            "operation": request.operation,
+            "detail": format!("backup vault protection failed: {error}")
+        });
+    }
+    let result = match &request.operation {
         PrivilegedOperation::CreateRestorePoint { operation_id } => {
-            match wcleaner_windows::create_uninstall_restore_point(&format!(
+            wcleaner_windows::create_uninstall_restore_point(&format!(
                 "WCleaner operation {operation_id}"
-            )) {
-                Ok(receipt) => serde_json::json!({
-                    "status": "completed",
-                    "operation": request.operation,
+            ))
+            .map(|receipt| {
+                serde_json::json!({
                     "restore_point": {
                         "sequence_number": receipt.sequence_number,
                         "begin_status": receipt.begin_status,
                         "end_status": receipt.end_status,
                         "verified_enumerated": false
                     }
-                }),
-                Err(error) => serde_json::json!({
-                    "status": "failed",
-                    "operation": request.operation,
-                    "detail": error.to_string()
-                }),
-            }
+                })
+            })
+            .map_err(|error| error.to_string())
         }
-        _ => serde_json::json!({
-            "status": "unsupported",
+        PrivilegedOperation::BackupRegistryKey {
+            operation_id,
+            key_path,
+            view,
+        } => {
+            let io = wcleaner_windows::WindowsRegistryBackupIo::default();
+            wcleaner_backup::registry::backup_registry_key(
+                &io,
+                &vault,
+                operation_id,
+                view,
+                key_path,
+                request.now_epoch_seconds,
+            )
+            .map(|manifest| serde_json::json!({"registry_backup": manifest}))
+            .map_err(|error| error.to_string())
+        }
+        PrivilegedOperation::RestoreRegistryKey {
+            operation_id,
+            backup_id,
+        } => {
+            let verification = wcleaner_backup::registry::verify_registry_backup(&vault, backup_id)
+                .map_err(|error| error.to_string())
+                .and_then(|manifest| {
+                    if manifest.operation_id == *operation_id {
+                        Ok(())
+                    } else {
+                        Err("registry backup belongs to a different operation".to_string())
+                    }
+                });
+            verification.and_then(|()| {
+                let mut io = wcleaner_windows::WindowsRegistryBackupIo::default();
+                wcleaner_backup::registry::restore_registry_backup(&mut io, &vault, backup_id)
+                    .map(|snapshot| serde_json::json!({"restored_registry_key": snapshot.key_path}))
+                    .map_err(|error| error.to_string())
+            })
+        }
+        PrivilegedOperation::QuarantineFile { operation_id, path } => {
+            let target = file_target_for_path(path);
+            wcleaner_backup::quarantine_path(
+                std::path::Path::new(path),
+                &vault,
+                operation_id,
+                &target,
+                request.now_epoch_seconds,
+                &WorkerDiskSpaceProbe,
+            )
+            .map(|manifest| serde_json::json!({"file_backup": manifest}))
+            .map_err(|error| error.to_string())
+        }
+        PrivilegedOperation::RestoreQuarantinedFile {
+            operation_id,
+            backup_id,
+        } => {
+            let verification = wcleaner_backup::verify_backup(&vault, backup_id)
+                .map_err(|error| error.to_string())
+                .and_then(|manifest| {
+                    if manifest.operation_id == *operation_id {
+                        Ok(())
+                    } else {
+                        Err("file backup belongs to a different operation".to_string())
+                    }
+                });
+            verification.and_then(|()| {
+                wcleaner_backup::restore_backup(&vault, backup_id, None)
+                    .map(|manifest| serde_json::json!({"restored_file_backup": manifest.backup_id}))
+                    .map_err(|error| error.to_string())
+            })
+        }
+        _ => {
+            return serde_json::json!({
+                "status": "unsupported",
+                "operation": request.operation,
+                "detail": "operation execution is not implemented yet"
+            });
+        }
+    };
+    match result {
+        Ok(payload) => serde_json::json!({
+            "status": "completed",
             "operation": request.operation,
-            "detail": "operation execution is not implemented yet"
+            "result": payload
+        }),
+        Err(error) => serde_json::json!({
+            "status": "failed",
+            "operation": request.operation,
+            "detail": error
         }),
     }
 }

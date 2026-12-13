@@ -1813,6 +1813,113 @@ fn ipc_random_hex(byte_count: usize) -> Result<String, ElevatedIpcError> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum VaultSecurityError {
+    #[error("failed to create backup vault: {0}")]
+    Create(String),
+    #[error("failed to initialize backup vault security: {0}")]
+    Security(String),
+}
+
+pub fn ensure_protected_backup_vault(vault: &std::path::Path) -> Result<(), VaultSecurityError> {
+    std::fs::create_dir_all(vault)
+        .map_err(|error| VaultSecurityError::Create(error.to_string()))?;
+    restrict_directory_to_system_and_administrators(vault)
+}
+
+fn restrict_directory_to_system_and_administrators(
+    path: &std::path::Path,
+) -> Result<(), VaultSecurityError> {
+    use windows::Win32::Foundation::{GENERIC_ALL, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
+        SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+        TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    };
+    use windows::core::{PCWSTR, PWSTR, w};
+
+    let mut system_sid = windows::Win32::Security::PSID(std::ptr::null_mut());
+    let mut administrators_sid = windows::Win32::Security::PSID(std::ptr::null_mut());
+    // SAFETY: both output pointers reference distinct valid PSID values. The
+    // returned SID allocations are released with LocalFree before every return
+    // after conversion succeeds.
+    unsafe {
+        ConvertStringSidToSidW(w!("S-1-5-18"), &mut system_sid)
+            .map_err(|error| VaultSecurityError::Security(error.to_string()))?;
+        ConvertStringSidToSidW(w!("S-1-5-32-544"), &mut administrators_sid).map_err(|error| {
+            let _ = LocalFree(Some(HLOCAL(system_sid.0)));
+            VaultSecurityError::Security(error.to_string())
+        })?;
+    }
+
+    let trustee = |sid: windows::Win32::Security::PSID, trustee_type| TRUSTEE_W {
+        pMultipleTrustee: std::ptr::null_mut(),
+        MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+        TrusteeForm: TRUSTEE_IS_SID,
+        TrusteeType: trustee_type,
+        ptstrName: PWSTR(sid.0.cast()),
+    };
+    let entries = [
+        windows::Win32::Security::Authorization::EXPLICIT_ACCESS_W {
+            grfAccessPermissions: GENERIC_ALL.0,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            Trustee: trustee(system_sid, TRUSTEE_IS_USER),
+        },
+        windows::Win32::Security::Authorization::EXPLICIT_ACCESS_W {
+            grfAccessPermissions: GENERIC_ALL.0,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            Trustee: trustee(administrators_sid, TRUSTEE_IS_WELL_KNOWN_GROUP),
+        },
+    ];
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: `entries` outlives the call and each trustee references a valid
+    // SID allocation. `acl` is a valid output pointer and the returned ACL is
+    // freed with LocalFree after SetNamedSecurityInfoW no longer needs it.
+    let result = unsafe { SetEntriesInAclW(Some(&entries), None, &mut acl) };
+    if result.0 != 0 {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(system_sid.0)));
+            let _ = LocalFree(Some(HLOCAL(administrators_sid.0)));
+        }
+        return Err(VaultSecurityError::Security(
+            std::io::Error::from_raw_os_error(result.0 as i32).to_string(),
+        ));
+    }
+
+    let path_wide = registry_wide(&path.to_string_lossy());
+    // SAFETY: `path_wide` is null-terminated UTF-16 and outlives the call.
+    // `acl` is a valid ACL allocated by SetEntriesInAclW. Owner, group, and
+    // SACL are left unchanged; the protected DACL replaces inherited access.
+    let result = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR(path_wide.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(acl),
+            None,
+        )
+    };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(acl.cast())));
+        let _ = LocalFree(Some(HLOCAL(system_sid.0)));
+        let _ = LocalFree(Some(HLOCAL(administrators_sid.0)));
+    }
+    if result.0 != 0 {
+        return Err(VaultSecurityError::Security(
+            std::io::Error::from_raw_os_error(result.0 as i32).to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod registry_encoding_tests {
     use super::*;
@@ -1869,6 +1976,14 @@ mod registry_encoding_tests {
         assert_eq!(first.len(), 64);
         assert_ne!(first, second);
         assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn protected_vault_acl_can_be_applied_to_a_disposable_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("vault");
+        ensure_protected_backup_vault(&vault).unwrap();
+        assert!(vault.is_dir());
     }
 
     #[test]

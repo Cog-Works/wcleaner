@@ -19,6 +19,8 @@ The vault currently supports recoverable file and directory quarantine for appro
 - Unicode file names and nested directories round-trip in tests.
 - The engine exposes a `QuarantineExecutor` for approved file/directory targets, but no broad product workflow invokes it yet.
 
+The elevated worker wires typed quarantine and restore operations to a fixed vault at `C:\ProgramData\WCleaner\BackupVault`. Before use, the vault DACL is replaced with inheritable full control for SYSTEM and Administrators only; operations fail before backup mutation if protection cannot be applied. Restore operations verify the manifest hash and require the backup operation ID to match the approved operation before restoration.
+
 ## Explicit gaps before WC-17 can close
 
 - Windows ACLs, ownership, timestamps, alternate streams, and shell Recycle Bin deletion are not yet preserved or used.
