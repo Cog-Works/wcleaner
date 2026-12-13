@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 use wcleaner_core::{
-    CandidateAssessment, Confidence, EvidenceKind, OwnershipEvidence, RegistryView, ScanIntensity,
-    assess_candidate, normalize_path,
+    CandidateAssessment, CandidateDisposition, CleanupTarget, Confidence, EvidenceKind,
+    OwnershipEvidence, RegistryView, ScanIntensity, assess_candidate, normalize_path,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -428,10 +428,168 @@ fn path_display(path: &Path) -> String {
     normalize_path(&path.to_string_lossy())
 }
 
+pub fn automatic_cleanup_targets(
+    file_report: &FileScanReport,
+    registry_report: &RegistryScanReport,
+) -> Vec<CleanupTarget> {
+    let mut targets = Vec::new();
+    let selected_directories = file_report
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.is_directory
+                && candidate.assessment.disposition == CandidateDisposition::Candidate
+        })
+        .map(|candidate| format!("{}\\", candidate.path.trim_end_matches("\\")))
+        .collect::<Vec<_>>();
+    for candidate in &file_report.candidates {
+        if candidate.assessment.disposition != CandidateDisposition::Candidate {
+            continue;
+        }
+        if !candidate.is_directory
+            && selected_directories
+                .iter()
+                .any(|directory| candidate.path.starts_with(directory))
+        {
+            continue;
+        }
+        if candidate.is_directory {
+            targets.push(CleanupTarget::Directory {
+                path: candidate.path.clone(),
+            });
+        } else {
+            targets.push(CleanupTarget::File {
+                path: candidate.path.clone(),
+            });
+        }
+    }
+
+    let selected_keys = registry_report
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.kind == RegistryCandidateKind::Key
+                && candidate.assessment.disposition == CandidateDisposition::Candidate
+        })
+        .map(|candidate| {
+            format!(
+                "{}\\",
+                candidate.key_path.trim_end_matches("\\").to_lowercase()
+            )
+        })
+        .collect::<Vec<_>>();
+    for candidate in &registry_report.candidates {
+        if candidate.assessment.disposition != CandidateDisposition::Candidate {
+            continue;
+        }
+        let normalized_key = candidate.key_path.to_lowercase();
+        let covered_by_parent = selected_keys.iter().any(|key| {
+            normalized_key.starts_with(key) && normalized_key != key.trim_end_matches("\\")
+        });
+        if covered_by_parent {
+            continue;
+        }
+        match candidate.kind {
+            RegistryCandidateKind::Key => targets.push(CleanupTarget::RegistryKey {
+                path: candidate.key_path.clone(),
+                view: candidate.view.clone(),
+            }),
+            RegistryCandidateKind::Value => {
+                if let Some(value_name) = &candidate.value_name {
+                    let parent_selected = selected_keys
+                        .iter()
+                        .any(|key| key.trim_end_matches("\\") == normalized_key);
+                    if !parent_selected {
+                        targets.push(CleanupTarget::RegistryValue {
+                            key_path: candidate.key_path.clone(),
+                            value_name: value_name.clone(),
+                            view: candidate.view.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use wcleaner_core::CandidateDisposition;
+
+    #[test]
+    fn automatic_cleanup_targets_suppresses_descendants_and_manual_review() {
+        let assessment = |disposition| CandidateAssessment {
+            disposition,
+            reasons: vec![],
+        };
+        let files = FileScanReport {
+            candidates: vec![
+                FileCandidate {
+                    path: r"c:ixture".into(),
+                    is_directory: true,
+                    is_link: false,
+                    logical_bytes: 0,
+                    reclaimable_bytes: 0,
+                    assessment: assessment(CandidateDisposition::Candidate),
+                },
+                FileCandidate {
+                    path: r"c:ixture\child.exe".into(),
+                    is_directory: false,
+                    is_link: false,
+                    logical_bytes: 1,
+                    reclaimable_bytes: 1,
+                    assessment: assessment(CandidateDisposition::Candidate),
+                },
+                FileCandidate {
+                    path: r"c:ixture\shared.dll".into(),
+                    is_directory: false,
+                    is_link: false,
+                    logical_bytes: 1,
+                    reclaimable_bytes: 1,
+                    assessment: assessment(CandidateDisposition::ManualReview),
+                },
+            ],
+            issues: vec![],
+            truncated: false,
+        };
+        let registry = RegistryScanReport {
+            candidates: vec![
+                RegistryCandidate {
+                    key_path: r"HKCU\Software\Fixture".into(),
+                    value_name: None,
+                    view: RegistryView::X64,
+                    kind: RegistryCandidateKind::Key,
+                    shared_parent: false,
+                    assessment: assessment(CandidateDisposition::Candidate),
+                },
+                RegistryCandidate {
+                    key_path: r"HKCU\Software\Fixture".into(),
+                    value_name: Some("Value".into()),
+                    view: RegistryView::X64,
+                    kind: RegistryCandidateKind::Value,
+                    shared_parent: true,
+                    assessment: assessment(CandidateDisposition::Candidate),
+                },
+                RegistryCandidate {
+                    key_path: r"HKCU\Software\Fixture\Child".into(),
+                    value_name: None,
+                    view: RegistryView::X64,
+                    kind: RegistryCandidateKind::Key,
+                    shared_parent: false,
+                    assessment: assessment(CandidateDisposition::Candidate),
+                },
+            ],
+            issues: vec![],
+            truncated: false,
+            cancelled: false,
+        };
+        let targets = automatic_cleanup_targets(&files, &registry);
+        assert_eq!(targets.len(), 2);
+        assert!(matches!(targets[0], CleanupTarget::Directory { .. }));
+        assert!(matches!(targets[1], CleanupTarget::RegistryKey { .. }));
+    }
 
     #[test]
     fn scan_deduplicates_overlapping_paths_and_hard_links() {

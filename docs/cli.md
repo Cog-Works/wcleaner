@@ -17,6 +17,6 @@ Explicit gaps:
 
 ## Standard uninstall planning
 
-`wcleaner-cli uninstall plan --stable-id <id>` performs a read-only standard-uninstall preview. It resolves exactly one inventory entry, validates the vendor command conservatively, creates an approval fingerprint containing the install identity hash, and summarizes bounded file/registry scan roots without deleting anything. Inventory list output now starts with the stable ID required by this command.
+`wcleaner-cli uninstall plan --stable-id <id>` performs a read-only standard-uninstall preview. It resolves exactly one inventory entry, validates the vendor command conservatively, creates an approval fingerprint containing the install identity hash, and summarizes bounded file/registry scan roots without deleting anything. It also derives automatic cleanup target candidates only from policy-approved evidence, suppressing descendants already covered by selected parent directories/keys and counting manual-review items separately. Inventory list output now starts with the stable ID required by this command.
 
 Execution remains unavailable in the CLI until guided recovery selection, review, journaling, and interactive cancellation are complete.

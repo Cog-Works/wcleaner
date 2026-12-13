@@ -482,6 +482,8 @@ fn main() -> anyhow::Result<()> {
                     cancel_after_entries: None,
                 },
             );
+            let automatic_cleanup_targets =
+                wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -503,6 +505,12 @@ fn main() -> anyhow::Result<()> {
                         "cancelled": registry_report.cancelled,
                         "preview": registry_report.candidates.iter().take(100).collect::<Vec<_>>(),
                         "issue_preview": registry_report.issues.iter().take(20).collect::<Vec<_>>(),
+                    },
+                    "automatic_cleanup": {
+                        "target_count": automatic_cleanup_targets.len(),
+                        "target_preview": automatic_cleanup_targets.iter().take(100).collect::<Vec<_>>(),
+                        "manual_review_count": file_report.candidates.iter().filter(|candidate| candidate.assessment.disposition == wcleaner_core::CandidateDisposition::ManualReview).count()
+                            + registry_report.candidates.iter().filter(|candidate| candidate.assessment.disposition == wcleaner_core::CandidateDisposition::ManualReview).count(),
                     },
                     "execution_enabled": false,
                     "note": "read-only plan; execution is not exposed until guided recovery and scan selection are complete"
