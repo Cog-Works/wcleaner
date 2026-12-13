@@ -7,6 +7,7 @@ WC-55 adds the `wcleaner-catalog` data-contract and cache library. It is transpo
 - Schema-one catalog bundles containing normalized WC-51 trace records with product identity, version, locale, and architecture metadata.
 - Ed25519-signed catalog indexes. Signing is an offline operation over the canonical serialized index payload; no signing key or network service is required by the desktop client.
 - Key rotation through trusted key identifiers and generation-time validity windows. Unknown keys, generation outside a key's validity window, malformed signatures, and tampered payloads are rejected.
+- Schema-one trusted-key pinning files. Pins contain only public verifying-key hex, key IDs, and validity windows; validation rejects unsupported schemas, empty pin sets, duplicate/unsafe key IDs, malformed keys, and inverted validity windows. `TrustedKeys::try_new` gives callers fail-closed validation rather than silently accepting malformed trust configuration.
 - Schema and reader-version checks plus monotonically increasing index versions to reject rollback installs.
 - Immutable content-addressed bundles. Downloads are byte-count and SHA-256 checked, parsed, shape-validated, written to a temporary sibling file, and then renamed into place so a partially written object never receives the final immutable name.
 - Record validation before publication/cache use: product identity must be present, normalized traces must use the supported schema, traces must be non-empty, and blocked or incomplete trace records cannot be published.
@@ -22,10 +23,10 @@ WC-55 adds the `wcleaner-catalog` data-contract and cache library. It is transpo
 
 ## Verification coverage
 
-Unit tests cover valid signed installation, tampered signatures, damaged/truncated downloads, corrupted cached bundles, revoked records, stale-index rejection for new downloads, stale last-known-good use during disconnected startup, index rollback rejection, generation-time key rotation, and rejection of empty or blocked trace records.
+Unit tests cover valid signed installation, tampered signatures, damaged/truncated downloads, corrupted cached bundles, revoked records, stale-index rejection for new downloads, stale last-known-good use during disconnected startup, index rollback rejection, generation-time key rotation, trusted-key-store loading, malformed trust-configuration rejection, and rejection of empty or blocked trace records.
 
 ## Explicit gaps
 
-- No HTTP/CDN transport, update scheduler, publishing pipeline UI, production signing-key ceremony, or planner integration exists yet.
+- No HTTP/CDN transport, update scheduler, publishing pipeline UI, production signing-key ceremony/distribution process, or planner integration exists yet. The pinning file format exists, but no production root key or distribution channel has been established.
 - Catalog provenance, reviewer identity, clean-room VM evidence, and per-application coverage metrics remain WC-54/WC-58 work.
 - Atomicity relies on same-directory temporary-file plus rename semantics for immutable content-addressed objects; replacement of mutable index pointers is avoided entirely.

@@ -51,7 +51,7 @@ wcleaner-catalog-benchmark evaluate-matches `
 
 `evaluate-matches` loads the last usable signed catalog offline, evaluates the schema-versioned benchmark case set, writes a schema-versioned run report, and compares regressions against either a prior run file or a bare `MatchBenchmarkReport` baseline. `catalog/benchmark-cases.example.json` documents the input format only; it is not measured coverage.
 
-Passing trusted keys on the command line is an operator/testing convenience. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
+Passing trusted keys on the command line is an operator/testing convenience. `evaluate-matches` instead accepts exactly one `--trusted-key-store <PATH>` using the schema-one pinning format documented in `docs/catalog-transport.md`; combining or omitting both trust forms fails closed. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
 
 ## Maintenance planning
 

@@ -11,6 +11,7 @@ use wcleaner_tracing::{
 };
 
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
+pub const TRUSTED_KEY_STORE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogRecord {
@@ -93,6 +94,20 @@ pub struct TrustedKey {
     pub valid_until_epoch_seconds: Option<u64>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrustedKeyPin {
+    pub key_id: String,
+    pub verifying_key_hex: String,
+    pub valid_from_epoch_seconds: u64,
+    pub valid_until_epoch_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrustedKeyStore {
+    pub schema_version: u32,
+    pub keys: Vec<TrustedKeyPin>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TrustedKeys {
     keys: Vec<TrustedKey>,
@@ -150,11 +165,26 @@ pub enum CatalogError {
     NoUsableIndex,
     #[error("catalog signing key generation failed")]
     KeyGeneration,
+    #[error("invalid catalog trust configuration: {0}")]
+    InvalidTrustConfiguration(String),
 }
 
 impl TrustedKeys {
     pub fn new(keys: Vec<TrustedKey>) -> Self {
         Self { keys }
+    }
+
+    pub fn try_new(keys: Vec<TrustedKey>) -> Result<Self, CatalogError> {
+        validate_trusted_keys(&keys)?;
+        Ok(Self { keys })
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     fn for_index(&self, key_id: &str, generated_at: u64) -> Result<&TrustedKey, CatalogError> {
@@ -199,6 +229,70 @@ pub fn trusted_key_from_hex(
         valid_from_epoch_seconds,
         valid_until_epoch_seconds,
     })
+}
+
+pub fn trusted_keys_from_store(store: &TrustedKeyStore) -> Result<TrustedKeys, CatalogError> {
+    if store.schema_version != TRUSTED_KEY_STORE_SCHEMA_VERSION {
+        return Err(CatalogError::InvalidTrustConfiguration(
+            "unsupported trusted key store schema".into(),
+        ));
+    }
+    let keys = store
+        .keys
+        .iter()
+        .map(|pin| {
+            trusted_key_from_hex(
+                pin.key_id.clone(),
+                &pin.verifying_key_hex,
+                pin.valid_from_epoch_seconds,
+                pin.valid_until_epoch_seconds,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    TrustedKeys::try_new(keys)
+}
+
+pub fn load_trusted_key_store(path: impl AsRef<Path>) -> Result<TrustedKeys, CatalogError> {
+    let store: TrustedKeyStore = serde_json::from_slice(&std::fs::read(path)?)?;
+    trusted_keys_from_store(&store)
+}
+
+fn validate_trusted_keys(keys: &[TrustedKey]) -> Result<(), CatalogError> {
+    let invalid = |detail: &str| CatalogError::InvalidTrustConfiguration(detail.into());
+    if keys.is_empty() {
+        return Err(invalid("at least one trusted key pin is required"));
+    }
+    let mut key_ids = BTreeSet::new();
+    for key in keys {
+        if !valid_trusted_key_id(&key.key_id) {
+            return Err(invalid(
+                "trusted key id is empty or contains unsafe characters",
+            ));
+        }
+        if !key_ids.insert(key.key_id.clone()) {
+            return Err(invalid("duplicate trusted key id"));
+        }
+        if key.verifying_key.len() != 32 {
+            return Err(invalid("trusted verifying key must be 32 bytes"));
+        }
+        if key
+            .valid_until_epoch_seconds
+            .is_some_and(|until| until <= key.valid_from_epoch_seconds)
+        {
+            return Err(invalid(
+                "trusted key expiration must be after its validity start",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_trusted_key_id(key_id: &str) -> bool {
+    !key_id.is_empty()
+        && key_id.len() <= 100
+        && key_id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
 }
 
 pub fn generate_signing_seed() -> Result<[u8; 32], CatalogError> {
@@ -890,6 +984,61 @@ mod tests {
             descriptor_for_bundle_bytes("bundle-fixture", &bytes),
             Err(CatalogError::InvalidCatalogRecord { .. })
         ));
+    }
+
+    #[test]
+    fn trusted_key_store_loads_validated_pins() {
+        let key = signing_key();
+        let store = TrustedKeyStore {
+            schema_version: TRUSTED_KEY_STORE_SCHEMA_VERSION,
+            keys: vec![TrustedKeyPin {
+                key_id: "catalog-2026".into(),
+                verifying_key_hex: encode_hex(&key.verifying_key_bytes()),
+                valid_from_epoch_seconds: 10,
+                valid_until_epoch_seconds: Some(200),
+            }],
+        };
+        let keys = trusted_keys_from_store(&store).unwrap();
+        assert_eq!(keys.len(), 1);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trusted-keys.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+        assert_eq!(load_trusted_key_store(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn trusted_key_store_rejects_empty_duplicates_and_invalid_windows() {
+        let verifying_key_hex = encode_hex(&signing_key().verifying_key_bytes());
+        let pin = |key_id: &str, valid_from, valid_until| TrustedKeyPin {
+            key_id: key_id.into(),
+            verifying_key_hex: verifying_key_hex.clone(),
+            valid_from_epoch_seconds: valid_from,
+            valid_until_epoch_seconds: valid_until,
+        };
+        for store in [
+            TrustedKeyStore {
+                schema_version: TRUSTED_KEY_STORE_SCHEMA_VERSION,
+                keys: vec![],
+            },
+            TrustedKeyStore {
+                schema_version: TRUSTED_KEY_STORE_SCHEMA_VERSION,
+                keys: vec![pin("key", 0, None), pin("key", 10, None)],
+            },
+            TrustedKeyStore {
+                schema_version: TRUSTED_KEY_STORE_SCHEMA_VERSION,
+                keys: vec![pin("key", 10, Some(10))],
+            },
+            TrustedKeyStore {
+                schema_version: TRUSTED_KEY_STORE_SCHEMA_VERSION,
+                keys: vec![pin("bad key", 0, None)],
+            },
+            TrustedKeyStore {
+                schema_version: 99,
+                keys: vec![pin("key", 0, None)],
+            },
+        ] {
+            assert!(trusted_keys_from_store(&store).is_err());
+        }
     }
 
     #[test]

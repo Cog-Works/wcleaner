@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use wcleaner_catalog::{CatalogCache, TrustedKey, TrustedKeys, trusted_key_from_hex};
+use wcleaner_catalog::{
+    CatalogCache, TrustedKey, TrustedKeys, load_trusted_key_store, trusted_key_from_hex,
+};
 use wcleaner_catalog_transport::{
     CatalogDownloader, DEFAULT_MAX_BUNDLE_BYTES, DEFAULT_MAX_INDEX_BYTES, UreqTransport,
 };
@@ -14,8 +16,10 @@ struct Cli {
     base_url: String,
     #[arg(long)]
     cache_dir: PathBuf,
-    #[arg(long = "trusted-key", required = true)]
+    #[arg(long = "trusted-key")]
     trusted_keys: Vec<String>,
+    #[arg(long)]
+    trusted_key_store: Option<PathBuf>,
     #[arg(long)]
     now_epoch_seconds: Option<u64>,
     #[arg(long, default_value_t = DEFAULT_MAX_INDEX_BYTES)]
@@ -26,12 +30,19 @@ struct Cli {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let keys = cli
-        .trusted_keys
-        .iter()
-        .map(|value| parse_trusted_key(value))
-        .collect::<Result<Vec<_>, _>>()?;
-    let keys = TrustedKeys::new(keys);
+    if cli.trusted_keys.is_empty() == cli.trusted_key_store.is_none() {
+        return Err("exactly one of --trusted-key or --trusted-key-store is required".into());
+    }
+    let keys = if let Some(path) = cli.trusted_key_store {
+        load_trusted_key_store(path)?
+    } else {
+        let keys = cli
+            .trusted_keys
+            .iter()
+            .map(|value| parse_trusted_key(value))
+            .collect::<Result<Vec<_>, _>>()?;
+        TrustedKeys::try_new(keys)?
+    };
     let now = cli.now_epoch_seconds.unwrap_or_else(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -21,12 +21,28 @@
 wcleaner-catalog-update `
   --base-url https://example.invalid/catalog `
   --cache-dir <CATALOG_CACHE> `
-  --trusted-key <key-id>=<ed25519-verifying-key-hex>
+  --trusted-key-store trusted-keys.json
 ```
 
-Optional limits are `--max-index-bytes`, `--max-bundle-bytes`, and deterministic-test `--now-epoch-seconds`. The command prints the installed index version, bundle count/bytes, and cache index path.
+The schema-one pinning file has the form:
 
-Passing trusted keys on the command line is an operator/testing convenience. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
+```json
+{
+  "schema_version": 1,
+  "keys": [
+    {
+      "key_id": "catalog-2026",
+      "verifying_key_hex": "<ed25519-verifying-key-hex>",
+      "valid_from_epoch_seconds": 0,
+      "valid_until_epoch_seconds": null
+    }
+  ]
+}
+```
+
+Exactly one trust source is required: either `--trusted-key-store` or one or more repeated operator-testing `--trusted-key <key-id>=<ed25519-verifying-key-hex>` arguments. Combining or omitting both forms fails closed. Optional limits are `--max-index-bytes`, `--max-bundle-bytes`, and deterministic-test `--now-epoch-seconds`. The command prints the installed index version, bundle count/bytes, and cache index path.
+
+Passing trusted keys on the command line is an operator/testing convenience. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys. The pinning-file format is now validated infrastructure, but no production root key ceremony or distribution channel exists yet.
 
 ## Trust boundaries
 
@@ -37,6 +53,6 @@ Passing trusted keys on the command line is an operator/testing convenience. Pro
 
 ## Current gaps
 
-- No update scheduler, CDN configuration, mirror selection, cancellation, resumable downloads, bandwidth policy, production key distribution, or desktop/app-CLI integration exists yet.
+- No update scheduler, CDN configuration, mirror selection, cancellation, resumable downloads, bandwidth policy, production key ceremony/distribution channel, or desktop/app-CLI integration exists yet.
 - Static base URLs are simple HTTP/HTTPS prefixes; no URL-signing, authentication, or private bucket support exists. Private distribution should be a separate decision because catalog authenticity is already signature-based.
 - Tests use loopback HTTP fixtures, not a real CDN or production catalog.
