@@ -77,7 +77,7 @@ Passing trusted keys on the command line is an operator/testing convenience. Pro
 - Transport bytes are untrusted until signature, freshness, key validity, size, digest, bundle-shape, and record validation pass.
 - HTTP transport does not need to be trusted for catalog integrity because signatures are verified offline against pinned public keys, but HTTPS is still recommended for availability and metadata privacy.
 - The transport never uploads inventory or installed-product data. It only downloads public static catalog objects.
-- A `.json.gz` bundle is a gzip-compressed catalog object whose exact compressed bytes are signed. Static hosting must serve those bytes literally and must not additionally apply HTTP `Content-Encoding: gzip`; transfer recompression would change byte ranges and digest validation.
+- A `.json.gz` bundle is a gzip-compressed catalog object whose exact compressed bytes are signed. The object must contain exactly one gzip member with no trailing bytes. Static hosting must serve those bytes literally and must not additionally apply HTTP `Content-Encoding: gzip`; transfer recompression would change byte ranges and digest validation.
 - Signing keys remain offline and are never part of the transport path.
 
 ## Current gaps

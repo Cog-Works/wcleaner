@@ -4,7 +4,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
@@ -534,17 +534,15 @@ pub fn bundle_payload_bytes<'a>(
         return Ok(Cow::Borrowed(bytes));
     }
     let mut output = Vec::new();
-    let mut cursor = std::io::Cursor::new(bytes);
-    {
-        let mut decoder =
-            GzDecoder::new(&mut cursor).take(MAX_DECOMPRESSED_BUNDLE_BYTES as u64 + 1);
-        decoder
-            .read_to_end(&mut output)
-            .map_err(|_| CatalogError::BundleCompressionInvalid {
-                bundle_id: bundle_id.into(),
-            })?;
-    }
-    if cursor.position() != bytes.len() as u64 {
+    let decoder = GzDecoder::new(bytes);
+    let mut limited = decoder.take(MAX_DECOMPRESSED_BUNDLE_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut output)
+        .map_err(|_| CatalogError::BundleCompressionInvalid {
+            bundle_id: bundle_id.into(),
+        })?;
+    let decoder = limited.into_inner();
+    if !decoder.into_inner().is_empty() {
         return Err(CatalogError::BundleCompressionInvalid {
             bundle_id: bundle_id.into(),
         });
@@ -1261,6 +1259,26 @@ mod tests {
         invalid_descriptor.sha256 = sha256_hex(&invalid);
         assert!(matches!(
             cache.install_bundle_download(&invalid_descriptor, &invalid),
+            Err(CatalogError::BundleCompressionInvalid { .. })
+        ));
+
+        let mut trailing = compressed.clone();
+        trailing.extend_from_slice(b"trailing-garbage");
+        let mut trailing_descriptor = descriptor.clone();
+        trailing_descriptor.bytes = trailing.len() as u64;
+        trailing_descriptor.sha256 = sha256_hex(&trailing);
+        assert!(matches!(
+            cache.install_bundle_download(&trailing_descriptor, &trailing),
+            Err(CatalogError::BundleCompressionInvalid { .. })
+        ));
+
+        let mut multi_member = compressed.clone();
+        multi_member.extend_from_slice(&compressed);
+        let mut multi_descriptor = descriptor.clone();
+        multi_descriptor.bytes = multi_member.len() as u64;
+        multi_descriptor.sha256 = sha256_hex(&multi_member);
+        assert!(matches!(
+            cache.install_bundle_download(&multi_descriptor, &multi_member),
             Err(CatalogError::BundleCompressionInvalid { .. })
         ));
     }
