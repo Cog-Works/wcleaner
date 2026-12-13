@@ -3091,6 +3091,49 @@ fn windows_tool_uses_console(program: &str) -> bool {
     )
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct OfficeMruRegistryKey {
+    pub key_path: String,
+    pub office_version: String,
+    pub application: String,
+    pub value_count: usize,
+}
+
+pub fn discover_office_mru_registry_keys() -> Vec<OfficeMruRegistryKey> {
+    let base_path = r"HKCU\Software\Microsoft\Office";
+    let Ok(base) = open_registry_path(&RegistryView::X64, base_path) else {
+        return Vec::new();
+    };
+    let Ok(versions) = base.keys() else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for version in versions {
+        let version_path = format!(r"{base_path}\{version}");
+        let Ok(version_key) = open_registry_path(&RegistryView::X64, &version_path) else {
+            continue;
+        };
+        let Ok(applications) = version_key.keys() else {
+            continue;
+        };
+        for application in applications {
+            let file_mru_path = format!(r"{version_path}\{application}\File MRU");
+            let Ok(file_mru) = open_registry_path(&RegistryView::X64, &file_mru_path) else {
+                continue;
+            };
+            let value_count = file_mru.values().map(|values| values.count()).unwrap_or(0);
+            results.push(OfficeMruRegistryKey {
+                key_path: file_mru_path,
+                office_version: version.clone(),
+                application,
+                value_count,
+            });
+        }
+    }
+    results.sort_by_key(|key| key.key_path.to_lowercase());
+    results
+}
+
 pub struct WindowsSecurityMetadataIo;
 
 impl wcleaner_backup::SecurityMetadataIo for WindowsSecurityMetadataIo {

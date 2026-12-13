@@ -612,12 +612,12 @@ fn privacy_categories(definitions: &[(&'static str, &str, &str)]) -> Vec<(&'stat
         .collect()
 }
 
-fn print_privacy_categories(
+fn measure_privacy_categories(
     categories: Vec<(&'static str, PathBuf)>,
     max_depth: usize,
     max_entries: usize,
-) -> Result<(), anyhow::Error> {
-    let output = categories
+) -> Vec<serde_json::Value> {
+    categories
         .into_iter()
         .map(|(category, path)| {
             let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
@@ -642,9 +642,7 @@ fn print_privacy_categories(
                 "read_only": true
             })
         })
-        .collect::<Vec<_>>();
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+        .collect::<Vec<_>>()
 }
 
 fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
@@ -2049,7 +2047,8 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             let categories = privacy_categories(&windows_privacy_category_definitions());
-            print_privacy_categories(categories, max_depth, max_entries)?;
+            let output = measure_privacy_categories(categories, max_depth, max_entries);
+            println!("{}", serde_json::to_string_pretty(&output)?);
         }
         Command::OfficeHistory {
             command:
@@ -2058,11 +2057,20 @@ fn main() -> anyhow::Result<()> {
                     max_entries,
                 },
         } => {
-            let categories = privacy_categories(&[
-                ("office-recent", "APPDATA", r"Microsoft\Office\Recent"),
-                ("office-roaming", "APPDATA", r"Microsoft\Office"),
-            ]);
-            print_privacy_categories(categories, max_depth, max_entries)?;
+            let categories =
+                privacy_categories(&[("office-recent", "APPDATA", r"Microsoft\Office\Recent")]);
+            let file_categories = measure_privacy_categories(categories, max_depth, max_entries);
+            let registry_mru_keys = wcleaner_windows::discover_office_mru_registry_keys();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "file_categories": file_categories,
+                    "registry_mru_keys": registry_mru_keys,
+                    "registry_values_enumerated": false,
+                    "content_enumerated": false,
+                    "read_only": true,
+                }))?
+            );
         }
         Command::History {
             command:
