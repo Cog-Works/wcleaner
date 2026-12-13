@@ -4023,6 +4023,7 @@ dependencies = [
  "wcleaner-backup",
  "wcleaner-browser",
  "wcleaner-core",
+ "wcleaner-storage",
  "wcleaner-windows",
  "zgx",
  "zgx-desktop",

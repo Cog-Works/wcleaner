@@ -10,6 +10,7 @@ rust-version.workspace = true
 wcleaner-backup.workspace = true
 wcleaner-browser.workspace = true
 wcleaner-core.workspace = true
+wcleaner-storage.workspace = true
 wcleaner-windows.workspace = true
 zgx.workspace = true
 zgx-desktop.workspace = true

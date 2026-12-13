@@ -12,6 +12,7 @@ enum DesktopModule {
     Programs,
     Hunter,
     WindowsApps,
+    OperationHistory,
     BrowserExtensions,
     Backups,
     Tools,
@@ -33,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &entries,
     ));
     let windows_apps = Rc::new(wcleaner_windows::discover_store_apps().unwrap_or_default());
+    let operation_history = Rc::new(load_operation_history());
 
     Application::new()
         .window(WindowOptions {
@@ -52,6 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_browser_inventory = browser_inventory.clone();
             let content_hunter_windows = hunter_windows.clone();
             let content_windows_apps = windows_apps.clone();
+            let content_operation_history = operation_history.clone();
             let content_backup_rows = backup_rows.clone();
             let content_offset = offset.clone();
             let content_query = query.clone();
@@ -82,6 +85,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Windows apps",
                                 query.clone(),
                                 windows_apps_list(content_windows_apps.clone(), &search),
+                            ),
+                            DesktopModule::OperationHistory => module_shell(
+                                "Operation history",
+                                query.clone(),
+                                operation_history_list(content_operation_history.clone(), &search),
                             ),
                             DesktopModule::BrowserExtensions => module_shell(
                                 "Browser extensions",
@@ -230,6 +238,11 @@ fn module_navigation(selected: Signal<DesktopModule>) -> View {
             selected.clone(),
             DesktopModule::WindowsApps,
             "Windows apps",
+        ))
+        .child(nav_button(
+            selected.clone(),
+            DesktopModule::OperationHistory,
+            "Operation history",
         ))
         .child(nav_button(
             selected.clone(),
@@ -619,6 +632,21 @@ fn autoruns_list(entries: Rc<Vec<wcleaner_windows::StartupEntry>>, search: &str)
         .children_vec(rows)
 }
 
+fn load_operation_history() -> Vec<wcleaner_storage::OperationHistoryRecord> {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let path = std::path::PathBuf::from(base)
+        .join("WCleaner")
+        .join("history.db");
+    if !path.exists() {
+        return Vec::new();
+    }
+    wcleaner_storage::Store::open(path)
+        .and_then(|store| store.operation_history(200))
+        .unwrap_or_default()
+}
+
 fn hunter_windows_list(
     entries: Rc<Vec<wcleaner_windows::HunterWindowIdentity>>,
     search: &str,
@@ -745,6 +773,64 @@ fn windows_apps_list(entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>, search: 
         .gap(6.)
         .child(text(format!(
             "{} apps shown; read-only inventory; results are capped at 200",
+            rows.len()
+        )))
+        .children_vec(rows)
+}
+
+fn operation_history_list(
+    entries: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
+    search: &str,
+) -> View {
+    let filtered = entries
+        .iter()
+        .filter(|entry| {
+            search.is_empty()
+                || entry.operation_id.to_lowercase().contains(search)
+                || entry.module.to_lowercase().contains(search)
+                || entry.state.to_lowercase().contains(search)
+        })
+        .take(200)
+        .cloned()
+        .collect::<Vec<_>>();
+    let rows = filtered
+        .into_iter()
+        .map(|entry| {
+            row()
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .gap(12.)
+                .items_center()
+                .child(
+                    column()
+                        .w_full()
+                        .gap(2.)
+                        .child(text(entry.operation_id).text_size(15.))
+                        .child(
+                            text(format!(
+                                "{} · {} · {} items",
+                                entry.module,
+                                entry.account_scope,
+                                entry.items.len()
+                            ))
+                            .text_size(12.),
+                        ),
+                )
+                .child(text(entry.state).w(120.).text_size(12.))
+                .child(
+                    text(format!("updated {}", entry.updated_epoch_seconds))
+                        .w(150.)
+                        .text_size(12.),
+                )
+        })
+        .collect::<Vec<_>>();
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!(
+            "{} operations shown; read-only local history; results are capped at 200",
             rows.len()
         )))
         .children_vec(rows)
