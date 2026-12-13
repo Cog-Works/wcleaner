@@ -320,9 +320,11 @@ pub enum PrivilegedOperation {
     },
     RunVendorUninstaller {
         operation_id: OperationId,
+        stable_id: String,
     },
     RunForcedMsiUninstaller {
         operation_id: OperationId,
+        stable_id: String,
     },
 }
 
@@ -343,8 +345,8 @@ impl PrivilegedOperation {
             | Self::RemoveStartupFolderEntry { operation_id, .. }
             | Self::CleanBrowserProfileCategory { operation_id, .. }
             | Self::SecurelyDeletePath { operation_id, .. }
-            | Self::RunVendorUninstaller { operation_id }
-            | Self::RunForcedMsiUninstaller { operation_id } => operation_id,
+            | Self::RunVendorUninstaller { operation_id, .. }
+            | Self::RunForcedMsiUninstaller { operation_id, .. } => operation_id,
         }
     }
 }
@@ -612,13 +614,18 @@ pub fn validate_privileged_request(
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
         }
-        PrivilegedOperation::RunVendorUninstaller { .. }
-        | PrivilegedOperation::RunForcedMsiUninstaller { .. } => {
-            let approved = request
-                .plan
-                .targets
-                .iter()
-                .any(|target| matches!(target, CleanupTarget::InstallEntry { .. }));
+        PrivilegedOperation::RunVendorUninstaller { stable_id, .. }
+        | PrivilegedOperation::RunForcedMsiUninstaller { stable_id, .. } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::InstallEntry {
+                        stable_id: approved_stable_id,
+                        ..
+                    }
+                        if approved_stable_id == stable_id
+                )
+            });
             if !approved {
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
@@ -1247,6 +1254,7 @@ mod tests {
             &plan,
             PrivilegedOperation::RunVendorUninstaller {
                 operation_id: plan.id.clone(),
+                stable_id: "fixture".into(),
             },
             100,
         );
@@ -1264,6 +1272,7 @@ mod tests {
             &install_plan,
             PrivilegedOperation::RunVendorUninstaller {
                 operation_id: install_plan.id.clone(),
+                stable_id: "fixture".into(),
             },
             100,
         );
@@ -1272,10 +1281,23 @@ mod tests {
             &install_plan,
             PrivilegedOperation::RunForcedMsiUninstaller {
                 operation_id: install_plan.id.clone(),
+                stable_id: "fixture".into(),
             },
             100,
         );
         validate_privileged_request(&forced_valid).unwrap();
+        let mismatched = request_for(
+            &install_plan,
+            PrivilegedOperation::RunVendorUninstaller {
+                operation_id: install_plan.id.clone(),
+                stable_id: "other-fixture".into(),
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&mismatched),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
     }
 
     #[test]

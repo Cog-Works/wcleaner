@@ -116,33 +116,45 @@ impl ElevatedItemExecutor {
         }
     }
 
-    pub fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String> {
-        self.run_install_entry_operation(false)
+    pub fn run_vendor_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String> {
+        self.run_install_entry_operation(false, stable_id)
     }
 
-    pub fn run_forced_msi_uninstaller(&mut self) -> Result<serde_json::Value, String> {
-        self.run_install_entry_operation(true)
+    pub fn run_forced_msi_uninstaller(
+        &mut self,
+        stable_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.run_install_entry_operation(true, stable_id)
     }
 
     fn run_install_entry_operation(
         &mut self,
         forced_msi: bool,
+        stable_id: &str,
     ) -> Result<serde_json::Value, String> {
-        if !self
-            .plan
-            .targets
-            .iter()
-            .any(|target| matches!(target, CleanupTarget::InstallEntry { .. }))
-        {
-            return Err("vendor uninstall plan contains no install entry target".into());
+        if !self.plan.targets.iter().any(|target| {
+            matches!(
+                target,
+                CleanupTarget::InstallEntry {
+                    stable_id: approved_stable_id,
+                    ..
+                }
+                    if approved_stable_id == stable_id
+            )
+        }) {
+            return Err(
+                "vendor uninstall plan does not contain the requested install entry target".into(),
+            );
         }
         let operation = if forced_msi {
             PrivilegedOperation::RunForcedMsiUninstaller {
                 operation_id: self.plan.id.clone(),
+                stable_id: stable_id.into(),
             }
         } else {
             PrivilegedOperation::RunVendorUninstaller {
                 operation_id: self.plan.id.clone(),
+                stable_id: stable_id.into(),
             }
         };
         let request = PrivilegedRequest {
@@ -176,20 +188,21 @@ fn json_contains_reboot_required(value: &serde_json::Value) -> bool {
 }
 
 pub trait VendorUninstallExecutor {
-    fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String>;
+    fn run_vendor_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String>;
 
-    fn run_forced_msi_uninstaller(&mut self) -> Result<serde_json::Value, String> {
+    fn run_forced_msi_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String> {
+        let _ = stable_id;
         Err("forced MSI uninstall execution is not implemented".into())
     }
 }
 
 impl VendorUninstallExecutor for ElevatedItemExecutor {
-    fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String> {
-        ElevatedItemExecutor::run_vendor_uninstaller(self)
+    fn run_vendor_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String> {
+        ElevatedItemExecutor::run_vendor_uninstaller(self, stable_id)
     }
 
-    fn run_forced_msi_uninstaller(&mut self) -> Result<serde_json::Value, String> {
-        ElevatedItemExecutor::run_forced_msi_uninstaller(self)
+    fn run_forced_msi_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String> {
+        ElevatedItemExecutor::run_forced_msi_uninstaller(self, stable_id)
     }
 }
 
@@ -279,10 +292,15 @@ fn execute_vendor_uninstall_stage_with_mode(
             &serde_json::json!({"stage":"vendor_uninstall"}),
             now_epoch_seconds + 1,
         )?;
+        let CleanupTarget::InstallEntry { stable_id, .. } = target else {
+            return Err(EngineError::InvalidResumeState(
+                "vendor uninstall target changed shape after validation".into(),
+            ));
+        };
         let execution = if forced_msi {
-            executor.run_forced_msi_uninstaller()
+            executor.run_forced_msi_uninstaller(stable_id)
         } else {
-            executor.run_vendor_uninstaller()
+            executor.run_vendor_uninstaller(stable_id)
         };
         match execution {
             Ok(result) => {
@@ -800,12 +818,14 @@ mod tests {
 
     struct RecordingVendorExecutor {
         calls: usize,
+        stable_ids: Vec<String>,
         fail: bool,
         reboot_required: bool,
     }
 
     impl VendorUninstallExecutor for RecordingVendorExecutor {
-        fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String> {
+        fn run_vendor_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String> {
+            self.stable_ids.push(stable_id.into());
             self.calls += 1;
             if self.fail {
                 Err("vendor failed".into())
@@ -840,6 +860,7 @@ mod tests {
         let plan = vendor_plan("op-vendor");
         let mut executor = RecordingVendorExecutor {
             calls: 0,
+            stable_ids: Vec::new(),
             fail: false,
             reboot_required: false,
         };
@@ -864,11 +885,50 @@ mod tests {
     }
 
     #[test]
+    fn vendor_stage_scopes_each_execution_to_one_install_entry() {
+        let mut store = Store::in_memory().unwrap();
+        let mut plan = vendor_plan("op-vendor-multi");
+        plan.targets.push(CleanupTarget::InstallEntry {
+            stable_id: "second-fixture".into(),
+            expected_identity_sha256: "second-identity".into(),
+        });
+        let mut executor = RecordingVendorExecutor {
+            calls: 0,
+            stable_ids: Vec::new(),
+            fail: false,
+            reboot_required: false,
+        };
+        let report = execute_vendor_uninstall_stage(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert_eq!(report.completed_items, 2);
+        assert_eq!(executor.calls, 2);
+        assert_eq!(
+            executor.stable_ids,
+            vec!["stable-fixture".to_string(), "second-fixture".to_string()]
+        );
+        assert!(
+            store
+                .all_operation_items(&plan.id)
+                .unwrap()
+                .iter()
+                .all(|item| item.state == "completed")
+        );
+    }
+
+    #[test]
     fn vendor_reboot_outcome_blocks_cleanup_until_restart() {
         let mut store = Store::in_memory().unwrap();
         let plan = vendor_plan("op-vendor-reboot");
         let mut executor = RecordingVendorExecutor {
             calls: 0,
+            stable_ids: Vec::new(),
             fail: false,
             reboot_required: true,
         };
@@ -919,6 +979,7 @@ mod tests {
         });
         let mut executor = RecordingVendorExecutor {
             calls: 0,
+            stable_ids: Vec::new(),
             fail: false,
             reboot_required: false,
         };

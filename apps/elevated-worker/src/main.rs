@@ -965,17 +965,19 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "completed_targets": results,
             }))
         })(),
-        PrivilegedOperation::RunVendorUninstaller { .. }
-        | PrivilegedOperation::RunForcedMsiUninstaller { .. } => {
+        PrivilegedOperation::RunVendorUninstaller { stable_id, .. }
+        | PrivilegedOperation::RunForcedMsiUninstaller { stable_id, .. } => {
             let install_targets = request
                 .plan
                 .targets
                 .iter()
                 .filter_map(|target| match target {
                     CleanupTarget::InstallEntry {
-                        stable_id,
+                        stable_id: approved_stable_id,
                         expected_identity_sha256,
-                    } => Some((stable_id.clone(), expected_identity_sha256.clone())),
+                    } if approved_stable_id == stable_id => {
+                        Some((approved_stable_id.clone(), expected_identity_sha256.clone()))
+                    }
                     _ => None,
                 })
                 .collect::<std::collections::BTreeSet<_>>();

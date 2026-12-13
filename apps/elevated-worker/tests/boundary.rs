@@ -491,6 +491,7 @@ fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
         },
         operation: PrivilegedOperation::RunForcedMsiUninstaller {
             operation_id: plan.id.clone(),
+            stable_id: "definitely-missing-msi-product".into(),
         },
         executing_user_sid: plan.requested_by_sid.clone(),
         now_epoch_seconds: 20,
