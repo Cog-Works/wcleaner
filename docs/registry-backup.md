@@ -18,6 +18,8 @@ Registry backup uses typed snapshots rather than text exports. The vault records
 
 The elevated worker wires typed registry backup and restore operations to the same protected fixed vault (`C:\ProgramData\WCleaner\BackupVault`). Restore operations verify backup integrity, machine identity, and matching operation ID before any registry mutation.
 
+The worker also has an exact registry deletion path that refuses root or broad hive branches, requires the target to be within the approved plan, and only runs after the relevant key backup has been staged and verified.
+
 ## Explicit gaps before WC-16 can close
 
 - No registry mutation or whole-hive destructive recovery rehearsal has run on this development machine; those tests require a disposable VM and synthetic keys.

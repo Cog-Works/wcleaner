@@ -5,14 +5,14 @@ use wcleaner_core::{
     PrivilegedRequest, ScanIntensity::Safe,
 };
 
-fn valid_request() -> PrivilegedRequest {
+fn valid_request(path: &std::path::Path) -> PrivilegedRequest {
     let plan = OperationPlan {
         id: "op-1".into(),
         module: Module::DesktopUninstall,
         account_scope: AccountScope::Machine,
         scan_intensity: Some(Safe),
         targets: vec![CleanupTarget::File {
-            path: r"C:\Program Files\Fixture\app.exe".into(),
+            path: path.display().to_string(),
         }],
         requested_by_sid: "S-1-5-user".into(),
         created_epoch_seconds: 10,
@@ -34,8 +34,17 @@ fn valid_request() -> PrivilegedRequest {
     }
 }
 
-fn worker_output(input: &str) -> String {
+fn synthetic_target() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("fixture.txt");
+    std::fs::write(&target, "fixture").unwrap();
+    let vault = temp.path().join("vault");
+    (temp, target, vault)
+}
+
+fn worker_output(input: &str, vault: &std::path::Path) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"))
+        .env("WCLEANER_BACKUP_VAULT", vault)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -52,24 +61,38 @@ fn worker_output(input: &str) -> String {
 
 #[test]
 fn worker_rejects_shell_command_shapes() {
-    let output = worker_output(r#"{"operation":"shell","command":"cmd.exe /c whoami"}"#);
+    let temp = tempfile::tempdir().unwrap();
+    let output = worker_output(
+        r#"{"operation":"shell","command":"cmd.exe /c whoami"}"#,
+        &temp.path().join("vault"),
+    );
     assert!(output.contains(r#""status":"rejected""#), "{output}");
 }
 
 #[test]
 fn worker_rejects_wrong_user_requests() {
-    let mut request = valid_request();
+    let (_temp, target, vault) = synthetic_target();
+    let mut request = valid_request(&target);
     request.executing_user_sid = "S-1-5-other-user".into();
     let input = serde_json::to_string(&request).unwrap() + "\n";
-    let output = worker_output(&input);
+    let output = worker_output(&input, &vault);
     assert!(output.contains(r#""status":"rejected""#), "{output}");
+    assert!(
+        target.exists(),
+        "rejected request must not mutate the target"
+    );
 }
 
 #[test]
 fn worker_validates_typed_request_shape() {
-    let input = serde_json::to_string(&valid_request()).unwrap() + "\n";
-    let output = worker_output(&input);
-    assert!(output.contains(r#""status":"unsupported""#), "{output}");
+    let (_temp, target, vault) = synthetic_target();
+    let input = serde_json::to_string(&valid_request(&target)).unwrap() + "\n";
+    let output = worker_output(&input, &vault);
+    assert!(output.contains(r#""status":"completed""#), "{output}");
+    assert!(
+        !target.exists(),
+        "approved synthetic file was not quarantined"
+    );
     assert!(!output.contains("rejected"), "{output}");
 }
 
@@ -85,9 +108,14 @@ fn wait_for_port(secret_path: &std::path::Path) -> u16 {
     panic!("worker did not publish an IPC port");
 }
 
-fn spawn_ipc_worker(secret_path: &std::path::Path, secret: &str) -> std::process::Child {
+fn spawn_ipc_worker(
+    secret_path: &std::path::Path,
+    secret: &str,
+    vault: &std::path::Path,
+) -> std::process::Child {
     std::fs::write(secret_path, format!("{secret}\n")).unwrap();
     Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"))
+        .env("WCLEANER_BACKUP_VAULT", vault)
         .args(["--ipc", &secret_path.to_string_lossy()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -119,7 +147,7 @@ fn ipc_rejects_wrong_session_secret() {
     let temp = tempfile::tempdir().unwrap();
     let secret_path = temp.path().join("session.secret");
     let secret = "correct-secret-012345678901234567890123456789";
-    let mut child = spawn_ipc_worker(&secret_path, secret);
+    let mut child = spawn_ipc_worker(&secret_path, secret, &temp.path().join("vault"));
     let port = wait_for_port(&secret_path);
     let (mut stream, mut reader) = connect_authenticated(port, "wrong-secret", "op-1");
     let mut line = String::new();
@@ -133,25 +161,31 @@ fn ipc_rejects_wrong_session_secret() {
 #[test]
 fn ipc_authenticates_and_binds_one_operation() {
     let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("fixture.txt");
+    std::fs::write(&target, "fixture").unwrap();
     let secret_path = temp.path().join("session.secret");
     let secret = "correct-secret-012345678901234567890123456789";
-    let mut child = spawn_ipc_worker(&secret_path, secret);
+    let mut child = spawn_ipc_worker(&secret_path, secret, &temp.path().join("vault"));
     let port = wait_for_port(&secret_path);
     let (mut stream, mut reader) = connect_authenticated(port, secret, "op-1");
     let mut line = String::new();
     std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
     assert!(line.contains("ready"), "{line}");
 
-    let request = valid_request();
+    let request = valid_request(&target);
     stream
         .write_all((serde_json::to_string(&request).unwrap() + "\n").as_bytes())
         .unwrap();
     stream.flush().unwrap();
     line.clear();
     std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-    assert!(line.contains("unsupported"), "{line}");
+    assert!(line.contains("completed"), "{line}");
+    assert!(
+        !target.exists(),
+        "approved synthetic file was not quarantined"
+    );
 
-    let mut wrong_operation = valid_request();
+    let mut wrong_operation = valid_request(&target);
     wrong_operation.operation = PrivilegedOperation::DeleteApprovedTargets {
         operation_id: "op-other".into(),
     };

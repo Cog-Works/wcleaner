@@ -21,6 +21,9 @@ impl wcleaner_backup::DiskSpaceProbe for WorkerDiskSpaceProbe {
 }
 
 fn backup_vault_path() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
+        return std::path::PathBuf::from(path);
+    }
     std::path::Path::new(r"C:\ProgramData")
         .join("WCleaner")
         .join("BackupVault")
@@ -171,6 +174,120 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 .map_err(|error| error.to_string())
             })
         }
+        PrivilegedOperation::DeleteApprovedTargets { operation_id } => {
+            if request
+                .plan
+                .targets
+                .iter()
+                .any(|target| matches!(target, CleanupTarget::InstallEntry { .. }))
+            {
+                return serde_json::json!({
+                    "status": "failed",
+                    "operation": request.operation,
+                    "detail": "install entries require the typed vendor uninstall operation before leftover deletion"
+                });
+            }
+
+            let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+            let mut registry_backups = std::collections::BTreeMap::new();
+            for target in &request.plan.targets {
+                let (key_path, view) = match target {
+                    CleanupTarget::RegistryKey { path, view } => (path, view),
+                    CleanupTarget::RegistryValue { key_path, view, .. } => (key_path, view),
+                    _ => continue,
+                };
+                let backup_key = (key_path.to_ascii_lowercase(), format!("{view:?}"));
+                if registry_backups.contains_key(&backup_key) {
+                    continue;
+                }
+                let backup = wcleaner_backup::registry::backup_registry_key(
+                    &registry_io,
+                    &vault,
+                    operation_id,
+                    view,
+                    key_path,
+                    request.now_epoch_seconds,
+                );
+                match backup {
+                    Ok(manifest) => {
+                        registry_backups.insert(backup_key, manifest.backup_id);
+                    }
+                    Err(error) => {
+                        return serde_json::json!({
+                            "status": "failed",
+                            "operation": request.operation,
+                            "detail": format!("registry backup failed before mutation: {error}")
+                        });
+                    }
+                }
+            }
+
+            let mut results = Vec::new();
+            for target in &request.plan.targets {
+                let item = match target {
+                    CleanupTarget::File { path } | CleanupTarget::Directory { path } => {
+                        wcleaner_backup::quarantine_path_with_security(
+                            std::path::Path::new(path),
+                            &vault,
+                            operation_id,
+                            target,
+                            request.now_epoch_seconds,
+                            &WorkerDiskSpaceProbe,
+                            Some(&security_io),
+                        )
+                        .map(|manifest| {
+                            serde_json::json!({
+                                "target": target,
+                                "file_backup_id": manifest.backup_id
+                            })
+                        })
+                        .map_err(|error| error.to_string())
+                    }
+                    CleanupTarget::RegistryKey { path, view } => {
+                        let backup_key = (path.to_ascii_lowercase(), format!("{view:?}"));
+                        wcleaner_windows::delete_registry_key(view, path)
+                            .map(|()| {
+                                serde_json::json!({
+                                    "target": target,
+                                    "registry_backup_id": registry_backups.get(&backup_key)
+                                })
+                            })
+                            .map_err(|error| error.to_string())
+                    }
+                    CleanupTarget::RegistryValue {
+                        key_path,
+                        value_name,
+                        view,
+                    } => {
+                        let backup_key = (key_path.to_ascii_lowercase(), format!("{view:?}"));
+                        wcleaner_windows::delete_registry_value(view, key_path, value_name)
+                            .map(|()| {
+                                serde_json::json!({
+                                    "target": target,
+                                    "registry_backup_id": registry_backups.get(&backup_key)
+                                })
+                            })
+                            .map_err(|error| error.to_string())
+                    }
+                    CleanupTarget::InstallEntry { .. } => unreachable!(),
+                };
+                match item {
+                    Ok(item) => results.push(item),
+                    Err(error) => {
+                        return serde_json::json!({
+                            "status": "failed",
+                            "operation": request.operation,
+                            "detail": format!("mutation stopped after {} completed target(s): {error}", results.len()),
+                            "completed_targets": results
+                        });
+                    }
+                }
+            }
+            Ok(serde_json::json!({
+                "completed_targets": results,
+                "registry_backups": registry_backups
+            }))
+        }
         PrivilegedOperation::RunVendorUninstaller { .. } => {
             let stable_ids = request
                 .plan
@@ -215,13 +332,6 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     "stopped_after_failure": false
                 }))
             })
-        }
-        _ => {
-            return serde_json::json!({
-                "status": "unsupported",
-                "operation": request.operation,
-                "detail": "operation execution is not implemented yet"
-            });
         }
     };
     match result {

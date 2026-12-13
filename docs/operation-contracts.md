@@ -85,3 +85,6 @@ Restore operations first verify backup integrity and require the backup manifest
 
 
 Vendor uninstall execution is typed to approved install-entry stable IDs, re-resolved from fresh inventory inside the worker rather than accepting client-supplied command text. The current execution policy is intentionally conservative and fail-closed; it does not make vendor uninstall completion equivalent to cleanup completion.
+
+
+DeleteApprovedTargets now stages and verifies registry backups for all approved registry targets before any mutation, then executes approved file quarantines and exact registry key/value deletions in order. Install-entry targets are rejected in this operation and must use the separate typed vendor uninstall operation first. A failure stops later targets and reports the completed prefix. `WCLEANER_BACKUP_VAULT` exists only as a local test harness override so integration tests can use disposable vaults; production launchers must not set it.

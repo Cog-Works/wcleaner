@@ -1079,6 +1079,83 @@ impl wcleaner_backup::registry::RegistryBackupIo for WindowsRegistryBackupIo {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryDeleteError {
+    #[error("registry delete path is unsafe: {0}")]
+    UnsafePath(String),
+    #[error("registry delete failed: {0}")]
+    Delete(String),
+}
+
+fn validate_registry_delete_path(key_path: &str) -> Result<(), RegistryDeleteError> {
+    let normalized = key_path.replace('/', "\\").trim_matches('\\').to_string();
+    let lower = normalized.to_ascii_lowercase();
+    let Some((root, relative)) = lower.split_once('\\') else {
+        return Err(RegistryDeleteError::UnsafePath(key_path.into()));
+    };
+    if root != "hklm" && root != "hkcu" {
+        return Err(RegistryDeleteError::UnsafePath(key_path.into()));
+    }
+    let components = relative.split('\\').filter(|part| !part.is_empty()).count();
+    if components < 2 {
+        return Err(RegistryDeleteError::UnsafePath(key_path.into()));
+    }
+    let broad_roots = [
+        "software",
+        r"software\classes",
+        r"software\microsoft",
+        r"software\microsoft\windows",
+        "system",
+        r"system\currentcontrolset",
+    ];
+    if broad_roots.contains(&relative) {
+        return Err(RegistryDeleteError::UnsafePath(key_path.into()));
+    }
+    Ok(())
+}
+
+pub fn delete_registry_key(view: &RegistryView, key_path: &str) -> Result<(), RegistryDeleteError> {
+    validate_registry_delete_path(key_path)?;
+    let normalized = key_path.replace('/', "\\").trim_matches('\\').to_string();
+    let Some((parent_path, leaf)) = normalized.rsplit_once('\\') else {
+        return Err(RegistryDeleteError::UnsafePath(key_path.into()));
+    };
+    let parent =
+        open_registry_path_write(view, parent_path).map_err(RegistryDeleteError::Delete)?;
+    parent
+        .remove_tree(leaf)
+        .map_err(|error| RegistryDeleteError::Delete(error.to_string()))
+}
+
+pub fn delete_registry_value(
+    view: &RegistryView,
+    key_path: &str,
+    value_name: &str,
+) -> Result<(), RegistryDeleteError> {
+    validate_registry_delete_path(key_path)?;
+    let key = open_registry_path_write(view, key_path).map_err(RegistryDeleteError::Delete)?;
+    key.remove_value(value_name)
+        .map_err(|error| RegistryDeleteError::Delete(error.to_string()))
+}
+
+fn open_registry_path_write(view: &RegistryView, key_path: &str) -> Result<Key, String> {
+    let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
+    let (root, relative) = if let Some(relative) = normalized.strip_prefix("hklm\\") {
+        (LOCAL_MACHINE, relative)
+    } else if let Some(relative) = normalized.strip_prefix("hkcu\\") {
+        (CURRENT_USER, relative)
+    } else {
+        return Err("registry path must start with HKLM or HKCU".into());
+    };
+    let mut options = root.options();
+    options.read().write();
+    match view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    options.open(relative).map_err(|error| error.to_string())
+}
+
 fn registry_root_parts(key_path: &str) -> Result<(&'static windows_registry::Key, String), String> {
     let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
     if normalized.starts_with("hklm\\") {
@@ -2202,6 +2279,22 @@ mod registry_encoding_tests {
     fn bundled_worker_path_uses_fixed_sibling_executable_name() {
         let path = bundled_elevated_worker_path().unwrap();
         assert_eq!(path.file_name().unwrap(), "wcleaner-elevated-worker.exe");
+    }
+
+    #[test]
+    fn registry_delete_validation_rejects_broad_or_root_keys() {
+        for path in [
+            "HKLM",
+            r"HKLM\Software",
+            r"HKCU\Software",
+            r"HKLM\System\CurrentControlSet",
+        ] {
+            assert!(matches!(
+                validate_registry_delete_path(path),
+                Err(RegistryDeleteError::UnsafePath(_))
+            ));
+        }
+        validate_registry_delete_path(r"HKCU\Software\Vendor\Fixture").unwrap();
     }
 
     #[test]
