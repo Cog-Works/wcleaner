@@ -655,6 +655,117 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
             != 0
 }
 
+fn secure_erasure_file_line(
+    root: &Path,
+    entry_path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<String, BackupError> {
+    let relative = entry_path
+        .strip_prefix(root)
+        .unwrap_or(entry_path)
+        .display()
+        .to_string();
+    Ok(format!(
+        "file|{relative}|{}|{}",
+        metadata.len(),
+        hash_file(entry_path)?
+    ))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SecureErasurePreview {
+    pub path: String,
+    pub passes: u8,
+    pub allow_user_data: bool,
+    pub files: usize,
+    pub directories: usize,
+    pub logical_bytes: u64,
+    pub fingerprint: String,
+}
+
+pub fn inspect_secure_erasure_target(
+    path: &Path,
+    passes: u8,
+    allow_user_data: bool,
+) -> Result<SecureErasurePreview, BackupError> {
+    validate_erasure_passes(passes)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if is_reparse_point(&metadata) {
+        return Err(BackupError::InvalidErasureTarget(format!(
+            "link or reparse point: {}",
+            path.display()
+        )));
+    }
+    let mut fingerprint_lines = vec![format!(
+        "root|{}|passes={passes}|user_data={allow_user_data}",
+        path.display()
+    )];
+    let mut files = 0usize;
+    let mut directories = 0usize;
+    let mut logical_bytes = 0u64;
+    if metadata.is_file() {
+        files += 1;
+        logical_bytes = logical_bytes.saturating_add(metadata.len());
+        fingerprint_lines.push(secure_erasure_file_line(path, path, &metadata)?);
+    } else if metadata.is_dir() {
+        directories = 1;
+        fingerprint_lines.push("directory|.".into());
+        let mut entries = Vec::new();
+        for entry in WalkDir::new(path).min_depth(1).follow_links(false) {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if is_reparse_point(&metadata) {
+                return Err(BackupError::InvalidErasureTarget(format!(
+                    "link or reparse point: {}",
+                    entry.path().display()
+                )));
+            }
+            if !metadata.is_file() && !metadata.is_dir() {
+                return Err(BackupError::InvalidErasureTarget(
+                    entry.path().display().to_string(),
+                ));
+            }
+            entries.push((entry.path().to_path_buf(), metadata));
+        }
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        for (entry_path, metadata) in entries {
+            let relative = entry_path
+                .strip_prefix(path)
+                .unwrap_or(&entry_path)
+                .display()
+                .to_string();
+            if metadata.is_file() {
+                files += 1;
+                logical_bytes = logical_bytes.saturating_add(metadata.len());
+                fingerprint_lines.push(secure_erasure_file_line(path, &entry_path, &metadata)?);
+            } else {
+                directories += 1;
+                fingerprint_lines.push(format!("directory|{relative}"));
+            }
+        }
+    } else {
+        return Err(BackupError::InvalidErasureTarget(
+            path.display().to_string(),
+        ));
+    }
+    Ok(SecureErasurePreview {
+        path: path.display().to_string(),
+        passes,
+        allow_user_data,
+        files,
+        directories,
+        logical_bytes,
+        fingerprint: wcleaner_core::approval_fingerprint(
+            fingerprint_lines
+                .join(
+                    "
+",
+                )
+                .as_bytes(),
+        ),
+    })
+}
+
 pub fn securely_delete_path(path: &Path, passes: u8) -> Result<SecureErasureReport, BackupError> {
     validate_erasure_passes(passes)?;
     let metadata = fs::symlink_metadata(path)?;
@@ -797,6 +908,35 @@ mod tests {
         CleanupTarget::File {
             path: path.display().to_string(),
         }
+    }
+
+    #[test]
+    fn secure_erasure_fingerprint_tracks_content_type_and_passes() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("erase.txt");
+        std::fs::write(&file, b"one").unwrap();
+        let first = inspect_secure_erasure_target(&file, 1, false).unwrap();
+        assert_eq!(first.files, 1);
+        assert_eq!(first.logical_bytes, 3);
+        assert_eq!(
+            first.fingerprint,
+            inspect_secure_erasure_target(&file, 1, false)
+                .unwrap()
+                .fingerprint
+        );
+        assert_ne!(
+            first.fingerprint,
+            inspect_secure_erasure_target(&file, 2, false)
+                .unwrap()
+                .fingerprint
+        );
+        std::fs::write(&file, b"two").unwrap();
+        assert_ne!(
+            first.fingerprint,
+            inspect_secure_erasure_target(&file, 1, false)
+                .unwrap()
+                .fingerprint
+        );
     }
 
     #[test]

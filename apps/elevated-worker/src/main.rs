@@ -824,6 +824,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             path,
             passes,
             allow_user_data,
+            expected_fingerprint,
             ..
         } => (|| -> Result<serde_json::Value, String> {
             match wcleaner_core::evaluate_path(path, &[]) {
@@ -854,6 +855,17 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     "path": path,
                     "irreversible": true,
                 }));
+            }
+            let preview = wcleaner_backup::inspect_secure_erasure_target(
+                target_path,
+                *passes,
+                *allow_user_data,
+            )
+            .map_err(|error| error.to_string())?;
+            if preview.fingerprint != *expected_fingerprint {
+                return Err(
+                    "secure erasure target changed since approval; mutation refused".into(),
+                );
             }
             let report = wcleaner_backup::securely_delete_path(target_path, *passes)
                 .map_err(|error| error.to_string())?;

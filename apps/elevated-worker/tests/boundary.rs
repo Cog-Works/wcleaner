@@ -565,6 +565,7 @@ fn worker_rejects_secure_erasure_of_windows_paths_before_mutation() {
             path: r"C:\Windows\wcleaner-fixture-must-not-delete".into(),
             passes: 1,
             allow_user_data: false,
+            expected_fingerprint: "fingerprint".into(),
         }],
         requested_by_sid: "S-1-5-user".into(),
         created_epoch_seconds: 10,
@@ -582,6 +583,7 @@ fn worker_rejects_secure_erasure_of_windows_paths_before_mutation() {
             path: r"C:\Windows\wcleaner-fixture-must-not-delete".into(),
             passes: 1,
             allow_user_data: false,
+            expected_fingerprint: "fingerprint".into(),
         },
         executing_user_sid: plan.requested_by_sid.clone(),
         now_epoch_seconds: 20,
@@ -632,4 +634,51 @@ fn worker_rejects_file_target_type_changes_before_batch_mutation() {
     assert!(output.contains(r#""status":"failed""#), "{output}");
     assert!(output.contains("type changed since approval"), "{output}");
     assert_eq!(std::fs::read(&target).unwrap(), b"survives");
+}
+
+#[test]
+fn worker_rejects_secure_erasure_when_target_content_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("erase.txt");
+    std::fs::write(&target, b"before").unwrap();
+    let preview = wcleaner_backup::inspect_secure_erasure_target(&target, 1, false).unwrap();
+    std::fs::write(&target, b"changed-after-review").unwrap();
+    let plan = OperationPlan {
+        id: "op-secure-erasure-changed".into(),
+        module: Module::PermanentErasure,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::SecureErasure {
+            path: target.display().to_string(),
+            passes: 1,
+            allow_user_data: false,
+            expected_fingerprint: preview.fingerprint.clone(),
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::SecurelyDeletePath {
+            operation_id: plan.id.clone(),
+            path: target.display().to_string(),
+            passes: 1,
+            allow_user_data: false,
+            expected_fingerprint: preview.fingerprint,
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(output.contains("changed since approval"), "{output}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"changed-after-review");
 }

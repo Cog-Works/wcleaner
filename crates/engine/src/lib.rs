@@ -465,11 +465,13 @@ fn privileged_delete_operation_for_target(
             path,
             passes,
             allow_user_data,
+            expected_fingerprint,
         } => Ok(PrivilegedOperation::SecurelyDeletePath {
             operation_id: operation_id.into(),
             path: path.clone(),
             passes: *passes,
             allow_user_data: *allow_user_data,
+            expected_fingerprint: expected_fingerprint.clone(),
         }),
         CleanupTarget::InstallEntry { .. } => {
             Err("install entries require typed vendor uninstall orchestration".into())
@@ -1286,6 +1288,7 @@ mod tests {
             path: "fixture.bin".into(),
             passes: 1,
             allow_user_data: false,
+            expected_fingerprint: "fingerprint".into(),
         };
         assert!(matches!(
             privileged_delete_operation_for_target("op", &secure_erasure),

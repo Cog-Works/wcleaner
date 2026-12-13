@@ -156,6 +156,7 @@ pub enum CleanupTarget {
         path: String,
         passes: u8,
         allow_user_data: bool,
+        expected_fingerprint: String,
     },
     InstallEntry {
         stable_id: StableInstallId,
@@ -317,6 +318,7 @@ pub enum PrivilegedOperation {
         path: String,
         passes: u8,
         allow_user_data: bool,
+        expected_fingerprint: String,
     },
     RunVendorUninstaller {
         operation_id: OperationId,
@@ -566,6 +568,7 @@ pub fn validate_privileged_request(
             path,
             passes,
             allow_user_data,
+            expected_fingerprint,
             ..
         } => {
             let approved = request.plan.targets.iter().any(|target| {
@@ -574,11 +577,13 @@ pub fn validate_privileged_request(
                     CleanupTarget::SecureErasure {
                         path: approved_path,
                         passes: approved_passes,
-                        allow_user_data: approved_user_data
+                        allow_user_data: approved_user_data,
+                        expected_fingerprint: approved_fingerprint,
                     }
                         if approved_path == path
                             && approved_passes == passes
                             && approved_user_data == allow_user_data
+                            && approved_fingerprint == expected_fingerprint
                 )
             });
             if !approved {
@@ -1177,6 +1182,7 @@ mod tests {
             path: "fixture.bin".into(),
             passes: 1,
             allow_user_data: false,
+            expected_fingerprint: "fingerprint".into(),
         }];
         let valid = request_for(
             &plan,
@@ -1185,6 +1191,7 @@ mod tests {
                 path: "fixture.bin".into(),
                 passes: 1,
                 allow_user_data: false,
+                expected_fingerprint: "fingerprint".into(),
             },
             100,
         );
@@ -1196,11 +1203,27 @@ mod tests {
                 path: "fixture.bin".into(),
                 passes: 3,
                 allow_user_data: false,
+                expected_fingerprint: "fingerprint".into(),
             },
             100,
         );
         assert_eq!(
             validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+        let fingerprint_mismatch = request_for(
+            &plan,
+            PrivilegedOperation::SecurelyDeletePath {
+                operation_id: plan.id.clone(),
+                path: "fixture.bin".into(),
+                passes: 1,
+                allow_user_data: false,
+                expected_fingerprint: "changed".into(),
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&fingerprint_mismatch),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
     }

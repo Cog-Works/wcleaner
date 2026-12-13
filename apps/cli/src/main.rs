@@ -88,6 +88,10 @@ enum Command {
         confirm_irreversible: bool,
         #[arg(long)]
         allow_user_data: bool,
+        #[arg(long)]
+        scan_only: bool,
+        #[arg(long, required_unless_present = "scan_only")]
+        approval_fingerprint: Option<String>,
         #[arg(long, default_value = "wcleaner-history.db")]
         database: PathBuf,
     },
@@ -3101,9 +3105,16 @@ fn run() -> anyhow::Result<()> {
             passes,
             confirm_irreversible,
             allow_user_data,
+            scan_only,
+            approval_fingerprint,
             database,
         } => {
-            if !confirm_irreversible {
+            if scan_only && confirm_irreversible {
+                return Err(target_invalid(
+                    "--scan-only cannot be combined with --confirm-irreversible",
+                ));
+            }
+            if !scan_only && !confirm_irreversible {
                 return Err(approval_required(
                     "secure deletion is irreversible and requires --confirm-irreversible",
                 ));
@@ -3149,6 +3160,29 @@ fn run() -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
+            let preview =
+                wcleaner_backup::inspect_secure_erasure_target(&path, passes, allow_user_data)
+                    .map_err(|error| target_invalid(error.to_string()))?;
+            if scan_only {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "preview": preview,
+                        "scan_only": true,
+                        "mutation_enabled": false,
+                        "irreversible_if_confirmed": true,
+                        "physical_erasure_guaranteed": false,
+                        "media_note": "overwriting is not a physical erasure guarantee on SSD, flash, copy-on-write, or wear-leveled media"
+                    }))?
+                );
+                return Ok(());
+            }
+            let approval_fingerprint = approval_fingerprint.unwrap_or_default();
+            if approval_fingerprint != preview.fingerprint {
+                return Err(approval_required(
+                    "secure deletion target changed since review; rerun --scan-only and pass the new approval fingerprint",
+                ));
+            }
             let user_profile = std::env::var("USERPROFILE")
                 .map(|value| wcleaner_core::normalize_path(&value))
                 .unwrap_or_default();
@@ -3165,6 +3199,7 @@ fn run() -> anyhow::Result<()> {
                 path: path_string,
                 passes,
                 allow_user_data,
+                expected_fingerprint: preview.fingerprint,
             };
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::PermanentErasure,
