@@ -3099,6 +3099,13 @@ pub struct OfficeMruRegistryKey {
     pub value_count: usize,
 }
 
+pub fn office_mru_value_names(key_path: &str) -> Result<Vec<String>, String> {
+    let key =
+        open_registry_path(&RegistryView::X64, key_path).map_err(|error| error.to_string())?;
+    let values = key.values().map_err(|error| error.to_string())?;
+    Ok(values.map(|(name, _)| name).collect())
+}
+
 pub fn discover_office_mru_registry_keys() -> Vec<OfficeMruRegistryKey> {
     let base_path = r"HKCU\Software\Microsoft\Office";
     let Ok(base) = open_registry_path(&RegistryView::X64, base_path) else {

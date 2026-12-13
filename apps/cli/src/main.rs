@@ -2033,10 +2033,72 @@ fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::OfficeHistory {
-            command: PrivacyHistoryCommand::Clean { category, .. },
+            command:
+                PrivacyHistoryCommand::Clean {
+                    category,
+                    database,
+                    approve,
+                },
         } => {
-            anyhow::bail!(
-                "Office history cleanup for {category} is not implemented; scan remains read-only"
+            if !approve {
+                anyhow::bail!(
+                    "Office history cleanup requires --approve after reviewing the exact category"
+                );
+            }
+            let targets = match category.as_str() {
+                "office-recent" => {
+                    let Some(base) = std::env::var_os("APPDATA") else {
+                        anyhow::bail!("Office history category base path is unavailable");
+                    };
+                    let path = PathBuf::from(base).join(r"Microsoft\Office\Recent");
+                    if !path.exists() {
+                        Vec::new()
+                    } else {
+                        cleanup_targets_for_path(&path)?
+                    }
+                }
+                "file-mru" => {
+                    let mut targets = Vec::new();
+                    for key in wcleaner_windows::discover_office_mru_registry_keys() {
+                        for value_name in wcleaner_windows::office_mru_value_names(&key.key_path)
+                            .map_err(|error| anyhow::anyhow!(error))?
+                        {
+                            targets.push(wcleaner_core::CleanupTarget::RegistryValue {
+                                key_path: key.key_path.clone(),
+                                value_name,
+                                view: wcleaner_core::RegistryView::X64,
+                            });
+                        }
+                    }
+                    targets
+                }
+                _ => anyhow::bail!("unsupported Office history category: {category}"),
+            };
+            if targets.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "already_clear",
+                        "category": category,
+                    }))?
+                );
+                return Ok(());
+            }
+            let target_count = targets.len();
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::OfficeHistory,
+                targets,
+                &database,
+                "cli-office-history-clean",
+                wcleaner_core::AccountScope::CurrentUser,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "category": category,
+                    "approved_targets": target_count,
+                    "report": report,
+                }))?
             );
         }
         Command::WindowsHistory {
