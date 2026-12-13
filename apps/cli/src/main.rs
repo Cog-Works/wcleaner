@@ -353,6 +353,8 @@ enum UninstallCommand {
         approve: bool,
         #[arg(long)]
         approve_automatic_cleanup: bool,
+        #[arg(long)]
+        allow_restore_point_unavailable: bool,
         #[arg(long, value_enum, default_value_t = ScanLevel::Moderate)]
         intensity: ScanLevel,
         #[arg(long, default_value_t = 8)]
@@ -367,6 +369,8 @@ enum UninstallCommand {
         database: PathBuf,
         #[arg(long)]
         approve: bool,
+        #[arg(long)]
+        allow_restore_point_unavailable: bool,
     },
     Plan {
         #[arg(long)]
@@ -600,6 +604,7 @@ fn main() -> anyhow::Result<()> {
                     database,
                     approve,
                     approve_automatic_cleanup,
+                    allow_restore_point_unavailable,
                     intensity,
                     max_depth,
                     max_entries,
@@ -658,6 +663,19 @@ fn main() -> anyhow::Result<()> {
             let mut vendor_executor =
                 wcleaner_engine::ElevatedItemExecutor::connect(&vendor_plan, &vendor_approval, now)
                     .map_err(anyhow::Error::msg)?;
+            let restore_point = match vendor_executor.create_restore_point() {
+                Ok(receipt) => receipt,
+                Err(error) if allow_restore_point_unavailable => serde_json::json!({
+                    "status": "unavailable",
+                    "error": error,
+                    "protection_created": false,
+                }),
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "restore point preflight failed; uninstall was not started: {error}"
+                    ));
+                }
+            };
             let mut store = wcleaner_storage::Store::open(&database)?;
             let vendor_report = wcleaner_engine::execute_vendor_uninstall_stage(
                 &mut store,
@@ -752,6 +770,7 @@ fn main() -> anyhow::Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "vendor": vendor_report,
+                    "restore_point": restore_point,
                     "cleanup": cleanup_report,
                     "cleanup_skipped": false,
                     "post_uninstall_scan": {
@@ -769,6 +788,7 @@ fn main() -> anyhow::Result<()> {
                     stable_id,
                     database,
                     approve,
+                    allow_restore_point_unavailable,
                 },
         } => {
             if !approve {
@@ -819,6 +839,19 @@ fn main() -> anyhow::Result<()> {
             let mut executor =
                 wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
                     .map_err(anyhow::Error::msg)?;
+            let restore_point = match executor.create_restore_point() {
+                Ok(receipt) => receipt,
+                Err(error) if allow_restore_point_unavailable => serde_json::json!({
+                    "status": "unavailable",
+                    "error": error,
+                    "protection_created": false,
+                }),
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "restore point preflight failed; uninstall was not started: {error}"
+                    ));
+                }
+            };
             let mut store = wcleaner_storage::Store::open(&database)?;
             let report = wcleaner_engine::execute_vendor_uninstall_stage(
                 &mut store,
@@ -828,7 +861,13 @@ fn main() -> anyhow::Result<()> {
                 &mut || false,
                 now,
             )?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "restore_point": restore_point,
+                    "vendor": report,
+                }))?
+            );
         }
         Command::Uninstall {
             command:

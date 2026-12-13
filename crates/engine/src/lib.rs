@@ -95,6 +95,27 @@ impl ElevatedItemExecutor {
         })
     }
 
+    pub fn create_restore_point(&mut self) -> Result<serde_json::Value, String> {
+        let request = PrivilegedRequest {
+            plan: self.plan.clone(),
+            approval: self.approval.clone(),
+            operation: PrivilegedOperation::CreateRestorePoint {
+                operation_id: self.plan.id.clone(),
+            },
+            executing_user_sid: self.plan.requested_by_sid.clone(),
+            now_epoch_seconds: self.now_epoch_seconds,
+        };
+        let response = self
+            .session
+            .send_request(&request)
+            .map_err(|error| error.to_string())?;
+        if response.get("status").and_then(serde_json::Value::as_str) == Some("completed") {
+            Ok(response)
+        } else {
+            Err(format!("restore point creation failed: {response}"))
+        }
+    }
+
     pub fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String> {
         if !self
             .plan
