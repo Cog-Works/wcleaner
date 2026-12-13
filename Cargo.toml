@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/backup",
+    "crates/browser",
     "crates/engine",
     "apps/cli",
     "apps/desktop",
@@ -22,6 +23,7 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 wcleaner-backup = { path = "crates/backup" }
+wcleaner-browser = { path = "crates/browser" }
 wcleaner-core = { path = "crates/core" }
 wcleaner-engine = { path = "crates/engine" }
 wcleaner-fixtures = { path = "crates/fixtures" }

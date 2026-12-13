@@ -19,6 +19,10 @@ enum Command {
         #[command(subcommand)]
         command: InventoryCommand,
     },
+    Browser {
+        #[command(subcommand)]
+        command: BrowserCommand,
+    },
     Fixture {
         #[command(subcommand)]
         command: FixtureCommand,
@@ -35,6 +39,11 @@ enum Command {
         #[command(subcommand)]
         command: HistoryCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum BrowserCommand {
+    Extensions,
 }
 
 #[derive(Subcommand)]
@@ -285,6 +294,13 @@ fn main() -> anyhow::Result<()> {
             };
             std::fs::write(&output, contents)
                 .with_context(|| format!("failed to write {}", output.display()))?;
+        }
+        Command::Browser {
+            command: BrowserCommand::Extensions,
+        } => {
+            let roots = wcleaner_windows::browser_profile_roots_for_current_user();
+            let report = wcleaner_browser::inventory_browser_profiles(&roots);
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Scan {
             command:

@@ -3978,6 +3978,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcleaner-browser"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "wcleaner-cli"
 version = "0.1.0"
 dependencies = [
@@ -3986,6 +3995,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing-subscriber",
+ "wcleaner-browser",
  "wcleaner-core",
  "wcleaner-engine",
  "wcleaner-fixtures",
@@ -4082,6 +4092,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wcleaner-backup",
+ "wcleaner-browser",
  "wcleaner-core",
  "wcleaner-scanner",
  "windows",

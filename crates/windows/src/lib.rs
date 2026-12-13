@@ -1617,6 +1617,36 @@ unsafe fn wide_pointer_to_string(value: windows_sys::core::PWSTR) -> String {
     }
 }
 
+pub fn browser_profile_roots_for_current_user() -> Vec<wcleaner_browser::BrowserProfileRoot> {
+    let mut roots = Vec::new();
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let local = std::path::Path::new(&local_app_data);
+        roots.extend(wcleaner_browser::discover_chromium_profile_roots(
+            wcleaner_browser::BrowserKind::Chrome,
+            &local.join("Google").join("Chrome").join("User Data"),
+        ));
+        roots.extend(wcleaner_browser::discover_chromium_profile_roots(
+            wcleaner_browser::BrowserKind::Edge,
+            &local.join("Microsoft").join("Edge").join("User Data"),
+        ));
+    }
+    if let Ok(roaming_app_data) = std::env::var("APPDATA") {
+        let roaming = std::path::Path::new(&roaming_app_data);
+        let opera = roaming.join("Opera Software").join("Opera Stable");
+        if opera.is_dir() {
+            roots.push(wcleaner_browser::discover_opera_profile_root(&opera));
+        }
+        roots.extend(wcleaner_browser::discover_firefox_profile_roots(
+            &roaming.join("Mozilla").join("Firefox").join("Profiles"),
+        ));
+    }
+    roots.sort_by(|left, right| {
+        format!("{:?}|{}", left.browser, left.profile_id)
+            .cmp(&format!("{:?}|{}", right.browser, right.profile_id))
+    });
+    roots
+}
+
 #[cfg(test)]
 mod registry_encoding_tests {
     use super::*;
