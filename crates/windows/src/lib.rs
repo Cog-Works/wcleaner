@@ -3099,6 +3099,27 @@ pub struct OfficeMruRegistryKey {
     pub value_count: usize,
 }
 
+pub fn office_processes_running() -> Vec<RunningProcess> {
+    const OFFICE_EXECUTABLES: &[&str] = &[
+        "winword.exe",
+        "excel.exe",
+        "powerpnt.exe",
+        "outlook.exe",
+        "onenote.exe",
+        "msaccess.exe",
+        "visio.exe",
+        "winproj.exe",
+    ];
+    enumerate_running_processes()
+        .into_iter()
+        .filter(|process| {
+            OFFICE_EXECUTABLES
+                .iter()
+                .any(|name| process.executable_name.eq_ignore_ascii_case(name))
+        })
+        .collect()
+}
+
 pub fn office_mru_value_names(key_path: &str) -> Result<Vec<String>, String> {
     let key =
         open_registry_path(&RegistryView::X64, key_path).map_err(|error| error.to_string())?;

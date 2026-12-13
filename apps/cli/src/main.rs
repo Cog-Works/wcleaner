@@ -2045,6 +2045,16 @@ fn main() -> anyhow::Result<()> {
                     "Office history cleanup requires --approve after reviewing the exact category"
                 );
             }
+            let running = wcleaner_windows::office_processes_running();
+            if !running.is_empty() {
+                anyhow::bail!(
+                    "Office cleanup is blocked while Office processes are running: {:?}",
+                    running
+                        .iter()
+                        .map(|process| process.process_id)
+                        .collect::<Vec<_>>()
+                );
+            }
             let targets = match category.as_str() {
                 "office-recent" => {
                     let Some(base) = std::env::var_os("APPDATA") else {
@@ -2085,6 +2095,9 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             let target_count = targets.len();
+            if !wcleaner_windows::office_processes_running().is_empty() {
+                anyhow::bail!("Office started before cleanup; operation was not executed");
+            }
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::OfficeHistory,
                 targets,
@@ -2128,6 +2141,9 @@ fn main() -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "file_categories": file_categories,
                     "registry_mru_keys": registry_mru_keys,
+                    "office_running": !wcleaner_windows::office_processes_running().is_empty(),
+                    "running_process_ids": wcleaner_windows::office_processes_running().iter().map(|process| process.process_id).collect::<Vec<_>>(),
+                    "delete_blocked_when_running": true,
                     "registry_values_enumerated": false,
                     "content_enumerated": false,
                     "read_only": true,
