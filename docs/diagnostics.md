@@ -29,5 +29,5 @@ Exports are local files only. There is no automatic upload, telemetry endpoint, 
 
 - No CLI or desktop diagnostic-export command exists yet.
 - No contextual help integration exists yet.
-- Task-oriented module documentation, irreversible-action guidance, backup/startup-recovery guides, and the independent tester acceptance exercise are still missing.
+- The independent tester acceptance exercise is still missing. Task-oriented irreversible-action, backup/startup-recovery, and diagnostic-review guides now exist, but complete task-oriented documentation for every module is not independently validated.
 - Real operation-history collection is not integrated; callers currently supply already summarized diagnostic sections.

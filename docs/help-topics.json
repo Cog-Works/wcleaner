@@ -109,6 +109,22 @@
       "cli_command": null
     },
     {
+      "topic_id": "backup-verification",
+      "module": "backup-manager",
+      "title": "Backup verification and retention",
+      "summary": "Verify backup integrity before restore and understand protected retention before purging recovery data.",
+      "document": "docs/help/backup-verification.md",
+      "keywords": [
+        "backup verification",
+        "backup retention",
+        "purge backup",
+        "verify backup"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
       "topic_id": "registry-backup",
       "module": "backup-manager",
       "title": "Registry backup and rollback",
@@ -149,6 +165,22 @@
         "interrupted",
         "restart",
         "rollback"
+      ],
+      "destructive": false,
+      "requires_elevation": true,
+      "cli_command": null
+    },
+    {
+      "topic_id": "startup-recovery",
+      "module": "startup",
+      "title": "Startup change recovery",
+      "summary": "Recover from startup enable, disable, add, or removal operations without broadening scope or repeating incomplete mutations.",
+      "document": "docs/help/startup-recovery.md",
+      "keywords": [
+        "startup recovery",
+        "autoruns rollback",
+        "startup item",
+        "reboot recovery"
       ],
       "destructive": false,
       "requires_elevation": true,
@@ -361,6 +393,22 @@
         "diagnostics",
         "support",
         "redacted export"
+      ],
+      "destructive": false,
+      "requires_elevation": false,
+      "cli_command": null
+    },
+    {
+      "topic_id": "reviewed-diagnostic-export",
+      "module": "support",
+      "title": "Reviewed diagnostic export",
+      "summary": "Inspect the exact redacted export and understand the privacy boundary before choosing to share diagnostics.",
+      "document": "docs/help/support-diagnostics.md",
+      "keywords": [
+        "review diagnostics",
+        "support export",
+        "privacy",
+        "redaction"
       ],
       "destructive": false,
       "requires_elevation": false,
