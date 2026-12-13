@@ -112,8 +112,123 @@ pub fn default_profile_search_locations() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct ProfileSearchLocationReport {
+    pub locations: Vec<std::path::PathBuf>,
+    pub skipped: Vec<String>,
+}
+
+fn users_profile_name(path: &std::path::Path) -> Option<String> {
+    let root_text = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let parts = root_text
+        .split('\\')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if parts.len() == 3 && parts[0].ends_with(':') && parts[1] == "users" {
+        let name = parts[2].to_string();
+        if !matches!(
+            name.as_str(),
+            "public" | "default" | "default user" | "all users"
+        ) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+pub fn profile_search_locations_from_roots(
+    profile_roots: &[std::path::PathBuf],
+    program_data: Option<std::path::PathBuf>,
+) -> ProfileSearchLocationReport {
+    let mut report = ProfileSearchLocationReport::default();
+    let mut candidates = Vec::new();
+    if let Some(program_data) = program_data {
+        candidates.push(program_data);
+    }
+    for root in profile_roots {
+        if users_profile_name(root).is_none() {
+            report.skipped.push(format!(
+                "{} skipped: outside local non-shared Users profile roots",
+                root.display()
+            ));
+            continue;
+        }
+        candidates.push(root.join(r"AppData\Roaming"));
+        candidates.push(root.join(r"AppData\Local"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for path in candidates {
+        let normalized = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        if !seen.insert(normalized) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                report.locations.push(path);
+            }
+            Ok(_) => report.skipped.push(format!(
+                "{} skipped: not a plain directory or redirected link",
+                path.display()
+            )),
+            Err(error) => report
+                .skipped
+                .push(format!("{} unavailable: {error}", path.display())),
+        }
+    }
+    report.locations.sort();
+    report.skipped.sort();
+    report.skipped.dedup();
+    report
+}
+
+pub fn all_user_profile_search_locations() -> ProfileSearchLocationReport {
+    let mut roots = Vec::new();
+    let mut skipped = Vec::new();
+    match LOCAL_MACHINE.open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList") {
+        Ok(profile_list) => {
+            for sid in profile_list
+                .keys()
+                .map(|keys| keys.collect::<Vec<_>>())
+                .unwrap_or_default()
+            {
+                match profile_list
+                    .open(&sid)
+                    .and_then(|key| key.get_string("ProfileImagePath"))
+                {
+                    Ok(path) if !path.contains('%') => roots.push(std::path::PathBuf::from(path)),
+                    Ok(path) => {
+                        skipped.push(format!("{path} skipped: environment expansion unavailable"))
+                    }
+                    Err(error) => skipped.push(format!("profile {sid} unavailable: {error}")),
+                }
+            }
+        }
+        Err(error) => skipped.push(format!("ProfileList unavailable: {error}")),
+    }
+    roots.sort();
+    roots.dedup();
+    let mut report = profile_search_locations_from_roots(
+        &roots,
+        std::env::var_os("PROGRAMDATA").map(std::path::PathBuf::from),
+    );
+    report.skipped.extend(skipped);
+    report.skipped.sort();
+    report.skipped.dedup();
+    report
+}
+
 pub fn file_scan_roots_for_install(entry: &InstallEntry) -> Vec<FileScanRoot> {
     file_scan_roots_for_install_in_locations(entry, &default_profile_search_locations())
+}
+
+pub fn file_scan_roots_for_install_all_profiles(
+    entry: &InstallEntry,
+) -> (Vec<FileScanRoot>, ProfileSearchLocationReport) {
+    let report = all_user_profile_search_locations();
+    (
+        file_scan_roots_for_install_in_locations(entry, &report.locations),
+        report,
+    )
 }
 
 pub fn file_scan_roots_for_install_in_locations(
@@ -1245,6 +1360,28 @@ mod tests {
                 .filter(|root| root.shared_key && root.key_path.starts_with("HKLM"))
                 .count()
                 >= 4
+        );
+    }
+
+    #[test]
+    fn users_profile_name_rejects_shared_service_and_nonprofile_roots() {
+        assert_eq!(
+            users_profile_name(std::path::Path::new(r"C:\Users\Alice")).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            users_profile_name(std::path::Path::new(r"C:\Users\Public")),
+            None
+        );
+        assert_eq!(
+            users_profile_name(std::path::Path::new(
+                r"C:\Windows\System32\config\systemprofile"
+            )),
+            None
+        );
+        assert_eq!(
+            users_profile_name(std::path::Path::new(r"\server\users\alice")),
+            None
         );
     }
 

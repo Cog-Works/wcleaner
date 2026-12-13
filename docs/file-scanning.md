@@ -15,11 +15,11 @@ The file scanner is read-only. It indexes explicitly supplied scan roots and ret
 
 ## Root derivation
 
-Inventory install locations become high-confidence roots. Standard profile locations are inspected only at their first level, and a directory or shortcut becomes a root only for an exact case-insensitive product/publisher name match. Similar names are not automatic roots. Redirected and denied-path behaviors still require disposable-fixture evidence. Junction and locked-path behavior is covered by synthetic local tests.
+Inventory install locations become high-confidence roots. Standard current-profile locations are inspected only at their first level by default, and a directory or shortcut becomes a root only for an exact case-insensitive product/publisher name match. Similar names are not automatic roots. `uninstall plan`/`execute` now accept explicit `--all-user-profiles`; only then does the CLI enumerate local `ProfileList` user roots, scan their `AppData\Roaming`/`AppData\Local` first-level matches plus `ProgramData`, exclude shared/system profiles, and report skipped redirected, linked, unavailable, or non-profile roots in machine-readable JSON. Redirected and denied-path behaviors still require disposable-fixture evidence. Junction and locked-path behavior is covered by synthetic local tests.
 
 ## Current coverage
 
-The scanner tests cover deterministic ordering, overlapping roots, hard-link size deduplication, custom exclusions, traversal bounds, non-following of junction scan roots and child junctions, and explicit reporting of locked files. Redirected profiles, denied paths, and cross-profile fixtures still require the disposable VM lab from WC-04 before WC-23 can close.
+The scanner tests cover deterministic ordering, overlapping roots, hard-link size deduplication, custom exclusions, traversal bounds, non-following of junction scan roots and child junctions, explicit reporting of locked files, and rejection of shared/service/non-profile roots. Read-only local evidence: `inventory profile-locations` found five scan locations (`ProgramData` plus Administrator and cloudbase-init AppData pairs) and reported three service-profile paths skipped because environment expansion is unavailable; `uninstall plan --stable-id 41e15b26239f2173 --all-user-profiles` emitted `all_user_profiles: true` with five locations and completed read-only scanning without file-scan issues. In this machine inventory the candidate count was unchanged because the registered Git install directory already dominates results, so cross-profile fixture evidence remains required. Redirected profiles, denied paths, and cross-profile negative controls still require the disposable VM lab from WC-04 before WC-23 can close.
 
 CLI smoke command:
 

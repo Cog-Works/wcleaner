@@ -674,6 +674,8 @@ enum UninstallCommand {
         max_entries: usize,
         #[arg(long = "exclude")]
         exclusions: Vec<String>,
+        #[arg(long)]
+        all_user_profiles: bool,
     },
     ExecuteVendor {
         #[arg(long, required = true)]
@@ -704,6 +706,8 @@ enum UninstallCommand {
         max_entries: usize,
         #[arg(long = "exclude")]
         exclusions: Vec<String>,
+        #[arg(long)]
+        all_user_profiles: bool,
     },
     ForcedScan {
         #[arg(long)]
@@ -768,6 +772,7 @@ enum HunterCommand {
 
 #[derive(Subcommand)]
 enum InventoryCommand {
+    ProfileLocations,
     Details {
         #[arg(long)]
         stable_id: String,
@@ -1709,6 +1714,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     exclusions,
+                    all_user_profiles,
                 },
         } => {
             if !approve {
@@ -1802,9 +1808,14 @@ fn run() -> anyhow::Result<()> {
             }
 
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
+            let file_roots = if all_user_profiles {
+                wcleaner_windows::file_scan_roots_for_install_all_profiles(entry).0
+            } else {
+                wcleaner_windows::file_scan_roots_for_install(entry)
+            };
             let file_report =
                 wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
-                    roots: wcleaner_windows::file_scan_roots_for_install(entry),
+                    roots: file_roots,
                     intensity: scan_level.clone(),
                     custom_exclusions: exclusions.clone(),
                     max_depth,
@@ -2123,6 +2134,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     exclusions,
+                    all_user_profiles,
                 },
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?;
@@ -2161,9 +2173,16 @@ fn run() -> anyhow::Result<()> {
                 created_epoch_seconds: now,
             };
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
+            let (file_roots, profile_location_report) = if all_user_profiles {
+                let (roots, report) =
+                    wcleaner_windows::file_scan_roots_for_install_all_profiles(entry);
+                (roots, Some(report))
+            } else {
+                (wcleaner_windows::file_scan_roots_for_install(entry), None)
+            };
             let file_report =
                 wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
-                    roots: wcleaner_windows::file_scan_roots_for_install(entry),
+                    roots: file_roots,
                     intensity: scan_level.clone(),
                     custom_exclusions: exclusions.clone(),
                     max_depth,
@@ -2206,6 +2225,8 @@ fn run() -> anyhow::Result<()> {
                         "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&file_report),
                         "preview": file_report.candidates.iter().take(100).collect::<Vec<_>>(),
                         "issue_preview": file_report.issues.iter().take(20).collect::<Vec<_>>(),
+                        "all_user_profiles": all_user_profiles,
+                        "profile_locations": profile_location_report,
                     },
                     "registry_scan": {
                         "candidates": registry_report.candidates.len(),
@@ -2272,6 +2293,12 @@ fn run() -> anyhow::Result<()> {
                     "execution": output,
                 }))?
             );
+        }
+        Command::Inventory {
+            command: InventoryCommand::ProfileLocations,
+        } => {
+            let report = wcleaner_windows::all_user_profile_search_locations();
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Inventory {
             command: InventoryCommand::Details { stable_id },
