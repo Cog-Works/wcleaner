@@ -168,6 +168,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::RemoveStartupFolderEntry { .. }
             | PrivilegedOperation::CleanBrowserProfileCategory { .. }
             | PrivilegedOperation::RemoveInstallListing { .. }
+            | PrivilegedOperation::RenameInstallListing { .. }
     );
     if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
         return serde_json::json!({
@@ -596,6 +597,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::ServiceStartType { .. }
                     | CleanupTarget::ScheduledTaskState { .. }
                     | CleanupTarget::InstallListingRemoval { .. }
+                    | CleanupTarget::InstallListingRename { .. }
                     | CleanupTarget::BrowserProfileCategoryCleanup { .. }
                     | CleanupTarget::SecureErasure { .. } => {
                         Err("startup entries require typed startup state operations".into())
@@ -1063,6 +1065,96 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     expected_identity_sha256,
                 )
             })
+        }
+        PrivilegedOperation::RenameInstallListing {
+            operation_id,
+            stable_id,
+            expected_identity_sha256,
+            registry_key,
+            view,
+            new_display_name,
+        } => {
+            wcleaner_windows::discover_desktop_installs()
+                .map_err(|error| error.to_string())
+                .and_then(|entries| {
+                    wcleaner_windows::revalidate_install_listing_entry(
+                        &entries,
+                        stable_id,
+                        expected_identity_sha256,
+                    )
+                })
+                .and_then(|entry| {
+                    let current_key = entry.registry_key.clone().unwrap_or_default();
+                    if !current_key.eq_ignore_ascii_case(registry_key) {
+                        return Err(format!(
+                            "install listing registry key changed since approval; rename refused (approved {registry_key}, current {current_key})"
+                        ));
+                    }
+                    let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+                    let original_display_name = wcleaner_windows::read_registry_string_value(
+                        view,
+                        registry_key,
+                        "DisplayName",
+                    )
+                    .map_err(|error| format!("original DisplayName read failed: {error}"))?
+                    .ok_or_else(|| {
+                        "install listing has no DisplayName value; rename refused".to_string()
+                    })?;
+                    if original_display_name == *new_display_name {
+                        return Ok(serde_json::json!({
+                            "install_listing_rename": {
+                                "stable_id": stable_id,
+                                "registry_key": registry_key,
+                                "changed": false,
+                                "status": "already_in_desired_state",
+                            }
+                        }));
+                    }
+                    let manifest = wcleaner_backup::registry::backup_registry_values(
+                        &registry_io,
+                        &vault,
+                        operation_id,
+                        view,
+                        registry_key,
+                        &["DisplayName".to_string()],
+                        request.now_epoch_seconds,
+                    )
+                    .map_err(|error| format!("registry backup failed before rename: {error}"))?;
+                    wcleaner_windows::write_registry_string_value(
+                        view,
+                        registry_key,
+                        "DisplayName",
+                        new_display_name,
+                    )
+                    .map_err(|error| {
+                        format!("rename failed after backup {}: {error}", manifest.backup_id)
+                    })?;
+                    let verified = wcleaner_windows::read_registry_string_value(
+                        view,
+                        registry_key,
+                        "DisplayName",
+                    )
+                    .map_err(|error| format!("post-rename verification read failed: {error}"))?;
+                    if verified.as_deref() != Some(new_display_name.as_str()) {
+                        return Err(format!(
+                            "rename verification failed: expected {new_display_name}, observed {verified:?}; backup {} holds the original value",
+                            manifest.backup_id
+                        ));
+                    }
+                    Ok(serde_json::json!({
+                        "install_listing_rename": {
+                            "stable_id": stable_id,
+                            "registry_key": registry_key,
+                            "original_display_name": original_display_name,
+                            "new_display_name": new_display_name,
+                            "registry_backup_id": manifest.backup_id,
+                            "identity_revalidated": true,
+                            "verified": true,
+                            "changed": true,
+                            "does_not_uninstall": true,
+                        }
+                    }))
+                })
         }
         PrivilegedOperation::RemoveInstallListing {
             operation_id,

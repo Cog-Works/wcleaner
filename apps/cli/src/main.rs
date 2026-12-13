@@ -1037,6 +1037,16 @@ enum InventoryCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
+    Rename {
+        #[arg(long)]
+        stable_id: String,
+        #[arg(long)]
+        new_name: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
     List {
         #[arg(long)]
         include_hidden: bool,
@@ -2897,6 +2907,78 @@ fn run() -> anyhow::Result<()> {
         } => {
             let report = wcleaner_windows::all_user_profile_search_locations();
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Inventory {
+            command:
+                InventoryCommand::Rename {
+                    stable_id,
+                    new_name,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "listing rename requires --approve after reviewing that only the registry DisplayName changes; the program is NOT modified",
+                ));
+            }
+            if new_name.is_empty()
+                || new_name.len() > 1024
+                || new_name.chars().any(|character| character.is_control())
+            {
+                return Err(target_invalid(
+                    "new display name is empty, too long, or contains control characters",
+                ));
+            }
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let matches = entries
+                .iter()
+                .filter(|entry| entry.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(target_invalid(format!(
+                    "stable install ID must resolve to exactly one entry, found {}",
+                    matches.len()
+                )));
+            }
+            let entry = matches[0];
+            if entry.system_component {
+                return Err(target_invalid(format!(
+                    "install entry {stable_id} is a system component; listing rename is refused"
+                )));
+            }
+            let registry_key = entry.registry_key.clone().ok_or_else(|| {
+                target_invalid(format!(
+                    "install entry {stable_id} has no registry listing key to rename"
+                ))
+            })?;
+            let registry_view = entry
+                .registry_view
+                .clone()
+                .unwrap_or(wcleaner_core::RegistryView::X64);
+            let target = wcleaner_core::CleanupTarget::InstallListingRename {
+                stable_id: entry.stable_id.clone(),
+                expected_identity_sha256: wcleaner_core::install_entry_identity_hash(entry),
+                registry_key: registry_key.clone(),
+                view: registry_view,
+                new_display_name: new_name.clone(),
+            };
+            let account_scope = entry.account_scope.clone();
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::DesktopUninstall,
+                vec![target],
+                &database,
+                "install-listing-rename",
+                account_scope,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "stable_id": stable_id,
+                "registry_key": registry_key,
+                "new_display_name": new_name,
+                "does_not_uninstall": true,
+                "warning": "only the registry listing DisplayName changed; program files and registration are otherwise untouched",
+                "execution": report,
+            }))?;
         }
         Command::Inventory {
             command:

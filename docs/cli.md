@@ -74,3 +74,5 @@ The same machine-readable failure classification now applies to secure erasure, 
 `autoruns task-set-enabled --path <path> --name <name> --enable|--disable --approve` enables or disables a non-protected scheduled task through the typed elevated worker with original-state capture and post-change verification.
 
 `inventory remove-list-entry --stable-id <id> --approve` removes only the registry uninstall listing after identity revalidation and full-key backup; it never uninstalls the program.
+
+`inventory rename --stable-id <id> --new-name <name> --approve` renames only the registry listing DisplayName after identity revalidation, selective backup, and post-write verification; it never modifies the program.

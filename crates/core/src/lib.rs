@@ -161,6 +161,13 @@ pub enum CleanupTarget {
         registry_key: String,
         view: RegistryView,
     },
+    InstallListingRename {
+        stable_id: StableInstallId,
+        expected_identity_sha256: String,
+        registry_key: String,
+        view: RegistryView,
+        new_display_name: String,
+    },
     BrowserProfileCategoryCleanup {
         browser: String,
         profile_id: String,
@@ -352,6 +359,14 @@ pub enum PrivilegedOperation {
         registry_key: String,
         view: RegistryView,
     },
+    RenameInstallListing {
+        operation_id: OperationId,
+        stable_id: StableInstallId,
+        expected_identity_sha256: String,
+        registry_key: String,
+        view: RegistryView,
+        new_display_name: String,
+    },
     CleanBrowserProfileCategory {
         operation_id: OperationId,
         browser: String,
@@ -412,6 +427,7 @@ impl PrivilegedOperation {
             | Self::SetServiceStartType { operation_id, .. }
             | Self::SetScheduledTaskEnabled { operation_id, .. }
             | Self::RemoveInstallListing { operation_id, .. }
+            | Self::RenameInstallListing { operation_id, .. }
             | Self::CleanBrowserProfileCategory { operation_id, .. }
             | Self::SecurelyDeletePath { operation_id, .. }
             | Self::TerminateProcess { operation_id, .. }
@@ -509,6 +525,42 @@ pub fn validate_privileged_request(
                         if approved_key.eq_ignore_ascii_case(key_path)
                             && approved_value == value_name
                             && approved_view == view
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::RenameInstallListing {
+            stable_id,
+            expected_identity_sha256,
+            registry_key,
+            view,
+            new_display_name,
+            ..
+        } => {
+            if new_display_name.is_empty()
+                || new_display_name.len() > 1024
+                || new_display_name
+                    .chars()
+                    .any(|character| character.is_control())
+            {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::InstallListingRename {
+                        stable_id: approved_id,
+                        expected_identity_sha256: approved_hash,
+                        registry_key: approved_key,
+                        view: approved_view,
+                        new_display_name: approved_name
+                    } if approved_id == stable_id
+                        && approved_hash == expected_identity_sha256
+                        && approved_key.eq_ignore_ascii_case(registry_key)
+                        && approved_view == view
+                        && approved_name == new_display_name
                 )
             });
             if !approved {

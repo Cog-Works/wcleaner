@@ -3524,6 +3524,64 @@ pub fn write_registry_startup_entry(
     .map_err(|error| error.to_string())
 }
 
+pub fn valid_registry_string_value_input(key_path: &str, value_name: &str, data: &str) -> bool {
+    !key_path.is_empty()
+        && key_path.len() <= 1024
+        && !value_name.is_empty()
+        && value_name.len() <= 1024
+        && data.len() <= 4096
+        && !key_path.chars().any(|character| character.is_control())
+        && !value_name.chars().any(|character| character.is_control())
+        && !data.chars().any(|character| character.is_control())
+}
+
+pub fn write_registry_string_value(
+    view: &RegistryView,
+    key_path: &str,
+    value_name: &str,
+    data: &str,
+) -> Result<(), String> {
+    if !valid_registry_string_value_input(key_path, value_name, data) {
+        return Err(
+            "registry key path, value name, or data is empty, too long, or contains control characters"
+                .into(),
+        );
+    }
+    let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
+    let (root, relative) = if let Some(relative) = normalized.strip_prefix("hklm\\") {
+        (LOCAL_MACHINE, relative)
+    } else if let Some(relative) = normalized.strip_prefix("hkcu\\") {
+        (CURRENT_USER, relative)
+    } else {
+        return Err("registry key must start with HKLM or HKCU".into());
+    };
+    let mut options = root.options();
+    options.write();
+    match view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    let key = options.open(relative).map_err(|error| error.to_string())?;
+    key.set_bytes(
+        value_name,
+        windows_registry::Type::String,
+        &registry_string_bytes(data),
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub fn read_registry_string_value(
+    view: &RegistryView,
+    key_path: &str,
+    value_name: &str,
+) -> Result<Option<String>, String> {
+    let key = open_registry_path(view, key_path).map_err(|error| error.to_string())?;
+    match key.get_string(value_name) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) => Ok(None),
+    }
+}
+
 pub fn resolve_startup_state_target(
     startup_id: &str,
     expected_name: &str,

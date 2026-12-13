@@ -502,6 +502,20 @@ fn privileged_delete_operation_for_target(
             registry_view: registry_view.clone(),
             expected_enabled: *expected_enabled,
         }),
+        CleanupTarget::InstallListingRename {
+            stable_id,
+            expected_identity_sha256,
+            registry_key,
+            view,
+            new_display_name,
+        } => Ok(PrivilegedOperation::RenameInstallListing {
+            operation_id: operation_id.into(),
+            stable_id: stable_id.clone(),
+            expected_identity_sha256: expected_identity_sha256.clone(),
+            registry_key: registry_key.clone(),
+            view: view.clone(),
+            new_display_name: new_display_name.clone(),
+        }),
         CleanupTarget::InstallListingRemoval {
             stable_id,
             expected_identity_sha256,
