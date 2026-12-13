@@ -26,6 +26,26 @@ A vendor uninstall itself may also make irreversible application changes. WClean
 
 Multi-pass overwriting is not a guarantee of physical erasure on SSDs, flash media, copy-on-write file systems, compressed/deduplicated volumes, or devices with wear leveling. Metadata, backups, volume snapshots, thumbnails, indexes, and cloud copies may survive elsewhere.
 
+## Secure deletion review workflow
+
+The CLI exposes a narrow irreversible secure-deletion workflow for a specifically approved file or tree. Always inspect it first:
+
+```powershell
+wcleaner-cli secure-delete --path <PATH> --scan-only
+```
+
+Review the exact target type, size/content summary, pass count, approval fingerprint, and policy blockers. If the target is absent, the command reports that explicitly; do not treat absence as proof that it was erased.
+
+Mutation requires the unchanged review fingerprint plus explicit irreversible consent:
+
+```powershell
+wcleaner-cli secure-delete --path <PATH> --passes 1 --confirm-irreversible --approval-fingerprint <FINGERPRINT> --database wcleaner-history.db
+```
+
+Targets inside protected user-data locations additionally require `--allow-user-data`. Windows system paths and redirected/network paths are rejected. If content, type, or tree state changes after review, the fingerprint check fails before mutation; run `--scan-only` again rather than reusing the old fingerprint.
+
+The operation intentionally creates no recoverable backup. Output states that recovery is unavailable and that overwriting is not a physical-erasure guarantee.
+
 ## Current implementation state
 
-The repository currently has only a narrowly scoped regular-file erasure primitive. It is not exposed through the CLI, GUI, approval engine, or elevated worker. Directory recursion, free-space wiping, alternate-stream erasure, metadata scrubbing, and production confirmation flows are not implemented. Do not represent the current primitive as a complete evidence-erasure feature.
+The current workflow is deliberately narrow. It is not a complete evidence-erasure product: free-space wiping, alternate-stream scrubbing, metadata scrubbing, thumbnail/index/cloud-copy removal, and physical media guarantees remain outside scope. Real destructive validation still requires disposable volumes and synthetic data; never test this workflow against production data.
