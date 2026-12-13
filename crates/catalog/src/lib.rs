@@ -139,6 +139,14 @@ pub struct TrustedKeys {
     keys: Vec<TrustedKey>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CachePruneReport {
+    pub retained_index_versions: Vec<u64>,
+    pub removed_index_files: usize,
+    pub removed_bundle_objects: usize,
+    pub removed_bytes: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CachedCatalog {
     pub index_version: u64,
@@ -199,6 +207,8 @@ pub enum CatalogError {
     KeyGeneration,
     #[error("invalid catalog trust configuration: {0}")]
     InvalidTrustConfiguration(String),
+    #[error("invalid catalog cache maintenance input: {0}")]
+    InvalidCacheMaintenance(String),
 }
 
 impl TrustedKeys {
@@ -733,6 +743,114 @@ impl CatalogCache {
         Ok(highest)
     }
 
+    pub fn prune_unused(
+        &self,
+        keys: &TrustedKeys,
+        now_epoch_seconds: u64,
+        retained_index_versions: usize,
+    ) -> Result<CachePruneReport, CatalogError> {
+        if retained_index_versions == 0 {
+            return Err(CatalogError::InvalidCacheMaintenance(
+                "at least one signed index version must be retained".into(),
+            ));
+        }
+        let index_dir = self.root.join("indexes");
+        let mut valid_indexes = Vec::new();
+        let mut invalid_index_paths = Vec::new();
+        if index_dir.is_dir() {
+            for entry in std::fs::read_dir(&index_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_file()
+                    || !path
+                        .extension()
+                        .is_some_and(|extension| extension == "json")
+                {
+                    continue;
+                }
+                let parsed = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<SignedCatalogIndex>(&bytes).ok())
+                    .and_then(|index| {
+                        validate_index(&index, keys, now_epoch_seconds, StalePolicy::AllowMarked)
+                            .ok()
+                    });
+                match parsed {
+                    Some(validated) => valid_indexes.push((path, validated)),
+                    None => invalid_index_paths.push(path),
+                }
+            }
+        }
+        if valid_indexes.is_empty() {
+            return Err(CatalogError::NoUsableIndex);
+        }
+        valid_indexes.sort_by_key(|(_, validated)| validated.payload.index_version);
+        let retained_versions = valid_indexes
+            .iter()
+            .rev()
+            .map(|(_, validated)| validated.payload.index_version)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .rev()
+            .take(retained_index_versions)
+            .collect::<BTreeSet<_>>();
+        let mut referenced_bundle_digests = BTreeSet::new();
+        for (_, validated) in &valid_indexes {
+            if retained_versions.contains(&validated.payload.index_version) {
+                for descriptor in &validated.payload.bundles {
+                    referenced_bundle_digests.insert(descriptor.sha256.clone());
+                }
+            }
+        }
+
+        let mut report = CachePruneReport {
+            retained_index_versions: retained_versions.iter().copied().collect(),
+            removed_index_files: 0,
+            removed_bundle_objects: 0,
+            removed_bytes: 0,
+        };
+        let mut index_paths_to_remove = invalid_index_paths;
+        index_paths_to_remove.extend(
+            valid_indexes
+                .iter()
+                .filter(|(_, validated)| {
+                    !retained_versions.contains(&validated.payload.index_version)
+                })
+                .map(|(path, _)| path.clone()),
+        );
+        for path in index_paths_to_remove {
+            report.removed_bytes += std::fs::metadata(&path).map(|metadata| metadata.len())?;
+            std::fs::remove_file(path)?;
+            report.removed_index_files += 1;
+        }
+
+        let bundle_dir = self.root.join("bundles");
+        if bundle_dir.is_dir() {
+            for entry in std::fs::read_dir(bundle_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_file()
+                    || !path
+                        .extension()
+                        .is_some_and(|extension| extension == "bundle")
+                {
+                    continue;
+                }
+                let digest = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or_default();
+                if !referenced_bundle_digests.contains(digest) {
+                    report.removed_bytes +=
+                        std::fs::metadata(&path).map(|metadata| metadata.len())?;
+                    std::fs::remove_file(path)?;
+                    report.removed_bundle_objects += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
     pub fn partial_bundle_path(&self, descriptor: &BundleDescriptor) -> PathBuf {
         self.root
             .join("bundles")
@@ -988,6 +1106,97 @@ mod tests {
             &signing_key(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cache_pruning_removes_only_unreferenced_objects_and_preserves_last_known_good() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let old_descriptor = cache
+            .install_bundle(&bundle(vec![record("record-a")]))
+            .unwrap();
+        let old_index_path = cache
+            .install_signed_index(
+                &signed_index(1, 200, vec![old_descriptor.clone()], BTreeSet::new()),
+                &trusted_keys(),
+                150,
+            )
+            .unwrap();
+        let current_descriptor = cache
+            .install_bundle(&bundle(vec![record("record-a"), record("record-b")]))
+            .unwrap();
+        let current_index_path = cache
+            .install_signed_index(
+                &signed_index(2, 300, vec![current_descriptor.clone()], BTreeSet::new()),
+                &trusted_keys(),
+                150,
+            )
+            .unwrap();
+        let invalid_index_path = temp.path().join("indexes").join("invalid.json");
+        std::fs::write(&invalid_index_path, b"not-json").unwrap();
+        let orphan_path = temp
+            .path()
+            .join("bundles")
+            .join(format!("{}.bundle", "0".repeat(64)));
+        std::fs::write(&orphan_path, b"orphan").unwrap();
+        let partial_path = cache.partial_bundle_path(&current_descriptor);
+        std::fs::write(&partial_path, b"active partial download").unwrap();
+
+        let report = cache.prune_unused(&trusted_keys(), 150, 1).unwrap();
+        assert_eq!(report.retained_index_versions, vec![2]);
+        assert_eq!(report.removed_index_files, 2);
+        assert_eq!(report.removed_bundle_objects, 2);
+        assert!(report.removed_bytes > 0);
+        assert!(!old_index_path.exists());
+        assert!(!invalid_index_path.exists());
+        assert!(!orphan_path.exists());
+        assert!(
+            !temp
+                .path()
+                .join("bundles")
+                .join(format!("{}.bundle", old_descriptor.sha256))
+                .exists()
+        );
+        assert!(current_index_path.exists());
+        assert!(
+            temp.path()
+                .join("bundles")
+                .join(format!("{}.bundle", current_descriptor.sha256))
+                .exists()
+        );
+        assert!(partial_path.exists());
+        assert_eq!(
+            cache
+                .load_last_known_good(&trusted_keys(), 150)
+                .unwrap()
+                .index_version,
+            2
+        );
+    }
+
+    #[test]
+    fn cache_pruning_fails_closed_without_a_valid_signed_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let invalid_index_path = temp.path().join("indexes").join("invalid.json");
+        std::fs::create_dir_all(invalid_index_path.parent().unwrap()).unwrap();
+        std::fs::write(&invalid_index_path, b"not-json").unwrap();
+        let orphan_path = temp
+            .path()
+            .join("bundles")
+            .join(format!("{}.bundle", "0".repeat(64)));
+        std::fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        std::fs::write(&orphan_path, b"orphan").unwrap();
+        assert!(matches!(
+            cache.prune_unused(&trusted_keys(), 150, 0),
+            Err(CatalogError::InvalidCacheMaintenance(_))
+        ));
+        assert!(matches!(
+            cache.prune_unused(&trusted_keys(), 150, 1),
+            Err(CatalogError::NoUsableIndex)
+        ));
+        assert!(invalid_index_path.exists());
+        assert!(orphan_path.exists());
     }
 
     #[test]

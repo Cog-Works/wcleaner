@@ -13,6 +13,7 @@ WC-55 adds the `wcleaner-catalog` data-contract and cache library. It is transpo
 - Record validation before publication/cache use: product identity must be present, normalized traces must use the supported schema, traces must be non-empty, and blocked or incomplete trace records cannot be published.
 - Signed record revocation lists. Revoked records are filtered before planner-facing `CachedCatalog` data is returned.
 - Last-known-good offline startup. Cached indexes are revalidated on every load; expired indexes are marked `Stale` rather than silently fresh, while damaged or missing bundles are excluded and reported in `issues`.
+- Explicit bounded cache maintenance through `CatalogCache::prune_unused`. The caller chooses how many newest valid signed index versions to retain. Pruning first requires at least one valid signed index, then removes invalid/old signed-index files and immutable bundle objects that no retained index references. It reports retained versions, removed object counts, and removed bytes.
 
 ## Trust and privacy boundaries
 
@@ -20,13 +21,14 @@ WC-55 adds the `wcleaner-catalog` data-contract and cache library. It is transpo
 - Catalog records use normalized WC-51 traces, so scoped placeholders and metadata redaction are prerequisites before bundle publication.
 - The cache validates signatures and hashes but does not protect against a local attacker who can delete or deny writes to the cache directory; such damage fails closed or degrades to no catalog data rather than executing attacker input.
 - Bundle bytes are data. Imported catalog traces are never interpreted as executable instructions.
+- Pruning is explicit library maintenance, not an automatic scheduler or product workflow. It never deletes `.partial` downloads because there is not yet a cross-process update lock that can prove a partial is inactive. It also does not delete corrupt bundle objects still referenced by a retained signed index: those objects remain fail-closed corruption evidence and are reported through cache issues rather than silently replaced. Unexpected non-file or non-cache entries are left untouched.
 
 ## Verification coverage
 
-Unit tests cover valid signed installation, compressed-bundle validation, malformed gzip rejection, tampered signatures, damaged/truncated downloads, corrupted cached bundles, revoked records, stale-index rejection for new downloads, stale last-known-good use during disconnected startup, index rollback rejection, generation-time key rotation, trusted-key-store loading, malformed trust-configuration rejection, and rejection of empty or blocked trace records.
+Unit tests cover valid signed installation, compressed-bundle validation, malformed gzip rejection, tampered signatures, damaged/truncated downloads, corrupted cached bundles, revoked records, stale-index rejection for new downloads, stale last-known-good use during disconnected startup, index rollback rejection, generation-time key rotation, trusted-key-store loading, malformed trust-configuration rejection, cache pruning of invalid/old indexes and unreferenced immutable bundles, preservation of active partial downloads and retained last-known-good objects, fail-closed pruning with no valid signed index, and rejection of empty or blocked trace records.
 
 ## Explicit gaps
 
-- No HTTP/CDN transport, update scheduler, publishing pipeline UI, production signing-key ceremony/distribution process, or planner integration exists yet. The pinning file format exists, but no production root key or distribution channel has been established.
+- No update scheduler, publishing pipeline UI, production signing-key ceremony/distribution process, cross-process cache maintenance lock, or planner integration exists yet. The pinning file format exists, but no production root key or distribution channel has been established.
 - Catalog provenance, reviewer identity, clean-room VM evidence, and per-application coverage metrics remain WC-54/WC-58 work.
 - Atomicity relies on same-directory temporary-file plus rename semantics for immutable content-addressed objects; replacement of mutable index pointers is avoided entirely.
