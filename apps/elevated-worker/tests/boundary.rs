@@ -594,3 +594,41 @@ fn worker_rejects_secure_erasure_of_windows_paths_before_mutation() {
         "Windows-path erasure must fail before mutation: {output}"
     );
 }
+
+#[test]
+fn worker_rejects_file_target_type_changes_before_batch_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("fixture.txt");
+    std::fs::write(&target, "survives").unwrap();
+    let plan = OperationPlan {
+        id: "op-file-type-changed".into(),
+        module: Module::JunkFiles,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::Directory {
+            path: target.display().to_string(),
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::DeleteApprovedTargets {
+            operation_id: plan.id.clone(),
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(output.contains("type changed since approval"), "{output}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"survives");
+}

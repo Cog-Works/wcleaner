@@ -365,6 +365,40 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 });
             }
 
+            for target in &request.plan.targets {
+                let (path, expects_directory) = match target {
+                    CleanupTarget::File { path } => (path, false),
+                    CleanupTarget::Directory { path } => (path, true),
+                    _ => continue,
+                };
+                let target_path = std::path::Path::new(path);
+                if !target_path.exists() {
+                    continue;
+                }
+                let metadata = match std::fs::symlink_metadata(target_path) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        return serde_json::json!({
+                            "status": "failed",
+                            "operation": request.operation,
+                            "detail": format!("file target revalidation failed before mutation: {error}")
+                        });
+                    }
+                };
+                let type_matches = if expects_directory {
+                    metadata.is_dir()
+                } else {
+                    metadata.is_file()
+                };
+                if metadata.file_type().is_symlink() || !type_matches {
+                    return serde_json::json!({
+                        "status": "failed",
+                        "operation": request.operation,
+                        "detail": format!("file target type changed since approval before mutation: {path}")
+                    });
+                }
+            }
+
             let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
             let mut full_key_backups = std::collections::BTreeSet::new();
             let mut selected_value_backups: std::collections::BTreeMap<

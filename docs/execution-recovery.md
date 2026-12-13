@@ -2,7 +2,7 @@
 
 Implementation anchors: `wcleaner-engine` and `wcleaner-storage`
 
-The execution engine is the shared planning/checkpoint/recovery layer intended for both CLI and GUI callers. Destructive target executors are deliberately not implemented yet; current tests use in-memory executors only.
+The execution engine is the shared planning/checkpoint/recovery layer for CLI and GUI callers. Typed destructive executors exist for approved file/registry/startup/browser/vendor operations, while disposable-VM destructive validation remains incomplete.
 
 ## Current rules
 
@@ -30,3 +30,5 @@ File quarantine execution now treats post-uninstall targets that are already abs
 Vendor-uninstall operations are deliberately not blindly resumed: if interruption leaves an install entry without a completed checkpoint, resume now fails closed for manual review because the vendor outcome is unknown and rerunning the uninstaller may not be idempotent. The operation remains `interrupted`, no target executes, and ordinary file/registry leftovers still resume idempotently. Unit evidence covers the no-mutation refusal path.
 
 File quarantine retry behavior is now stronger: once a verified backup exists for an operation item, a retry deletes any remaining source using that original backup instead of overwriting the backup with a partial post-crash source. Registry backups follow the same no-overwrite rule. A unit test proves the original file bytes survive a simulated partially mutated retry. This reduces but does not eliminate the need for disposable VM crash-injection proof.
+
+Batch file/registry deletion now prevalidates every approved file/directory target type before creating backups or mutating any item. A file replaced by a directory, a directory replaced by a file, or a symlink causes the batch to fail before mutation. Worker boundary evidence uses a synthetic file whose approved directory type mismatches and proves the file survives. This closes type confusion at validation time but cannot eliminate later filesystem races without stronger OS-level locking.
