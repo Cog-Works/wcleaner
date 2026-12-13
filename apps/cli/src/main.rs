@@ -1334,6 +1334,8 @@ fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -
 enum ExportFormat {
     Json,
     Txt,
+    Html,
+    Xls,
 }
 
 #[derive(serde::Serialize)]
@@ -1483,6 +1485,51 @@ fn history_text(operations: &[HistoryExportOperation]) -> String {
         }
     }
     output
+}
+
+fn history_table_export(operations: &[HistoryExportOperation], html: bool) -> String {
+    const HEADERS: [&str; 12] = [
+        "operation_id",
+        "module",
+        "account_scope",
+        "state",
+        "created_epoch_seconds",
+        "updated_epoch_seconds",
+        "items_total",
+        "items_failed",
+        "items_unfinished",
+        "reclaimed_bytes",
+        "file_backup_ids",
+        "registry_backup_ids",
+    ];
+    let rows = operations
+        .iter()
+        .map(|operation| {
+            vec![
+                operation.operation_id.clone(),
+                operation.module.clone(),
+                operation.account_scope.clone(),
+                operation.state.clone(),
+                operation.created_epoch_seconds.to_string(),
+                operation.updated_epoch_seconds.to_string(),
+                operation.total_items.to_string(),
+                operation.failed_items.to_string(),
+                operation.unfinished_items.to_string(),
+                operation.reclaimed_bytes.to_string(),
+                operation.file_backup_ids.join(";"),
+                operation.registry_backup_ids.join(";"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    wcleaner_exporters::export_table(
+        &HEADERS,
+        &rows,
+        if html {
+            wcleaner_exporters::InventoryExportFormat::Html
+        } else {
+            wcleaner_exporters::InventoryExportFormat::Xls
+        },
+    )
 }
 
 fn escape_text(value: &str) -> String {
@@ -4795,6 +4842,12 @@ fn run() -> anyhow::Result<()> {
                 ExportFormat::Txt => {
                     std::fs::write(&output, history_text(&export))?;
                 }
+                ExportFormat::Html => {
+                    std::fs::write(&output, history_table_export(&export, true))?;
+                }
+                ExportFormat::Xls => {
+                    std::fs::write(&output, history_table_export(&export, false))?;
+                }
             }
         }
         Command::History {
@@ -5431,6 +5484,31 @@ mod tests {
         attach_backup_links(&mut export, &vault).unwrap();
         assert_eq!(export[0].file_backup_ids, vec![manifest.backup_id]);
         assert_eq!(export[0].reclaimed_bytes, 5);
+    }
+
+    #[test]
+    fn history_table_export_uses_spreadsheet_and_html_escaping() {
+        let operations = vec![HistoryExportOperation {
+            operation_id: "=cmd-op".into(),
+            module: "JunkFiles<script>".into(),
+            account_scope: "CurrentUser".into(),
+            state: "completed".into(),
+            created_epoch_seconds: 1,
+            updated_epoch_seconds: 2,
+            total_items: 1,
+            failed_items: 0,
+            unfinished_items: 0,
+            reclaimed_bytes: 5,
+            file_backup_ids: vec!["backup-1".into()],
+            registry_backup_ids: vec![],
+            item_state_counts: std::collections::BTreeMap::new(),
+            items: vec![],
+        }];
+        let xls = history_table_export(&operations, false);
+        assert!(xls.contains("&#39;=cmd-op"));
+        let html = history_table_export(&operations, true);
+        assert!(html.contains("JunkFiles&lt;script&gt;"));
+        assert!(!html.contains("<script>"));
     }
 
     #[test]
