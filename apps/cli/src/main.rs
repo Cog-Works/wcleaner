@@ -310,6 +310,16 @@ enum RecoverCommand {
         #[arg(long)]
         database: PathBuf,
     },
+    Resume {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_t = 300)]
+        approval_seconds: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1182,6 +1192,50 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or(0);
             let recovered = wcleaner_engine::reconcile_startup(&mut store, now)?;
             println!("{}", serde_json::to_string_pretty(&recovered)?);
+        }
+        Command::Recover {
+            command:
+                RecoverCommand::Resume {
+                    database,
+                    operation_id,
+                    approve,
+                    approval_seconds,
+                },
+        } => {
+            if !approve {
+                anyhow::bail!(
+                    "resuming an interrupted cleanup requires --approve after reviewing the plan"
+                );
+            }
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let plan = store
+                .operation_plan(&operation_id)?
+                .ok_or_else(|| anyhow::anyhow!("operation is missing: {operation_id}"))?;
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID is unavailable"))?;
+            let approval = wcleaner_core::Approval {
+                operation_id: operation_id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + approval_seconds,
+            };
+            let mut executor =
+                wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
+                    .map_err(anyhow::Error::msg)?;
+            let report = wcleaner_engine::resume_interrupted_operation(
+                &mut store,
+                &operation_id,
+                &approval,
+                &mut executor,
+                &mut || false,
+                now,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Fixture {
             command: FixtureCommand::Create { root },
