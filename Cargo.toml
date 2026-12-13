@@ -5,6 +5,7 @@ members = [
     "crates/catalog",
     "crates/catalog-matching",
     "crates/catalog-pipeline",
+    "crates/catalog-transport",
     "crates/engine",
     "crates/exporters",
     "apps/cli",

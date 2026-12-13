@@ -1,0 +1,426 @@
+use std::io::Read as _;
+use std::path::PathBuf;
+
+use thiserror::Error;
+use wcleaner_catalog::{
+    CatalogCache, CatalogError, SignedCatalogIndex, StalePolicy, TrustedKeys, validate_index,
+};
+
+pub const DEFAULT_MAX_INDEX_BYTES: u64 = 1024 * 1024;
+pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub trait StaticTransport {
+    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, TransportError>;
+}
+
+#[derive(Clone)]
+pub struct UreqTransport {
+    agent: ureq::Agent,
+}
+
+impl UreqTransport {
+    pub fn new(agent: ureq::Agent) -> Self {
+        Self { agent }
+    }
+}
+
+impl Default for UreqTransport {
+    fn default() -> Self {
+        let tls_config = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
+        Self {
+            agent: ureq::Agent::config_builder()
+                .tls_config(tls_config)
+                .build()
+                .new_agent(),
+        }
+    }
+}
+
+impl StaticTransport for UreqTransport {
+    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, TransportError> {
+        let mut response = self.agent.get(url).call()?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(TransportError::HttpStatus {
+                url: url.into(),
+                status,
+            });
+        }
+        if let Some(content_length) = response.body_mut().content_length()
+            && content_length > max_bytes
+        {
+            return Err(TransportError::ResponseTooLarge {
+                url: url.into(),
+                max_bytes,
+            });
+        }
+        let mut bytes = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(TransportError::ResponseTooLarge {
+                url: url.into(),
+                max_bytes,
+            });
+        }
+        Ok(bytes)
+    }
+}
+
+pub struct CatalogDownloader<T> {
+    transport: T,
+    max_index_bytes: u64,
+    max_bundle_bytes: u64,
+}
+
+impl<T: StaticTransport> CatalogDownloader<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            max_index_bytes: DEFAULT_MAX_INDEX_BYTES,
+            max_bundle_bytes: DEFAULT_MAX_BUNDLE_BYTES,
+        }
+    }
+
+    pub fn with_limits(mut self, max_index_bytes: u64, max_bundle_bytes: u64) -> Self {
+        self.max_index_bytes = max_index_bytes;
+        self.max_bundle_bytes = max_bundle_bytes;
+        self
+    }
+
+    pub fn download_and_install(
+        &self,
+        base_url: &str,
+        cache: &CatalogCache,
+        keys: &TrustedKeys,
+        now_epoch_seconds: u64,
+    ) -> Result<CatalogDownloadReport, TransportError> {
+        let base_url = validate_base_url(base_url)?;
+        let index_url = join_static_url(&base_url, "index.json")?;
+        let index_bytes = self.transport.get(&index_url, self.max_index_bytes)?;
+        let index: SignedCatalogIndex = serde_json::from_slice(&index_bytes)?;
+        validate_index(&index, keys, now_epoch_seconds, StalePolicy::Reject)?;
+
+        let mut bundles_installed = 0usize;
+        let mut bundle_bytes_downloaded = 0u64;
+        for descriptor in &index.payload.bundles {
+            let bundle_url =
+                join_static_url(&base_url, &format!("bundles/{}.json", descriptor.sha256))?;
+            let bytes = self.transport.get(&bundle_url, self.max_bundle_bytes)?;
+            bundle_bytes_downloaded = bundle_bytes_downloaded.saturating_add(bytes.len() as u64);
+            cache.install_bundle_download(descriptor, &bytes)?;
+            bundles_installed += 1;
+        }
+        let index_path = cache.install_signed_index(&index, keys, now_epoch_seconds)?;
+        Ok(CatalogDownloadReport {
+            index_version: index.payload.index_version,
+            bundles_installed,
+            index_bytes: index_bytes.len() as u64,
+            bundle_bytes_downloaded,
+            index_path,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogDownloadReport {
+    pub index_version: u64,
+    pub bundles_installed: usize,
+    pub index_bytes: u64,
+    pub bundle_bytes_downloaded: u64,
+    pub index_path: PathBuf,
+}
+
+#[derive(Debug, Error)]
+pub enum TransportError {
+    #[error(transparent)]
+    Http(#[from] ureq::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error("static catalog URL is invalid: {0}")]
+    InvalidBaseUrl(String),
+    #[error("static catalog endpoint {url} returned HTTP {status}")]
+    HttpStatus { url: String, status: u16 },
+    #[error("static catalog response from {url} exceeds {max_bytes} bytes")]
+    ResponseTooLarge { url: String, max_bytes: u64 },
+}
+
+fn validate_base_url(base_url: &str) -> Result<String, TransportError> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed
+            .chars()
+            .any(|character| character.is_whitespace() || matches!(character, '?' | '#'))
+    {
+        return Err(TransportError::InvalidBaseUrl(base_url.into()));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn join_static_url(base_url: &str, path: &str) -> Result<String, TransportError> {
+    if path.starts_with('/') || path.contains("..") || path.contains('\\') {
+        return Err(TransportError::InvalidBaseUrl(format!(
+            "unsafe static catalog path {path}"
+        )));
+    }
+    Ok(format!("{base_url}/{path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{Read, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use sha2::Digest as _;
+    use wcleaner_catalog::{
+        BundleDescriptor, CATALOG_SCHEMA_VERSION, CatalogBundle, CatalogIndexPayload,
+        CatalogRecord, sign_index_payload, signing_key_from_seed_hex, trusted_key_from_hex,
+    };
+    use wcleaner_core::Confidence;
+    use wcleaner_tracing::{
+        NormalizedOperation, NormalizedTarget, NormalizedTrace, NormalizedTraceRecord,
+        ReplayDisposition, ReplaySummary, ScopedPath, TraceArchitecture, TraceBeforeState, TraceOs,
+        TracePathScope,
+    };
+
+    fn encode_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn signing_key() -> wcleaner_catalog::CatalogSigningKey {
+        signing_key_from_seed_hex(&encode_hex(&[11u8; 32])).unwrap()
+    }
+
+    fn trusted_keys() -> TrustedKeys {
+        let verifying = signing_key().verifying_key_bytes();
+        TrustedKeys::new(vec![
+            trusted_key_from_hex("catalog-2026", &encode_hex(&verifying), 0, None).unwrap(),
+        ])
+    }
+
+    fn record() -> CatalogRecord {
+        CatalogRecord {
+            record_id: "fixture-1".into(),
+            product_id: "{FIXTURE}".into(),
+            display_name: "Fixture App".into(),
+            version: "1.0.0".into(),
+            locale: "en-US".into(),
+            architecture: TraceArchitecture::X64,
+            normalized_trace: NormalizedTrace {
+                schema_version: 1,
+                trace_id: "trace-fixture".into(),
+                architecture: TraceArchitecture::X64,
+                os: TraceOs {
+                    product: "Windows Server 2022".into(),
+                    version: "10.0".into(),
+                    build: 20348,
+                },
+                records: vec![NormalizedTraceRecord {
+                    sequence: 1,
+                    operation: NormalizedOperation::Create,
+                    target: NormalizedTarget::File {
+                        path: ScopedPath {
+                            scope: TracePathScope::ProgramFiles,
+                            placeholder: "<ProgramFiles>".into(),
+                            relative_path: r"Fixture\app.exe".into(),
+                        },
+                        is_dir: false,
+                    },
+                    before_state: Some(TraceBeforeState::Absent),
+                    ownership_confidence: Confidence::High,
+                    shared_resource: false,
+                    metadata: BTreeMap::new(),
+                    disposition: ReplayDisposition::Automatic,
+                    review_reasons: vec![],
+                }],
+                replay: ReplaySummary {
+                    automatic: 1,
+                    requires_review: 0,
+                    blocked: 0,
+                    can_auto_apply: true,
+                },
+            },
+        }
+    }
+
+    fn bundle_bytes() -> (Vec<u8>, BundleDescriptor) {
+        let bundle = CatalogBundle {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            bundle_id: "bundle-fixture".into(),
+            created_epoch_seconds: 100,
+            records: vec![record()],
+        };
+        let bytes = serde_json::to_vec_pretty(&bundle).unwrap();
+        let digest = sha2::Sha256::digest(&bytes);
+        (
+            bytes,
+            BundleDescriptor {
+                bundle_id: bundle.bundle_id,
+                sha256: encode_hex(&digest),
+                bytes: 0,
+                record_count: 1,
+            },
+        )
+    }
+
+    fn signed_index(
+        descriptor: &BundleDescriptor,
+        expires_epoch_seconds: u64,
+    ) -> SignedCatalogIndex {
+        sign_index_payload(
+            CatalogIndexPayload {
+                schema_version: CATALOG_SCHEMA_VERSION,
+                index_version: 1,
+                generated_epoch_seconds: 100,
+                expires_epoch_seconds,
+                minimum_reader_schema_version: CATALOG_SCHEMA_VERSION,
+                bundles: vec![descriptor.clone()],
+                revoked_record_ids: BTreeSet::new(),
+            },
+            "catalog-2026",
+            &signing_key(),
+        )
+        .unwrap()
+    }
+
+    fn start_server(routes: Vec<(String, Vec<u8>)>, expected_connections: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for _ in 0..expected_connections {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request_bytes = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(read) = stream.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    request_bytes.extend_from_slice(&chunk[..read]);
+                    if request_bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request_bytes);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let route = routes.iter().find(|(route, _)| route == path);
+                let (status, reason, body) = if let Some((_, body)) = route {
+                    (200, "OK", body.clone())
+                } else {
+                    (404, "Not Found", b"not found".to_vec())
+                };
+                let headers = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(headers.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[test]
+    fn signed_static_catalog_download_populates_offline_cache() {
+        let (bytes, mut descriptor) = bundle_bytes();
+        descriptor.bytes = bytes.len() as u64;
+        let index = signed_index(&descriptor, 400);
+        let index_bytes = serde_json::to_vec(&index).unwrap();
+        let base_url = start_server(
+            vec![
+                ("/index.json".into(), index_bytes),
+                (format!("/bundles/{}.json", descriptor.sha256), bytes),
+            ],
+            2,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let downloader = CatalogDownloader::new(UreqTransport::default());
+        let report = downloader
+            .download_and_install(&base_url, &cache, &trusted_keys(), 250)
+            .unwrap();
+        assert_eq!(report.index_version, 1);
+        assert_eq!(report.bundles_installed, 1);
+        let cached = cache.load_last_known_good(&trusted_keys(), 250).unwrap();
+        assert_eq!(cached.records.len(), 1);
+    }
+
+    #[test]
+    fn damaged_bundle_does_not_install_index_or_replace_offline_cache() {
+        let (mut bytes, mut descriptor) = bundle_bytes();
+        descriptor.bytes = bytes.len() as u64;
+        bytes[0] ^= 1;
+        let index = signed_index(&descriptor, 400);
+        let index_bytes = serde_json::to_vec(&index).unwrap();
+        let base_url = start_server(
+            vec![
+                ("/index.json".into(), index_bytes),
+                (format!("/bundles/{}.json", descriptor.sha256), bytes),
+            ],
+            2,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let downloader = CatalogDownloader::new(UreqTransport::default());
+        assert!(matches!(
+            downloader.download_and_install(&base_url, &cache, &trusted_keys(), 250),
+            Err(TransportError::Catalog(
+                CatalogError::BundleDigestMismatch { .. } | CatalogError::BundleSizeMismatch { .. }
+            ))
+        ));
+        assert!(matches!(
+            cache.load_last_known_good(&trusted_keys(), 250),
+            Err(CatalogError::NoUsableIndex)
+        ));
+    }
+
+    #[test]
+    fn stale_index_is_rejected_before_bundle_download() {
+        let (bytes, mut descriptor) = bundle_bytes();
+        descriptor.bytes = bytes.len() as u64;
+        let index = signed_index(&descriptor, 120);
+        let index_bytes = serde_json::to_vec(&index).unwrap();
+        let base_url = start_server(vec![("/index.json".into(), index_bytes)], 1);
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let downloader = CatalogDownloader::new(UreqTransport::default());
+        assert!(matches!(
+            downloader.download_and_install(&base_url, &cache, &trusted_keys(), 250),
+            Err(TransportError::Catalog(CatalogError::StaleIndex { .. }))
+        ));
+    }
+
+    #[test]
+    fn oversized_index_is_rejected() {
+        let base_url = start_server(vec![("/index.json".into(), vec![b' '; 64])], 1);
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let downloader = CatalogDownloader::new(UreqTransport::default()).with_limits(8, 1024);
+        assert!(matches!(
+            downloader.download_and_install(&base_url, &cache, &trusted_keys(), 250),
+            Err(TransportError::ResponseTooLarge { .. })
+        ));
+    }
+}
