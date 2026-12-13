@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -1430,23 +1431,64 @@ fn relative_event_path(path: &str, root_identity: &str) -> Option<String> {
         .map(|relative| relative.trim_start_matches('\\').to_string())
 }
 
+fn volume_device_map() -> &'static BTreeMap<String, String> {
+    static MAP: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    MAP.get_or_init(build_volume_device_map)
+}
+
+#[cfg(windows)]
+fn build_volume_device_map() -> BTreeMap<String, String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
+
+    let mut result = BTreeMap::new();
+    // SAFETY: GetLogicalDrives has no pointer inputs and returns a bit mask.
+    let drives = unsafe { GetLogicalDrives() };
+    for index in 0..26u32 {
+        if drives & (1 << index) == 0 {
+            continue;
+        }
+        let letter = (b'A' + index as u8) as char;
+        let drive = format!("{letter}:");
+        let drive_wide = drive.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let mut target = vec![0u16; 1024];
+        // SAFETY: `drive_wide` is a valid null-terminated input string and
+        // `target` is a valid writable buffer for the supplied element count.
+        let length = unsafe { QueryDosDeviceW(drive_wide.as_ptr(), target.as_mut_ptr(), 1024) };
+        if length == 0 || length as usize > target.len() {
+            continue;
+        }
+        let raw = &target[..length as usize];
+        let end = raw.iter().position(|unit| *unit == 0).unwrap_or(raw.len());
+        let device = String::from_utf16_lossy(&raw[..end])
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if !device.is_empty() {
+            result.insert(device, format!("{}:", letter.to_ascii_lowercase()));
+        }
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn build_volume_device_map() -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
 fn normalize_path_identity(path: &str) -> String {
     let mut normalized = path.replace('/', "\\").to_ascii_lowercase();
     if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
         normalized = rest.to_string();
     }
     if normalized.starts_with("\\device\\harddiskvolume") {
-        let components = normalized
-            .split('\\')
-            .filter(|component| !component.is_empty())
-            .collect::<Vec<_>>();
-        if components.len() > 2 {
-            normalized = components[2..].join("\\");
+        for (device, drive) in volume_device_map() {
+            let Some(rest) = normalized.strip_prefix(device) else {
+                continue;
+            };
+            if rest.is_empty() || rest.starts_with('\\') {
+                normalized = format!("{drive}{rest}");
+                break;
+            }
         }
-    }
-    let bytes = normalized.as_bytes();
-    if bytes.len() > 2 && bytes[1] == b':' && bytes[0].is_ascii_lowercase() {
-        normalized = normalized[2..].trim_start_matches('\\').to_string();
     }
     normalized.trim_matches('\\').to_string()
 }
@@ -1973,11 +2015,25 @@ mod tests {
     fn file_path_identity_handles_canonical_extended_and_device_paths() {
         assert_eq!(
             normalize_path_identity(r"\\?\C:\Users\Administrator\Fixture"),
-            r"users\administrator\fixture"
+            r"c:\users\administrator\fixture"
         );
         assert_eq!(
-            normalize_path_identity(r"\Device\HarddiskVolume3\Users\Administrator\Fixture"),
+            normalize_path_identity(r"users\administrator\fixture"),
             r"users\administrator\fixture"
+        );
+        if let Some((device, drive)) = volume_device_map()
+            .iter()
+            .find(|(_, drive)| drive.as_str() == "c:")
+        {
+            assert_eq!(drive, "c:");
+            assert_eq!(
+                normalize_path_identity(&format!(r"{device}\Users\Administrator\Fixture")),
+                r"c:\users\administrator\fixture"
+            );
+        }
+        assert_ne!(
+            normalize_path_identity(r"\Device\HarddiskVolume999\Users\Administrator\Fixture"),
+            r"c:\users\administrator\fixture"
         );
     }
 
