@@ -23,6 +23,7 @@ pub struct ExecutionReport {
     pub completed_items: usize,
     pub failed_items: usize,
     pub cancelled: bool,
+    pub pending_restart: bool,
 }
 
 struct WindowsDiskSpaceProbe;
@@ -124,6 +125,17 @@ impl ElevatedItemExecutor {
     }
 }
 
+fn json_contains_reboot_required(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.get("outcome").and_then(serde_json::Value::as_str) == Some("reboot_required")
+                || map.values().any(json_contains_reboot_required)
+        }
+        serde_json::Value::Array(items) => items.iter().any(json_contains_reboot_required),
+        _ => false,
+    }
+}
+
 pub trait VendorUninstallExecutor {
     fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String>;
 }
@@ -161,6 +173,7 @@ pub fn execute_vendor_uninstall_stage(
         completed_items: 0,
         failed_items: 0,
         cancelled: false,
+        pending_restart: false,
     };
     for target in &plan.targets {
         if should_cancel() {
@@ -182,6 +195,7 @@ pub fn execute_vendor_uninstall_stage(
         )?;
         match executor.run_vendor_uninstaller() {
             Ok(result) => {
+                let reboot_required = json_contains_reboot_required(&result);
                 store.record_item_checkpoint(
                     &plan.id,
                     target,
@@ -190,6 +204,16 @@ pub fn execute_vendor_uninstall_stage(
                     now_epoch_seconds + 2,
                 )?;
                 report.completed_items += 1;
+                if reboot_required {
+                    store.update_operation_state(
+                        &plan.id,
+                        OperationState::PendingRestart,
+                        &serde_json::json!({"reason":"vendor uninstaller requires reboot"}),
+                        now_epoch_seconds + 3,
+                    )?;
+                    report.pending_restart = true;
+                    return Ok(report);
+                }
             }
             Err(error) => {
                 store.record_item_checkpoint(
@@ -295,6 +319,7 @@ pub fn execute_plan(
         completed_items: 0,
         failed_items: 0,
         cancelled: false,
+        pending_restart: false,
     };
 
     for target in &plan.targets {
@@ -393,6 +418,7 @@ pub fn resume_interrupted_operation(
         completed_items: 0,
         failed_items: 0,
         cancelled: false,
+        pending_restart: false,
     };
     for target in &plan.targets {
         let item_key = wcleaner_storage::operation_item_key(target)?;
@@ -553,6 +579,7 @@ mod tests {
     struct RecordingVendorExecutor {
         calls: usize,
         fail: bool,
+        reboot_required: bool,
     }
 
     impl VendorUninstallExecutor for RecordingVendorExecutor {
@@ -560,6 +587,10 @@ mod tests {
             self.calls += 1;
             if self.fail {
                 Err("vendor failed".into())
+            } else if self.reboot_required {
+                Ok(
+                    serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"reboot_required"}]}}),
+                )
             } else {
                 Ok(serde_json::json!({"vendor":"completed"}))
             }
@@ -588,6 +619,7 @@ mod tests {
         let mut executor = RecordingVendorExecutor {
             calls: 0,
             fail: false,
+            reboot_required: false,
         };
         let report = execute_vendor_uninstall_stage(
             &mut store,
@@ -610,6 +642,32 @@ mod tests {
     }
 
     #[test]
+    fn vendor_reboot_outcome_blocks_cleanup_until_restart() {
+        let mut store = Store::in_memory().unwrap();
+        let plan = vendor_plan("op-vendor-reboot");
+        let mut executor = RecordingVendorExecutor {
+            calls: 0,
+            fail: false,
+            reboot_required: true,
+        };
+        let report = execute_vendor_uninstall_stage(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert!(report.pending_restart);
+        assert_eq!(report.completed_items, 1);
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("pending_restart")
+        );
+    }
+
+    #[test]
     fn vendor_stage_rejects_mixed_cleanup_targets() {
         let mut store = Store::in_memory().unwrap();
         let mut plan = vendor_plan("op-vendor-mixed");
@@ -619,6 +677,7 @@ mod tests {
         let mut executor = RecordingVendorExecutor {
             calls: 0,
             fail: false,
+            reboot_required: false,
         };
         assert!(matches!(
             execute_vendor_uninstall_stage(

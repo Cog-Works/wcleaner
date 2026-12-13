@@ -641,7 +641,10 @@ fn main() -> anyhow::Result<()> {
                 &mut || false,
                 now,
             )?;
-            if vendor_report.failed_items > 0 || vendor_report.cancelled {
+            if vendor_report.failed_items > 0
+                || vendor_report.cancelled
+                || vendor_report.pending_restart
+            {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({

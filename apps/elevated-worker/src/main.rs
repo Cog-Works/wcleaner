@@ -111,11 +111,23 @@ fn run_vendor_invocation(
             Ok(Some(status)) => {
                 let active_processes = job.as_ref().and_then(|job| job.active_processes);
                 if active_processes == Some(0) || active_processes.is_none() {
+                    let exit_code = status.code();
+                    let reboot_required = matches!(exit_code, Some(1641) | Some(3010));
+                    let cancelled = matches!(exit_code, Some(1602) | Some(1223));
                     return Ok(serde_json::json!({
                         "stable_id": invocation.stable_id,
                         "display_name": invocation.display_name,
-                        "exit_code": status.code(),
-                        "success": status.success(),
+                        "exit_code": exit_code,
+                        "success": status.success() || reboot_required,
+                        "outcome": if reboot_required {
+                            "reboot_required"
+                        } else if cancelled {
+                            "cancelled"
+                        } else if status.success() {
+                            "completed"
+                        } else {
+                            "failed"
+                        },
                         "windows_installer": invocation.windows_installer,
                         "quiet_command": invocation.quiet_command,
                         "process_tree_observation": job.as_ref().map(|job| job.mode).unwrap_or("unavailable"),
