@@ -3000,11 +3000,28 @@ pub fn launch_windows_tool(id: &str) -> Result<WindowsToolStatus, String> {
     if !status.available {
         return Err(status.availability_detail);
     }
-    std::process::Command::new(status.spec.program)
-        .args(status.spec.arguments)
+    let mut command = std::process::Command::new(status.spec.program);
+    command.args(status.spec.arguments);
+    if windows_tool_uses_console(status.spec.program) {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
+        command.creation_flags(CREATE_NEW_CONSOLE.0);
+    }
+    command
         .spawn()
         .map_err(|error| format!("failed to launch Windows tool: {error}"))?;
     Ok(status)
+}
+
+fn windows_tool_uses_console(program: &str) -> bool {
+    matches!(
+        std::path::Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("ipconfig.exe" | "netstat.exe" | "chkdsk.exe" | "sfc.exe" | "dism.exe")
+    )
 }
 
 pub struct WindowsSecurityMetadataIo;
@@ -3466,6 +3483,19 @@ mod registry_encoding_tests {
         assert_eq!(mixed.action, VendorUninstallAction::RepairOrModify);
         let ambiguous = parse_vendor_uninstall_command(r#"msiexec.exe {FIXTURE-GUID}"#).unwrap();
         assert_eq!(ambiguous.action, VendorUninstallAction::Ambiguous);
+    }
+
+    #[test]
+    fn console_windows_tools_get_a_visible_console() {
+        assert!(windows_tool_uses_console(
+            r"C:\Windows\System32\ipconfig.exe"
+        ));
+        assert!(windows_tool_uses_console(
+            r"C:\Windows\System32\netstat.exe"
+        ));
+        assert!(!windows_tool_uses_console(
+            r"C:\Windows\System32\msinfo32.exe"
+        ));
     }
 
     #[test]
