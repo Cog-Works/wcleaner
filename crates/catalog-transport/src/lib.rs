@@ -101,21 +101,53 @@ impl<T: StaticTransport> CatalogDownloader<T> {
         keys: &TrustedKeys,
         now_epoch_seconds: u64,
     ) -> Result<CatalogDownloadReport, TransportError> {
+        self.download_and_install_with_cancellation(
+            base_url,
+            cache,
+            keys,
+            now_epoch_seconds,
+            || false,
+        )
+    }
+
+    pub fn download_and_install_with_cancellation(
+        &self,
+        base_url: &str,
+        cache: &CatalogCache,
+        keys: &TrustedKeys,
+        now_epoch_seconds: u64,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<CatalogDownloadReport, TransportError> {
+        if should_cancel() {
+            return Err(TransportError::Cancelled);
+        }
         let base_url = validate_base_url(base_url)?;
         let index_url = join_static_url(&base_url, "index.json")?;
         let index_bytes = self.transport.get(&index_url, self.max_index_bytes)?;
+        if should_cancel() {
+            return Err(TransportError::Cancelled);
+        }
         let index: SignedCatalogIndex = serde_json::from_slice(&index_bytes)?;
         validate_index(&index, keys, now_epoch_seconds, StalePolicy::Reject)?;
 
         let mut bundles_installed = 0usize;
         let mut bundle_bytes_downloaded = 0u64;
         for descriptor in &index.payload.bundles {
+            if should_cancel() {
+                return Err(TransportError::Cancelled);
+            }
             let bundle_url =
                 join_static_url(&base_url, &format!("bundles/{}.json", descriptor.sha256))?;
             let bytes = self.transport.get(&bundle_url, self.max_bundle_bytes)?;
+            if should_cancel() {
+                return Err(TransportError::Cancelled);
+            }
             bundle_bytes_downloaded = bundle_bytes_downloaded.saturating_add(bytes.len() as u64);
             cache.install_bundle_download(descriptor, &bytes)?;
             bundles_installed += 1;
+        }
+        if should_cancel() {
+            return Err(TransportError::Cancelled);
         }
         let index_path = cache.install_signed_index(&index, keys, now_epoch_seconds)?;
         Ok(CatalogDownloadReport {
@@ -153,6 +185,8 @@ pub enum TransportError {
     HttpStatus { url: String, status: u16 },
     #[error("static catalog response from {url} exceeds {max_bytes} bytes")]
     ResponseTooLarge { url: String, max_bytes: u64 },
+    #[error("static catalog download was cancelled")]
+    Cancelled,
 }
 
 fn validate_base_url(base_url: &str) -> Result<String, TransportError> {
@@ -183,6 +217,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{Read, Write as _};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     use sha2::Digest as _;
@@ -340,6 +376,92 @@ mod tests {
             }
         });
         format!("http://{address}")
+    }
+
+    struct ScriptedTransport {
+        responses: BTreeMap<String, Vec<u8>>,
+        calls: Arc<Mutex<Vec<String>>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    }
+
+    impl StaticTransport for ScriptedTransport {
+        fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, TransportError> {
+            self.calls.lock().unwrap().push(url.into());
+            let bytes =
+                self.responses
+                    .get(url)
+                    .cloned()
+                    .ok_or_else(|| TransportError::HttpStatus {
+                        url: url.into(),
+                        status: 404,
+                    })?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(TransportError::ResponseTooLarge {
+                    url: url.into(),
+                    max_bytes,
+                });
+            }
+            if url.contains("/bundles/")
+                && let Some(flag) = &self.cancel_flag
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(bytes)
+        }
+    }
+
+    #[test]
+    fn cancellation_before_download_performs_no_network_or_cache_install() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: BTreeMap::new(),
+            calls: calls.clone(),
+            cancel_flag: None,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let result = CatalogDownloader::new(transport).download_and_install_with_cancellation(
+            "http://catalog.test",
+            &CatalogCache::new(temp.path()),
+            &trusted_keys(),
+            150,
+            || true,
+        );
+        assert!(matches!(result, Err(TransportError::Cancelled)));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!temp.path().join("indexes").exists());
+    }
+
+    #[test]
+    fn cancellation_after_bundle_response_prevents_index_install() {
+        let (bytes, mut descriptor) = bundle_bytes();
+        descriptor.bytes = bytes.len() as u64;
+        let index = signed_index(&descriptor, 400);
+        let base_url = "http://catalog.test";
+        let bundle_url = format!("{base_url}/bundles/{}.json", descriptor.sha256);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: BTreeMap::from([
+                (
+                    format!("{base_url}/index.json"),
+                    serde_json::to_vec(&index).unwrap(),
+                ),
+                (bundle_url, bytes),
+            ]),
+            calls: calls.clone(),
+            cancel_flag: Some(cancel_flag.clone()),
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let result = CatalogDownloader::new(transport).download_and_install_with_cancellation(
+            base_url,
+            &CatalogCache::new(temp.path()),
+            &trusted_keys(),
+            150,
+            || cancel_flag.load(Ordering::SeqCst),
+        );
+        assert!(matches!(result, Err(TransportError::Cancelled)));
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(!temp.path().join("indexes").exists());
     }
 
     #[test]
