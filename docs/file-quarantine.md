@@ -23,13 +23,13 @@ The elevated worker wires typed quarantine and restore operations to a fixed vau
 
 Owner, primary group, and DACL security descriptors are captured as SDDL for the source root and each backed-up entry. Restore reapplies them after content hashes verify, deepest paths first. Synthetic Windows fixtures round-trip this metadata through quarantine. Inherited/auto-inherited control bits can normalize when reapplied; the effective owner/group/DACL entries are the fidelity target.
 
-Accessed/modified timestamps are captured in manifests as Unix seconds plus nanoseconds for the root and every backed-up entry, then restored deepest-first with `std::fs::set_times` after content hashes verify. Synthetic fixture evidence round-trips a file timestamp within 1 ms. Creation time, alternate streams, hard-link identity, locked-file behavior, cross-volume behavior, and shell Recycle Bin deletion remain gaps.
+Accessed/modified timestamps are captured in manifests as Unix seconds plus nanoseconds for the root and every backed-up entry, then restored deepest-first with `std::fs::set_times` after content hashes verify. Synthetic fixture evidence round-trips a file timestamp within 1 ms. Alternate data streams are detected with `FindFirstStreamW`/`FindNextStreamW` before copying; any non-default stream fails quarantine before source mutation rather than silently producing an incomplete backup. Synthetic fixture evidence confirms the primary file survives unchanged. Creation time, alternate-stream preservation, hard-link identity, locked-file behavior, cross-volume behavior, and shell Recycle Bin deletion remain gaps.
 
 DeleteApprovedTargets uses the same verified quarantine path for approved file and directory targets and stops later targets after the first mutation failure. Integration tests use disposable synthetic files and vaults.
 
 ## Explicit gaps before WC-17 can close
 
-- Creation time, alternate streams, and shell Recycle Bin deletion are not yet preserved or used.
+- Creation time, alternate-stream preservation, and shell Recycle Bin deletion are not yet preserved or used.
 - Locked-file and cross-volume behavior need disposable-volume fixture evidence.
 - Hard links are copied as independent content and do not yet preserve link identity.
 - Restore currently leaves the backup in the vault for Backup Manager retention/manual purge; selective rollback semantics are WC-18 work.

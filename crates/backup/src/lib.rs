@@ -42,6 +42,8 @@ pub enum BackupError {
     InsufficientSpace(String),
     #[error("security metadata backup failed: {0}")]
     SecurityMetadata(String),
+    #[error("unsupported file metadata: {0}")]
+    UnsupportedMetadata(String),
     #[error("invalid secure-erasure target: {0}")]
     InvalidErasureTarget(String),
     #[error("restore selection matched no backup entries")]
@@ -608,6 +610,67 @@ fn copy_directory_verified(
     Ok(())
 }
 
+#[cfg(windows)]
+fn reject_alternate_streams(path: &Path) -> Result<(), BackupError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+        WIN32_FIND_STREAM_DATA,
+    };
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut data = WIN32_FIND_STREAM_DATA::default();
+    // SAFETY: `wide` is null-terminated UTF-16 and `data` is writable for the call.
+    let handle = unsafe {
+        FindFirstStreamW(
+            wide.as_ptr(),
+            FindStreamInfoStandard,
+            std::ptr::from_mut(&mut data).cast(),
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut unsupported = None;
+    loop {
+        let end = data
+            .cStreamName
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(data.cStreamName.len());
+        let name = String::from_utf16_lossy(&data.cStreamName[..end]);
+        if name != "::$DATA" {
+            unsupported = Some(format!(
+                "{} has alternate stream {name}; backup would be incomplete",
+                path.display()
+            ));
+            break;
+        }
+        // SAFETY: `handle` is a valid stream-search handle and `data` remains writable.
+        if unsafe { FindNextStreamW(handle, std::ptr::from_mut(&mut data).cast()) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: `handle` is a valid stream-search handle that is closed exactly once with the required FindClose API.
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    if let Some(error) = unsupported {
+        return Err(BackupError::UnsupportedMetadata(error));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn reject_alternate_streams(_path: &Path) -> Result<(), BackupError> {
+    Ok(())
+}
+
 fn copy_file_verified(
     source: &Path,
     destination: &Path,
@@ -615,6 +678,7 @@ fn copy_file_verified(
     entries: &mut Vec<BackupEntry>,
     security_io: Option<&dyn SecurityMetadataIo>,
 ) -> Result<(), BackupError> {
+    reject_alternate_streams(source)?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1245,6 +1309,29 @@ mod tests {
             Err(BackupError::EmptySelection)
         ));
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn quarantine_rejects_alternate_streams_before_source_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("stream.txt");
+        let vault = temp.path().join("vault");
+        std::fs::write(&source, b"primary").unwrap();
+        let stream_path = format!("{}:secret", source.display());
+        if std::fs::write(&stream_path, b"alternate").is_err() {
+            return;
+        }
+        let error = quarantine_path(
+            &source,
+            &vault,
+            "operation",
+            &target(&source),
+            1,
+            &AllowSpaceProbe,
+        )
+        .unwrap_err();
+        assert!(matches!(error, BackupError::UnsupportedMetadata(_)));
+        assert_eq!(std::fs::read(&source).unwrap(), b"primary");
     }
 
     #[test]

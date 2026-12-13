@@ -4266,6 +4266,7 @@ dependencies = [
  "walkdir",
  "wcleaner-core",
  "wcleaner-storage",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
