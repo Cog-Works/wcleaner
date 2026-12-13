@@ -1922,6 +1922,40 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_noise_measurement_counts_in_trace_process_start() {
+        let root = Path::new(r"C:\Fixture");
+        let events = vec![
+            KernelFileEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                process_id: Some(77),
+                file_name: Some(r"C:\Fixture\noise\background.tmp".into()),
+                ..KernelFileEvent::default()
+            },
+            KernelFileEvent {
+                provider: KERNEL_PROCESS_PROVIDER.into(),
+                event_id: 1,
+                subject_process_id: Some(77),
+                parent_process_id: Some(66),
+                ..KernelFileEvent::default()
+            },
+        ];
+        let observations = vec![CaptureObservation {
+            method: CaptureMethod::WindowsEventTracing,
+            target_kind: CaptureTargetKind::File,
+            observed_path: r"noise\background.tmp".into(),
+            operation: CaptureOperation::Create,
+            process_id: Some(77),
+            process_role: ProcessRole::Unknown,
+            source_path: None,
+        }];
+        let measurement = concurrent_noise_measurement(&events, &observations, root).unwrap();
+        assert_eq!(measurement.noise_processes, 1);
+        assert_eq!(measurement.noise_process_start_events, 1);
+        assert_eq!(measurement.unknown_noise_observations, 1);
+        assert_eq!(measurement.install_attributed_noise_observations, 0);
+    }
+
+    #[test]
     fn lifecycle_ground_truth_uses_final_state_rename_effects() {
         let truth = synthetic_ground_truth_with_bulk_mode_and_lifecycle(0, false, 1);
         for (relative_path, operation) in [

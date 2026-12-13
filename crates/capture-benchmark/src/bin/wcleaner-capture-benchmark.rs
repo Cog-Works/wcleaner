@@ -49,6 +49,8 @@ enum Command {
         script_first_launch: bool,
         #[arg(long, conflicts_with = "script_first_launch")]
         shell_first_launch: bool,
+        #[arg(long)]
+        brokered_noise: bool,
     },
     #[command(hide = true)]
     InspectTraceXml {
@@ -58,6 +60,15 @@ enum Command {
         registry_root: Option<String>,
         #[arg(long)]
         file_root: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    HelperNoiseBroker {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        contents: String,
+        #[arg(long)]
+        wait_trigger: PathBuf,
     },
     #[command(hide = true)]
     HelperWrite {
@@ -99,6 +110,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             etw_maximum_buffers,
             script_first_launch,
             shell_first_launch,
+            brokered_noise,
         } => run_synthetic(
             &root,
             &output,
@@ -110,6 +122,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                 include_registry,
                 script_first_launch,
                 shell_first_launch,
+                brokered_noise,
                 buffering: KernelCaptureBuffering {
                     buffer_size_kb: etw_buffer_size_kb,
                     minimum_buffers: etw_minimum_buffers,
@@ -189,6 +202,11 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             );
             Ok(())
         }
+        Command::HelperNoiseBroker {
+            path,
+            contents,
+            wait_trigger,
+        } => helper_noise_broker(&path, &contents, &wait_trigger),
         Command::HelperWrite {
             path,
             contents,
@@ -206,6 +224,7 @@ struct SyntheticBenchmarkOptions {
     include_registry: bool,
     script_first_launch: bool,
     shell_first_launch: bool,
+    brokered_noise: bool,
     buffering: KernelCaptureBuffering,
 }
 
@@ -232,6 +251,7 @@ fn run_synthetic(
         include_registry,
         script_first_launch,
         shell_first_launch,
+        brokered_noise,
         buffering,
     } = options;
     let operation_options = SyntheticOperationOptions {
@@ -267,9 +287,10 @@ fn run_synthetic(
         excluded_noise_files: 0,
         ..operation_options
     };
-    let (baseline_noise, baseline_noise_trigger) = start_preexisting_noise(&baseline_target)?;
+    let (baseline_noise, baseline_noise_trigger) =
+        start_noise_writer(&baseline_target, brokered_noise)?;
     let (baseline_ms, baseline_result) = measure_wall_clock(|| {
-        perform_synthetic_operations_with_preexisting_noise(
+        perform_synthetic_operations_with_noise_writer(
             &baseline_target,
             &baseline_operation_options,
             baseline_noise,
@@ -285,7 +306,7 @@ fn run_synthetic(
     let session_name = format!("wc-capture-{}", std::process::id());
     let mut captured_ms = 0u128;
     let (operation_outcome, trace) = if include_registry {
-        let (noise, noise_trigger) = start_preexisting_noise(&captured_target)?;
+        let (noise, noise_trigger) = start_noise_writer(&captured_target, brokered_noise)?;
         capture_kernel_file_and_registry_events_with_buffering(
             &session_name,
             &etl_path,
@@ -302,7 +323,7 @@ fn run_synthetic(
             },
         )?
     } else {
-        let (noise, noise_trigger) = start_preexisting_noise(&captured_target)?;
+        let (noise, noise_trigger) = start_noise_writer(&captured_target, brokered_noise)?;
         capture_kernel_file_events_with_buffering(
             &session_name,
             &etl_path,
@@ -400,7 +421,7 @@ fn timed_synthetic_operations(
     captured_ms: &mut u128,
 ) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
     let (elapsed, result) = measure_wall_clock(|| {
-        perform_synthetic_operations_with_preexisting_noise(root, options, noise, noise_trigger)
+        perform_synthetic_operations_with_noise_writer(root, options, noise, noise_trigger)
     });
     *captured_ms = elapsed;
     result
@@ -432,8 +453,9 @@ fn prepare_lifecycle_fixture(
     Ok(())
 }
 
-fn start_preexisting_noise(
+fn start_noise_writer(
     root: &Path,
+    brokered_noise: bool,
 ) -> Result<(std::process::Child, PathBuf), CaptureBenchmarkError> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -443,16 +465,17 @@ fn start_preexisting_noise(
         "wc-capture-noise-trigger-{}-{nonce}.tmp",
         std::process::id()
     ));
-    let noise = spawn_waiting_helper(
-        &root.join("noise").join("background.tmp"),
-        "background-noise",
-        &trigger_path,
-    )?;
+    let noise_path = root.join("noise").join("background.tmp");
+    let noise = if brokered_noise {
+        spawn_noise_broker(&noise_path, "background-noise", &trigger_path)?
+    } else {
+        spawn_waiting_helper(&noise_path, "background-noise", &trigger_path)?
+    };
     std::thread::sleep(std::time::Duration::from_millis(25));
     Ok((noise, trigger_path))
 }
 
-fn perform_synthetic_operations_with_preexisting_noise(
+fn perform_synthetic_operations_with_noise_writer(
     root: &Path,
     options: &SyntheticOperationOptions,
     noise: std::process::Child,
@@ -462,7 +485,7 @@ fn perform_synthetic_operations_with_preexisting_noise(
     if result.is_err() {
         let _ = std::fs::write(trigger_path, b"noise-stop");
     }
-    let wait_result = wait_helper(noise, "pre-existing unrelated noise");
+    let wait_result = wait_helper(noise, "synthetic noise writer");
     let _ = std::fs::remove_file(trigger_path);
     let outcome = result?;
     wait_result?;
@@ -481,6 +504,7 @@ fn perform_synthetic_operations(
         paused_noise_files,
         excluded_noise_files,
         lifecycle_files,
+        ..
     } = *options;
     std::fs::create_dir_all(root.join("app"))?;
     std::fs::write(root.join("app").join("app.exe"), b"synthetic-app")?;
@@ -593,6 +617,24 @@ fn perform_synthetic_operations(
     })
 }
 
+fn spawn_noise_broker(
+    path: &Path,
+    contents: &str,
+    wait_trigger: &Path,
+) -> Result<std::process::Child, CaptureBenchmarkError> {
+    Ok(ProcessCommand::new(std::env::current_exe()?)
+        .arg("helper-noise-broker")
+        .arg("--path")
+        .arg(path)
+        .arg("--contents")
+        .arg(contents)
+        .arg("--wait-trigger")
+        .arg(wait_trigger)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?)
+}
+
 fn spawn_waiting_helper(
     path: &Path,
     contents: &str,
@@ -685,6 +727,29 @@ fn wait_helper(child: std::process::Child, label: &str) -> Result<(), CaptureBen
     )))
 }
 
+fn helper_noise_broker(
+    path: &Path,
+    contents: &str,
+    wait_trigger: &Path,
+) -> Result<(), CaptureBenchmarkError> {
+    wait_for_trigger(wait_trigger)?;
+    let child = spawn_helper(path, contents, false)?;
+    wait_helper(child, "brokered noise writer")
+}
+
+fn wait_for_trigger(trigger: &Path) -> Result<(), CaptureBenchmarkError> {
+    for _ in 0..2000 {
+        if trigger.is_file() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Err(CaptureBenchmarkError::InvalidInput(format!(
+        "timed out waiting for noise trigger {}",
+        trigger.display()
+    )))
+}
+
 fn helper_write(
     path: &Path,
     contents: &str,
@@ -692,20 +757,7 @@ fn helper_write(
     wait_trigger: Option<&Path>,
 ) -> Result<(), CaptureBenchmarkError> {
     if let Some(trigger) = wait_trigger {
-        let mut triggered = false;
-        for _ in 0..2000 {
-            if trigger.is_file() {
-                triggered = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        if !triggered {
-            return Err(CaptureBenchmarkError::InvalidInput(format!(
-                "timed out waiting for noise trigger {}",
-                trigger.display()
-            )));
-        }
+        wait_for_trigger(trigger)?;
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
