@@ -16,7 +16,8 @@
   - scoped portable file paths with no unmapped scope, absolute path, drive component, backslash, empty component, or parent traversal;
   - portable registry roots limited to `HKCU`, `HKLM`, or user-SID-redacted `HKU` forms;
   - conservative rejection of unredacted user-profile paths, user SIDs, and credential-like assignments.
-- Local library operations: import, install, list, search, rename, delete, and export.
+- Optional embedded PNG or ICO metadata, base64-encoded inside the JSON archive, limited to 256 KiB and validated by image magic bytes.
+- Local library operations: import, install, list, search, rename, set/clear icon, delete, and export.
 - Immutable import behavior: an existing log id cannot be replaced by different content; reimporting identical content is idempotent.
 - Text export and escaped HTML export.
 - Portable round-trip between separate library roots using scoped placeholders rather than machine-specific profile roots.
@@ -29,10 +30,12 @@ Sensitive-content rejection is conservative and heuristic. Producers must still 
 
 HTML output escapes metadata and trace record rendering. Text and HTML exports are generated locally and are not uploaded.
 
+Icon bytes are validated as data at import, but they are not decoded by this library. A future renderer must still treat them as untrusted image input, use a hardened decoder, and enforce dimension/resource limits before display.
+
 ## Remaining WC-52 gaps
 
 - No monitored-setup launch workflow, zgx UI, Explorer command, or CLI integration exists yet.
-- Icon selection/change metadata and UI are not implemented.
+- Icon selection/change UI is not implemented; the archive/library metadata primitive is implemented.
 - The acceptance round-trip across two real VMs with different profile roots has not been performed; current evidence is a portable-library round-trip test.
 - No zip-compatible multi-file archive exists. The current exchange artifact is intentionally a single self-contained JSON archive.
 - Imported logs are not yet connected to complete/advanced/custom traced uninstall workflows.

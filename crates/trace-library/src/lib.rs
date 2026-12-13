@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -13,6 +14,20 @@ pub const TRACE_LOG_SCHEMA_VERSION: u32 = 1;
 pub const MAX_TRACE_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_TRACE_RECORDS: usize = 100_000;
 pub const TRACE_LOG_EXTENSION: &str = "wctrace.json";
+pub const MAX_TRACE_ICON_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TraceIconFormat {
+    Png,
+    Ico,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraceLogIcon {
+    pub format: TraceIconFormat,
+    pub data_base64: String,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TraceLog {
@@ -22,6 +37,8 @@ pub struct TraceLog {
     pub product_id: Option<String>,
     pub version: Option<String>,
     pub created_epoch_seconds: u64,
+    #[serde(default)]
+    pub icon: Option<TraceLogIcon>,
     pub normalized_trace: NormalizedTrace,
 }
 
@@ -36,6 +53,7 @@ pub struct TraceLogSummary {
     pub automatic_records: usize,
     pub review_records: usize,
     pub blocked_records: usize,
+    pub has_icon: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +161,31 @@ impl TraceLibrary {
         log.display_name = display_name.into();
         let bytes = encode_trace_log(&log)?;
         write_bytes(&self.log_path(log_id)?, &bytes)?;
+        Ok(summary(&log))
+    }
+
+    pub fn set_icon(
+        &self,
+        log_id: &str,
+        format: TraceIconFormat,
+        bytes: &[u8],
+    ) -> Result<TraceLogSummary, TraceLibraryError> {
+        validate_icon_bytes(format, bytes)?;
+        let mut log = self.read_log(log_id)?;
+        log.icon = Some(TraceLogIcon {
+            format,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        });
+        let encoded = encode_trace_log(&log)?;
+        write_bytes(&self.log_path(log_id)?, &encoded)?;
+        Ok(summary(&log))
+    }
+
+    pub fn clear_icon(&self, log_id: &str) -> Result<TraceLogSummary, TraceLibraryError> {
+        let mut log = self.read_log(log_id)?;
+        log.icon = None;
+        let encoded = encode_trace_log(&log)?;
+        write_bytes(&self.log_path(log_id)?, &encoded)?;
         Ok(summary(&log))
     }
 
@@ -291,10 +334,29 @@ pub fn validate_trace_log(log: &TraceLog) -> Result<(), TraceLibraryError> {
     {
         return Err(invalid("normalized replay summary does not match records"));
     }
+    if let Some(icon) = &log.icon {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&icon.data_base64)
+            .map_err(|_| invalid("trace icon is not valid base64"))?;
+        validate_icon_bytes(icon.format, &bytes)?;
+    }
     let value = serde_json::to_value(log)?;
     if contains_unredacted_identity(&value) {
         return Err(invalid(
             "archive contains potential unredacted user or machine identity",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_icon_bytes(format: TraceIconFormat, bytes: &[u8]) -> Result<(), TraceLibraryError> {
+    let valid_magic = match format {
+        TraceIconFormat::Png => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        TraceIconFormat::Ico => bytes.starts_with(&[0, 0, 1, 0]),
+    };
+    if bytes.is_empty() || bytes.len() > MAX_TRACE_ICON_BYTES || !valid_magic {
+        return Err(TraceLibraryError::InvalidArchive(
+            "trace icon must be a non-empty PNG or ICO image of at most 256 KiB".into(),
         ));
     }
     Ok(())
@@ -433,6 +495,7 @@ fn summary(log: &TraceLog) -> TraceLogSummary {
         automatic_records: log.normalized_trace.replay.automatic,
         review_records: log.normalized_trace.replay.requires_review,
         blocked_records: log.normalized_trace.replay.blocked,
+        has_icon: log.icon.is_some(),
     }
 }
 
@@ -471,6 +534,7 @@ mod tests {
             product_id: Some("contoso-widget".into()),
             version: Some("1.0".into()),
             created_epoch_seconds: 100,
+            icon: None,
             normalized_trace: NormalizedTrace {
                 schema_version: TRACE_SCHEMA_VERSION,
                 trace_id: "trace-contoso-widget-1".into(),
@@ -587,5 +651,50 @@ mod tests {
         let mut inconsistent = log();
         inconsistent.normalized_trace.replay.automatic = 0;
         assert!(encode_trace_log(&inconsistent).is_err());
+    }
+
+    #[test]
+    fn png_icons_round_trip_and_invalid_icons_are_rejected() {
+        let png = [
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        let directory = tempdir().unwrap();
+        let library = TraceLibrary::new(directory.path());
+        library.install_log(&log()).unwrap();
+        let summary = library
+            .set_icon("contoso-widget-1", TraceIconFormat::Png, &png)
+            .unwrap();
+        assert!(summary.has_icon);
+        let archive = library.export_archive("contoso-widget-1").unwrap();
+        let decoded = decode_trace_log(&archive).unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(decoded.icon.unwrap().data_base64)
+                .unwrap(),
+            png
+        );
+        assert!(!library.clear_icon("contoso-widget-1").unwrap().has_icon);
+
+        assert!(
+            library
+                .set_icon("contoso-widget-1", TraceIconFormat::Png, b"MZ")
+                .is_err()
+        );
+        assert!(
+            library
+                .set_icon(
+                    "contoso-widget-1",
+                    TraceIconFormat::Png,
+                    &vec![0u8; MAX_TRACE_ICON_BYTES + 1]
+                )
+                .is_err()
+        );
+
+        let mut malformed = log();
+        malformed.icon = Some(TraceLogIcon {
+            format: TraceIconFormat::Png,
+            data_base64: "not base64".into(),
+        });
+        assert!(encode_trace_log(&malformed).is_err());
     }
 }

@@ -47,6 +47,7 @@ wcleaner-tracing = { path = "crates/tracing" }
 wcleaner-windows = { path = "crates/windows" }
 
 anyhow = "1.0.100"
+base64 = "0.23.1"
 clap = { version = "4.5.53", features = ["derive"] }
 regex = "1.12.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
