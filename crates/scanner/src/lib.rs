@@ -513,10 +513,139 @@ pub fn automatic_cleanup_targets(
     targets
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+pub struct SnapshotEntryMetadata {
+    pub is_dir: bool,
+    pub len_bytes: u64,
+    pub modified_unix_seconds: Option<i64>,
+    pub readonly: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, serde::Deserialize)]
+pub struct FileSystemSnapshot {
+    pub root: String,
+    pub entries: std::collections::BTreeMap<String, SnapshotEntryMetadata>,
+    pub truncated: bool,
+    pub issues: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, serde::Deserialize)]
+pub struct FileSystemSnapshotDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub modified: Vec<String>,
+}
+
+pub fn snapshot_file_tree(root: &Path, max_entries: usize) -> FileSystemSnapshot {
+    let mut snapshot = FileSystemSnapshot {
+        root: root.display().to_string(),
+        ..FileSystemSnapshot::default()
+    };
+    for result in WalkDir::new(root).follow_links(false) {
+        if snapshot.entries.len() >= max_entries {
+            snapshot.truncated = true;
+            break;
+        }
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(error) => {
+                snapshot.issues.push(error.to_string());
+                continue;
+            }
+        };
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                snapshot
+                    .issues
+                    .push(format!("{}: {error}", entry.path().display()));
+                continue;
+            }
+        };
+        let relative = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .display()
+            .to_string()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if relative.is_empty() {
+            continue;
+        }
+        snapshot.entries.insert(
+            relative,
+            SnapshotEntryMetadata {
+                is_dir: metadata.is_dir(),
+                len_bytes: if metadata.is_file() {
+                    metadata.len()
+                } else {
+                    0
+                },
+                modified_unix_seconds: metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_secs() as i64),
+                readonly: metadata.permissions().readonly(),
+            },
+        );
+    }
+    snapshot
+}
+
+pub fn diff_file_snapshots(
+    before: &FileSystemSnapshot,
+    after: &FileSystemSnapshot,
+) -> FileSystemSnapshotDiff {
+    let mut diff = FileSystemSnapshotDiff::default();
+    for (path, metadata) in &after.entries {
+        match before.entries.get(path) {
+            None => diff.added.push(path.clone()),
+            Some(previous) if previous != metadata => diff.modified.push(path.clone()),
+            Some(_) => {}
+        }
+    }
+    for path in before.entries.keys() {
+        if !after.entries.contains_key(path) {
+            diff.removed.push(path.clone());
+        }
+    }
+    diff
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use wcleaner_core::CandidateDisposition;
+
+    #[test]
+    fn snapshot_diff_reports_added_removed_and_modified_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("same.txt"), "same").unwrap();
+        std::fs::write(root.join("changed.txt"), "before").unwrap();
+        std::fs::write(root.join("removed.txt"), "removed").unwrap();
+        let before = snapshot_file_tree(root, 100);
+        std::fs::remove_file(root.join("removed.txt")).unwrap();
+        std::fs::write(root.join("changed.txt"), "afterwards").unwrap();
+        std::fs::create_dir(root.join("new-dir")).unwrap();
+        std::fs::write(root.join("new-dir").join("new.txt"), "new").unwrap();
+        let after = snapshot_file_tree(root, 100);
+        let diff = diff_file_snapshots(&before, &after);
+        assert!(diff.added.iter().any(|path| path.ends_with("new.txt")));
+        assert!(
+            diff.removed
+                .iter()
+                .any(|path| path.ends_with("removed.txt"))
+        );
+        assert!(
+            diff.modified
+                .iter()
+                .any(|path| path.ends_with("changed.txt"))
+        );
+        assert!(!diff.modified.iter().any(|path| path.ends_with("same.txt")));
+    }
 
     #[test]
     fn automatic_cleanup_targets_suppresses_descendants_and_manual_review() {

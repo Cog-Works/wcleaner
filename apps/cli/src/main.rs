@@ -51,6 +51,10 @@ enum Command {
         #[command(subcommand)]
         command: FixtureCommand,
     },
+    Trace {
+        #[command(subcommand)]
+        command: TraceCommand,
+    },
     Scan {
         #[command(subcommand)]
         command: ScanCommand,
@@ -179,6 +183,24 @@ enum JunkCommand {
         max_depth: usize,
         #[arg(long, default_value_t = 50_000)]
         max_entries: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum TraceCommand {
+    Snapshot {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 100_000)]
+        max_entries: usize,
+    },
+    Diff {
+        #[arg(long)]
+        before: PathBuf,
+        #[arg(long)]
+        after: PathBuf,
     },
 }
 
@@ -975,6 +997,28 @@ fn main() -> anyhow::Result<()> {
                     "read_only": true
                 }))?
             );
+        }
+        Command::Trace {
+            command:
+                TraceCommand::Snapshot {
+                    root,
+                    output,
+                    max_entries,
+                },
+        } => {
+            let snapshot = wcleaner_scanner::snapshot_file_tree(&root, max_entries);
+            std::fs::write(&output, serde_json::to_string_pretty(&snapshot)?)
+                .with_context(|| format!("failed to write {}", output.display()))?;
+        }
+        Command::Trace {
+            command: TraceCommand::Diff { before, after },
+        } => {
+            let before: wcleaner_scanner::FileSystemSnapshot =
+                serde_json::from_str(&std::fs::read_to_string(&before)?)?;
+            let after: wcleaner_scanner::FileSystemSnapshot =
+                serde_json::from_str(&std::fs::read_to_string(&after)?)?;
+            let diff = wcleaner_scanner::diff_file_snapshots(&before, &after);
+            println!("{}", serde_json::to_string_pretty(&diff)?);
         }
         Command::Scan {
             command:
