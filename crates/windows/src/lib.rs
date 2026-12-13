@@ -1033,6 +1033,21 @@ fn dedupe_entries(entries: &mut Vec<InstallEntry>) {
 }
 
 fn same_install_record(left: &InstallEntry, right: &InstallEntry) -> bool {
+    // Distinct uninstall keys in the same registry view are separate
+    // installations even when their display metadata is identical. Merging is
+    // only for the same registration observed across views or enumeration
+    // sources (for example the 32-bit and 64-bit HKLM uninstall views).
+    let same_view = matches!(
+        (&left.registry_view, &right.registry_view),
+        (Some(left_view), Some(right_view)) if left_view == right_view
+    );
+    let distinct_keys = matches!(
+        (&left.registry_key, &right.registry_key),
+        (Some(left_key), Some(right_key)) if !left_key.eq_ignore_ascii_case(right_key)
+    );
+    if same_view && distinct_keys {
+        return false;
+    }
     let same_product = match (&left.product_id, &right.product_id) {
         (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
         _ => false,
@@ -1670,6 +1685,52 @@ mod tests {
         let mut entries = vec![base.clone(), base];
         dedupe_entries(&mut entries);
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn same_view_distinct_uninstall_keys_stay_separate_even_when_names_match() {
+        let base = InstallEntry {
+            stable_id: "one".into(),
+            display_name: "Same Name".into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some(r"C:\fixture\uninstall.exe".into()),
+            quiet_uninstall_command: None,
+            registry_key: Some(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\AppOne".into(),
+            ),
+            product_id: None,
+            owner_sid: Some("S-1-5-user".into()),
+            registry_view: Some(RegistryView::X64),
+            account_scope: AccountScope::CurrentUser,
+            kind: InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let mut sibling = base.clone();
+        sibling.stable_id = "two".into();
+        sibling.registry_key =
+            Some(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\AppTwo".into());
+        let mut entries = vec![base.clone(), sibling];
+        dedupe_entries(&mut entries);
+        assert_eq!(
+            entries.len(),
+            2,
+            "distinct same-view uninstall keys must never merge"
+        );
+
+        let mut cross_view = base.clone();
+        cross_view.stable_id = "x86-view".into();
+        cross_view.registry_view = Some(RegistryView::X86);
+        let mut entries = vec![base, cross_view];
+        dedupe_entries(&mut entries);
+        assert_eq!(
+            entries.len(),
+            1,
+            "the same registration across registry views still merges"
+        );
     }
 
     #[test]
@@ -3082,9 +3143,17 @@ pub fn resolve_forced_msi_uninstall_invocation(
         stable_id: entry.stable_id.clone(),
         display_name: entry.display_name.clone(),
         program: "msiexec.exe".into(),
-        arguments: vec![format!("/x{product_code}")],
+        // Forced removal is the non-interactive recovery path for broken or
+        // missing uninstallers. Interactive msiexec can block forever on a
+        // modal error dialog (for example when the cached installer is gone),
+        // and a surprise reboot must never interrupt a journaled batch.
+        arguments: vec![
+            format!("/x{product_code}"),
+            "/qn".into(),
+            "/norestart".into(),
+        ],
         windows_installer: true,
-        quiet_command: false,
+        quiet_command: true,
     })
 }
 
@@ -6642,9 +6711,17 @@ mod registry_encoding_tests {
         assert_eq!(resolved.program, "msiexec.exe");
         assert_eq!(
             resolved.arguments,
-            vec!["/x{12345678-1234-1234-1234-123456789ABC}"]
+            vec![
+                "/x{12345678-1234-1234-1234-123456789ABC}",
+                "/qn",
+                "/norestart"
+            ]
         );
         assert!(resolved.windows_installer);
+        assert!(
+            resolved.quiet_command,
+            "forced removal must never depend on interactive msiexec UI"
+        );
 
         let hash = wcleaner_core::install_entry_identity_hash(&entry);
         let revalidated = resolve_revalidated_forced_msi_uninstall_invocations(
