@@ -292,6 +292,7 @@ pub fn validate_normalized_trace(
             ));
         }
         previous = Some(record.sequence);
+        validate_replay_disposition(record)?;
         validate_normalized_operation_target(&record.operation, &record.target)?;
         match record.disposition {
             ReplayDisposition::Automatic => automatic += 1,
@@ -312,6 +313,37 @@ pub fn validate_normalized_trace(
         return Err(invalid(
             "normalized trace contains potential unredacted user or machine identity",
         ));
+    }
+    Ok(())
+}
+
+fn validate_replay_disposition(record: &NormalizedTraceRecord) -> Result<(), TraceValidationError> {
+    let invalid = || {
+        TraceValidationError::InvalidNormalizedTrace(
+            "normalized replay disposition does not match sorted unique review reasons".into(),
+        )
+    };
+    let mut sorted_reasons = record.review_reasons.clone();
+    sorted_reasons.sort();
+    sorted_reasons.dedup();
+    if sorted_reasons != record.review_reasons {
+        return Err(invalid());
+    }
+    let blocked = record.review_reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            ReviewReason::CaptureIncomplete | ReviewReason::RecordIncomplete
+        )
+    });
+    let expected = if blocked {
+        ReplayDisposition::Blocked
+    } else if record.review_reasons.is_empty() {
+        ReplayDisposition::Automatic
+    } else {
+        ReplayDisposition::RequiresReview
+    };
+    if record.disposition != expected {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -834,6 +866,48 @@ mod tests {
         let mut zero_based = normalized.clone();
         zero_based.records[0].sequence = 0;
         validate_normalized_trace(&zero_based, 100_000).unwrap();
+
+        let mut automatic_with_reason = normalized.clone();
+        automatic_with_reason.records[0]
+            .review_reasons
+            .push(ReviewReason::SharedModification);
+        assert!(matches!(
+            validate_normalized_trace(&automatic_with_reason, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut incomplete_not_blocked = normalized.clone();
+        incomplete_not_blocked.records[0].disposition = ReplayDisposition::RequiresReview;
+        incomplete_not_blocked.records[0]
+            .review_reasons
+            .push(ReviewReason::CaptureIncomplete);
+        incomplete_not_blocked.replay = ReplaySummary {
+            automatic: 0,
+            requires_review: 1,
+            blocked: 0,
+            can_auto_apply: false,
+        };
+        assert!(matches!(
+            validate_normalized_trace(&incomplete_not_blocked, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut duplicate_reason = normalized.clone();
+        duplicate_reason.records[0].disposition = ReplayDisposition::RequiresReview;
+        duplicate_reason.records[0].review_reasons = vec![
+            ReviewReason::SharedModification,
+            ReviewReason::SharedModification,
+        ];
+        duplicate_reason.replay = ReplaySummary {
+            automatic: 0,
+            requires_review: 1,
+            blocked: 0,
+            can_auto_apply: false,
+        };
+        assert!(matches!(
+            validate_normalized_trace(&duplicate_reason, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
 
         let mut invalid_path = normalized.clone();
         let NormalizedTarget::File { path, .. } = &mut invalid_path.records[0].target else {
