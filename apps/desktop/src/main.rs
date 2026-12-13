@@ -2,6 +2,7 @@
 
 use std::{rc::Rc, time::Duration};
 use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView};
+use zgx::background::BackgroundPool;
 use zgx::compose::prelude::*;
 use zgx::frame::FrameClock;
 use zgx::reactive::Signal;
@@ -19,23 +20,89 @@ enum DesktopModule {
     Autoruns,
 }
 
+#[derive(Clone)]
+struct DesktopData {
+    revision: u64,
+    entries: Rc<Vec<InstallEntry>>,
+    tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>,
+    autoruns: Rc<Vec<wcleaner_windows::StartupEntry>>,
+    browser_inventory: Rc<wcleaner_browser::BrowserInventoryReport>,
+    backup_rows: Rc<Vec<BackupRow>>,
+    hunter_windows: Rc<Vec<wcleaner_windows::HunterWindowIdentity>>,
+    windows_apps: Rc<Vec<wcleaner_windows::StoreAppEntry>>,
+    operation_history: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
+}
+
+impl PartialEq for DesktopData {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
+    }
+}
+
+impl DesktopData {
+    fn empty() -> Self {
+        Self {
+            revision: 0,
+            entries: Rc::new(Vec::new()),
+            tools: Rc::new(Vec::new()),
+            autoruns: Rc::new(Vec::new()),
+            browser_inventory: Rc::new(wcleaner_browser::BrowserInventoryReport::default()),
+            backup_rows: Rc::new(Vec::new()),
+            hunter_windows: Rc::new(Vec::new()),
+            windows_apps: Rc::new(Vec::new()),
+            operation_history: Rc::new(Vec::new()),
+        }
+    }
+}
+
+struct DesktopDataLoad {
+    entries: Vec<InstallEntry>,
+    tools: Vec<wcleaner_windows::WindowsToolStatus>,
+    autoruns: Vec<wcleaner_windows::StartupEntry>,
+    browser_inventory: wcleaner_browser::BrowserInventoryReport,
+    backup_rows: Vec<BackupRow>,
+    hunter_windows: Vec<wcleaner_windows::HunterWindowIdentity>,
+    windows_apps: Vec<wcleaner_windows::StoreAppEntry>,
+    operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
+}
+
+fn load_desktop_data() -> DesktopDataLoad {
+    let entries = inventory_entries();
+    let hunter_windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
+    DesktopDataLoad {
+        tools: wcleaner_windows::windows_tools_status(),
+        autoruns: wcleaner_windows::enumerate_startup_entries(),
+        browser_inventory: wcleaner_browser::inventory_browser_profiles(
+            &wcleaner_windows::browser_profile_roots_for_current_user(),
+        ),
+        backup_rows: load_backup_rows(),
+        windows_apps: wcleaner_windows::discover_store_apps().unwrap_or_default(),
+        operation_history: load_operation_history(),
+        hunter_windows,
+        entries,
+    }
+}
+
+impl DesktopData {
+    fn loaded(loaded: DesktopDataLoad) -> Self {
+        Self {
+            revision: 1,
+            entries: Rc::new(loaded.entries),
+            tools: Rc::new(loaded.tools),
+            autoruns: Rc::new(loaded.autoruns),
+            browser_inventory: Rc::new(loaded.browser_inventory),
+            backup_rows: Rc::new(loaded.backup_rows),
+            hunter_windows: Rc::new(loaded.hunter_windows),
+            windows_apps: Rc::new(loaded.windows_apps),
+            operation_history: Rc::new(loaded.operation_history),
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let entries = Rc::new(inventory_entries());
-    let tools = Rc::new(wcleaner_windows::windows_tools_status());
-    let autoruns = Rc::new(wcleaner_windows::enumerate_startup_entries());
-    let browser_inventory = Rc::new(wcleaner_browser::inventory_browser_profiles(
-        &wcleaner_windows::browser_profile_roots_for_current_user(),
-    ));
-    let backup_rows = Rc::new(load_backup_rows());
-    let hunter_windows = Rc::new(wcleaner_windows::enumerate_hunter_window_identities(
-        &entries,
-    ));
-    let windows_apps = Rc::new(wcleaner_windows::discover_store_apps().unwrap_or_default());
-    let operation_history = Rc::new(load_operation_history());
-
     Application::new()
         .window(WindowOptions {
             title: "WCleaner".into(),
@@ -48,14 +115,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let offset = cx.ui.signal(0.);
             let module = cx.ui.signal(DesktopModule::Programs);
             let query = cx.ui.signal(String::new());
-            let content_entries = entries.clone();
-            let content_tools = tools.clone();
-            let content_autoruns = autoruns.clone();
-            let content_browser_inventory = browser_inventory.clone();
-            let content_hunter_windows = hunter_windows.clone();
-            let content_windows_apps = windows_apps.clone();
-            let content_operation_history = operation_history.clone();
-            let content_backup_rows = backup_rows.clone();
+            let desktop_data = cx.ui.signal(DesktopData::empty());
+            let inventory_status = cx
+                .ui
+                .signal("Loading local inventories in the background...".to_string());
+            match BackgroundPool::new(2, 4) {
+                Ok(pool) => {
+                    let pool_retained = pool.clone();
+                    cx.on_closed(move || drop(pool_retained));
+                    match pool.spawn(load_desktop_data) {
+                        Ok(job) => {
+                            let data_result = desktop_data.clone();
+                            let status_result = inventory_status.clone();
+                            cx.tasks.spawn(async move {
+                                match job.await {
+                                    Ok(loaded) => {
+                                        data_result.set(DesktopData::loaded(loaded));
+                                        status_result.set(String::new());
+                                    }
+                                    Err(error) => {
+                                        status_result
+                                            .set(format!("Inventory loading failed: {error}"));
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            inventory_status.set(format!("Inventory could not be queued: {error}"));
+                        }
+                    }
+                }
+                Err(error) => {
+                    inventory_status.set(format!("Inventory worker startup failed: {error}"));
+                }
+            }
+            let content_data = desktop_data.clone();
+            let content_status = inventory_status.clone();
             let content_offset = offset.clone();
             let content_query = query.clone();
             let content_module = module.clone();
@@ -65,13 +160,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .h_full()
                     .child(module_navigation(module.clone()))
                     .child(switch(
-                        move || (content_module.get(), content_query.get().to_lowercase()),
-                        move |(selected, search), _cx| match selected {
+                        move || {
+                            (
+                                content_module.get(),
+                                content_query.get().to_lowercase(),
+                                content_data.get(),
+                                content_status.get(),
+                            )
+                        },
+                        move |(selected, search, data, status), _cx| match selected {
                             DesktopModule::Programs => module_shell(
                                 "Installed programs",
                                 query.clone(),
+                                &status,
                                 inventory_list_filtered(
-                                    content_entries.clone(),
+                                    data.entries.clone(),
                                     &search,
                                     content_offset.clone(),
                                 ),
@@ -79,37 +182,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             DesktopModule::Hunter => module_shell(
                                 "Hunter mode",
                                 query.clone(),
-                                hunter_windows_list(content_hunter_windows.clone(), &search),
+                                &status,
+                                hunter_windows_list(data.hunter_windows.clone(), &search),
                             ),
                             DesktopModule::WindowsApps => module_shell(
                                 "Windows apps",
                                 query.clone(),
-                                windows_apps_list(content_windows_apps.clone(), &search),
+                                &status,
+                                windows_apps_list(data.windows_apps.clone(), &search),
                             ),
                             DesktopModule::OperationHistory => module_shell(
                                 "Operation history",
                                 query.clone(),
-                                operation_history_list(content_operation_history.clone(), &search),
+                                &status,
+                                operation_history_list(data.operation_history.clone(), &search),
                             ),
                             DesktopModule::BrowserExtensions => module_shell(
                                 "Browser extensions",
                                 query.clone(),
-                                browser_extensions_list(content_browser_inventory.clone(), &search),
+                                &status,
+                                browser_extensions_list(data.browser_inventory.clone(), &search),
                             ),
                             DesktopModule::Backups => module_shell(
                                 "Backup Manager",
                                 query.clone(),
-                                backup_list(content_backup_rows.clone(), &search),
+                                &status,
+                                backup_list(data.backup_rows.clone(), &search),
                             ),
                             DesktopModule::Tools => module_shell(
                                 "Windows tools",
                                 query.clone(),
-                                windows_tools_list(content_tools.clone(), &search),
+                                &status,
+                                windows_tools_list(data.tools.clone(), &search),
                             ),
                             DesktopModule::Autoruns => module_shell(
                                 "Startup programs",
                                 query.clone(),
-                                autoruns_list(content_autoruns.clone(), &search),
+                                &status,
+                                autoruns_list(data.autoruns.clone(), &search),
                             ),
                         },
                     )),
@@ -131,8 +241,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let window = cx.window.clone();
                 let frames = cx.frames.clone();
                 let offset = offset.clone();
+                let data_ready = desktop_data.clone();
                 cx.tasks.spawn(async move {
-                    zgx::timer::sleep(Duration::from_millis(500)).await;
+                    for _ in 0..100 {
+                        if data_ready.with_untracked(|data| data.revision != 0) {
+                            break;
+                        }
+                        zgx::timer::sleep(Duration::from_millis(50)).await;
+                    }
+                    zgx::timer::sleep(Duration::from_millis(100)).await;
                     let memory_before = wcleaner_windows::current_process_memory_usage().ok();
                     let measurement = measure_scrolling_frames(&frames, offset, 2.5).await;
                     let memory_after = wcleaner_windows::current_process_memory_usage().ok();
@@ -277,7 +394,7 @@ fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: &'s
         })
 }
 
-fn module_shell(title: &'static str, query: Signal<String>, content: View) -> View {
+fn module_shell(title: &'static str, query: Signal<String>, status: &str, content: View) -> View {
     column()
         .w_full()
         .h_full()
@@ -285,6 +402,7 @@ fn module_shell(title: &'static str, query: Signal<String>, content: View) -> Vi
         .gap(12.)
         .child(text(title).text_size(24.))
         .child(text_input("Search", query).w(420.))
+        .child(text(status.to_string()).text_size(12.))
         .child(content)
 }
 
