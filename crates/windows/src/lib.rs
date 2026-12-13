@@ -1991,6 +1991,156 @@ fn ipc_random_hex(byte_count: usize) -> Result<String, ElevatedIpcError> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct StartupEntry {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub source: String,
+    pub account_scope: String,
+    pub enabled: bool,
+    pub enabled_detail: String,
+}
+
+pub fn enumerate_startup_entries() -> Vec<StartupEntry> {
+    let mut entries = Vec::new();
+    for (view, scope, suffix) in [
+        (
+            RegistryView::X64,
+            "machine",
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+        ),
+        (
+            RegistryView::X64,
+            "machine",
+            r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        ),
+        (
+            RegistryView::X86,
+            "machine",
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+        ),
+        (
+            RegistryView::X86,
+            "machine",
+            r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        ),
+        (
+            RegistryView::X64,
+            "current-user",
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+        ),
+        (
+            RegistryView::X64,
+            "current-user",
+            r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        ),
+    ] {
+        let root = if scope == "machine" { "HKLM" } else { "HKCU" };
+        let key_path = format!(r"{root}\{suffix}");
+        let Ok(key) = open_registry_path(&view, &key_path) else {
+            continue;
+        };
+        let Ok(values) = key.values() else {
+            continue;
+        };
+        for (name, value) in values {
+            let command = String::try_from(value).unwrap_or_default();
+            if name.is_empty() || command.is_empty() {
+                continue;
+            }
+            let (enabled, enabled_detail) = startup_approved_state(&view, root, suffix, &name);
+            entries.push(StartupEntry {
+                id: stable_hex_digest(format!("startup|{key_path}|{name}").as_bytes()),
+                name,
+                command,
+                source: key_path.clone(),
+                account_scope: scope.into(),
+                enabled,
+                enabled_detail,
+            });
+        }
+    }
+    for (variable, scope) in [("APPDATA", "current-user"), ("PROGRAMDATA", "machine")] {
+        let Some(base) = std::env::var_os(variable) else {
+            continue;
+        };
+        let startup = std::path::PathBuf::from(base)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup");
+        let Ok(children) = std::fs::read_dir(&startup) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_stem()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_else(|| child.file_name().to_string_lossy().into_owned());
+            entries.push(StartupEntry {
+                id: stable_hex_digest(
+                    format!(
+                        "startup|{}|{}",
+                        startup.display(),
+                        child.file_name().to_string_lossy()
+                    )
+                    .as_bytes(),
+                ),
+                name,
+                command: path.display().to_string(),
+                source: format!("startup-folder:{}", startup.display()),
+                account_scope: scope.into(),
+                enabled: true,
+                enabled_detail: "startup folder entries are enabled while present".into(),
+            });
+        }
+    }
+    entries.sort_by_key(|entry| entry.name.to_lowercase());
+    entries
+}
+
+fn startup_approved_state(
+    view: &RegistryView,
+    root: &str,
+    run_suffix: &str,
+    value_name: &str,
+) -> (bool, String) {
+    let leaf = run_suffix.rsplit('\\').next().unwrap_or("Run");
+    let approved = format!(
+        r"{root}\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{leaf}"
+    );
+    let Ok(key) = open_registry_path(view, &approved) else {
+        return (true, "no StartupApproved state; treated as enabled".into());
+    };
+    let Ok(values) = key.values() else {
+        return (
+            true,
+            "StartupApproved state unreadable; treated as enabled".into(),
+        );
+    };
+    for (name, value) in values {
+        if !name.eq_ignore_ascii_case(value_name) {
+            continue;
+        }
+        let bytes: &[u8] = value.as_ref();
+        return match bytes.first() {
+            Some(3) => (false, "disabled in StartupApproved".into()),
+            Some(2) => (true, "enabled in StartupApproved".into()),
+            _ => (
+                true,
+                "unknown StartupApproved state; treated as enabled".into(),
+            ),
+        };
+    }
+    (true, "no StartupApproved entry; treated as enabled".into())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct WindowsToolSpec {
     pub id: &'static str,
     pub name: &'static str,
@@ -2576,6 +2726,18 @@ mod registry_encoding_tests {
     fn bundled_worker_path_uses_fixed_sibling_executable_name() {
         let path = bundled_elevated_worker_path().unwrap();
         assert_eq!(path.file_name().unwrap(), "wcleaner-elevated-worker.exe");
+    }
+
+    #[test]
+    fn startup_entries_use_stable_unique_ids_when_present() {
+        let entries = enumerate_startup_entries();
+        let mut ids = entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), entries.len());
     }
 
     #[test]

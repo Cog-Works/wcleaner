@@ -31,6 +31,10 @@ enum Command {
         #[command(subcommand)]
         command: ToolsCommand,
     },
+    Autoruns {
+        #[command(subcommand)]
+        command: AutorunsCommand,
+    },
     Fixture {
         #[command(subcommand)]
         command: FixtureCommand,
@@ -46,6 +50,14 @@ enum Command {
     History {
         #[command(subcommand)]
         command: HistoryCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutorunsCommand {
+    List {
+        #[arg(long = "match")]
+        match_patterns: Vec<String>,
     },
 }
 
@@ -486,6 +498,21 @@ fn main() -> anyhow::Result<()> {
             let vault = vault.unwrap_or_else(default_backup_vault);
             let purged = wcleaner_backup::registry::purge_registry_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&purged)?);
+        }
+        Command::Autoruns {
+            command: AutorunsCommand::List { match_patterns },
+        } => {
+            let entries = wcleaner_windows::enumerate_startup_entries()
+                .into_iter()
+                .filter(|entry| {
+                    match_patterns.is_empty()
+                        || match_patterns.iter().any(|pattern| {
+                            wcleaner_exporters::wildcard_matches(pattern, &entry.name)
+                                || wcleaner_exporters::wildcard_matches(pattern, &entry.command)
+                        })
+                })
+                .collect::<Vec<_>>();
+            println!("{}", serde_json::to_string_pretty(&entries)?);
         }
         Command::Tools {
             command: ToolsCommand::List { match_patterns },
