@@ -73,6 +73,23 @@ pub fn scan_file_roots(options: &FileScanOptions) -> FileScanReport {
 
     'roots: for root in roots {
         let root_path = normalize_path(&root.path.to_string_lossy());
+        let root_metadata = match std::fs::symlink_metadata(&root.path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                report.issues.push(FileScanIssue {
+                    path: root_path,
+                    detail: format!("scan root metadata unavailable: {error}"),
+                });
+                continue;
+            }
+        };
+        if is_reparse_point(&root_metadata) {
+            report.issues.push(FileScanIssue {
+                path: root_path,
+                detail: "scan root is a link or reparse point and was not traversed".into(),
+            });
+            continue;
+        }
         if !root.path.exists() {
             report.issues.push(FileScanIssue {
                 path: root_path,
@@ -393,6 +410,20 @@ fn normalize_registry_path(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 fn path_display(path: &Path) -> String {
     normalize_path(&path.to_string_lossy())
 }
@@ -472,6 +503,139 @@ mod tests {
         });
         assert!(report.truncated);
         assert!(report.candidates.len() <= 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_not_traversed_inside_or_as_scan_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Fixture");
+        let outside = temp.path().join("Outside");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(install.join("app.exe"), b"fixture").unwrap();
+        std::fs::write(outside.join("must-survive.txt"), b"outside").unwrap();
+        let child_link = install.join("redirected");
+        let child_status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &child_link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(child_status.success());
+        let report = scan_file_roots(&FileScanOptions {
+            roots: vec![FileScanRoot::owned_install_path(&install, "install key")],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: vec![],
+            max_depth: 8,
+            max_entries: 100,
+        });
+        assert!(
+            !report
+                .candidates
+                .iter()
+                .any(|candidate| candidate.path.ends_with("must-survive.txt")),
+            "{:?}",
+            report.candidates
+        );
+        assert!(
+            report
+                .candidates
+                .iter()
+                .any(|candidate| candidate.path.ends_with("redirected") && candidate.is_link)
+        );
+
+        let root_link = temp.path().join("RootLink");
+        let root_status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &root_link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(root_status.success());
+        let report = scan_file_roots(&FileScanOptions {
+            roots: vec![FileScanRoot::owned_install_path(&root_link, "install key")],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: vec![],
+            max_depth: 8,
+            max_entries: 100,
+        });
+        assert!(report.candidates.is_empty());
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.detail.contains("reparse point")),
+            "{:?}",
+            report.issues
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_file_is_reported_without_counting_reclaimable_bytes() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+            OPEN_EXISTING,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Fixture");
+        std::fs::create_dir_all(&install).unwrap();
+        let locked = install.join("locked.exe");
+        std::fs::write(&locked, b"locked").unwrap();
+        let wide = locked
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        // SAFETY: `wide` is a null-terminated UTF-16 buffer that outlives the
+        // call. Optional pointer parameters are null and no template handle is
+        // used. The returned handle is checked before CloseHandle.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        let report = scan_file_roots(&FileScanOptions {
+            roots: vec![FileScanRoot::owned_install_path(&install, "install key")],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: vec![],
+            max_depth: 8,
+            max_entries: 100,
+        });
+        // SAFETY: `handle` was successfully returned by CreateFileW and is
+        // closed exactly once after scanning.
+        unsafe {
+            CloseHandle(handle);
+        }
+        assert!(report.candidates.iter().any(|candidate| {
+            candidate.path.ends_with("locked.exe") && candidate.reclaimable_bytes == 0
+        }));
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.detail.contains("file identity unavailable")),
+            "{:?}",
+            report.issues
+        );
     }
 
     #[test]

@@ -15,11 +15,11 @@ The file scanner is read-only. It indexes explicitly supplied scan roots and ret
 
 ## Root derivation
 
-Inventory install locations become high-confidence roots. Standard profile locations are inspected only at their first level, and a directory or shortcut becomes a root only for an exact case-insensitive product/publisher name match. Similar names are not automatic roots. Redirected, denied, junction, and locked-path behaviors still require disposable-fixture evidence.
+Inventory install locations become high-confidence roots. Standard profile locations are inspected only at their first level, and a directory or shortcut becomes a root only for an exact case-insensitive product/publisher name match. Similar names are not automatic roots. Redirected and denied-path behaviors still require disposable-fixture evidence. Junction and locked-path behavior is covered by synthetic local tests.
 
 ## Current coverage
 
-The scanner tests cover deterministic ordering, overlapping roots, hard-link size deduplication, custom exclusions, and traversal bounds. Redirected profiles, denied paths, locked files, junction creation, and cross-profile fixtures still require the disposable VM lab from WC-04 before WC-23 can close.
+The scanner tests cover deterministic ordering, overlapping roots, hard-link size deduplication, custom exclusions, traversal bounds, non-following of junction scan roots and child junctions, and explicit reporting of locked files. Redirected profiles, denied paths, and cross-profile fixtures still require the disposable VM lab from WC-04 before WC-23 can close.
 
 CLI smoke command:
 
