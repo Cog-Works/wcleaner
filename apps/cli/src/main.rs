@@ -202,6 +202,14 @@ enum TraceCommand {
         #[arg(long)]
         after: PathBuf,
     },
+    RegistrySnapshot {
+        #[arg(long)]
+        key: String,
+        #[arg(long, value_enum, default_value_t = RegistryViewChoice::X64)]
+        view: RegistryViewChoice,
+        #[arg(long)]
+        output: PathBuf,
+    },
     RegistryDiff {
         #[arg(long)]
         before: PathBuf,
@@ -1025,6 +1033,16 @@ fn main() -> anyhow::Result<()> {
                 serde_json::from_str(&std::fs::read_to_string(&after)?)?;
             let diff = wcleaner_scanner::diff_file_snapshots(&before, &after);
             println!("{}", serde_json::to_string_pretty(&diff)?);
+        }
+        Command::Trace {
+            command: TraceCommand::RegistrySnapshot { key, view, output },
+        } => {
+            let io = wcleaner_windows::WindowsRegistryBackupIo::default();
+            let snapshot =
+                wcleaner_backup::registry::RegistryBackupIo::snapshot_key(&io, &view.into(), &key)
+                    .map_err(anyhow::Error::msg)?;
+            std::fs::write(&output, serde_json::to_string_pretty(&snapshot)?)
+                .with_context(|| format!("failed to write {}", output.display()))?;
         }
         Command::Trace {
             command: TraceCommand::RegistryDiff { before, after },

@@ -4,10 +4,10 @@ Implemented:
 
 - Read-only bounded file-tree snapshots with normalized relative paths, file/directory type, size, modification time, read-only state, traversal issues, and truncation reporting.
 - Deterministic added/removed/modified file snapshot diffing.
-- Typed registry snapshot diffing across recursive keys and string/expand-string/multi-string/DWORD/QWORD/binary/unknown typed values, with case-insensitive path normalization.
+- Read-only typed registry snapshot capture and recursive diffing across keys and string/expand-string/multi-string/DWORD/QWORD/binary/unknown typed values, with case-insensitive path normalization.
 - CLI snapshot capture and diff commands for disposable fixture validation.
 
-Verified locally with a synthetic temporary tree: `one.txt` removal and `two.txt` addition were reported exactly, with no mutation outside the disposable directory.
+Verified locally with a synthetic temporary tree and a read-only `HKCU\Environment` registry capture: `one.txt` removal and `two.txt` addition were reported exactly, with no mutation outside the disposable directory.
 
 Explicit gaps:
 
