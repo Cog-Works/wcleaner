@@ -1775,6 +1775,28 @@ fn operation_history_list(
     let rows = filtered
         .into_iter()
         .map(|entry| {
+            let mut state_counts = std::collections::BTreeMap::new();
+            for item in &entry.items {
+                *state_counts.entry(item.state.clone()).or_insert(0usize) += 1;
+            }
+            let state_summary = state_counts
+                .iter()
+                .map(|(state, count)| format!("{state}: {count}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let item_preview = entry
+                .items
+                .iter()
+                .take(8)
+                .map(|item| {
+                    format!(
+                        "{} [{}]",
+                        &item.item_key[..item.item_key.len().min(12)],
+                        item.state
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
             row()
                 .w_full()
                 .px(10.)
@@ -1794,7 +1816,9 @@ fn operation_history_list(
                                 entry.items.len()
                             ))
                             .text_size(12.),
-                        ),
+                        )
+                        .child(text(format!("states: {state_summary}")).text_size(11.))
+                        .child(text(format!("items: {item_preview}")).text_size(11.)),
                 )
                 .child(text(entry.state).w(120.).text_size(12.))
                 .child(

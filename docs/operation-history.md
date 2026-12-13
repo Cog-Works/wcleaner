@@ -9,7 +9,7 @@ Implemented:
 Explicit gaps:
 
 - CLI `--database` defaults to the same `%LOCALAPPDATA%\WCleaner\history.db` path when `LOCALAPPDATA` is available; `--database` remains available for non-default/recovery copies. If `LOCALAPPDATA` is unavailable the CLI falls back to `wcleaner-history.db`.
-- zgx detail drill-down, item journal viewer, export action, filtering by date/state, and restore/purge linkage remain incomplete. CLI list/details/export and retention controls exist.
+- zgx export action, filtering by date/state, and restore/purge linkage remain incomplete. Read-only operation rows now include per-state item totals and a bounded item-key/state preview; full journal payload drill-down remains absent. CLI list/details/export and retention controls exist.
 - Empty/missing/corrupt databases currently produce an empty page rather than a diagnostic.
 CLI history export now includes persisted per-operation item-state totals (total, failed, unfinished, and counts by exact state), so JSON/TXT exports reproduce failures and pending work after restart. It also attaches matching verified file/registry backup IDs and reclaimed file bytes from the default backup vault unless `--vault` selects another vault. Target details remain omitted unless `--include-targets` is explicit. Unit evidence covers backup-ID linkage, byte totals, and target redaction.
 
