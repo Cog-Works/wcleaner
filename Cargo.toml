@@ -38,6 +38,7 @@ wcleaner-backup = { path = "crates/backup" }
 wcleaner-browser = { path = "crates/browser" }
 wcleaner-catalog = { path = "crates/catalog" }
 wcleaner-catalog-matching = { path = "crates/catalog-matching" }
+wcleaner-catalog-pipeline = { path = "crates/catalog-pipeline" }
 wcleaner-core = { path = "crates/core" }
 wcleaner-engine = { path = "crates/engine" }
 wcleaner-exporters = { path = "crates/exporters" }

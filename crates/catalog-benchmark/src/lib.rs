@@ -5,11 +5,13 @@ use thiserror::Error;
 use wcleaner_catalog_matching::{
     CatalogMatchOutcome, CatalogMatcher, InstalledProgramQuery, MatchRecommendation,
 };
+use wcleaner_catalog_pipeline::{CatalogProductionManifest, validate_manifest};
 use wcleaner_tracing::TraceArchitecture;
 
 pub const COMPARISON_CORPUS_SCHEMA_VERSION: u32 = 1;
 pub const BENCHMARK_CASE_SET_SCHEMA_VERSION: u32 = 1;
 pub const BENCHMARK_RUN_SCHEMA_VERSION: u32 = 1;
+pub const MAINTENANCE_PLAN_SCHEMA_VERSION: u32 = 1;
 pub const REQUIRED_COMPARISON_TARGET_COUNT: usize = 50;
 pub const MINIMUM_LONG_TAIL_TARGETS: usize = 10;
 
@@ -211,6 +213,24 @@ pub struct MaintenanceDecision {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MaintenanceActionCounts {
+    pub current: usize,
+    pub refresh_due: usize,
+    pub withdrawal_review: usize,
+    pub withdraw: usize,
+    pub already_withdrawn: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogMaintenancePlan {
+    pub schema_version: u32,
+    pub generated_epoch_seconds: u64,
+    pub policy: CatalogMaintenancePolicy,
+    pub decisions: Vec<MaintenanceDecision>,
+    pub action_counts: MaintenanceActionCounts,
+}
+
 #[derive(Debug, Error)]
 pub enum BenchmarkError {
     #[error("invalid comparison corpus: {0}")]
@@ -219,6 +239,8 @@ pub enum BenchmarkError {
     InvalidBenchmarkCases(String),
     #[error("invalid catalog maintenance policy: {0}")]
     InvalidMaintenancePolicy(String),
+    #[error("invalid catalog maintenance input: {0}")]
+    InvalidMaintenanceInput(String),
 }
 
 pub fn validate_comparison_corpus(corpus: &ComparisonCorpus) -> Result<(), BenchmarkError> {
@@ -473,6 +495,101 @@ pub fn evaluate_maintenance(
     })
 }
 
+pub fn maintenance_states_from_manifest(
+    manifest: &CatalogProductionManifest,
+    refresh_failures: &BTreeMap<String, u32>,
+) -> Result<Vec<CatalogRecordMaintenanceState>, BenchmarkError> {
+    validate_manifest(manifest).map_err(|error| {
+        BenchmarkError::InvalidMaintenanceInput(format!("production manifest is invalid: {error}"))
+    })?;
+    let record_ids = manifest
+        .records
+        .iter()
+        .map(|record| record.record_id.as_str())
+        .collect::<BTreeSet<_>>();
+    if let Some(unknown) = refresh_failures
+        .keys()
+        .find(|record_id| !record_ids.contains(record_id.as_str()))
+    {
+        return Err(BenchmarkError::InvalidMaintenanceInput(format!(
+            "refresh failure state references unknown record `{unknown}`"
+        )));
+    }
+    Ok(manifest
+        .records
+        .iter()
+        .map(|record| CatalogRecordMaintenanceState {
+            record_id: record.record_id.clone(),
+            last_successful_capture_epoch_seconds: record.provenance.capture.captured_epoch_seconds,
+            consecutive_refresh_failures: refresh_failures
+                .get(&record.record_id)
+                .copied()
+                .unwrap_or(0),
+            withdrawn: manifest.revoked_record_ids.contains(&record.record_id),
+        })
+        .collect())
+}
+
+pub fn evaluate_maintenance_plan(
+    manifest: &CatalogProductionManifest,
+    policy: &CatalogMaintenancePolicy,
+    now_epoch_seconds: u64,
+    refresh_failures: &BTreeMap<String, u32>,
+) -> Result<CatalogMaintenancePlan, BenchmarkError> {
+    let states = maintenance_states_from_manifest(manifest, refresh_failures)?;
+    let mut decisions = Vec::new();
+    let mut action_counts = MaintenanceActionCounts::default();
+    for state in &states {
+        let decision = evaluate_maintenance(state, policy, now_epoch_seconds)?;
+        match decision.action {
+            MaintenanceAction::Current => action_counts.current += 1,
+            MaintenanceAction::RefreshDue => action_counts.refresh_due += 1,
+            MaintenanceAction::WithdrawalReview => action_counts.withdrawal_review += 1,
+            MaintenanceAction::Withdraw => action_counts.withdraw += 1,
+            MaintenanceAction::AlreadyWithdrawn => action_counts.already_withdrawn += 1,
+        }
+        decisions.push(decision);
+    }
+    Ok(CatalogMaintenancePlan {
+        schema_version: MAINTENANCE_PLAN_SCHEMA_VERSION,
+        generated_epoch_seconds: now_epoch_seconds,
+        policy: policy.clone(),
+        decisions,
+        action_counts,
+    })
+}
+
+pub fn apply_maintenance_withdrawals(
+    manifest: &CatalogProductionManifest,
+    decisions: &[MaintenanceDecision],
+) -> Result<CatalogProductionManifest, BenchmarkError> {
+    let record_ids = manifest
+        .records
+        .iter()
+        .map(|record| record.record_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut updated = manifest.clone();
+    for decision in decisions {
+        if decision.action == MaintenanceAction::Withdraw {
+            if !record_ids.contains(decision.record_id.as_str()) {
+                return Err(BenchmarkError::InvalidMaintenanceInput(format!(
+                    "withdrawal decision references unknown record `{}`",
+                    decision.record_id
+                )));
+            }
+            updated
+                .revoked_record_ids
+                .insert(decision.record_id.clone());
+        }
+    }
+    validate_manifest(&updated).map_err(|error| {
+        BenchmarkError::InvalidMaintenanceInput(format!(
+            "updated withdrawal manifest is invalid: {error}"
+        ))
+    })?;
+    Ok(updated)
+}
+
 pub fn outcome_kind(outcome: &CatalogMatchOutcome) -> MatchOutcomeKind {
     match outcome {
         CatalogMatchOutcome::Exact { .. } => MatchOutcomeKind::Exact,
@@ -529,6 +646,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     use wcleaner_catalog::{CachedCatalog, CatalogFreshness, CatalogRecord};
+    use wcleaner_catalog_pipeline::{
+        CaptureDetails, CaptureVariant, CatalogProductionManifest, CatalogProductionRecord,
+        CatalogRecordProvenance, CleanupStatus, EvidenceArtifact, EvidenceReference,
+        PIPELINE_SCHEMA_VERSION, ReplayDetails, ReplayStatus, ReviewDetails, VmBuild,
+        normalized_trace_sha256,
+    };
     use wcleaner_core::{Confidence, RegistryView};
     use wcleaner_tracing::{
         NormalizedOperation, NormalizedTarget, NormalizedTrace, NormalizedTraceRecord,
@@ -612,6 +735,112 @@ mod tests {
             query,
             expected,
         }
+    }
+
+    fn production_manifest(captured_epoch_seconds: u64) -> CatalogProductionManifest {
+        let catalog_record = record("contoso-widget", "Contoso Widget", "1.0");
+        let normalized_trace = catalog_record.normalized_trace.clone();
+        let evidence = [
+            EvidenceArtifact::InstallerInput,
+            EvidenceArtifact::RawTraceCapture,
+            EvidenceArtifact::RedactionReview,
+            EvidenceArtifact::ReplayLog,
+            EvidenceArtifact::CleanupReport,
+        ]
+        .into_iter()
+        .map(|artifact| EvidenceReference {
+            artifact,
+            sha256: "a".repeat(64),
+        })
+        .chain([EvidenceReference {
+            artifact: EvidenceArtifact::NormalizedTrace,
+            sha256: normalized_trace_sha256(&normalized_trace).unwrap(),
+        }])
+        .collect();
+        CatalogProductionManifest {
+            schema_version: PIPELINE_SCHEMA_VERSION,
+            corpus_id: "catalog-fixture".into(),
+            index_version: 1,
+            generated_epoch_seconds: captured_epoch_seconds + 100,
+            expires_epoch_seconds: captured_epoch_seconds + 200,
+            records: vec![CatalogProductionRecord {
+                record_id: catalog_record.record_id.clone(),
+                target_id: Some("contoso-widget".into()),
+                product_id: catalog_record.product_id,
+                display_name: catalog_record.display_name,
+                version: catalog_record.version.clone(),
+                locale: catalog_record.locale,
+                architecture: catalog_record.architecture,
+                normalized_trace,
+                provenance: CatalogRecordProvenance {
+                    vm_build: VmBuild {
+                        name: "wc-catalog-win2022-x64-base".into(),
+                        os_product: "Windows Server 2022".into(),
+                        os_version: "10.0".into(),
+                        os_build: 20348,
+                        architecture: TraceArchitecture::X64,
+                        image_sha256: "b".repeat(64),
+                    },
+                    capture: CaptureDetails {
+                        captured_epoch_seconds,
+                        variant: CaptureVariant {
+                            version: catalog_record.version,
+                            locale: "en-US".into(),
+                            architecture: TraceArchitecture::X64,
+                        },
+                    },
+                    review: ReviewDetails {
+                        reviewer_id: "catalog-reviewer-01".into(),
+                        reviewed_epoch_seconds: captured_epoch_seconds + 10,
+                        approved: true,
+                    },
+                    replay: ReplayDetails {
+                        independent_clean_room_vm: true,
+                        replayed_epoch_seconds: captured_epoch_seconds + 20,
+                        status: ReplayStatus::Passed,
+                        cleanup_status: CleanupStatus::Complete,
+                    },
+                    evidence,
+                },
+            }],
+            revoked_record_ids: BTreeSet::new(),
+        }
+    }
+
+    fn maintenance_policy() -> CatalogMaintenancePolicy {
+        CatalogMaintenancePolicy {
+            refresh_after_seconds: 7 * 24 * 60 * 60,
+            withdraw_after_seconds: 30 * 24 * 60 * 60,
+            max_consecutive_refresh_failures: 3,
+        }
+    }
+
+    #[test]
+    fn maintenance_plan_uses_capture_age_failures_and_withdrawals() {
+        let manifest = production_manifest(100);
+        let policy = maintenance_policy();
+        let withdraw_now = 100 + 31 * 24 * 60 * 60;
+        let plan =
+            evaluate_maintenance_plan(&manifest, &policy, withdraw_now, &BTreeMap::new()).unwrap();
+        assert_eq!(plan.action_counts.withdraw, 1);
+        let updated = apply_maintenance_withdrawals(&manifest, &plan.decisions).unwrap();
+        assert!(updated.revoked_record_ids.contains("contoso-widget-1.0"));
+
+        let mut failures = BTreeMap::new();
+        failures.insert("contoso-widget-1.0".to_string(), 3);
+        let review_plan = evaluate_maintenance_plan(&manifest, &policy, 200, &failures).unwrap();
+        assert_eq!(review_plan.action_counts.withdrawal_review, 1);
+        assert!(updated.revoked_record_ids.contains("contoso-widget-1.0"));
+    }
+
+    #[test]
+    fn maintenance_plan_rejects_unknown_refresh_failure_records() {
+        let manifest = production_manifest(100);
+        let mut failures = BTreeMap::new();
+        failures.insert("missing-record".to_string(), 1);
+        assert!(
+            evaluate_maintenance_plan(&manifest, &maintenance_policy(), 200, &failures).is_err()
+        );
     }
 
     #[test]

@@ -1,14 +1,17 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use wcleaner_catalog::{CatalogCache, TrustedKey, TrustedKeys, trusted_key_from_hex};
 use wcleaner_catalog_benchmark::{
-    BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, ComparisonCorpus, MatchBenchmarkReport,
-    MatchBenchmarkRun, compare_match_reports, evaluate_matches, validate_benchmark_cases,
+    BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, CatalogMaintenancePolicy, ComparisonCorpus,
+    MatchBenchmarkReport, MatchBenchmarkRun, apply_maintenance_withdrawals, compare_match_reports,
+    evaluate_maintenance_plan, evaluate_matches, validate_benchmark_cases,
     validate_comparison_corpus,
 };
 use wcleaner_catalog_matching::CatalogMatcher;
+use wcleaner_catalog_pipeline::CatalogProductionManifest;
 
 #[derive(Parser)]
 #[command(about = "Validate catalog comparison corpora and benchmark signed catalog matching")]
@@ -21,6 +24,24 @@ struct Cli {
 enum Command {
     ValidateCorpus {
         corpus: PathBuf,
+    },
+    PlanMaintenance {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        updated_manifest: Option<PathBuf>,
+        #[arg(long, default_value_t = 7 * 24 * 60 * 60)]
+        refresh_after_seconds: u64,
+        #[arg(long, default_value_t = 30 * 24 * 60 * 60)]
+        withdraw_after_seconds: u64,
+        #[arg(long, default_value_t = 3)]
+        max_consecutive_refresh_failures: u32,
+        #[arg(long = "refresh-failure")]
+        refresh_failures: Vec<String>,
+        #[arg(long)]
+        now_epoch_seconds: Option<u64>,
     },
     EvaluateMatches {
         #[arg(long)]
@@ -45,6 +66,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let corpus: ComparisonCorpus = serde_json::from_slice(&std::fs::read(corpus)?)?;
             validate_comparison_corpus(&corpus)?;
             println!("comparison corpus ok: {} targets", corpus.entries.len());
+        }
+        Command::PlanMaintenance {
+            manifest,
+            output,
+            updated_manifest,
+            refresh_after_seconds,
+            withdraw_after_seconds,
+            max_consecutive_refresh_failures,
+            refresh_failures,
+            now_epoch_seconds,
+        } => {
+            let manifest: CatalogProductionManifest =
+                serde_json::from_slice(&std::fs::read(manifest)?)?;
+            let refresh_failures = parse_refresh_failures(&refresh_failures)?;
+            let now = now_epoch_seconds.unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or_default()
+            });
+            let policy = CatalogMaintenancePolicy {
+                refresh_after_seconds,
+                withdraw_after_seconds,
+                max_consecutive_refresh_failures,
+            };
+            let plan = evaluate_maintenance_plan(&manifest, &policy, now, &refresh_failures)?;
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, serde_json::to_vec_pretty(&plan)?)?;
+            if let Some(updated_manifest) = updated_manifest {
+                let updated = apply_maintenance_withdrawals(&manifest, &plan.decisions)?;
+                if let Some(parent) = updated_manifest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(updated_manifest, serde_json::to_vec_pretty(&updated)?)?;
+            }
+            println!(
+                "maintenance plan: {} current, {} refresh due, {} withdrawal review, {} withdraw, {} already withdrawn",
+                plan.action_counts.current,
+                plan.action_counts.refresh_due,
+                plan.action_counts.withdrawal_review,
+                plan.action_counts.withdraw,
+                plan.action_counts.already_withdrawn
+            );
         }
         Command::EvaluateMatches {
             cache_dir,
@@ -115,4 +181,20 @@ fn parse_trusted_key(value: &str) -> Result<TrustedKey, Box<dyn std::error::Erro
         .split_once('=')
         .ok_or("trusted key must use key-id=hex format")?;
     Ok(trusted_key_from_hex(key_id, verifying_key_hex, 0, None)?)
+}
+
+fn parse_refresh_failures(
+    values: &[String],
+) -> Result<BTreeMap<String, u32>, Box<dyn std::error::Error>> {
+    let mut failures = BTreeMap::new();
+    for value in values {
+        let (record_id, count) = value
+            .split_once('=')
+            .ok_or("refresh failure must use record-id=count format")?;
+        if record_id.trim().is_empty() {
+            return Err("refresh failure record id must be non-empty".into());
+        }
+        failures.insert(record_id.into(), count.parse::<u32>()?);
+    }
+    Ok(failures)
 }

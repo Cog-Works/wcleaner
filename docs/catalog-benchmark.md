@@ -1,6 +1,6 @@
 # Catalog coverage benchmark
 
-`wcleaner-catalog-benchmark` defines the comparison corpus and deterministic reporting primitives used to judge whether catalog matching and cleanup are good enough for parity claims. It is a library only; no scheduler, capture runner, planner, CLI, or desktop integration exists yet.
+`wcleaner-catalog-benchmark` defines the comparison corpus, deterministic reporting primitives, and operator maintenance planner used to judge whether catalog matching and cleanup are good enough for parity claims. No scheduler, capture runner, product planner, CLI, or desktop integration exists yet.
 
 ## Implemented
 
@@ -18,6 +18,8 @@
 - `compare_match_reports` reports regressions when a case correct in a baseline report becomes incorrect in a current report.
 - `evaluate_cleanup` compares observed residual counts with reference limits and reports pass rate, failures, and per-version cleanup statistics.
 - `evaluate_maintenance` deterministically classifies records as current, refresh-due, withdrawal-review, withdraw, or already withdrawn from capture age and consecutive refresh failures.
+- `evaluate_maintenance_plan` derives those states from validated production-manifest capture provenance and explicit refresh-failure inputs, emits a schema-versioned maintenance plan, and counts each action.
+- `apply_maintenance_withdrawals` produces an updated production-manifest copy with only automatic `withdraw` decisions added to `revoked_record_ids`; withdrawal-review decisions remain manual and are not automatically revoked.
 
 ## Semantics and limits
 
@@ -27,11 +29,11 @@ The checked-in comparison corpus is a target definition. Its `stable-major-pinne
 
 The cleanup evaluator consumes externally produced observations. It does not execute installers, vendor uninstallers, catalog replay, or reference cleanup itself.
 
-The maintenance policy evaluator is deterministic decision logic only. It does not schedule jobs, refresh catalogs, publish revocations, or withdraw records by itself.
+The maintenance policy evaluator is deterministic decision logic plus a publisher-input handoff. It does not schedule jobs, execute refresh captures, increment catalog versions, sign or publish revocations, or withdraw records in a live catalog by itself.
 
 ## Benchmark runner
 
-`wcleaner-catalog-benchmark` now has two operator commands:
+`wcleaner-catalog-benchmark` now has three operator commands:
 
 ```powershell
 wcleaner-catalog-benchmark validate-corpus catalog/comparison-corpus.json
@@ -50,9 +52,21 @@ wcleaner-catalog-benchmark evaluate-matches `
 
 Passing trusted keys on the command line is an operator/testing convenience. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
 
+## Maintenance planning
+
+```powershell
+wcleaner-catalog-benchmark plan-maintenance `
+  --manifest production-manifest.json `
+  --output maintenance-plan.json `
+  --updated-manifest production-manifest-withdrawals.json `
+  --refresh-failure <record-id>=<consecutive-failure-count>
+```
+
+`plan-maintenance` validates the unsigned production manifest before deriving maintenance state from its replay-approved capture provenance. `--refresh-failure` may be repeated and references only record IDs present in that manifest. The plan is schema-versioned JSON and records the exact freshness policy used. When `--updated-manifest` is supplied, automatic stale withdrawals are written as revoked IDs for a subsequent operator review/versioning/signing/publishing step. The command deliberately does not update scheduler state, increment `index_version`, alter expiry, or publish output.
+
 ## Remaining WC-58 gaps
 
 - No real comparison benchmark report exists yet because licensed reference installers, exact version pins, reproducible VM capture/replay evidence, and reviewed cleanup observations do not exist.
 - No persistent baseline store or CI regression gate exists yet.
-- No automated refresh scheduler or withdrawal publisher integration exists yet.
+- No automated refresh scheduler, persistent refresh-failure store, or signed withdrawal publishing automation exists yet; the planner only prepares an operator-reviewed manifest handoff.
 - Long-tail coverage cannot be claimed until exact references are acquired lawfully and measured; the current corpus only ensures that long-tail misses are visible when measurement exists.

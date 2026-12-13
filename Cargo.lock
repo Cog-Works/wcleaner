@@ -4314,6 +4314,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wcleaner-catalog",
  "wcleaner-catalog-matching",
+ "wcleaner-catalog-pipeline",
  "wcleaner-core",
  "wcleaner-tracing",
 ]
