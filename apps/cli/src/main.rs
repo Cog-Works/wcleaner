@@ -355,6 +355,14 @@ enum PrivacyHistoryCommand {
         #[arg(long, default_value_t = 20_000)]
         max_entries: usize,
     },
+    Clean {
+        #[arg(long)]
+        category: String,
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        approve: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -488,6 +496,77 @@ enum InventoryOutputFormat {
     Txt,
     Html,
     Xls,
+}
+
+fn execute_privileged_file_targets(
+    module: wcleaner_core::Module,
+    targets: Vec<wcleaner_core::CleanupTarget>,
+    database: &std::path::Path,
+    operation_prefix: &str,
+    account_scope: wcleaner_core::AccountScope,
+) -> Result<wcleaner_engine::ExecutionReport, anyhow::Error> {
+    let user_sid = wcleaner_windows::current_user_sid()
+        .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let plan = wcleaner_core::OperationPlan {
+        id: format!(
+            "{operation_prefix}-{}",
+            wcleaner_core::stable_hex_digest(
+                format!(
+                    "{module:?}|{now}|{user_sid}|{}",
+                    serde_json::to_string(&targets)?
+                )
+                .as_bytes()
+            )
+        ),
+        module,
+        account_scope: account_scope.clone(),
+        scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+        targets,
+        requested_by_sid: user_sid.clone(),
+        created_epoch_seconds: now,
+    };
+    let approval = wcleaner_core::Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope,
+        granted_by_sid: user_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let mut executor = wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
+        .map_err(anyhow::Error::msg)?;
+    let mut store = wcleaner_storage::Store::open(database)?;
+    Ok(wcleaner_engine::execute_plan(
+        &mut store,
+        &plan,
+        &approval,
+        &mut executor,
+        &mut || false,
+        now,
+    )?)
+}
+
+fn windows_privacy_category_definitions() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        ("recent-files", "APPDATA", r"Microsoft\Windows\Recent"),
+        (
+            "automatic-jump-lists",
+            "APPDATA",
+            r"Microsoft\Windows\Recent\AutomaticDestinations",
+        ),
+        (
+            "custom-jump-lists",
+            "APPDATA",
+            r"Microsoft\Windows\Recent\CustomDestinations",
+        ),
+        (
+            "windows-error-reports",
+            "LOCALAPPDATA",
+            r"Microsoft\Windows\WER",
+        ),
+    ]
 }
 
 fn privacy_categories(definitions: &[(&'static str, &str, &str)]) -> Vec<(&'static str, PathBuf)> {
@@ -1867,29 +1946,71 @@ fn main() -> anyhow::Result<()> {
 
         Command::WindowsHistory {
             command:
+                PrivacyHistoryCommand::Clean {
+                    category,
+                    database,
+                    approve,
+                },
+        } => {
+            if !approve {
+                anyhow::bail!(
+                    "Windows history cleanup requires --approve after reviewing the exact category"
+                );
+            }
+            let definitions = windows_privacy_category_definitions();
+            let Some((_, variable, relative)) =
+                definitions.iter().find(|(name, _, _)| *name == category)
+            else {
+                anyhow::bail!("unsupported Windows history category: {category}");
+            };
+            let Some(base) = std::env::var_os(variable) else {
+                anyhow::bail!("Windows history category base path is unavailable");
+            };
+            let path = PathBuf::from(base).join(relative);
+            if !path.exists() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "already_absent",
+                        "category": category,
+                        "path": path,
+                    }))?
+                );
+                return Ok(());
+            }
+            let target = if path.is_dir() {
+                wcleaner_core::CleanupTarget::Directory {
+                    path: path.display().to_string(),
+                }
+            } else {
+                wcleaner_core::CleanupTarget::File {
+                    path: path.display().to_string(),
+                }
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::WindowsHistory,
+                vec![target],
+                &database,
+                "cli-windows-history-clean",
+                wcleaner_core::AccountScope::CurrentUser,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::OfficeHistory {
+            command: PrivacyHistoryCommand::Clean { category, .. },
+        } => {
+            anyhow::bail!(
+                "Office history cleanup for {category} is not implemented; scan remains read-only"
+            );
+        }
+        Command::WindowsHistory {
+            command:
                 PrivacyHistoryCommand::Scan {
                     max_depth,
                     max_entries,
                 },
         } => {
-            let categories = privacy_categories(&[
-                ("recent-files", "APPDATA", r"Microsoft\Windows\Recent"),
-                (
-                    "automatic-jump-lists",
-                    "APPDATA",
-                    r"Microsoft\Windows\Recent\AutomaticDestinations",
-                ),
-                (
-                    "custom-jump-lists",
-                    "APPDATA",
-                    r"Microsoft\Windows\Recent\CustomDestinations",
-                ),
-                (
-                    "windows-error-reports",
-                    "LOCALAPPDATA",
-                    r"Microsoft\Windows\WER",
-                ),
-            ]);
+            let categories = privacy_categories(&windows_privacy_category_definitions());
             print_privacy_categories(categories, max_depth, max_entries)?;
         }
         Command::OfficeHistory {

@@ -13,3 +13,5 @@ Explicit gaps:
 - No deletion/consent workflow, negative-control proof, locked-file handling, application-running checks, zgx UI, or operation-history integration exists yet.
 - Windows event logs, Prefetch, thumbnail/icon caches, shell bags, activity timeline, typed paths, RunMRU, and Office version-specific registry/file locations are not yet covered.
 - Office measurement requires fixture VMs with real supported Office versions before coverage can be claimed.
+
+`windows-history clean --category ... --database ... --approve` now deletes one explicitly selected Windows privacy category through the journaled backup-before-delete engine. It fails closed without approval and treats an absent category as a no-op. Locally verified: omitting approval fails before worker launch, database mutation, backup creation, or deletion. Office cleanup deliberately remains unimplemented because the current broad `Microsoft\Office` scan roots are not precise enough to identify history versus settings. Real destructive round-trips still require disposable fixtures.
