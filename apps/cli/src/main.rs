@@ -425,7 +425,7 @@ enum JunkCommand {
         max_entries: usize,
         #[arg(long)]
         min_age_days: Option<u64>,
-        #[arg(long)]
+        #[arg(long, default_value = "wcleaner-history.db")]
         database: PathBuf,
         #[arg(long)]
         approve: bool,
@@ -653,6 +653,28 @@ enum UninstallCommand {
         max_entries: usize,
         #[arg(long = "exclude")]
         exclusions: Vec<String>,
+    },
+    ForcedClean {
+        #[arg(long)]
+        exact_name: Option<String>,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = ScanLevel::Moderate)]
+        intensity: ScanLevel,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 10_000)]
+        max_entries: usize,
+        #[arg(long = "exclude")]
+        exclusions: Vec<String>,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        approve_automatic_cleanup: bool,
+        #[arg(long)]
+        approval_fingerprint: String,
     },
 }
 
@@ -1166,6 +1188,132 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+struct ForcedScanOutcome {
+    target_kind: &'static str,
+    target_identity: serde_json::Value,
+    account_scope: wcleaner_core::AccountScope,
+    file_report: wcleaner_scanner::FileScanReport,
+    registry_report: wcleaner_scanner::RegistryScanReport,
+    automatic_cleanup_targets: Vec<wcleaner_core::CleanupTarget>,
+}
+
+fn scan_forced_removal_target(
+    exact_name: Option<&str>,
+    path: Option<PathBuf>,
+    intensity: wcleaner_core::ScanIntensity,
+    max_depth: usize,
+    max_entries: usize,
+    exclusions: &[String],
+    cancel_requested: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> anyhow::Result<ForcedScanOutcome> {
+    if exact_name.is_some() == path.is_some() {
+        return Err(target_invalid(
+            "forced scan requires exactly one of --exact-name or --path",
+        ));
+    }
+    let mut registry_roots = Vec::new();
+    let (target_kind, target_identity, account_scope, file_roots) =
+        if let Some(exact_name) = exact_name {
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let matches = entries
+                .iter()
+                .filter(|entry| entry.display_name.eq_ignore_ascii_case(exact_name))
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(target_invalid(format!(
+                    "exact install name must resolve to exactly one entry, found {}",
+                    matches.len()
+                )));
+            }
+            let entry = matches[0];
+            registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
+            (
+                "registered-install",
+                serde_json::json!({
+                    "display_name": entry.display_name,
+                    "stable_id": entry.stable_id,
+                }),
+                entry.account_scope.clone(),
+                wcleaner_windows::file_scan_roots_for_install(entry),
+            )
+        } else {
+            let path = path.expect("exactly one forced target validated");
+            if !path.exists() {
+                return Err(target_invalid(format!(
+                    "forced scan path does not exist: {}",
+                    path.display()
+                )));
+            }
+            let confidence = if path.is_dir() {
+                wcleaner_core::Confidence::High
+            } else {
+                wcleaner_core::Confidence::Low
+            };
+            let normalized = path.display().to_string().replace('/', "\\").to_lowercase();
+            let machine_target = [
+                r"c:\program files",
+                r"c:\program files (x86)",
+                r"c:\programdata",
+                r"c:\windows",
+            ]
+            .iter()
+            .any(|root| normalized == *root || normalized.starts_with(&format!("{root}\\")));
+            (
+                "exact-path",
+                serde_json::json!({"path": path}),
+                if machine_target {
+                    wcleaner_core::AccountScope::Machine
+                } else {
+                    wcleaner_core::AccountScope::CurrentUser
+                },
+                vec![wcleaner_scanner::FileScanRoot {
+                    path,
+                    evidence: vec![wcleaner_core::OwnershipEvidence {
+                        kind: wcleaner_core::EvidenceKind::InstallPath,
+                        detail: "exact user-supplied forced-removal scan path".into(),
+                        confidence,
+                    }],
+                    similar_name_only: false,
+                    shared_dependency: false,
+                }],
+            )
+        };
+    let file_report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+        roots: file_roots,
+        intensity: intensity.clone(),
+        custom_exclusions: exclusions.to_vec(),
+        max_depth,
+        max_entries,
+        cancel_after_entries: None,
+        cancel_requested,
+    });
+    let registry_report = if registry_roots.is_empty() {
+        wcleaner_scanner::RegistryScanReport::default()
+    } else {
+        wcleaner_scanner::scan_registry_roots(
+            &wcleaner_windows::WindowsRegistryProvider,
+            &wcleaner_scanner::RegistryScanOptions {
+                roots: registry_roots,
+                intensity,
+                custom_exclusions: exclusions.to_vec(),
+                max_depth,
+                max_entries,
+                cancel_after_entries: None,
+            },
+        )
+    };
+    let automatic_cleanup_targets =
+        wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
+    Ok(ForcedScanOutcome {
+        target_kind,
+        target_identity,
+        account_scope,
+        file_report,
+        registry_report,
+        automatic_cleanup_targets,
+    })
+}
+
 fn resolve_hunter_stable_id(
     windows: &[wcleaner_windows::HunterWindowIdentity],
     pid: u32,
@@ -1548,6 +1696,101 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Uninstall {
             command:
+                UninstallCommand::ForcedClean {
+                    exact_name,
+                    path,
+                    intensity,
+                    max_depth,
+                    max_entries,
+                    exclusions,
+                    database,
+                    approve,
+                    approve_automatic_cleanup,
+                    approval_fingerprint,
+                },
+        } => {
+            if !approve || !approve_automatic_cleanup {
+                return Err(approval_required(
+                    "forced cleanup requires --approve and --approve-automatic-cleanup after reviewing scan output",
+                ));
+            }
+            let scan_level: wcleaner_core::ScanIntensity = intensity.into();
+            let cancel_requested = cli_cancellation_token()?;
+            let outcome = scan_forced_removal_target(
+                exact_name.as_deref(),
+                path,
+                scan_level.clone(),
+                max_depth,
+                max_entries,
+                &exclusions,
+                Some(cancel_requested),
+            )?;
+            if outcome.file_report.cancelled || outcome.registry_report.cancelled {
+                return Err(operation_cancelled(
+                    "forced cleanup scan was cancelled; no cleanup mutation was started",
+                ));
+            }
+            let targets = outcome.automatic_cleanup_targets;
+            require_reviewed_target_set(&targets, &approval_fingerprint, "forced cleanup")?;
+            if targets.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "no_automatic_candidates",
+                        "target_kind": outcome.target_kind,
+                        "target": outcome.target_identity,
+                    }))?
+                );
+                return Ok(());
+            }
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let plan = wcleaner_core::OperationPlan {
+                id: format!(
+                    "cli-forced-clean-{}",
+                    wcleaner_core::stable_hex_digest(
+                        format!("{}|{now}|{user_sid}", outcome.target_identity).as_bytes()
+                    )
+                ),
+                module: wcleaner_core::Module::ForcedRemoval,
+                account_scope: outcome.account_scope,
+                scan_intensity: Some(scan_level),
+                targets,
+                requested_by_sid: user_sid.clone(),
+                created_epoch_seconds: now,
+            };
+            let approval = wcleaner_core::Approval {
+                operation_id: plan.id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 300,
+            };
+            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let cancellation = cli_cancellation_token()?;
+            let report = wcleaner_engine::execute_plan(
+                &mut store,
+                &plan,
+                &approval,
+                &mut executor,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                now,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "target_kind": outcome.target_kind,
+                    "target": outcome.target_identity,
+                    "cleanup": report,
+                }))?
+            );
+        }
+        Command::Uninstall {
+            command:
                 UninstallCommand::ForcedScan {
                     exact_name,
                     path,
@@ -1557,103 +1800,32 @@ fn run() -> anyhow::Result<()> {
                     exclusions,
                 },
         } => {
-            if exact_name.is_some() == path.is_some() {
-                return Err(target_invalid(
-                    "forced scan requires exactly one of --exact-name or --path",
-                ));
-            }
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
-            let mut registry_roots = Vec::new();
-            let (target_kind, target_identity, file_roots) = if let Some(exact_name) = exact_name {
-                let entries = wcleaner_windows::discover_desktop_installs()?;
-                let matches = entries
-                    .iter()
-                    .filter(|entry| entry.display_name.eq_ignore_ascii_case(&exact_name))
-                    .collect::<Vec<_>>();
-                if matches.len() != 1 {
-                    return Err(target_invalid(format!(
-                        "exact install name must resolve to exactly one entry, found {}",
-                        matches.len()
-                    )));
-                }
-                let entry = matches[0];
-                registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
-                (
-                    "registered-install",
-                    serde_json::json!({
-                        "display_name": entry.display_name,
-                        "stable_id": entry.stable_id,
-                    }),
-                    wcleaner_windows::file_scan_roots_for_install(entry),
-                )
-            } else {
-                let path = path.expect("exactly one forced target validated");
-                if !path.exists() {
-                    return Err(target_invalid(format!(
-                        "forced scan path does not exist: {}",
-                        path.display()
-                    )));
-                }
-                let confidence = if path.is_dir() {
-                    wcleaner_core::Confidence::High
-                } else {
-                    wcleaner_core::Confidence::Low
-                };
-                (
-                    "exact-path",
-                    serde_json::json!({"path": path}),
-                    vec![wcleaner_scanner::FileScanRoot {
-                        path,
-                        evidence: vec![wcleaner_core::OwnershipEvidence {
-                            kind: wcleaner_core::EvidenceKind::InstallPath,
-                            detail: "exact user-supplied forced-removal scan path".into(),
-                            confidence,
-                        }],
-                        similar_name_only: false,
-                        shared_dependency: false,
-                    }],
-                )
-            };
-            let file_report =
-                wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
-                    roots: file_roots,
-                    intensity: scan_level.clone(),
-                    custom_exclusions: exclusions.clone(),
-                    max_depth,
-                    max_entries,
-                    cancel_after_entries: None,
-                    cancel_requested: None,
-                });
-            let registry_report = if registry_roots.is_empty() {
-                wcleaner_scanner::RegistryScanReport::default()
-            } else {
-                wcleaner_scanner::scan_registry_roots(
-                    &wcleaner_windows::WindowsRegistryProvider,
-                    &wcleaner_scanner::RegistryScanOptions {
-                        roots: registry_roots,
-                        intensity: scan_level,
-                        custom_exclusions: exclusions.clone(),
-                        max_depth,
-                        max_entries,
-                        cancel_after_entries: None,
-                    },
-                )
-            };
-            let automatic_cleanup_targets =
-                wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
+            let cancel_requested = cli_cancellation_token()?;
+            let outcome = scan_forced_removal_target(
+                exact_name.as_deref(),
+                path,
+                scan_level,
+                max_depth,
+                max_entries,
+                &exclusions,
+                Some(cancel_requested),
+            )?;
+            let file_report = &outcome.file_report;
+            let registry_report = &outcome.registry_report;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "scan_only": true,
                     "mutation_enabled": false,
-                    "target_kind": target_kind,
-                    "target": target_identity,
+                    "target_kind": outcome.target_kind,
+                    "target": outcome.target_identity,
                     "file_scan": {
                         "candidates": file_report.candidates.len(),
                         "issues": file_report.issues.len(),
                         "truncated": file_report.truncated,
                         "cancelled": file_report.cancelled,
-                        "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&file_report),
+                        "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(file_report),
                         "preview": file_report.candidates.iter().take(100).collect::<Vec<_>>(),
                         "issue_preview": file_report.issues.iter().take(20).collect::<Vec<_>>(),
                     },
@@ -1666,8 +1838,9 @@ fn run() -> anyhow::Result<()> {
                         "issue_preview": registry_report.issues.iter().take(20).collect::<Vec<_>>(),
                     },
                     "automatic_cleanup": {
-                        "candidate_count": automatic_cleanup_targets.len(),
-                        "targets": automatic_cleanup_targets,
+                        "candidate_count": outcome.automatic_cleanup_targets.len(),
+                        "targets": outcome.automatic_cleanup_targets,
+                        "approval_fingerprint": cleanup_target_set_fingerprint(&outcome.automatic_cleanup_targets),
                     }
                 }))?
             );
