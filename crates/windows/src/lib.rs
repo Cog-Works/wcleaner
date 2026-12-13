@@ -1,7 +1,11 @@
 use std::os::windows::ffi::OsStrExt;
 
 use thiserror::Error;
-use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView, stable_hex_digest};
+use wcleaner_core::{
+    AccountScope, Confidence, EvidenceKind, InstallEntry, InstallKind, OwnershipEvidence,
+    RegistryView, stable_hex_digest,
+};
+use wcleaner_scanner::FileScanRoot;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HLOCAL, LocalFree,
 };
@@ -96,6 +100,91 @@ pub fn disk_free_space(path: &std::path::Path) -> Result<DiskSpace, WindowsAdapt
         total_bytes,
         total_free_bytes,
     })
+}
+
+pub fn default_profile_search_locations() -> Vec<std::path::PathBuf> {
+    ["APPDATA", "LOCALAPPDATA", "PROGRAMDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
+pub fn file_scan_roots_for_install(entry: &InstallEntry) -> Vec<FileScanRoot> {
+    file_scan_roots_for_install_in_locations(entry, &default_profile_search_locations())
+}
+
+pub fn file_scan_roots_for_install_in_locations(
+    entry: &InstallEntry,
+    search_locations: &[std::path::PathBuf],
+) -> Vec<FileScanRoot> {
+    let mut roots = Vec::new();
+    if let Some(location) = entry
+        .install_location
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        roots.push(FileScanRoot::owned_install_path(
+            location,
+            format!("install location for {}", entry.display_name),
+        ));
+    }
+
+    let mut exact_names = vec![normalized_match_term(&entry.display_name)];
+    if let Some(publisher) = &entry.publisher {
+        exact_names.push(normalized_match_term(&format!(
+            "{} {}",
+            publisher, entry.display_name
+        )));
+        exact_names.push(normalized_match_term(&format!(
+            "{} {}",
+            entry.display_name, publisher
+        )));
+    }
+    exact_names.sort();
+    exact_names.dedup();
+
+    for location in search_locations {
+        let Ok(children) = std::fs::read_dir(location) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let child_name = normalized_match_term(&child.file_name().to_string_lossy());
+            let shortcut_name = child_name
+                .strip_suffix(".lnk")
+                .map(str::to_string)
+                .unwrap_or_else(|| child_name.clone());
+            if exact_names.contains(&child_name) || exact_names.contains(&shortcut_name) {
+                roots.push(FileScanRoot {
+                    path: child.path(),
+                    evidence: vec![
+                        OwnershipEvidence {
+                            kind: EvidenceKind::DisplayName,
+                            detail: format!(
+                                "exact profile directory or shortcut name for {}",
+                                entry.display_name
+                            ),
+                            confidence: Confidence::Medium,
+                        },
+                        OwnershipEvidence {
+                            kind: EvidenceKind::InstallPath,
+                            detail: "bounded first-level profile location match".into(),
+                            confidence: Confidence::Medium,
+                        },
+                    ],
+                    similar_name_only: false,
+                    shared_dependency: false,
+                });
+            }
+        }
+    }
+    roots.sort_by_key(|root| root.path.clone());
+    roots.dedup_by(|left, right| left.path == right.path);
+    roots
+}
+
+fn normalized_match_term(value: &str) -> String {
+    value.trim().to_lowercase()
 }
 
 pub fn discover_desktop_installs() -> Result<Vec<InstallEntry>, WindowsAdapterError> {
@@ -732,5 +821,42 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let space = ensure_free_space(temp.path(), 0).unwrap();
         assert!(space.total_bytes > 0);
+    }
+
+    #[test]
+    fn file_scan_roots_use_exact_profile_names_not_similar_names() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("Alpha")).unwrap();
+        std::fs::create_dir(temp.path().join("Publisher Alpha")).unwrap();
+        std::fs::create_dir(temp.path().join("AlphaTools")).unwrap();
+        std::fs::create_dir(temp.path().join("Alpha!")).unwrap();
+        let entry = InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Alpha".into(),
+            version: None,
+            publisher: Some("Publisher".into()),
+            install_location: Some(r"C:\Program Files\Alpha".into()),
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: AccountScope::CurrentUser,
+            kind: InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let roots = file_scan_roots_for_install_in_locations(&entry, &[temp.path().to_path_buf()]);
+        assert_eq!(roots.len(), 3);
+        assert!(roots.iter().any(|root| root.path.ends_with("Alpha")));
+        assert!(
+            roots
+                .iter()
+                .any(|root| root.path.ends_with("Publisher Alpha"))
+        );
+        assert!(!roots.iter().any(|root| root.path.ends_with("AlphaTools")));
+        assert!(!roots.iter().any(|root| root.path.ends_with("Alpha!")));
     }
 }

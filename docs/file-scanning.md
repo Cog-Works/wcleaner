@@ -13,6 +13,10 @@ The file scanner is read-only. It indexes explicitly supplied scan roots and ret
 - Depth and entry bounds stop traversal and report `truncated` instead of scanning outside scope.
 - Metadata, permission, and file-identity failures are reported as issues; unreadable items are not guessed.
 
+## Root derivation
+
+Inventory install locations become high-confidence roots. Standard profile locations are inspected only at their first level, and a directory or shortcut becomes a root only for an exact case-insensitive product/publisher name match. Similar names are not automatic roots. Redirected, denied, junction, and locked-path behaviors still require disposable-fixture evidence.
+
 ## Current coverage
 
 The scanner tests cover deterministic ordering, overlapping roots, hard-link size deduplication, custom exclusions, and traversal bounds. Redirected profiles, denied paths, locked files, junction creation, and cross-profile fixtures still require the disposable VM lab from WC-04 before WC-23 can close.
