@@ -655,6 +655,26 @@ pub fn inspect_capture_session_state(
     })
 }
 
+pub fn cancel_capture_session_state(path: &Path) -> Result<bool, CaptureBenchmarkError> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut state: CaptureSessionState = serde_json::from_slice(&std::fs::read(path)?)?;
+    if state.schema_version != CAPTURE_SESSION_STATE_SCHEMA_VERSION
+        || state.session_name.trim().is_empty()
+    {
+        return Err(CaptureBenchmarkError::InvalidInput(
+            "capture session state has an unsupported schema or empty session name".into(),
+        ));
+    }
+    if state.status != CaptureSessionStatus::Active {
+        return Ok(false);
+    }
+    state.status = CaptureSessionStatus::Cancelled;
+    write_capture_session_state(path, &state)?;
+    Ok(true)
+}
+
 pub fn capture_kernel_file_events<T, F>(
     session_name: &str,
     etl_path: &Path,
@@ -730,6 +750,14 @@ where
     if let Some(parent) = xml_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let providers_path = etl_path.with_extension("providers.txt");
+    std::fs::write(
+        &providers_path,
+        providers
+            .iter()
+            .map(|provider| format!("{provider}\n"))
+            .collect::<String>(),
+    )?;
     write_capture_session_state(
         state_path,
         &CaptureSessionState {
@@ -742,14 +770,6 @@ where
                 .unwrap_or_default(),
             status: CaptureSessionStatus::Active,
         },
-    )?;
-    let providers_path = etl_path.with_extension("providers.txt");
-    std::fs::write(
-        &providers_path,
-        providers
-            .iter()
-            .map(|provider| format!("{provider}\n"))
-            .collect::<String>(),
     )?;
     let create_result = run_command(
         "logman",
@@ -765,30 +785,40 @@ where
         ],
     );
     let _ = std::fs::remove_file(&providers_path);
-    create_result?;
+    if let Err(error) = create_result {
+        let _ = cancel_capture_session_state(state_path);
+        return Err(error);
+    }
     let operation_result = operation();
     let stop_result = run_command("logman", &["stop", session_name, "-ets"]);
     let _ = run_command("logman", &["delete", session_name]);
-    let operation_output = operation_result?;
-    stop_result?;
-    run_command(
-        "tracerpt",
-        &[
-            &etl_path.display().to_string(),
-            "-o",
-            &xml_path.display().to_string(),
-            "-of",
-            "XML",
-            "-lr",
-            "-y",
-        ],
-    )?;
-    let xml = std::fs::read_to_string(xml_path)?;
-    let parsed = parse_tracerpt_xml_detailed(&xml)?;
-    let mut finalized: CaptureSessionState = serde_json::from_slice(&std::fs::read(state_path)?)?;
-    finalized.status = CaptureSessionStatus::Finalized;
-    write_capture_session_state(state_path, &finalized)?;
-    Ok((operation_output, parsed))
+    let capture_result = (|| -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError> {
+        let operation_output = operation_result?;
+        stop_result?;
+        run_command(
+            "tracerpt",
+            &[
+                &etl_path.display().to_string(),
+                "-o",
+                &xml_path.display().to_string(),
+                "-of",
+                "XML",
+                "-lr",
+                "-y",
+            ],
+        )?;
+        let xml = std::fs::read_to_string(xml_path)?;
+        let parsed = parse_tracerpt_xml_detailed(&xml)?;
+        let mut finalized: CaptureSessionState =
+            serde_json::from_slice(&std::fs::read(state_path)?)?;
+        finalized.status = CaptureSessionStatus::Finalized;
+        write_capture_session_state(state_path, &finalized)?;
+        Ok((operation_output, parsed))
+    })();
+    if capture_result.is_err() {
+        let _ = cancel_capture_session_state(state_path);
+    }
+    capture_result
 }
 
 pub fn synthetic_ground_truth() -> Vec<KnownInstallOperation> {
@@ -1416,6 +1446,34 @@ mod tests {
         assert_eq!(
             inspect_capture_session_state(&state_path).unwrap(),
             CaptureSessionRecovery::InterruptedRequiresSnapshotReconciliation
+        );
+    }
+
+    #[test]
+    fn cancel_capture_session_state_only_transitions_active_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("capture.session-state.json");
+        assert!(!cancel_capture_session_state(&state_path).unwrap());
+        let mut state = CaptureSessionState {
+            schema_version: CAPTURE_SESSION_STATE_SCHEMA_VERSION,
+            session_name: "wc-capture-test".into(),
+            owner_process_id: 1,
+            started_epoch_seconds: 10,
+            status: CaptureSessionStatus::Active,
+        };
+        write_capture_session_state(&state_path, &state).unwrap();
+        assert!(cancel_capture_session_state(&state_path).unwrap());
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::CancelledDiscard
+        );
+        assert!(!cancel_capture_session_state(&state_path).unwrap());
+        state.status = CaptureSessionStatus::Finalized;
+        write_capture_session_state(&state_path, &state).unwrap();
+        assert!(!cancel_capture_session_state(&state_path).unwrap());
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::Finalized
         );
     }
 }
