@@ -472,6 +472,52 @@ fn merge_install_record(existing: &mut InstallEntry, incoming: InstallEntry) {
     }
 }
 
+pub struct WindowsRegistryProvider;
+
+impl wcleaner_scanner::RegistryProvider for WindowsRegistryProvider {
+    fn subkeys(&self, view: &RegistryView, key_path: &str) -> Result<Vec<String>, String> {
+        let key = open_registry_path(view, key_path)?;
+        key.keys()
+            .map(|keys| keys.collect())
+            .map_err(|error| error.to_string())
+    }
+
+    fn values(&self, view: &RegistryView, key_path: &str) -> Result<Vec<(String, String)>, String> {
+        let key = open_registry_path(view, key_path)?;
+        let values = key.values().map_err(|error| error.to_string())?;
+        Ok(values
+            .map(|(name, value)| {
+                let text = String::try_from(value.clone()).unwrap_or_else(|_| {
+                    value
+                        .as_ref()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                });
+                (name, text)
+            })
+            .collect())
+    }
+}
+
+fn open_registry_path(view: &RegistryView, key_path: &str) -> Result<Key, String> {
+    let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
+    let (root, relative) = if let Some(relative) = normalized.strip_prefix("hklm\\") {
+        (LOCAL_MACHINE, relative)
+    } else if let Some(relative) = normalized.strip_prefix("hkcu\\") {
+        (CURRENT_USER, relative)
+    } else {
+        return Err("registry path must start with HKLM or HKCU".into());
+    };
+    let mut options = root.options();
+    options.read();
+    match view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    options.open(relative).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

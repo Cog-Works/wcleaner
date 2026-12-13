@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 wcleaner-core.workspace = true
+wcleaner-scanner.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 windows-registry = "0.101.0"

@@ -41,6 +41,35 @@ enum ScanCommand {
         #[arg(long, default_value_t = 10_000)]
         max_entries: usize,
     },
+    Registry {
+        #[arg(long)]
+        key: String,
+        #[arg(long, value_enum, default_value_t = RegistryViewChoice::X64)]
+        view: RegistryViewChoice,
+        #[arg(long)]
+        shared: bool,
+        #[arg(long = "match")]
+        match_terms: Vec<String>,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 10_000)]
+        max_entries: usize,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum RegistryViewChoice {
+    X64,
+    X86,
+}
+
+impl From<RegistryViewChoice> for wcleaner_core::RegistryView {
+    fn from(value: RegistryViewChoice) -> Self {
+        match value {
+            RegistryViewChoice::X64 => Self::X64,
+            RegistryViewChoice::X86 => Self::X86,
+        }
+    }
 }
 
 #[derive(Clone, ValueEnum)]
@@ -152,6 +181,40 @@ fn main() -> anyhow::Result<()> {
                 max_depth,
                 max_entries,
             });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Scan {
+            command:
+                ScanCommand::Registry {
+                    key,
+                    view,
+                    shared,
+                    match_terms,
+                    max_depth,
+                    max_entries,
+                },
+        } => {
+            let report = wcleaner_scanner::scan_registry_roots(
+                &wcleaner_windows::WindowsRegistryProvider,
+                &wcleaner_scanner::RegistryScanOptions {
+                    roots: vec![wcleaner_scanner::RegistryScanRoot {
+                        key_path: key,
+                        view: view.into(),
+                        evidence: vec![wcleaner_core::OwnershipEvidence {
+                            kind: wcleaner_core::EvidenceKind::InstallPath,
+                            detail: "explicit CLI registry scan root".into(),
+                            confidence: wcleaner_core::Confidence::High,
+                        }],
+                        shared_key: shared,
+                        match_terms,
+                    }],
+                    intensity: wcleaner_core::ScanIntensity::Safe,
+                    custom_exclusions: vec![],
+                    max_depth,
+                    max_entries,
+                    cancel_after_entries: None,
+                },
+            );
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Fixture {

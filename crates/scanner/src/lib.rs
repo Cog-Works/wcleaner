@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 use wcleaner_core::{
-    CandidateAssessment, Confidence, EvidenceKind, OwnershipEvidence, ScanIntensity,
+    CandidateAssessment, Confidence, EvidenceKind, OwnershipEvidence, RegistryView, ScanIntensity,
     assess_candidate, normalize_path,
 };
 
@@ -179,6 +179,220 @@ pub fn total_reclaimable_bytes(report: &FileScanReport) -> u64 {
         .sum()
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct RegistryScanRoot {
+    pub key_path: String,
+    pub view: RegistryView,
+    pub evidence: Vec<OwnershipEvidence>,
+    pub shared_key: bool,
+    pub match_terms: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RegistryScanOptions {
+    pub roots: Vec<RegistryScanRoot>,
+    pub intensity: ScanIntensity,
+    pub custom_exclusions: Vec<String>,
+    pub max_depth: usize,
+    pub max_entries: usize,
+    pub cancel_after_entries: Option<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub enum RegistryCandidateKind {
+    Key,
+    Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RegistryCandidate {
+    pub key_path: String,
+    pub value_name: Option<String>,
+    pub view: RegistryView,
+    pub kind: RegistryCandidateKind,
+    pub shared_parent: bool,
+    pub assessment: CandidateAssessment,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RegistryScanIssue {
+    pub key_path: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RegistryScanReport {
+    pub candidates: Vec<RegistryCandidate>,
+    pub issues: Vec<RegistryScanIssue>,
+    pub truncated: bool,
+    pub cancelled: bool,
+}
+
+pub trait RegistryProvider {
+    fn subkeys(&self, view: &RegistryView, key_path: &str) -> Result<Vec<String>, String>;
+    fn values(&self, view: &RegistryView, key_path: &str) -> Result<Vec<(String, String)>, String>;
+}
+
+pub fn scan_registry_roots(
+    provider: &dyn RegistryProvider,
+    options: &RegistryScanOptions,
+) -> RegistryScanReport {
+    let mut report = RegistryScanReport::default();
+    let mut seen = HashSet::new();
+    let mut visited = 0usize;
+    let mut roots = options.roots.clone();
+    roots.sort_by_key(|root| normalize_registry_path(&root.key_path));
+
+    'roots: for root in roots {
+        let mut stack = vec![(root.key_path.clone(), 0usize)];
+        while let Some((key_path, depth)) = stack.pop() {
+            if visited >= options.max_entries {
+                report.truncated = true;
+                break 'roots;
+            }
+            if options
+                .cancel_after_entries
+                .is_some_and(|limit| visited >= limit)
+            {
+                report.cancelled = true;
+                break 'roots;
+            }
+            visited += 1;
+            let normalized = normalize_registry_path(&key_path);
+            if registry_excluded(&normalized, &options.custom_exclusions) {
+                continue;
+            }
+
+            let values_result = provider.values(&root.view, &key_path);
+            let subkeys_result = provider.subkeys(&root.view, &key_path);
+            let key_accessible = values_result.is_ok() || subkeys_result.is_ok();
+            let values = match values_result {
+                Ok(values) => values,
+                Err(error) => {
+                    report.issues.push(RegistryScanIssue {
+                        key_path: normalized.clone(),
+                        detail: format!("values unavailable: {error}"),
+                    });
+                    Vec::new()
+                }
+            };
+            let subkeys = match subkeys_result {
+                Ok(subkeys) => subkeys,
+                Err(error) => {
+                    report.issues.push(RegistryScanIssue {
+                        key_path: normalized.clone(),
+                        detail: format!("subkeys unavailable: {error}"),
+                    });
+                    Vec::new()
+                }
+            };
+            if !key_accessible {
+                continue;
+            }
+
+            if root.shared_key {
+                for (name, data) in values {
+                    if matches_any_term(&name, &root.match_terms)
+                        || matches_any_term(&data, &root.match_terms)
+                    {
+                        let identity =
+                            format!("{}|{}|value", normalized, name.to_ascii_lowercase());
+                        if seen.insert(identity) {
+                            let evidence = evidence_with_detail(
+                                &root.evidence,
+                                "value in shared key matched owned install term".to_string(),
+                            );
+                            report.candidates.push(RegistryCandidate {
+                                key_path: normalized.clone(),
+                                value_name: Some(name),
+                                view: root.view.clone(),
+                                kind: RegistryCandidateKind::Value,
+                                shared_parent: true,
+                                assessment: assess_candidate(
+                                    &normalized,
+                                    &evidence,
+                                    &options.intensity,
+                                    false,
+                                    false,
+                                    &options.custom_exclusions,
+                                ),
+                            });
+                        }
+                    }
+                }
+            } else {
+                let identity = format!("{}|key", normalized);
+                if seen.insert(identity) {
+                    report.candidates.push(RegistryCandidate {
+                        key_path: normalized.clone(),
+                        value_name: None,
+                        view: root.view.clone(),
+                        kind: RegistryCandidateKind::Key,
+                        shared_parent: false,
+                        assessment: assess_candidate(
+                            &normalized,
+                            &root.evidence,
+                            &options.intensity,
+                            false,
+                            false,
+                            &options.custom_exclusions,
+                        ),
+                    });
+                }
+            }
+
+            if depth < options.max_depth {
+                for child in subkeys {
+                    stack.push((format!("{}\\{}", key_path, child), depth + 1));
+                }
+            }
+        }
+    }
+
+    report.candidates.sort_by(|left, right| {
+        left.key_path
+            .cmp(&right.key_path)
+            .then(left.value_name.cmp(&right.value_name))
+    });
+    report.issues.sort_by(|left, right| {
+        left.key_path
+            .cmp(&right.key_path)
+            .then(left.detail.cmp(&right.detail))
+    });
+    report
+}
+
+fn evidence_with_detail(evidence: &[OwnershipEvidence], detail: String) -> Vec<OwnershipEvidence> {
+    let mut evidence = evidence.to_vec();
+    evidence.push(OwnershipEvidence {
+        kind: EvidenceKind::TracedChange,
+        detail,
+        confidence: Confidence::Medium,
+    });
+    evidence
+}
+
+fn matches_any_term(value: &str, terms: &[String]) -> bool {
+    let value = value.to_ascii_lowercase();
+    terms.iter().any(|term| {
+        let term = term.trim().to_ascii_lowercase();
+        !term.is_empty() && value.contains(&term)
+    })
+}
+
+fn registry_excluded(key_path: &str, exclusions: &[String]) -> bool {
+    exclusions.iter().any(|exclusion| {
+        let exclusion = normalize_registry_path(exclusion);
+        key_path == exclusion || key_path.starts_with(&(exclusion + "\\"))
+    })
+}
+
+fn normalize_registry_path(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 fn path_display(path: &Path) -> String {
     normalize_path(&path.to_string_lossy())
 }
@@ -287,5 +501,157 @@ mod tests {
             .map(|candidate| candidate.path.clone())
             .collect::<Vec<_>>();
         assert_eq!(first_paths, second_paths);
+    }
+
+    type MemoryRegistryMap =
+        std::collections::BTreeMap<String, (Vec<String>, Vec<(String, String)>)>;
+
+    struct MemoryRegistry {
+        keys: MemoryRegistryMap,
+    }
+
+    impl RegistryProvider for MemoryRegistry {
+        fn subkeys(&self, _view: &RegistryView, key_path: &str) -> Result<Vec<String>, String> {
+            self.keys
+                .get(&normalize_registry_path(key_path))
+                .map(|entry| entry.0.clone())
+                .ok_or_else(|| "key missing".into())
+        }
+
+        fn values(
+            &self,
+            _view: &RegistryView,
+            key_path: &str,
+        ) -> Result<Vec<(String, String)>, String> {
+            self.keys
+                .get(&normalize_registry_path(key_path))
+                .map(|entry| entry.1.clone())
+                .ok_or_else(|| "key missing".into())
+        }
+    }
+
+    fn registry_options(root: RegistryScanRoot) -> RegistryScanOptions {
+        RegistryScanOptions {
+            roots: vec![root],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: vec![],
+            max_depth: 4,
+            max_entries: 100,
+            cancel_after_entries: None,
+        }
+    }
+
+    fn strong_evidence() -> Vec<OwnershipEvidence> {
+        vec![OwnershipEvidence {
+            kind: EvidenceKind::ProductId,
+            detail: "fixture product".into(),
+            confidence: Confidence::High,
+        }]
+    }
+
+    #[test]
+    fn shared_registry_key_proposes_only_matching_owned_value() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            normalize_registry_path(r"HKLM\Software\Shared"),
+            (
+                vec!["OtherChild".into()],
+                vec![
+                    (
+                        "FixtureInstallDir".into(),
+                        r"C:\Program Files\Fixture".into(),
+                    ),
+                    ("Unrelated".into(), r"C:\Other".into()),
+                ],
+            ),
+        );
+        keys.insert(
+            normalize_registry_path(r"HKLM\Software\Shared\OtherChild"),
+            (vec![], vec![]),
+        );
+        let provider = MemoryRegistry { keys };
+        let report = scan_registry_roots(
+            &provider,
+            &registry_options(RegistryScanRoot {
+                key_path: r"HKLM\Software\Shared".into(),
+                view: RegistryView::X64,
+                evidence: strong_evidence(),
+                shared_key: true,
+                match_terms: vec!["fixture".into()],
+            }),
+        );
+        assert_eq!(report.candidates.len(), 1);
+        let candidate = &report.candidates[0];
+        assert_eq!(candidate.kind, RegistryCandidateKind::Value);
+        assert_eq!(candidate.value_name.as_deref(), Some("FixtureInstallDir"));
+        assert!(candidate.shared_parent);
+    }
+
+    #[test]
+    fn unreadable_registry_key_is_reported_without_guessing() {
+        let provider = MemoryRegistry {
+            keys: std::collections::BTreeMap::new(),
+        };
+        let report = scan_registry_roots(
+            &provider,
+            &registry_options(RegistryScanRoot {
+                key_path: r"HKLM\Software\Missing".into(),
+                view: RegistryView::X64,
+                evidence: strong_evidence(),
+                shared_key: false,
+                match_terms: vec![],
+            }),
+        );
+        assert!(report.candidates.is_empty());
+        assert!(!report.issues.is_empty());
+    }
+
+    #[test]
+    fn excluded_registry_branch_is_not_traversed() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            normalize_registry_path(r"HKLM\Software\Fixture"),
+            (vec!["Child".into()], vec![]),
+        );
+        keys.insert(
+            normalize_registry_path(r"HKLM\Software\Fixture\Child"),
+            (vec![], vec![]),
+        );
+        let provider = MemoryRegistry { keys };
+        let mut options = registry_options(RegistryScanRoot {
+            key_path: r"HKLM\Software\Fixture".into(),
+            view: RegistryView::X64,
+            evidence: strong_evidence(),
+            shared_key: false,
+            match_terms: vec![],
+        });
+        options.custom_exclusions = vec![r"HKLM\Software\Fixture\Child".into()];
+        let report = scan_registry_roots(&provider, &options);
+        assert_eq!(report.candidates.len(), 1);
+        assert!(report.candidates[0].key_path.ends_with("fixture"));
+    }
+
+    #[test]
+    fn registry_scan_cancellation_is_explicit() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            normalize_registry_path(r"HKLM\Software\Fixture"),
+            (vec!["Child".into()], vec![]),
+        );
+        keys.insert(
+            normalize_registry_path(r"HKLM\Software\Fixture\Child"),
+            (vec![], vec![]),
+        );
+        let provider = MemoryRegistry { keys };
+        let mut options = registry_options(RegistryScanRoot {
+            key_path: r"HKLM\Software\Fixture".into(),
+            view: RegistryView::X64,
+            evidence: strong_evidence(),
+            shared_key: false,
+            match_terms: vec![],
+        });
+        options.cancel_after_entries = Some(1);
+        let report = scan_registry_roots(&provider, &options);
+        assert!(report.cancelled);
     }
 }

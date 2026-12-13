@@ -17,6 +17,7 @@ WCleaner is an offline-first Windows uninstaller and cleanup suite written in Ru
 - `docs/inventory-discovery.md` — inventory source, identity, merge, and evidence rules
 - `docs/ownership-policy.md` — deterministic ownership evidence and exclusion rules
 - `docs/file-scanning.md` — bounded traversal, hard-link, and size-accounting rules
+- `docs/registry-scanning.md` — registry view, shared-key, and value-matching rules
 - `docs/storage.md` — local SQLite integrity, migration, and privacy rules
 - `PLAN.md` — milestone roadmap and release criteria
 
