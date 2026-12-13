@@ -312,14 +312,13 @@ fn resolve_removable_store_apps(
                 matches.len()
             )));
         }
-        wcleaner_windows::validate_store_app_removable(matches[0])
-            .map_err(|error| target_invalid(format!("{package}: {error}")))?;
         selected.push((*matches[0]).clone());
     }
     if selected.is_empty() {
         return Err(target_invalid("at least one package identity is required"));
     }
-    Ok(selected)
+    wcleaner_windows::order_store_app_removal_batch(entries, &selected)
+        .map_err(|error| target_invalid(format!("invalid package removal batch: {error}")))
 }
 
 fn automatic_junk_targets(
@@ -4254,6 +4253,7 @@ mod tests {
             non_removable: false,
             system_app: false,
             signature_kind: 0,
+            dependencies: vec![],
         };
         let error = resolve_removable_store_apps(
             std::slice::from_ref(&entry),

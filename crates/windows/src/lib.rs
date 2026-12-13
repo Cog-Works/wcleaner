@@ -3414,6 +3414,7 @@ pub struct StoreAppEntry {
     pub non_removable: bool,
     pub system_app: bool,
     pub signature_kind: u32,
+    pub dependencies: Vec<String>,
 }
 
 pub fn store_app_identity_sha256(entry: &StoreAppEntry) -> String {
@@ -3449,6 +3450,88 @@ pub fn validate_store_app_removable(entry: &StoreAppEntry) -> Result<(), String>
         return Err("package full name is empty".into());
     }
     Ok(())
+}
+
+pub fn store_app_dependents(package_full_name: &str, entries: &[StoreAppEntry]) -> Vec<String> {
+    let mut dependents = entries
+        .iter()
+        .filter(|entry| {
+            entry.package_full_name != package_full_name
+                && entry
+                    .dependencies
+                    .iter()
+                    .any(|dependency| dependency == package_full_name)
+        })
+        .map(|entry| entry.package_full_name.clone())
+        .collect::<Vec<_>>();
+    dependents.sort();
+    dependents.dedup();
+    dependents
+}
+
+pub fn validate_store_app_removable_with_inventory(
+    entry: &StoreAppEntry,
+    entries: &[StoreAppEntry],
+) -> Result<(), String> {
+    validate_store_app_removable(entry)?;
+    let dependents = store_app_dependents(&entry.package_full_name, entries);
+    if !dependents.is_empty() {
+        return Err(format!(
+            "package has installed dependents that are not approved for removal: {}",
+            dependents.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+pub fn order_store_app_removal_batch(
+    entries: &[StoreAppEntry],
+    selected: &[StoreAppEntry],
+) -> Result<Vec<StoreAppEntry>, String> {
+    let selected_names = selected
+        .iter()
+        .map(|entry| entry.package_full_name.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    for entry in selected {
+        validate_store_app_removable(entry)?;
+        let external_dependents = store_app_dependents(&entry.package_full_name, entries)
+            .into_iter()
+            .filter(|dependent| !selected_names.contains(dependent))
+            .collect::<Vec<_>>();
+        if !external_dependents.is_empty() {
+            return Err(format!(
+                "{} has installed dependents outside the approved batch: {}",
+                entry.package_full_name,
+                external_dependents.join(", ")
+            ));
+        }
+    }
+
+    let mut remaining = selected.to_vec();
+    let mut ordered = Vec::new();
+    while !remaining.is_empty() {
+        let before = remaining.len();
+        let mut index = 0usize;
+        while index < remaining.len() {
+            let candidate = &remaining[index];
+            let dependent_still_selected = remaining.iter().any(|other| {
+                other.package_full_name != candidate.package_full_name
+                    && other
+                        .dependencies
+                        .iter()
+                        .any(|dependency| dependency == &candidate.package_full_name)
+            });
+            if dependent_still_selected {
+                index += 1;
+            } else {
+                ordered.push(remaining.remove(index));
+            }
+        }
+        if remaining.len() == before {
+            return Err("cyclic package dependencies in approved removal batch".into());
+        }
+    }
+    Ok(ordered)
 }
 
 pub fn remove_store_app_package(
@@ -3759,7 +3842,7 @@ pub fn discover_store_apps() -> Result<Vec<StoreAppEntry>, String> {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "Get-AppxPackage | Select-Object Name,PackageFullName,Version,Publisher,InstallLocation,IsFramework,IsResourcePackage,SignatureKind,NonRemovable | ConvertTo-Json -Compress",
+        r#"Get-AppxPackage | Select-Object Name,PackageFullName,Version,Publisher,InstallLocation,IsFramework,IsResourcePackage,SignatureKind,NonRemovable,@{Name='Dependencies';Expression={@($_.Dependencies | ForEach-Object { $_.PackageFullName })}} | ConvertTo-Json -Compress -Depth 4"#,
     ])
     .output()
     .map_err(|error| format!("failed to start PowerShell package inventory: {error}"))?;
@@ -3805,12 +3888,25 @@ fn parse_store_apps_json(bytes: &[u8]) -> Result<Vec<StoreAppEntry>, String> {
                     .get("SignatureKind")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or_default() as u32,
+                dependencies: json_string_array(value, "Dependencies"),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
     entries.retain(|entry| !entry.package_full_name.is_empty());
     entries.sort_by_key(|entry| entry.name.to_lowercase());
     Ok(entries)
+}
+
+fn json_string_array(value: &serde_json::Value, key: &str) -> Vec<String> {
+    match value.get(key) {
+        Some(serde_json::Value::Array(values)) => values
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(serde_json::Value::String(value)) => vec![value.clone()],
+        _ => Vec::new(),
+    }
 }
 
 fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -4552,11 +4648,15 @@ mod registry_encoding_tests {
 
     #[test]
     fn store_app_json_parse_classifies_system_apps() {
-        let json = br#"[{"Name":"System","PackageFullName":"system_1","Version":"1","Publisher":"MS","InstallLocation":"C:/Windows/SystemApps/system","IsFramework":false,"IsResourcePackage":false,"SignatureKind":4,"NonRemovable":true}]"#;
+        let json = br#"[{"Name":"System","PackageFullName":"system_1","Version":"1","Publisher":"MS","InstallLocation":"C:/Windows/SystemApps/system","IsFramework":false,"IsResourcePackage":false,"SignatureKind":4,"NonRemovable":true,"Dependencies":["dependency_1","dependency_2"]}]"#;
         let entries = parse_store_apps_json(json).unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].system_app);
         assert!(entries[0].non_removable);
+        assert_eq!(
+            entries[0].dependencies,
+            vec!["dependency_1".to_string(), "dependency_2".to_string()]
+        );
     }
 
     #[test]
@@ -4572,6 +4672,7 @@ mod registry_encoding_tests {
             non_removable: false,
             system_app: false,
             signature_kind: 3,
+            dependencies: vec![],
         };
         let mut changed = entry.clone();
         changed.version = "1.0.0.1".into();
@@ -4595,6 +4696,7 @@ mod registry_encoding_tests {
             non_removable: false,
             system_app: false,
             signature_kind: 3,
+            dependencies: vec![],
         };
         for mutate in [
             (|entry: &mut StoreAppEntry| entry.non_removable = true) as fn(&mut StoreAppEntry),
@@ -4606,6 +4708,40 @@ mod registry_encoding_tests {
             mutate(&mut entry);
             assert!(validate_store_app_removable(&entry).is_err());
         }
+    }
+
+    #[test]
+    fn store_app_batch_orders_dependents_before_dependencies() {
+        let framework = StoreAppEntry {
+            name: "Framework".into(),
+            package_full_name: "Framework_1".into(),
+            version: "1".into(),
+            publisher: "CN=Fixture".into(),
+            install_location: None,
+            framework: false,
+            resource_package: false,
+            non_removable: false,
+            system_app: false,
+            signature_kind: 3,
+            dependencies: vec![],
+        };
+        let mut app = framework.clone();
+        app.name = "App".into();
+        app.package_full_name = "App_1".into();
+        app.dependencies = vec![framework.package_full_name.clone()];
+        let entries = vec![framework.clone(), app.clone()];
+        let ordered = order_store_app_removal_batch(&entries, &entries).unwrap();
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|entry| entry.package_full_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["App_1", "Framework_1"]
+        );
+        assert!(
+            order_store_app_removal_batch(&entries, std::slice::from_ref(&framework)).is_err(),
+            "framework removal alone must reject the installed dependent app"
+        );
     }
 
     #[test]
