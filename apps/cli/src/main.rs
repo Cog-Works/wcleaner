@@ -3162,6 +3162,19 @@ fn run() -> anyhow::Result<()> {
                         })
                 })
                 .collect::<Vec<_>>();
+            let entries = entries
+                .into_iter()
+                .map(|entry| {
+                    let mut value = serde_json::to_value(&entry).expect("service serialization");
+                    if let Some(reason) = wcleaner_windows::service_protection_reason(&entry.name) {
+                        value["protected"] = serde_json::json!(true);
+                        value["protection_reason"] = serde_json::json!(reason);
+                    } else {
+                        value["protected"] = serde_json::json!(false);
+                    }
+                    value
+                })
+                .collect::<Vec<_>>();
             println!("{}", serde_json::to_string_pretty(&entries)?);
         }
         Command::Autoruns {
@@ -3179,6 +3192,22 @@ fn run() -> anyhow::Result<()> {
                                     wcleaner_exporters::wildcard_matches(pattern, author)
                                 })
                         })
+                })
+                .collect::<Vec<_>>();
+            let entries = entries
+                .into_iter()
+                .map(|entry| {
+                    let mut value = serde_json::to_value(&entry).expect("task serialization");
+                    if let Some(reason) = wcleaner_windows::scheduled_task_protection_reason(
+                        &entry.task_path,
+                        &entry.task_name,
+                    ) {
+                        value["protected"] = serde_json::json!(true);
+                        value["protection_reason"] = serde_json::json!(reason);
+                    } else {
+                        value["protected"] = serde_json::json!(false);
+                    }
+                    value
                 })
                 .collect::<Vec<_>>();
             println!("{}", serde_json::to_string_pretty(&entries)?);

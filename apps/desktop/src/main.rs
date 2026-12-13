@@ -1076,7 +1076,7 @@ fn browser_extensions_list(
                         .child(text(entry.name.unwrap_or(entry.extension_id)).text_size(15.))
                         .child(
                             text(format!(
-                                "{:?} Â· {} Â· {}",
+                                "{:?} · {} · {}",
                                 entry.browser,
                                 entry.profile_name.unwrap_or(entry.profile_id),
                                 entry.version.unwrap_or_default()
@@ -1199,7 +1199,7 @@ fn load_backup_rows() -> Vec<BackupRow> {
 
                 operation_id: backup.operation_id,
 
-                detail: format!("{:?} Â· hash {}", backup.view, &backup.snapshot_sha256[..8]),
+                detail: format!("{:?} · hash {}", backup.view, &backup.snapshot_sha256[..8]),
 
                 verification,
 
@@ -1257,7 +1257,7 @@ fn junk_files_list(inventory: Rc<JunkInventory>, search: &str) -> View {
                     .child(text(candidate.path).text_size(14.))
                     .child(
                         text(format!(
-                            "{} Â· logical {} bytes Â· reclaimable {} bytes",
+                            "{} · logical {} bytes · reclaimable {} bytes",
                             disposition, candidate.logical_bytes, candidate.reclaimable_bytes
                         ))
                         .text_size(12.),
@@ -1320,7 +1320,7 @@ fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
                         .child(text(backup.source).text_size(15.))
                         .child(
                             text(format!(
-                                "{} Â· {} Â· {} Â· operation {}",
+                                "{} · {} · {} · operation {}",
                                 backup.kind,
                                 backup.detail,
                                 backup.verification,
@@ -1376,7 +1376,7 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
                         .child(text(tool.spec.name).text_size(15.))
                         .child(
                             text(format!(
-                                "{} Â· {}",
+                                "{} · {}",
                                 tool.availability_detail, tool.spec.side_effect
                             ))
                             .text_size(12.),
@@ -1500,6 +1500,7 @@ fn autoruns_list(
     rows.push(text("Services").text_size(15.));
 
     rows.extend(filtered_services.into_iter().map(|entry| {
+        let protected = wcleaner_windows::service_protection_reason(&entry.name).is_some();
         row()
             .w_full()
             .px(10.)
@@ -1521,12 +1522,23 @@ fn autoruns_list(
                         .text_size(12.),
                     ),
             )
-            .child(text(entry.state).w(90.).text_size(13.))
+            .child(
+                text(if protected {
+                    format!("{} · protected", entry.state)
+                } else {
+                    entry.state
+                })
+                .w(120.)
+                .text_size(13.),
+            )
     }));
 
     rows.push(text("Scheduled tasks").text_size(15.));
 
     rows.extend(filtered_tasks.into_iter().map(|entry| {
+        let protected =
+            wcleaner_windows::scheduled_task_protection_reason(&entry.task_path, &entry.task_name)
+                .is_some();
         row()
             .w_full()
             .px(10.)
@@ -1547,7 +1559,15 @@ fn autoruns_list(
                         .text_size(12.),
                     ),
             )
-            .child(text(entry.state).w(90.).text_size(13.))
+            .child(
+                text(if protected {
+                    format!("{} · protected", entry.state)
+                } else {
+                    entry.state
+                })
+                .w(120.)
+                .text_size(13.),
+            )
     }));
 
     column()
@@ -1755,7 +1775,7 @@ fn operation_history_list(
                         .child(text(entry.operation_id).text_size(15.))
                         .child(
                             text(format!(
-                                "{} Â· {} Â· {} items",
+                                "{} · {} · {} items",
                                 entry.module,
                                 entry.account_scope,
                                 entry.items.len()

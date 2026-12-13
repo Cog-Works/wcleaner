@@ -3359,6 +3359,47 @@ fn parse_scheduled_task_entries_json(value: serde_json::Value) -> Vec<ScheduledT
     entries
 }
 
+pub fn service_protection_reason(name: &str) -> Option<&'static str> {
+    let normalized = name.to_ascii_lowercase();
+    let exact = [
+        "rpcss",
+        "dcomlaunch",
+        "eventlog",
+        "plugplay",
+        "winmgmt",
+        "schedule",
+        "profsvc",
+        "usermanager",
+        "cryptsvc",
+        "netlogon",
+        "samss",
+        "securityhealthservice",
+    ];
+    if exact.contains(&normalized.as_str()) {
+        return Some("essential Windows or security service");
+    }
+    if normalized.starts_with("windefend")
+        || normalized.starts_with("msmp")
+        || normalized.starts_with("wdnis")
+        || normalized.starts_with("sense")
+    {
+        return Some("Microsoft security service");
+    }
+    None
+}
+
+pub fn scheduled_task_protection_reason(task_path: &str, task_name: &str) -> Option<&'static str> {
+    let path = task_path.to_ascii_lowercase();
+    let name = task_name.to_ascii_lowercase();
+    if path.starts_with(r"\microsoft\windows\") || path.starts_with(r"\microsoft\office\") {
+        return Some("Microsoft platform task");
+    }
+    if name.contains("securityhealth") || name.contains("defender") {
+        return Some("Microsoft security task");
+    }
+    None
+}
+
 pub fn enumerate_services() -> Result<Vec<ServiceEntry>, String> {
     let value = run_readonly_powershell_json(
         "Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,StartName,ProcessId | ConvertTo-Json -Compress",
@@ -4729,6 +4770,31 @@ mod registry_encoding_tests {
         let vault = temp.path().join("vault");
         ensure_protected_backup_vault(&vault).unwrap();
         assert!(vault.is_dir());
+    }
+
+    #[test]
+    fn startup_auxiliary_protection_policy_covers_windows_and_security_items() {
+        assert_eq!(
+            service_protection_reason("EventLog"),
+            Some("essential Windows or security service")
+        );
+        assert_eq!(
+            service_protection_reason("WdNisSvc"),
+            Some("Microsoft security service")
+        );
+        assert_eq!(service_protection_reason("FixtureSvc"), None);
+        assert_eq!(
+            scheduled_task_protection_reason(r"\Microsoft\Windows\Defender\", "Scan"),
+            Some("Microsoft platform task")
+        );
+        assert_eq!(
+            scheduled_task_protection_reason(r"\Fixture\", "defender custom"),
+            Some("Microsoft security task")
+        );
+        assert_eq!(
+            scheduled_task_protection_reason(r"\Fixture\", "custom"),
+            None
+        );
     }
 
     #[test]
