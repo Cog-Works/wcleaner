@@ -443,13 +443,14 @@ fn validate_create_root(root: &Path) -> Result<(), FixtureError> {
 
 fn validate_reset_root(root: &Path) -> Result<(), FixtureError> {
     read_fixture_lab_manifest(root)?;
-    for ancestor in root.ancestors() {
+    let absolute_root = std::path::absolute(root)?;
+    for ancestor in absolute_root.ancestors() {
         if is_reparse_point(ancestor)? {
             return Err(FixtureError::UnsafeRoot(ancestor.display().to_string()));
         }
     }
-    let component_count = root.components().count();
-    if component_count < 3 || root.parent().is_none() {
+    let component_count = absolute_root.components().count();
+    if component_count < 3 || absolute_root.parent().is_none() {
         return Err(FixtureError::UnsafeRoot(root.display().to_string()));
     }
     Ok(())
