@@ -40,6 +40,8 @@ The synthetic runner can now include the kernel-registry provider explicitly wit
 
 A post-sequence-parser smoke run with `--bulk-files 1` on the same VM matched 10/10 operations under both methods and retained first-launch 2/2 plus child 2/2 attribution. Its real tracerpt XML contained five kernel process-start events, all with process sequence numbers and no reused PID in that short run.
 
+A higher-load run with `--bulk-files 5000` produced 5,009 expected logical operations. Snapshot matching remained 5,009/5,009, while ETW matched 4,918/5,009 because the trace recorded 935 dropped events. Installer attribution was 4,914/5,005, child 2/2, and first launch 2/2. Wall-clock time increased from 508 ms baseline to 1,274 ms captured (766 ms added), the trace required 9,920,512 bytes, and tracerpt produced 54,689 parsed system-wide events. The report correctly chose `require-snapshot-reconciliation` rather than normalized-trace candidacy. This is the first real synthetic dropped-event measurement, not a production throughput limit.
+
 ## Interpretation and capture decision
 
 Snapshot diffing is simple and had complete recall in this controlled scenario, but it cannot distinguish installer, child process, first launch, or unrelated concurrent writes. Every snapshot observation was unattributed.
@@ -48,7 +50,7 @@ Kernel file ETW also had complete recall and correctly attributed all synthetic 
 
 The scale run also shows the cost of broad kernel file tracing: several times the tiny install workload time on this development VM and megabyte-scale system-wide event output. A production design therefore needs bounded buffering, scope filtering before persistence, explicit trace-size/time limits, and cancellation that discards partial traces.
 
-Chosen direction for WC-50 design: use ETW as the primary monitored-install capture mechanism because process attribution is essential, with snapshot reconciliation as the conservative completeness check and fallback. Do not treat either source alone as proof of ownership.
+Chosen direction for WC-50 design: use ETW as the primary monitored-install capture mechanism because process attribution is essential, with snapshot reconciliation as the conservative completeness check and fallback. Do not treat either source alone as proof of ownership. The 5,000-file run demonstrates why this fallback is mandatory: recall can silently drop below completeness while role attribution for captured events remains correct.
 
 ## Incomplete-trace fallback
 
@@ -61,6 +63,7 @@ Chosen direction for WC-50 design: use ETW as the primary monitored-install capt
 ```powershell
 wcleaner-capture-benchmark run-synthetic --root <EMPTY_DIR> --output <REPORT_JSON>
 wcleaner-capture-benchmark run-synthetic --root <EMPTY_DIR> --output <REPORT_JSON> --bulk-files 500
+wcleaner-capture-benchmark run-synthetic --root <EMPTY_DIR> --output <REPORT_JSON> --bulk-files 5000
 wcleaner-capture-benchmark run-synthetic --root <EMPTY_DIR> --output <REPORT_JSON> --include-registry
 ```
 
@@ -69,7 +72,7 @@ The first form defaults to 100 installer bulk files. The root must be absent or 
 ## Remaining WC-06 gaps
 
 - Registry mutation capture has no mutation-recall measurement and registry observations are not yet part of benchmark ground truth/reports. The parser is conservative: mutation events with unresolved/empty `KeyName`, missing status, failed status, relative paths without a resolvable base, or opened-existing-key dispositions are skipped. Real registry mutation evidence requires a disposable VM because registry mutations must not be tested on this developer machine.
-- No real nested installer, reboot/power-loss boundary, large installer workload, or high-load dropped-event run has been measured. The recovery marker logic is implemented and smoke-tested, but it is prototype state rather than a production crash-durable journal.
+- No real nested installer, reboot/power-loss boundary, or large real installer workload has been measured. A synthetic 5,000-file dropped-event run exists, but repeated runs, concurrent system-load variation, production buffer limits, and large real installer evidence are still missing. The recovery marker logic is implemented and smoke-tested, but it is prototype state rather than a production crash-durable journal.
 - Wall-clock overhead now has a synthetic 500-file data point but still needs a real installer fixture corpus and repeated runs before it can guide production limits.
 - Event correlation uses kernel process-start parentage and image-path containment for the synthetic first launch, but does not yet distinguish install-phase execution from post-install first launch or handle elevated broker boundaries or script interpreters. PID-reuse handling is conservative loss of attribution, not positive identity correlation; production design still needs sequence-aware identity propagation through the full capture pipeline.
 - No production capture session, ETW parser, cancellation integration, privilege model, or WC-51 normalization integration exists. The cancellation-marker primitive and failure cleanup are prototype measurement behavior only.
