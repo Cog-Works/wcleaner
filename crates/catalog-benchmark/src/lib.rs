@@ -232,6 +232,12 @@ pub struct CatalogMaintenancePlan {
     pub action_counts: MaintenanceActionCounts,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogRefreshEvidence {
+    pub consecutive_refresh_failures: u32,
+    pub last_success_epoch_seconds: Option<u64>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogRecordRefreshState {
     pub record_id: String,
@@ -512,7 +518,7 @@ pub fn evaluate_maintenance(
 
 pub fn maintenance_states_from_manifest(
     manifest: &CatalogProductionManifest,
-    refresh_failures: &BTreeMap<String, u32>,
+    refresh_evidence: &BTreeMap<String, CatalogRefreshEvidence>,
 ) -> Result<Vec<CatalogRecordMaintenanceState>, BenchmarkError> {
     validate_manifest(manifest).map_err(|error| {
         BenchmarkError::InvalidMaintenanceInput(format!("production manifest is invalid: {error}"))
@@ -522,39 +528,60 @@ pub fn maintenance_states_from_manifest(
         .iter()
         .map(|record| record.record_id.as_str())
         .collect::<BTreeSet<_>>();
-    if let Some(unknown) = refresh_failures
+    if let Some(unknown) = refresh_evidence
         .keys()
         .find(|record_id| !record_ids.contains(record_id.as_str()))
     {
         return Err(BenchmarkError::InvalidMaintenanceInput(format!(
-            "refresh failure state references unknown record `{unknown}`"
+            "refresh evidence references unknown record `{unknown}`"
         )));
     }
-    Ok(manifest
+    manifest
         .records
         .iter()
-        .map(|record| CatalogRecordMaintenanceState {
-            record_id: record.record_id.clone(),
-            last_successful_capture_epoch_seconds: record.provenance.capture.captured_epoch_seconds,
-            consecutive_refresh_failures: refresh_failures
+        .map(|record| {
+            let evidence = refresh_evidence
                 .get(&record.record_id)
                 .copied()
-                .unwrap_or(0),
-            withdrawn: manifest.revoked_record_ids.contains(&record.record_id),
+                .unwrap_or_default();
+            let captured_epoch_seconds = record.provenance.capture.captured_epoch_seconds;
+            if evidence
+                .last_success_epoch_seconds
+                .is_some_and(|success| success < captured_epoch_seconds)
+            {
+                return Err(BenchmarkError::InvalidMaintenanceInput(format!(
+                    "refresh success for `{}` predates its original capture",
+                    record.record_id
+                )));
+            }
+            Ok(CatalogRecordMaintenanceState {
+                record_id: record.record_id.clone(),
+                last_successful_capture_epoch_seconds: evidence
+                    .last_success_epoch_seconds
+                    .unwrap_or(captured_epoch_seconds),
+                consecutive_refresh_failures: evidence.consecutive_refresh_failures,
+                withdrawn: manifest.revoked_record_ids.contains(&record.record_id),
+            })
         })
-        .collect())
+        .collect()
 }
 
 pub fn evaluate_maintenance_plan(
     manifest: &CatalogProductionManifest,
     policy: &CatalogMaintenancePolicy,
     now_epoch_seconds: u64,
-    refresh_failures: &BTreeMap<String, u32>,
+    refresh_evidence: &BTreeMap<String, CatalogRefreshEvidence>,
 ) -> Result<CatalogMaintenancePlan, BenchmarkError> {
-    let states = maintenance_states_from_manifest(manifest, refresh_failures)?;
+    let states = maintenance_states_from_manifest(manifest, refresh_evidence)?;
     let mut decisions = Vec::new();
     let mut action_counts = MaintenanceActionCounts::default();
     for state in &states {
+        if state.last_successful_capture_epoch_seconds > now_epoch_seconds {
+            return Err(BenchmarkError::InvalidMaintenanceInput(format!(
+                "record `{}` has capture or refresh evidence from the future",
+                state.record_id
+            )));
+        }
         let decision = evaluate_maintenance(state, policy, now_epoch_seconds)?;
         match decision.action {
             MaintenanceAction::Current => action_counts.current += 1,
@@ -598,6 +625,25 @@ pub fn validate_maintenance_state(state: &CatalogMaintenanceState) -> Result<(),
         }
     }
     Ok(())
+}
+
+pub fn maintenance_refresh_evidence(
+    state: &CatalogMaintenanceState,
+) -> Result<BTreeMap<String, CatalogRefreshEvidence>, BenchmarkError> {
+    validate_maintenance_state(state)?;
+    Ok(state
+        .records
+        .iter()
+        .map(|record| {
+            (
+                record.record_id.clone(),
+                CatalogRefreshEvidence {
+                    consecutive_refresh_failures: record.consecutive_refresh_failures,
+                    last_success_epoch_seconds: record.last_success_epoch_seconds,
+                },
+            )
+        })
+        .collect())
 }
 
 pub fn maintenance_failure_counts(
@@ -945,17 +991,72 @@ mod tests {
         assert!(updated.revoked_record_ids.contains("contoso-widget-1.0"));
 
         let mut failures = BTreeMap::new();
-        failures.insert("contoso-widget-1.0".to_string(), 3);
+        failures.insert(
+            "contoso-widget-1.0".to_string(),
+            CatalogRefreshEvidence {
+                consecutive_refresh_failures: 3,
+                last_success_epoch_seconds: None,
+            },
+        );
         let review_plan = evaluate_maintenance_plan(&manifest, &policy, 200, &failures).unwrap();
         assert_eq!(review_plan.action_counts.withdrawal_review, 1);
         assert!(updated.revoked_record_ids.contains("contoso-widget-1.0"));
     }
 
     #[test]
+    fn maintenance_plan_uses_successful_refresh_evidence_and_rejects_impossible_times() {
+        let manifest = production_manifest(100);
+        let policy = maintenance_policy();
+        let refresh_success = 100 + 6 * 24 * 60 * 60;
+        let now = 100 + 8 * 24 * 60 * 60;
+        let mut state = CatalogMaintenanceState {
+            schema_version: MAINTENANCE_STATE_SCHEMA_VERSION,
+            records: Vec::new(),
+        };
+        record_refresh_result(&mut state, "contoso-widget-1.0", true, refresh_success).unwrap();
+        let evidence = maintenance_refresh_evidence(&state).unwrap();
+        let plan = evaluate_maintenance_plan(&manifest, &policy, now, &evidence).unwrap();
+        assert_eq!(plan.action_counts.current, 1);
+        assert_eq!(plan.action_counts.refresh_due, 0);
+
+        let mut pre_capture = BTreeMap::new();
+        pre_capture.insert(
+            "contoso-widget-1.0".to_string(),
+            CatalogRefreshEvidence {
+                consecutive_refresh_failures: 0,
+                last_success_epoch_seconds: Some(99),
+            },
+        );
+        assert!(
+            evaluate_maintenance_plan(&manifest, &policy, now, &pre_capture).is_err(),
+            "refresh evidence cannot predate the original capture"
+        );
+
+        let mut future = BTreeMap::new();
+        future.insert(
+            "contoso-widget-1.0".to_string(),
+            CatalogRefreshEvidence {
+                consecutive_refresh_failures: 0,
+                last_success_epoch_seconds: Some(now + 1),
+            },
+        );
+        assert!(
+            evaluate_maintenance_plan(&manifest, &policy, now, &future).is_err(),
+            "future refresh evidence must fail closed"
+        );
+    }
+
+    #[test]
     fn maintenance_plan_rejects_unknown_refresh_failure_records() {
         let manifest = production_manifest(100);
         let mut failures = BTreeMap::new();
-        failures.insert("missing-record".to_string(), 1);
+        failures.insert(
+            "missing-record".to_string(),
+            CatalogRefreshEvidence {
+                consecutive_refresh_failures: 1,
+                last_success_epoch_seconds: None,
+            },
+        );
         assert!(
             evaluate_maintenance_plan(&manifest, &maintenance_policy(), 200, &failures).is_err()
         );

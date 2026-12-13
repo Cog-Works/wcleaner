@@ -10,8 +10,9 @@ use wcleaner_catalog_benchmark::{
     BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, CatalogMaintenancePolicy,
     CatalogMaintenanceState, ComparisonCorpus, MAINTENANCE_STATE_SCHEMA_VERSION,
     MatchBenchmarkReport, MatchBenchmarkRun, apply_maintenance_withdrawals, compare_match_reports,
-    evaluate_maintenance_plan, evaluate_matches, maintenance_failure_counts, record_refresh_result,
-    validate_benchmark_cases, validate_comparison_corpus, validate_maintenance_state,
+    evaluate_maintenance_plan, evaluate_matches, maintenance_failure_counts,
+    maintenance_refresh_evidence, record_refresh_result, validate_benchmark_cases,
+    validate_comparison_corpus, validate_maintenance_state,
 };
 use wcleaner_catalog_matching::CatalogMatcher;
 use wcleaner_catalog_pipeline::CatalogProductionManifest;
@@ -101,16 +102,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let manifest: CatalogProductionManifest =
                 serde_json::from_slice(&std::fs::read(manifest)?)?;
-            let mut refresh_failures = match failure_state {
+            let mut refresh_evidence = match failure_state {
                 Some(path) => {
                     let state: CatalogMaintenanceState =
                         serde_json::from_slice(&std::fs::read(path)?)?;
-                    maintenance_failure_counts(&state)?
+                    maintenance_refresh_evidence(&state)?
                 }
                 None => BTreeMap::new(),
             };
             for (record_id, count) in parse_refresh_failures(&refresh_failure_args)? {
-                refresh_failures.insert(record_id, count);
+                refresh_evidence
+                    .entry(record_id)
+                    .or_default()
+                    .consecutive_refresh_failures = count;
             }
             let now = now_epoch_seconds.unwrap_or_else(current_epoch_seconds);
             let policy = CatalogMaintenancePolicy {
@@ -118,7 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 withdraw_after_seconds,
                 max_consecutive_refresh_failures,
             };
-            let plan = evaluate_maintenance_plan(&manifest, &policy, now, &refresh_failures)?;
+            let plan = evaluate_maintenance_plan(&manifest, &policy, now, &refresh_evidence)?;
             if let Some(parent) = output.parent() {
                 std::fs::create_dir_all(parent)?;
             }
