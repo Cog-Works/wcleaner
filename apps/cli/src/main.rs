@@ -379,6 +379,10 @@ enum HunterCommand {
 
 #[derive(Subcommand)]
 enum InventoryCommand {
+    Details {
+        #[arg(long)]
+        stable_id: String,
+    },
     List {
         #[arg(long)]
         include_hidden: bool,
@@ -932,6 +936,33 @@ fn main() -> anyhow::Result<()> {
             let entries = wcleaner_windows::discover_desktop_installs()?;
             let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
             println!("{}", serde_json::to_string_pretty(&windows)?);
+        }
+        Command::Inventory {
+            command: InventoryCommand::Details { stable_id },
+        } => {
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let matches = entries
+                .iter()
+                .filter(|entry| entry.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                anyhow::bail!(
+                    "stable install ID must resolve to exactly one entry, found {}",
+                    matches.len()
+                );
+            }
+            let entry = matches[0];
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "entry": entry,
+                    "identity_sha256": wcleaner_core::install_entry_identity_hash(entry),
+                    "file_scan_roots": wcleaner_windows::file_scan_roots_for_install(entry),
+                    "registry_scan_roots": wcleaner_windows::registry_scan_roots_for_install(entry),
+                    "vendor_uninstall": wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id).ok(),
+                    "read_only": true
+                }))?
+            );
         }
         Command::Inventory {
             command:
