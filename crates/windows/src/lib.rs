@@ -2236,6 +2236,7 @@ pub struct StartupEntry {
     pub command: String,
     pub source: String,
     pub account_scope: String,
+    pub registry_view: Option<RegistryView>,
     pub enabled: bool,
     pub enabled_detail: String,
 }
@@ -2289,11 +2290,12 @@ pub fn enumerate_startup_entries() -> Vec<StartupEntry> {
             }
             let (enabled, enabled_detail) = startup_approved_state(&view, root, suffix, &name);
             entries.push(StartupEntry {
-                id: stable_hex_digest(format!("startup|{key_path}|{name}").as_bytes()),
+                id: stable_hex_digest(format!("startup|{key_path}|{view:?}|{name}").as_bytes()),
                 name,
                 command,
                 source: key_path.clone(),
                 account_scope: scope.into(),
+                registry_view: Some(view.clone()),
                 enabled,
                 enabled_detail,
             });
@@ -2334,6 +2336,7 @@ pub fn enumerate_startup_entries() -> Vec<StartupEntry> {
                 command: path.display().to_string(),
                 source: format!("startup-folder:{}", startup.display()),
                 account_scope: scope.into(),
+                registry_view: None,
                 enabled: true,
                 enabled_detail: "startup folder entries are enabled while present".into(),
             });
@@ -2458,6 +2461,7 @@ fn service_startup_entries() -> Vec<StartupEntry> {
                     command,
                     source: format!("service:{service_name}"),
                     account_scope: "machine".into(),
+                    registry_view: None,
                     enabled,
                     enabled_detail: start_detail.into(),
                 });
@@ -2598,6 +2602,7 @@ fn scheduled_task_entry(root: &std::path::Path, path: &std::path::Path) -> Optio
         command,
         source: format!("scheduled-task:{uri}"),
         account_scope: "machine".into(),
+        registry_view: None,
         enabled,
         enabled_detail: format!(
             "{}; triggers: {}",
