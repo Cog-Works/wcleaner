@@ -517,6 +517,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 row()
                     .w_full()
                     .h_full()
+                    .bg(rgb(0xf4f6f8))
                     .child(module_navigation(module.clone(), refresh_control))
                     .child(switch(
                         move || {
