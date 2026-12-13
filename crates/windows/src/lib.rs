@@ -1476,6 +1476,55 @@ pub fn browser_processes_running(browser: &wcleaner_browser::BrowserKind) -> Vec
 }
 
 #[cfg(test)]
+#[test]
+fn shortcut_creation_roundtrips_in_tempdir_and_rejects_overwrite() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("fixture-target.exe");
+    std::fs::write(&target, b"not a real executable but a file").unwrap();
+    let link = temp.path().join("Fixture Link.lnk");
+    create_shortcut_link(
+        &link.display().to_string(),
+        &target.display().to_string(),
+        "--fixture-arg",
+    )
+    .unwrap();
+    assert!(link.is_file());
+    assert!(std::fs::metadata(&link).unwrap().len() > 0);
+    let overwrite = create_shortcut_link(
+        &link.display().to_string(),
+        &target.display().to_string(),
+        "",
+    );
+    assert!(overwrite.unwrap_err().contains("already exists"));
+}
+
+#[test]
+fn shortcut_creation_rejects_missing_target_and_bad_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let link = temp.path().join("x.lnk");
+    let missing = temp.path().join("missing.exe");
+    assert!(
+        validate_shortcut_creation_input(
+            &link.display().to_string(),
+            &missing.display().to_string(),
+            ""
+        )
+        .unwrap_err()
+        .contains("does not exist")
+    );
+    for bad in [
+        "",
+        &"a".repeat(200),
+        "bad/name",
+        "bad\name",
+        " trailing ",
+        "dot.",
+    ] {
+        assert!(valid_startup_link_name(bad).is_err(), "accepted {bad:?}");
+    }
+    valid_startup_link_name("Fixture Tool").unwrap();
+}
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5760,6 +5809,136 @@ fn restrict_directory_to_system_and_administrators(
         return Err(VaultSecurityError::Security(
             std::io::Error::from_raw_os_error(result.0 as i32).to_string(),
         ));
+    }
+    Ok(())
+}
+
+pub fn validate_shortcut_creation_input(
+    link_path: &str,
+    target_path: &str,
+    arguments: &str,
+) -> Result<(), String> {
+    if link_path.is_empty() || link_path.len() > 1024 || link_path.chars().any(|c| c.is_control()) {
+        return Err("shortcut link path is empty, too long, or contains control characters".into());
+    }
+    if !link_path.to_ascii_lowercase().ends_with(".lnk") {
+        return Err("shortcut link path must end in .lnk".into());
+    }
+    let link = std::path::Path::new(link_path);
+    if !link.is_absolute() {
+        return Err("shortcut link path must be absolute".into());
+    }
+    if link.exists() {
+        return Err("shortcut link already exists; refusing to overwrite".into());
+    }
+    let Some(parent) = link.parent() else {
+        return Err("shortcut link path has no parent directory".into());
+    };
+    if !parent.is_dir() {
+        return Err("shortcut parent directory does not exist".into());
+    }
+    if target_path.is_empty()
+        || target_path.len() > 1024
+        || target_path.chars().any(|c| c.is_control())
+    {
+        return Err(
+            "shortcut target path is empty, too long, or contains control characters".into(),
+        );
+    }
+    let target = std::path::Path::new(target_path);
+    if !target.is_absolute() {
+        return Err("shortcut target path must be absolute".into());
+    }
+    if !target.is_file() {
+        return Err("shortcut target does not exist or is not a file".into());
+    }
+    if arguments.len() > 1024 || arguments.chars().any(|c| c.is_control()) {
+        return Err("shortcut arguments are too long or contain control characters".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn create_shortcut_link(
+    link_path: &str,
+    target_path: &str,
+    arguments: &str,
+) -> Result<(), String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::HSTRING;
+    use windows::core::Interface;
+
+    validate_shortcut_creation_input(link_path, target_path, arguments)?;
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|error| format!("failed to initialize COM for shortcut creation: {error}"))?;
+        let result = (|| {
+            let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|error| format!("failed to create ShellLink object: {error}"))?;
+            shell_link
+                .SetPath(&HSTRING::from(target_path))
+                .map_err(|error| format!("failed to set shortcut target: {error}"))?;
+            if !arguments.is_empty() {
+                shell_link
+                    .SetArguments(&HSTRING::from(arguments))
+                    .map_err(|error| format!("failed to set shortcut arguments: {error}"))?;
+            }
+            if let Some(parent) = std::path::Path::new(target_path).parent() {
+                let _ = shell_link.SetWorkingDirectory(&HSTRING::from(parent.as_os_str()));
+            }
+            let persist: IPersistFile = shell_link
+                .cast()
+                .map_err(|error| format!("failed to access shortcut persistence: {error}"))?;
+            persist
+                .Save(&HSTRING::from(link_path), true)
+                .map_err(|error| format!("failed to save shortcut: {error}"))?;
+            Ok::<(), String>(())
+        })();
+        CoUninitialize();
+        result
+    }?;
+    if !std::path::Path::new(link_path).is_file() {
+        return Err("shortcut creation did not produce the expected .lnk file".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn create_shortcut_link(
+    _link_path: &str,
+    _target_path: &str,
+    _arguments: &str,
+) -> Result<(), String> {
+    Err("shortcut creation is only supported on Windows".into())
+}
+
+pub fn user_startup_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|appdata| {
+        std::path::PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup")
+    })
+}
+
+pub fn valid_startup_link_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 128 {
+        return Err("startup item name is empty or too long".into());
+    }
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Err("startup item name contains characters that are invalid in file names".into());
+    }
+    if name.trim() != name || name.ends_with('.') || name.ends_with(' ') {
+        return Err("startup item name has leading/trailing whitespace or a trailing dot".into());
     }
     Ok(())
 }

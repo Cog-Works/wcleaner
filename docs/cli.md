@@ -80,3 +80,5 @@ The same machine-readable failure classification now applies to secure erasure, 
 `inventory change`/`inventory repair --stable-id <id> [--launch]` resolve vendor modify/repair commands read-only and only spawn the unelevated vendor flow after explicit `--launch` consent.
 
 `uninstall execute-vendor --prefer-quiet --interactive-fallback` retries only failed batch items interactively in a separate journaled operation; reboot-pending or cancelled batches are never retried.
+
+`autoruns startup-folder-add` creates a validated per-user startup shortcut through the approval/journal pipeline; creation never overwrites an existing shortcut and reversal is deletion of the created `.lnk`.

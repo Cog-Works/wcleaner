@@ -595,6 +595,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::StartupEntryRemoval { .. }
                     | CleanupTarget::StartupFolderEntryRemoval { .. }
                     | CleanupTarget::ServiceStartType { .. }
+                    | CleanupTarget::StartupFolderEntryAddition { .. }
                     | CleanupTarget::ScheduledTaskState { .. }
                     | CleanupTarget::InstallListingRemoval { .. }
                     | CleanupTarget::InstallListingRename { .. }
@@ -1227,6 +1228,35 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             wcleaner_windows::change_service_start_type(&mut io, service_name, *desired_start_type)
                 .map(|result| serde_json::json!({"service_start_type": result}))
         }
+        PrivilegedOperation::CreateStartupFolderShortcut {
+            name,
+            link_path,
+            target_path,
+            arguments,
+            ..
+        } => (|| {
+            wcleaner_windows::valid_startup_link_name(name)?;
+            let expected_link = std::path::Path::new(link_path)
+                .file_name()
+                .and_then(|file| file.to_str())
+                .map(|file| file.to_ascii_lowercase());
+            let expected_name = format!("{}.lnk", name.to_ascii_lowercase());
+            if expected_link.as_deref() != Some(expected_name.as_str()) {
+                return Err(
+                    "shortcut file name must be the approved startup item name plus .lnk".into(),
+                );
+            }
+            wcleaner_windows::create_shortcut_link(link_path, target_path, arguments).map(|()| {
+                serde_json::json!({
+                    "startup_folder_addition": {
+                        "name": name,
+                        "link_path": link_path,
+                        "target_path": target_path,
+                        "reversal": "delete the created shortcut file to reverse this addition"
+                    }
+                })
+            })
+        })(),
         PrivilegedOperation::RunVendorUninstaller { stable_id, .. }
         | PrivilegedOperation::RunForcedMsiUninstaller { stable_id, .. } => {
             let prefer_quiet = match &request.operation {

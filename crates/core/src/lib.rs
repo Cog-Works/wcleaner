@@ -150,6 +150,12 @@ pub enum CleanupTarget {
         service_name: String,
         desired_start_type: u32,
     },
+    StartupFolderEntryAddition {
+        name: String,
+        link_path: String,
+        target_path: String,
+        arguments: String,
+    },
     ScheduledTaskState {
         task_path: String,
         task_name: String,
@@ -346,6 +352,13 @@ pub enum PrivilegedOperation {
         service_name: String,
         desired_start_type: u32,
     },
+    CreateStartupFolderShortcut {
+        operation_id: OperationId,
+        name: String,
+        link_path: String,
+        target_path: String,
+        arguments: String,
+    },
     SetScheduledTaskEnabled {
         operation_id: OperationId,
         task_path: String,
@@ -425,6 +438,7 @@ impl PrivilegedOperation {
             | Self::RemoveStartupEntry { operation_id, .. }
             | Self::RemoveStartupFolderEntry { operation_id, .. }
             | Self::SetServiceStartType { operation_id, .. }
+            | Self::CreateStartupFolderShortcut { operation_id, .. }
             | Self::SetScheduledTaskEnabled { operation_id, .. }
             | Self::RemoveInstallListing { operation_id, .. }
             | Self::RenameInstallListing { operation_id, .. }
@@ -646,6 +660,48 @@ pub fn validate_privileged_request(
                         desired_start_type: approved_type
                     } if approved_name.eq_ignore_ascii_case(service_name)
                         && approved_type == desired_start_type
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::CreateStartupFolderShortcut {
+            name,
+            link_path,
+            target_path,
+            arguments,
+            ..
+        } => {
+            let valid = !name.is_empty()
+                && name.len() <= 128
+                && !name
+                    .chars()
+                    .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+                && !link_path.is_empty()
+                && link_path.len() <= 1024
+                && !link_path.chars().any(|character| character.is_control())
+                && link_path.to_ascii_lowercase().ends_with(".lnk")
+                && !target_path.is_empty()
+                && target_path.len() <= 1024
+                && !target_path.chars().any(|character| character.is_control())
+                && arguments.len() <= 1024
+                && !arguments.chars().any(|character| character.is_control());
+            if !valid {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::StartupFolderEntryAddition {
+                        name: approved_name,
+                        link_path: approved_link,
+                        target_path: approved_target,
+                        arguments: approved_arguments
+                    } if approved_name == name
+                        && approved_link.eq_ignore_ascii_case(link_path)
+                        && approved_target.eq_ignore_ascii_case(target_path)
+                        && approved_arguments == arguments
                 )
             });
             if !approved {

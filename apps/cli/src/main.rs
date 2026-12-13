@@ -219,6 +219,18 @@ enum AutorunsCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
+    StartupFolderAdd {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        target_path: String,
+        #[arg(long, default_value = "")]
+        arguments: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -4489,6 +4501,66 @@ fn run() -> anyhow::Result<()> {
                 "task_path": path,
                 "task_name": name,
                 "desired_enabled": desired_enabled,
+                "execution": report,
+            }))?;
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::StartupFolderAdd {
+                    name,
+                    target_path,
+                    arguments,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "startup folder additions require --approve after reviewing the exact shortcut name, target, and arguments",
+                ));
+            }
+            wcleaner_windows::valid_startup_link_name(&name).map_err(target_invalid)?;
+            let startup_folder = wcleaner_windows::user_startup_folder()
+                .filter(|folder| folder.is_dir())
+                .ok_or_else(|| {
+                    target_invalid(
+                        "per-user startup folder is unavailable; machine-wide startup folder additions are not yet supported",
+                    )
+                })?;
+            let target_file = std::path::Path::new(&target_path);
+            if !target_file.is_absolute() || !target_file.is_file() {
+                return Err(target_invalid(format!(
+                    "shortcut target {target_path} must be an absolute path to an existing file"
+                )));
+            }
+            let link_path = startup_folder.join(format!("{name}.lnk"));
+            if link_path.exists() {
+                return Err(target_invalid(format!(
+                    "startup shortcut {} already exists; remove it before re-adding",
+                    link_path.display()
+                )));
+            }
+            let target = wcleaner_core::CleanupTarget::StartupFolderEntryAddition {
+                name: name.clone(),
+                link_path: link_path.display().to_string(),
+                target_path: target_path.clone(),
+                arguments: arguments.clone(),
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![target],
+                &database,
+                "startup-folder-add",
+                wcleaner_core::AccountScope::CurrentUser,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "startup_folder_addition": {
+                    "name": name,
+                    "link_path": link_path.display().to_string(),
+                    "target_path": target_path,
+                    "scope": "current-user",
+                    "reversal": "delete the created shortcut or use autoruns remove on the new entry"
+                },
                 "execution": report,
             }))?;
         }

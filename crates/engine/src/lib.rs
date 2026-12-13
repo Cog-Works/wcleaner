@@ -546,6 +546,18 @@ fn privileged_delete_operation_for_target(
             service_name: service_name.clone(),
             desired_start_type: *desired_start_type,
         }),
+        CleanupTarget::StartupFolderEntryAddition {
+            name,
+            link_path,
+            target_path,
+            arguments,
+        } => Ok(PrivilegedOperation::CreateStartupFolderShortcut {
+            operation_id: operation_id.into(),
+            name: name.clone(),
+            link_path: link_path.clone(),
+            target_path: target_path.clone(),
+            arguments: arguments.clone(),
+        }),
         CleanupTarget::StartupFolderEntryRemoval {
             startup_id,
             name,
