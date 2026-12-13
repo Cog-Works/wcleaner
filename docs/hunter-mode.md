@@ -12,6 +12,7 @@ Verified locally on Windows Server 2022 in read-only mode: the running Docker De
 Explicit gaps:
 
 - No desktop targeting overlay, crosshairs interaction, or taskbar/tray icon identification exists yet. A read-only searchable zgx Hunter page now lists visible windows, process paths, ambiguity, and inventory matches.
-- No uninstall action is exposed from hunter results.
+- CLI hunter uninstall action is now available through `hunter uninstall --pid <pid> [--stable-id <id>] --approve`. It re-enumerates live visible windows immediately before execution, rejects missing/ambiguous/changed install matches, then reuses the journaled vendor-uninstall batch path and restore-point preflight. No graphical crosshair action exists yet.
 - Matching is install-location based only; it does not yet use shortcuts, uninstaller command paths, product IDs, file version resources, services, or child-process correlation.
 - Elevated/protected process paths may be unavailable and are reported as unknown rather than guessed.
+Non-mutating CLI evidence: an absent pid with approval exits `4` before elevation/mutation, while omitting approval exits `3`. Unit evidence covers ambiguous matches, explicit stable-ID binding, changed target rejection, unique inference, and dead-pid rejection. Real vendor uninstall execution remains disposable-VM validation.

@@ -659,6 +659,20 @@ enum UninstallCommand {
 #[derive(Subcommand)]
 enum HunterCommand {
     Windows,
+    Uninstall {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        stable_id: Option<String>,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        forced_msi: bool,
+        #[arg(long)]
+        allow_restore_point_unavailable: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1152,6 +1166,176 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn resolve_hunter_stable_id(
+    windows: &[wcleaner_windows::HunterWindowIdentity],
+    pid: u32,
+    stable_id: Option<&str>,
+) -> anyhow::Result<(String, Vec<wcleaner_windows::HunterWindowIdentity>)> {
+    let matching_windows = windows
+        .iter()
+        .filter(|window| window.process_id == pid)
+        .cloned()
+        .collect::<Vec<_>>();
+    if matching_windows.is_empty() {
+        return Err(target_invalid(format!(
+            "hunter process id does not identify a live visible window: {pid}"
+        )));
+    }
+    let mut matched_ids = matching_windows
+        .iter()
+        .flat_map(|window| {
+            window
+                .install_matches
+                .iter()
+                .map(|install| install.stable_id.clone())
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    matched_ids.sort();
+    if let Some(expected) = stable_id {
+        if matched_ids.iter().any(|candidate| candidate == expected) {
+            return Ok((expected.to_string(), matching_windows));
+        }
+        return Err(target_invalid(format!(
+            "live hunter target does not match approved stable install ID {expected}; matched {}",
+            matched_ids.join(", ")
+        )));
+    }
+    if matched_ids.len() != 1 {
+        return Err(target_invalid(format!(
+            "hunter target is ambiguous or unmatched; expected exactly one install match, found {}",
+            matched_ids.len()
+        )));
+    }
+    Ok((matched_ids[0].clone(), matching_windows))
+}
+
+fn execute_vendor_uninstall_batch(
+    entries: &[wcleaner_core::InstallEntry],
+    stable_id: &[String],
+    database: &std::path::Path,
+    approve: bool,
+    forced_msi: bool,
+    allow_restore_point_unavailable: bool,
+) -> anyhow::Result<serde_json::Value> {
+    if !approve {
+        return Err(approval_required(
+            "vendor uninstall execution requires --approve after reviewing the exact target",
+        ));
+    }
+    let mut seen_stable_ids = std::collections::BTreeSet::new();
+    let mut selected_entries = Vec::new();
+    for stable_id in stable_id {
+        if !seen_stable_ids.insert(stable_id.clone()) {
+            return Err(target_invalid(format!(
+                "duplicate stable install ID in batch: {stable_id}"
+            )));
+        }
+        let matches = entries
+            .iter()
+            .filter(|entry| entry.stable_id == *stable_id)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(target_invalid(format!(
+                "stable install ID must resolve to exactly one entry, found {}: {stable_id}",
+                matches.len()
+            )));
+        }
+        selected_entries.push((*matches[0]).clone());
+    }
+    if selected_entries
+        .windows(2)
+        .any(|pair| pair[0].account_scope != pair[1].account_scope)
+    {
+        return Err(target_invalid(
+            "batch vendor uninstall entries must share one account scope",
+        ));
+    }
+    for entry in &selected_entries {
+        if forced_msi {
+            wcleaner_windows::resolve_forced_msi_uninstall_invocation(entries, &entry.stable_id)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        } else {
+            wcleaner_windows::resolve_vendor_uninstall_invocation(entries, &entry.stable_id)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+    }
+    let Some(first_entry) = selected_entries.first() else {
+        return Err(target_invalid("at least one stable install ID is required"));
+    };
+    let user_sid = wcleaner_windows::current_user_sid()
+        .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let plan = wcleaner_core::OperationPlan {
+        id: format!(
+            "cli-vendor-uninstall-{}",
+            wcleaner_core::stable_hex_digest(
+                format!("{}|{now}|{user_sid}", stable_id.join(";")).as_bytes()
+            )
+        ),
+        module: wcleaner_core::Module::DesktopUninstall,
+        account_scope: first_entry.account_scope.clone(),
+        scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+        targets: selected_entries
+            .iter()
+            .map(wcleaner_core::install_entry_cleanup_target)
+            .collect(),
+        requested_by_sid: user_sid.clone(),
+        created_epoch_seconds: now,
+    };
+    let approval = wcleaner_core::Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope: plan.account_scope.clone(),
+        granted_by_sid: user_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let mut executor = connect_elevated_executor(&plan, &approval, now)?;
+    let restore_point = match executor.create_restore_point() {
+        Ok(receipt) => receipt,
+        Err(error) if allow_restore_point_unavailable => serde_json::json!({
+            "status": "unavailable",
+            "error": error,
+            "protection_created": false,
+        }),
+        Err(error) => {
+            return Err(blocked_by_state(format!(
+                "restore point preflight failed; uninstall was not started: {error}"
+            )));
+        }
+    };
+    let mut store = wcleaner_storage::Store::open(database)?;
+    let cancellation = cli_cancellation_token()?;
+    let report = if forced_msi {
+        wcleaner_engine::execute_forced_msi_uninstall_stage(
+            &mut store,
+            &plan,
+            &approval,
+            &mut executor,
+            &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+            now,
+        )?
+    } else {
+        wcleaner_engine::execute_vendor_uninstall_stage(
+            &mut store,
+            &plan,
+            &approval,
+            &mut executor,
+            &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+            now,
+        )?
+    };
+    Ok(serde_json::json!({
+        "restore_point": restore_point,
+        "forced_msi": forced_msi,
+        "stable_ids": stable_id,
+        "vendor": report,
+    }))
+}
+
 fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1351,131 +1535,16 @@ fn run() -> anyhow::Result<()> {
                     allow_restore_point_unavailable,
                 },
         } => {
-            if !approve {
-                return Err(approval_required(
-                    "vendor uninstall execution requires --approve after reviewing the exact target",
-                ));
-            }
             let entries = wcleaner_windows::discover_desktop_installs()?;
-            let mut seen_stable_ids = std::collections::BTreeSet::new();
-            let mut selected_entries = Vec::new();
-            for stable_id in &stable_id {
-                if !seen_stable_ids.insert(stable_id.clone()) {
-                    return Err(target_invalid(format!(
-                        "duplicate stable install ID in batch: {stable_id}"
-                    )));
-                }
-                let matches = entries
-                    .iter()
-                    .filter(|entry| entry.stable_id == *stable_id)
-                    .collect::<Vec<_>>();
-                if matches.len() != 1 {
-                    return Err(target_invalid(format!(
-                        "stable install ID must resolve to exactly one entry, found {}: {stable_id}",
-                        matches.len()
-                    )));
-                }
-                selected_entries.push((*matches[0]).clone());
-            }
-            if selected_entries
-                .windows(2)
-                .any(|pair| pair[0].account_scope != pair[1].account_scope)
-            {
-                return Err(target_invalid(
-                    "batch vendor uninstall entries must share one account scope",
-                ));
-            }
-            for entry in &selected_entries {
-                if forced_msi {
-                    wcleaner_windows::resolve_forced_msi_uninstall_invocation(
-                        &entries,
-                        &entry.stable_id,
-                    )
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                } else {
-                    wcleaner_windows::resolve_vendor_uninstall_invocation(
-                        &entries,
-                        &entry.stable_id,
-                    )
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                }
-            }
-            let Some(first_entry) = selected_entries.first() else {
-                return Err(target_invalid("at least one stable install ID is required"));
-            };
-            let user_sid = wcleaner_windows::current_user_sid()
-                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            let plan = wcleaner_core::OperationPlan {
-                id: format!(
-                    "cli-vendor-uninstall-{}",
-                    wcleaner_core::stable_hex_digest(
-                        format!("{}|{now}|{user_sid}", stable_id.join(";")).as_bytes()
-                    )
-                ),
-                module: wcleaner_core::Module::DesktopUninstall,
-                account_scope: first_entry.account_scope.clone(),
-                scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
-                targets: selected_entries
-                    .iter()
-                    .map(wcleaner_core::install_entry_cleanup_target)
-                    .collect(),
-                requested_by_sid: user_sid.clone(),
-                created_epoch_seconds: now,
-            };
-            let approval = wcleaner_core::Approval {
-                operation_id: plan.id.clone(),
-                plan_fingerprint: plan.fingerprint(),
-                account_scope: plan.account_scope.clone(),
-                granted_by_sid: user_sid,
-                expires_epoch_seconds: now + 300,
-            };
-            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
-            let restore_point = match executor.create_restore_point() {
-                Ok(receipt) => receipt,
-                Err(error) if allow_restore_point_unavailable => serde_json::json!({
-                    "status": "unavailable",
-                    "error": error,
-                    "protection_created": false,
-                }),
-                Err(error) => {
-                    return Err(blocked_by_state(format!(
-                        "restore point preflight failed; uninstall was not started: {error}"
-                    )));
-                }
-            };
-            let mut store = wcleaner_storage::Store::open(&database)?;
-            let cancellation = cli_cancellation_token()?;
-            let report = if forced_msi {
-                wcleaner_engine::execute_forced_msi_uninstall_stage(
-                    &mut store,
-                    &plan,
-                    &approval,
-                    &mut executor,
-                    &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
-                    now,
-                )?
-            } else {
-                wcleaner_engine::execute_vendor_uninstall_stage(
-                    &mut store,
-                    &plan,
-                    &approval,
-                    &mut executor,
-                    &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
-                    now,
-                )?
-            };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "restore_point": restore_point,
-                    "forced_msi": forced_msi,
-                    "stable_ids": stable_id,
-                    "vendor": report,
-                }))?
-            );
+            let output = execute_vendor_uninstall_batch(
+                &entries,
+                &stable_id,
+                &database,
+                approve,
+                forced_msi,
+                allow_restore_point_unavailable,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&output)?);
         }
         Command::Uninstall {
             command:
@@ -1720,6 +1789,46 @@ fn run() -> anyhow::Result<()> {
             let entries = wcleaner_windows::discover_desktop_installs()?;
             let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
             println!("{}", serde_json::to_string_pretty(&windows)?);
+        }
+        Command::Hunter {
+            command:
+                HunterCommand::Uninstall {
+                    pid,
+                    stable_id,
+                    approve,
+                    forced_msi,
+                    allow_restore_point_unavailable,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "hunter uninstall requires --approve after reviewing the live window identity",
+                ));
+            }
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
+            let (stable_id, matching_windows) =
+                resolve_hunter_stable_id(&windows, pid, stable_id.as_deref())?;
+            let output = execute_vendor_uninstall_batch(
+                &entries,
+                std::slice::from_ref(&stable_id),
+                &database,
+                approve,
+                forced_msi,
+                allow_restore_point_unavailable,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "hunter": {
+                        "pid": pid,
+                        "stable_id": stable_id,
+                        "windows": matching_windows,
+                    },
+                    "execution": output,
+                }))?
+            );
         }
         Command::Inventory {
             command: InventoryCommand::Details { stable_id },
@@ -3401,6 +3510,35 @@ fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hunter_resolution_rejects_ambiguous_or_changed_targets() {
+        let install = |stable_id: &str| wcleaner_windows::HunterInstallMatch {
+            stable_id: stable_id.into(),
+            display_name: stable_id.into(),
+            install_location: r"C:\Fixture".into(),
+        };
+        let mut window = wcleaner_windows::HunterWindowIdentity {
+            hwnd: 1,
+            title: "Fixture".into(),
+            process_id: 42,
+            process_path: Some(r"C:\Fixtureixture.exe".into()),
+            install_matches: vec![install("one"), install("two")],
+            ambiguous: true,
+        };
+        assert!(resolve_hunter_stable_id(std::slice::from_ref(&window), 42, None).is_err());
+        assert!(resolve_hunter_stable_id(std::slice::from_ref(&window), 42, Some("one")).is_ok());
+        assert!(
+            resolve_hunter_stable_id(std::slice::from_ref(&window), 42, Some("other")).is_err()
+        );
+        window.install_matches = vec![install("one")];
+        window.ambiguous = false;
+        let (stable_id, windows) =
+            resolve_hunter_stable_id(std::slice::from_ref(&window), 42, None).unwrap();
+        assert_eq!(stable_id, "one");
+        assert_eq!(windows.len(), 1);
+        assert!(resolve_hunter_stable_id(std::slice::from_ref(&window), 43, None).is_err());
+    }
 
     #[test]
     fn cancelled_elevation_maps_to_stable_cancelled_exit() {
