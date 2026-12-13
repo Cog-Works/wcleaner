@@ -1,3 +1,4 @@
+use crate::validate_backup_id;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -59,6 +60,8 @@ pub enum RegistryBackupError {
     CorruptBackup,
     #[error("registry backup belongs to a different machine")]
     WrongMachine,
+    #[error("registry backup id is invalid")]
+    InvalidBackupId,
 }
 
 pub trait RegistryBackupIo {
@@ -125,8 +128,12 @@ pub fn restore_registry_backup(
     vault: &Path,
     backup_id: &str,
 ) -> Result<RegistryKeySnapshot, RegistryBackupError> {
+    crate::validate_backup_id(backup_id).map_err(|_| RegistryBackupError::InvalidBackupId)?;
     let root = registry_backup_root(vault, backup_id);
     let (manifest, snapshot) = verify_registry_backup_at(&root)?;
+    if manifest.backup_id != backup_id {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
     if manifest.machine_fingerprint != io.machine_fingerprint() {
         return Err(RegistryBackupError::WrongMachine);
     }
@@ -140,7 +147,11 @@ pub fn verify_registry_backup(
     vault: &Path,
     backup_id: &str,
 ) -> Result<RegistryBackupManifest, RegistryBackupError> {
+    validate_backup_id(backup_id).map_err(|_| RegistryBackupError::InvalidBackupId)?;
     let (manifest, _) = verify_registry_backup_at(&registry_backup_root(vault, backup_id))?;
+    if manifest.backup_id != backup_id {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
     Ok(manifest)
 }
 
@@ -298,6 +309,15 @@ mod tests {
             restore_registry_backup(&mut registry, temp.path(), &manifest.backup_id).unwrap();
         assert_eq!(restored, snapshot());
         assert_eq!(registry.restored, Some(snapshot()));
+    }
+
+    #[test]
+    fn traversal_registry_backup_ids_are_rejected_before_vault_access() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            verify_registry_backup(temp.path(), "../outside"),
+            Err(RegistryBackupError::InvalidBackupId)
+        ));
     }
 
     #[test]

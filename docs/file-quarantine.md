@@ -6,6 +6,8 @@ The vault currently supports recoverable file and directory quarantine for appro
 
 ## Current guarantees
 
+- Backup IDs are restricted to lowercase alphanumeric, hyphen, and underscore characters before vault paths are formed; traversal and malformed IDs are rejected before vault access.
+
 - Sources are copied into a staging area, hashed with SHA-256, verified, committed with a format-versioned manifest, and only then removed from the source location.
 - Verification failure or copy failure blocks source deletion.
 - Restores verify every backup hash before writing and refuse to replace an existing destination.

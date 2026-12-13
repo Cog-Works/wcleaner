@@ -33,6 +33,8 @@ pub enum BackupError {
     RestoreTargetExists(String),
     #[error("backup manifest is invalid or unsupported")]
     InvalidManifest,
+    #[error("backup id is invalid")]
+    InvalidBackupId,
     #[error("manifest contains an unsafe backup path")]
     UnsafeBackupPath,
     #[error("backup is missing or incomplete")]
@@ -64,6 +66,7 @@ pub struct BackupManifest {
 
 impl BackupManifest {
     pub fn load(vault: &Path, backup_id: &str) -> Result<Self, BackupError> {
+        validate_backup_id(backup_id)?;
         let manifest: Self = serde_json::from_str(&fs::read_to_string(
             backup_root(vault, backup_id).join("manifest.json"),
         )?)?;
@@ -217,9 +220,23 @@ pub fn restore_backup(
 }
 
 pub fn verify_backup(vault: &Path, backup_id: &str) -> Result<BackupManifest, BackupError> {
+    validate_backup_id(backup_id)?;
     let manifest = BackupManifest::load(vault, backup_id)?;
     verify_backup_entries(&backup_root(vault, backup_id), &manifest.entries)?;
     Ok(manifest)
+}
+
+pub fn validate_backup_id(backup_id: &str) -> Result<(), BackupError> {
+    let valid = !backup_id.is_empty()
+        && backup_id.len() <= 128
+        && backup_id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(BackupError::InvalidBackupId)
+    }
 }
 
 fn backup_root(vault: &Path, backup_id: &str) -> PathBuf {
@@ -569,6 +586,17 @@ mod tests {
     impl DiskSpaceProbe for DenySpaceProbe {
         fn ensure_free_space(&self, _vault: &Path, _required_bytes: u64) -> Result<(), String> {
             Err("test disk full".into())
+        }
+    }
+
+    #[test]
+    fn traversal_backup_ids_are_rejected_before_vault_access() {
+        let temp = tempfile::tempdir().unwrap();
+        for backup_id in ["..", "../outside", "UPPER", "with/slash"] {
+            assert!(matches!(
+                verify_backup(temp.path(), backup_id),
+                Err(BackupError::InvalidBackupId)
+            ));
         }
     }
 

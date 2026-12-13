@@ -6,6 +6,8 @@ Registry backup uses typed snapshots rather than text exports. The vault records
 
 ## Current guarantees
 
+- Backup IDs are restricted to lowercase alphanumeric, hyphen, and underscore characters before vault paths are formed, and directory names must match their signed manifest ID.
+
 - Snapshots preserve strings, expandable strings, multi-strings, DWORD/QWORD values, binary values, unknown value types, nested keys, and registry-view identity.
 - Backup verification fails on missing, corrupt, altered, wrong-view, or wrong-key snapshots.
 - Restoration rejects backups from another machine fingerprint before writing.
