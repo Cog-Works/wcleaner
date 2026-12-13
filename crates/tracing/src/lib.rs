@@ -292,6 +292,7 @@ pub fn validate_normalized_trace(
             ));
         }
         previous = Some(record.sequence);
+        validate_before_state_evidence(record.before_state.as_ref())?;
         validate_record_review_evidence(record)?;
         validate_replay_disposition(record)?;
         validate_normalized_operation_target(&record.operation, &record.target)?;
@@ -313,6 +314,26 @@ pub fn validate_normalized_trace(
     if contains_unredacted_identity(&value) {
         return Err(invalid(
             "normalized trace contains potential unredacted user or machine identity",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_before_state_evidence(
+    before_state: Option<&TraceBeforeState>,
+) -> Result<(), TraceValidationError> {
+    let digest = match before_state {
+        Some(TraceBeforeState::File { sha256, .. })
+        | Some(TraceBeforeState::RegistryValue { sha256, .. }) => sha256,
+        _ => return Ok(()),
+    };
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(TraceValidationError::InvalidNormalizedTrace(
+            "before-state digest is not canonical lowercase SHA-256 hex".into(),
         ));
     }
     Ok(())
@@ -876,7 +897,7 @@ mod tests {
     fn file_before() -> TraceBeforeState {
         TraceBeforeState::File {
             len_bytes: 12,
-            sha256: "abc123".into(),
+            sha256: "a".repeat(64),
             readonly: false,
             is_dir: false,
         }
@@ -1036,6 +1057,20 @@ mod tests {
             Err(TraceValidationError::InvalidNormalizedTrace(_))
         ));
 
+        let mut invalid_digest = normalized.clone();
+        invalid_digest.records[0].operation = NormalizedOperation::Modify;
+        invalid_digest.records[0].before_state = Some(file_before());
+        let Some(TraceBeforeState::File { sha256, .. }) =
+            &mut invalid_digest.records[0].before_state
+        else {
+            panic!("expected file before-state");
+        };
+        *sha256 = "not-a-sha256-digest".into();
+        assert!(matches!(
+            validate_normalized_trace(&invalid_digest, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
         let mut invalid_path = normalized.clone();
         let NormalizedTarget::File { path, .. } = &mut invalid_path.records[0].target else {
             panic!("fixture target must be a file");
@@ -1145,7 +1180,7 @@ mod tests {
             },
             before_state: Some(TraceBeforeState::RegistryValue {
                 data_type: "string".into(),
-                sha256: "abc123".into(),
+                sha256: "a".repeat(64),
             }),
             ownership_confidence: Confidence::Medium,
             shared_resource: false,
