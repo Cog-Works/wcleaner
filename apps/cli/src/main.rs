@@ -236,6 +236,20 @@ fn cleanup_target_set_fingerprint(targets: &[wcleaner_core::CleanupTarget]) -> S
     wcleaner_core::approval_fingerprint(encoded.join("\n").as_bytes())
 }
 
+fn require_reviewed_target_set(
+    targets: &[wcleaner_core::CleanupTarget],
+    approval_fingerprint: &str,
+    operation_name: &str,
+) -> anyhow::Result<()> {
+    let actual_fingerprint = cleanup_target_set_fingerprint(targets);
+    if approval_fingerprint != actual_fingerprint {
+        return Err(approval_required(format!(
+            "{operation_name} target set changed since review; rerun scan and pass the new approval fingerprint (expected {approval_fingerprint}, actual {actual_fingerprint})"
+        )));
+    }
+    Ok(())
+}
+
 fn automatic_junk_targets(
     report: &wcleaner_scanner::FileScanReport,
 ) -> Vec<wcleaner_core::CleanupTarget> {
@@ -523,6 +537,8 @@ enum PrivacyHistoryCommand {
         database: PathBuf,
         #[arg(long)]
         approve: bool,
+        #[arg(long)]
+        approval_fingerprint: String,
     },
 }
 
@@ -811,19 +827,58 @@ fn measure_privacy_categories(
                 cancel_after_entries: None,
                 cancel_requested: None,
             });
+            let exact_targets = cleanup_targets_for_path(&path).unwrap_or_default();
             serde_json::json!({
                 "category": category,
                 "path": path,
                 "logical_bytes": report.candidates.iter().map(|candidate| candidate.logical_bytes).sum::<u64>(),
                 "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&report),
                 "entries": report.candidates.len(),
+                "approval_fingerprint": cleanup_target_set_fingerprint(&exact_targets),
+                "approved_target_count": exact_targets.len(),
                 "issues": report.issues,
                 "truncated": report.truncated,
-                "content_enumerated": false,
+                "content_enumerated": true,
                 "read_only": true
             })
         })
         .collect::<Vec<_>>()
+}
+
+fn office_history_targets(category: &str) -> anyhow::Result<Vec<wcleaner_core::CleanupTarget>> {
+    match category {
+        "office-recent" => {
+            let Some(base) = std::env::var_os("APPDATA") else {
+                return Err(target_invalid(
+                    "Office history category base path is unavailable",
+                ));
+            };
+            let path = PathBuf::from(base).join(r"Microsoft\Office\Recent");
+            if !path.exists() {
+                Ok(Vec::new())
+            } else {
+                cleanup_targets_for_path(&path)
+            }
+        }
+        "file-mru" => {
+            let mut targets = Vec::new();
+            for key in wcleaner_windows::discover_office_mru_registry_keys() {
+                for value_name in wcleaner_windows::office_mru_value_names(&key.key_path)
+                    .map_err(|error| anyhow::anyhow!(error))?
+                {
+                    targets.push(wcleaner_core::CleanupTarget::RegistryValue {
+                        key_path: key.key_path.clone(),
+                        value_name,
+                        view: wcleaner_core::RegistryView::X64,
+                    });
+                }
+            }
+            Ok(targets)
+        }
+        _ => Err(target_invalid(format!(
+            "unsupported Office history category: {category}"
+        ))),
+    }
 }
 
 fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
@@ -1762,7 +1817,7 @@ fn run() -> anyhow::Result<()> {
                         "entries": report.candidates.len(),
                         "issues": report.issues,
                         "truncated": report.truncated,
-                        "content_enumerated": false,
+                        "content_enumerated": true,
                         "read_only": true,
                         "browser_running": browser_running,
                         "running_process_ids": running_process_ids,
@@ -2487,12 +2542,7 @@ fn run() -> anyhow::Result<()> {
                         .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
             });
             let targets = automatic_junk_targets(&filtered);
-            let actual_fingerprint = cleanup_target_set_fingerprint(&targets);
-            if approval_fingerprint != actual_fingerprint {
-                return Err(approval_required(format!(
-                    "junk cleanup target set changed since review; rerun junk scan and pass the new approval fingerprint (expected {approval_fingerprint}, actual {actual_fingerprint})"
-                )));
-            }
+            require_reviewed_target_set(&targets, &approval_fingerprint, "junk cleanup")?;
             if targets.is_empty() {
                 println!(
                     "{}",
@@ -2769,6 +2819,7 @@ fn run() -> anyhow::Result<()> {
                     category,
                     database,
                     approve,
+                    approval_fingerprint,
                 },
         } => {
             if !approve {
@@ -2802,6 +2853,11 @@ fn run() -> anyhow::Result<()> {
                 return Ok(());
             }
             let targets = cleanup_targets_for_path(&path)?;
+            require_reviewed_target_set(
+                &targets,
+                &approval_fingerprint,
+                "Windows history cleanup",
+            )?;
             if targets.is_empty() {
                 println!(
                     "{}",
@@ -2828,6 +2884,7 @@ fn run() -> anyhow::Result<()> {
                     category,
                     database,
                     approve,
+                    approval_fingerprint,
                 },
         } => {
             if !approve {
@@ -2845,41 +2902,8 @@ fn run() -> anyhow::Result<()> {
                         .collect::<Vec<_>>()
                 )));
             }
-            let targets = match category.as_str() {
-                "office-recent" => {
-                    let Some(base) = std::env::var_os("APPDATA") else {
-                        return Err(target_invalid(
-                            "Office history category base path is unavailable",
-                        ));
-                    };
-                    let path = PathBuf::from(base).join(r"Microsoft\Office\Recent");
-                    if !path.exists() {
-                        Vec::new()
-                    } else {
-                        cleanup_targets_for_path(&path)?
-                    }
-                }
-                "file-mru" => {
-                    let mut targets = Vec::new();
-                    for key in wcleaner_windows::discover_office_mru_registry_keys() {
-                        for value_name in wcleaner_windows::office_mru_value_names(&key.key_path)
-                            .map_err(|error| anyhow::anyhow!(error))?
-                        {
-                            targets.push(wcleaner_core::CleanupTarget::RegistryValue {
-                                key_path: key.key_path.clone(),
-                                value_name,
-                                view: wcleaner_core::RegistryView::X64,
-                            });
-                        }
-                    }
-                    targets
-                }
-                _ => {
-                    return Err(target_invalid(format!(
-                        "unsupported Office history category: {category}"
-                    )));
-                }
-            };
+            let targets = office_history_targets(&category)?;
+            require_reviewed_target_set(&targets, &approval_fingerprint, "Office history cleanup")?;
             if targets.is_empty() {
                 println!(
                     "{}",
@@ -2934,15 +2958,18 @@ fn run() -> anyhow::Result<()> {
                 privacy_categories(&[("office-recent", "APPDATA", r"Microsoft\Office\Recent")]);
             let file_categories = measure_privacy_categories(categories, max_depth, max_entries);
             let registry_mru_keys = wcleaner_windows::discover_office_mru_registry_keys();
+            let file_mru_targets = office_history_targets("file-mru")?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "file_categories": file_categories,
                     "registry_mru_keys": registry_mru_keys,
+                    "file_mru_approval_fingerprint": cleanup_target_set_fingerprint(&file_mru_targets),
+                    "file_mru_target_count": file_mru_targets.len(),
                     "office_running": !wcleaner_windows::office_processes_running().is_empty(),
                     "running_process_ids": wcleaner_windows::office_processes_running().iter().map(|process| process.process_id).collect::<Vec<_>>(),
                     "delete_blocked_when_running": true,
-                    "registry_values_enumerated": false,
+                    "registry_values_enumerated": true,
                     "content_enumerated": false,
                     "read_only": true,
                 }))?
