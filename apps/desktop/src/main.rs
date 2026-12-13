@@ -686,6 +686,7 @@ struct BackupRow {
     operation_id: String,
     source: String,
     detail: String,
+    verification: String,
     created_epoch_seconds: u64,
 }
 
@@ -695,13 +696,20 @@ fn load_backup_rows() -> Vec<BackupRow> {
         .join("BackupVault");
     let mut rows = Vec::new();
     if let Ok(catalog) = wcleaner_backup::list_file_backups(&vault) {
-        rows.extend(catalog.backups.into_iter().map(|backup| BackupRow {
-            kind: "file",
-            backup_id: backup.backup_id,
-            operation_id: backup.operation_id,
-            detail: format!("{} entries", backup.entries.len()),
-            source: backup.original_path,
-            created_epoch_seconds: backup.created_epoch_seconds,
+        rows.extend(catalog.backups.into_iter().map(|backup| {
+            let verification = match wcleaner_backup::verify_backup(&vault, &backup.backup_id) {
+                Ok(_) => "verified".to_string(),
+                Err(error) => format!("verification failed: {error}"),
+            };
+            BackupRow {
+                kind: "file",
+                backup_id: backup.backup_id,
+                operation_id: backup.operation_id,
+                detail: format!("{} entries", backup.entries.len()),
+                verification,
+                source: backup.original_path,
+                created_epoch_seconds: backup.created_epoch_seconds,
+            }
         }));
         rows.extend(
             catalog
@@ -712,19 +720,30 @@ fn load_backup_rows() -> Vec<BackupRow> {
                     detail: "corrupt backup".into(),
                     backup_id,
                     operation_id: "unknown".into(),
+                    verification: "corrupt catalog entry".into(),
                     source: "unavailable".into(),
                     created_epoch_seconds: 0,
                 }),
         );
     }
     if let Ok(catalog) = wcleaner_backup::registry::list_registry_backups(&vault) {
-        rows.extend(catalog.backups.into_iter().map(|backup| BackupRow {
-            kind: "registry",
-            backup_id: backup.backup_id,
-            operation_id: backup.operation_id,
-            detail: format!("{:?} · hash {}", backup.view, &backup.snapshot_sha256[..8]),
-            source: backup.key_path,
-            created_epoch_seconds: backup.created_epoch_seconds,
+        rows.extend(catalog.backups.into_iter().map(|backup| {
+            let verification = match wcleaner_backup::registry::verify_registry_backup(
+                &vault,
+                &backup.backup_id,
+            ) {
+                Ok(_) => "verified".to_string(),
+                Err(error) => format!("verification failed: {error}"),
+            };
+            BackupRow {
+                kind: "registry",
+                backup_id: backup.backup_id,
+                operation_id: backup.operation_id,
+                detail: format!("{:?} · hash {}", backup.view, &backup.snapshot_sha256[..8]),
+                verification,
+                source: backup.key_path,
+                created_epoch_seconds: backup.created_epoch_seconds,
+            }
         }));
         rows.extend(
             catalog
@@ -735,6 +754,7 @@ fn load_backup_rows() -> Vec<BackupRow> {
                     detail: "corrupt backup".into(),
                     backup_id,
                     operation_id: "unknown".into(),
+                    verification: "corrupt catalog entry".into(),
                     source: "unavailable".into(),
                     created_epoch_seconds: 0,
                 }),
@@ -772,8 +792,11 @@ fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
                         .child(text(backup.source).text_size(15.))
                         .child(
                             text(format!(
-                                "{} · {} · operation {}",
-                                backup.kind, backup.detail, backup.operation_id
+                                "{} · {} · {} · operation {}",
+                                backup.kind,
+                                backup.detail,
+                                backup.verification,
+                                backup.operation_id
                             ))
                             .text_size(12.),
                         ),
@@ -786,7 +809,7 @@ fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
         .h_full()
         .gap(6.)
         .child(text(format!(
-            "{} backups shown; read-only catalog",
+            "{} backups shown; verification is read-only",
             rows.len()
         )))
         .children_vec(rows)

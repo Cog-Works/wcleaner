@@ -11,13 +11,13 @@ Implemented:
 
 Explicit gaps:
 
-- No zgx Backup Manager screen, retention policy, storage settings UI, or operation-journal linking exists yet.
+- No zgx Backup Manager restore/purge actions, retention policy controls, storage settings UI, or operation-journal linking exists yet.
 - Full-key registry restoration remains broad by design. Selective registry-value backups restore only approved values and preserve siblings, but exact leaf-absence restoration remains incomplete.
 - Vendor uninstaller changes remain separate and are not represented as reversible backup entries.
 - CLI restore runs in the invoking security context. Production rollback should route through the authenticated elevated worker when elevated ownership or ACL restoration is required.
 - Shell Recycle Bin integration, alternate streams, timestamps, and offline recovery media guidance remain incomplete.
 
-A read-only zgx Backup Manager catalog page now lists file and registry backups, corrupt backup IDs, operation IDs, source paths, entry counts, and registry snapshot hashes. Restore/purge actions remain unavailable in the GUI pending confirmation and recovery workflow wiring.
+A read-only zgx Backup Manager catalog page now lists file and registry backups, corrupt backup IDs, operation IDs, source paths, entry counts, registry snapshot hashes, and per-backup verification status computed in the existing background inventory load. Restore/purge actions remain unavailable in the GUI pending confirmation and recovery workflow wiring.
 
 CLI verification commands now expose the same hash/manifest validation used before restore: `backup verify-file` and `backup verify-registry`. They are read-only and fail closed for missing/corrupt/invalid backups.
 
