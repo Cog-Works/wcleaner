@@ -611,6 +611,60 @@ fn copy_directory_verified(
 }
 
 #[cfg(windows)]
+fn reject_hard_linked_file(path: &Path) -> Result<(), BackupError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: `wide` is null-terminated UTF-16. No access is requested; sharing
+    // permits normal concurrent file use, and the returned handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is valid and `info` is writable for the duration of the call.
+    let result = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    // SAFETY: `handle` is a valid file handle closed exactly once.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if result == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(BackupError::UnsupportedMetadata(format!(
+            "{} has {} hard links; backup would not preserve link identity",
+            path.display(),
+            info.nNumberOfLinks
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn reject_hard_linked_file(_path: &Path) -> Result<(), BackupError> {
+    Ok(())
+}
+
+#[cfg(windows)]
 fn reject_alternate_streams(path: &Path) -> Result<(), BackupError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -679,6 +733,7 @@ fn copy_file_verified(
     security_io: Option<&dyn SecurityMetadataIo>,
 ) -> Result<(), BackupError> {
     reject_alternate_streams(source)?;
+    reject_hard_linked_file(source)?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1309,6 +1364,28 @@ mod tests {
             Err(BackupError::EmptySelection)
         ));
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn quarantine_rejects_hard_linked_files_before_source_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("linked.txt");
+        let sibling_link = temp.path().join("linked-sibling.txt");
+        let vault = temp.path().join("vault");
+        std::fs::write(&source, b"linked").unwrap();
+        std::fs::hard_link(&source, &sibling_link).unwrap();
+        let error = quarantine_path(
+            &source,
+            &vault,
+            "operation",
+            &target(&source),
+            1,
+            &AllowSpaceProbe,
+        )
+        .unwrap_err();
+        assert!(matches!(error, BackupError::UnsupportedMetadata(_)));
+        assert_eq!(std::fs::read(&source).unwrap(), b"linked");
+        assert_eq!(std::fs::read(&sibling_link).unwrap(), b"linked");
     }
 
     #[test]
