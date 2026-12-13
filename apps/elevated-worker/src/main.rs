@@ -20,7 +20,12 @@ impl wcleaner_backup::DiskSpaceProbe for WorkerDiskSpaceProbe {
     }
 }
 
+static BACKUP_VAULT_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
 fn backup_vault_path() -> std::path::PathBuf {
+    if let Some(path) = BACKUP_VAULT_OVERRIDE.get() {
+        return path.clone();
+    }
     if let Some(path) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
         return std::path::PathBuf::from(path);
     }
@@ -1275,10 +1280,21 @@ fn main() -> anyhow::Result<()> {
         .init();
     let args = std::env::args().collect::<Vec<_>>();
     if args.len() == 3 && args[1] == "--ipc" {
+        wcleaner_backup::validate_backup_vault_path(&backup_vault_path())
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        return serve_authenticated_ipc(std::path::Path::new(&args[2]));
+    }
+    if args.len() == 5 && args[1] == "--ipc" && args[3] == "--vault" {
+        let vault = std::path::PathBuf::from(&args[4]);
+        wcleaner_backup::validate_backup_vault_path(&vault)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        BACKUP_VAULT_OVERRIDE
+            .set(vault)
+            .map_err(|_| anyhow::anyhow!("backup vault override initialized twice"))?;
         return serve_authenticated_ipc(std::path::Path::new(&args[2]));
     }
     if args.len() == 1 {
         return serve_stdio();
     }
-    anyhow::bail!("usage: wcleaner-elevated-worker [--ipc SECRET_FILE]");
+    anyhow::bail!("usage: wcleaner-elevated-worker [--ipc SECRET_FILE [--vault VAULT_PATH]]");
 }

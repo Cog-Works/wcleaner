@@ -2600,7 +2600,20 @@ pub fn launch_bundled_elevated_worker(
     }
     let worker_wide = registry_wide(&worker.to_string_lossy());
     let verb_wide = registry_wide("runas");
-    let parameters = format!("--ipc \"{}\"", secret_path.to_string_lossy());
+    let vault_parameter = match std::env::var_os("WCLEANER_BACKUP_VAULT") {
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            wcleaner_backup::validate_backup_vault_path(&path)
+                .map_err(|error| ElevatedLaunchError::Failed(error.to_string()))?;
+            format!(" --vault \"{}\"", path.display())
+        }
+        None => String::new(),
+    };
+    let parameters = format!(
+        "--ipc \"{}\"{}",
+        secret_path.to_string_lossy(),
+        vault_parameter
+    );
     let parameters_wide = registry_wide(&parameters);
     let directory_wide = registry_wide(
         &worker

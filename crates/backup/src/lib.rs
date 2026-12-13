@@ -46,6 +46,8 @@ pub enum BackupError {
     UnsupportedMetadata(String),
     #[error("invalid secure-erasure target: {0}")]
     InvalidErasureTarget(String),
+    #[error("invalid backup vault path: {0}")]
+    InvalidVaultPath(String),
     #[error("restore selection matched no backup entries")]
     EmptySelection,
 }
@@ -632,6 +634,26 @@ pub fn validate_backup_id(backup_id: &str) -> Result<(), BackupError> {
     } else {
         Err(BackupError::InvalidBackupId)
     }
+}
+
+pub fn validate_backup_vault_path(path: &Path) -> Result<(), BackupError> {
+    let display = path.display().to_string();
+    if display.is_empty()
+        || display
+            .chars()
+            .any(|character| character.is_control() || character == '"')
+    {
+        return Err(BackupError::InvalidVaultPath(display));
+    }
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(BackupError::InvalidVaultPath(display));
+    }
+    Ok(())
 }
 
 fn backup_root(vault: &Path, backup_id: &str) -> PathBuf {
@@ -1811,5 +1833,26 @@ mod tests {
         ));
         assert_eq!(fs::read_to_string(&source).unwrap(), "original");
         assert!(!vault.join("backups").exists());
+    }
+    #[test]
+    fn backup_vault_paths_are_absolute_leaf_paths_without_traversal_or_quotes() {
+        validate_backup_vault_path(Path::new(r"C:\BackupVault")).unwrap();
+        for path in [
+            Path::new(r"C:"),
+            Path::new(r"relative\vault"),
+            Path::new(r"C:\vault\..\other"),
+        ] {
+            assert!(matches!(
+                validate_backup_vault_path(path),
+                Err(BackupError::InvalidVaultPath(_))
+            ));
+        }
+        assert!(matches!(
+            validate_backup_vault_path(Path::new(&format!(
+                "C:{}bad\"quote",
+                std::path::MAIN_SEPARATOR
+            ))),
+            Err(BackupError::InvalidVaultPath(_))
+        ));
     }
 }

@@ -544,6 +544,13 @@ fn default_history_database() -> PathBuf {
     }
 }
 
+fn resolve_backup_vault(vault: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let vault = vault.unwrap_or_else(default_backup_vault);
+    wcleaner_backup::validate_backup_vault_path(&vault)
+        .map_err(|error| target_invalid(error.to_string()))?;
+    Ok(vault)
+}
+
 fn default_backup_vault() -> PathBuf {
     if let Some(path) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
         return PathBuf::from(path);
@@ -3220,7 +3227,7 @@ fn run() -> anyhow::Result<()> {
         Command::Backup {
             command: BackupCommand::ListFiles { vault },
         } => {
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&wcleaner_backup::list_file_backups(&vault)?)?
@@ -3229,7 +3236,7 @@ fn run() -> anyhow::Result<()> {
         Command::Backup {
             command: BackupCommand::ListRegistry { vault },
         } => {
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&wcleaner_backup::registry::list_registry_backups(
@@ -3240,7 +3247,7 @@ fn run() -> anyhow::Result<()> {
         Command::Backup {
             command: BackupCommand::StorageInfo { vault },
         } => {
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             let files = wcleaner_backup::list_file_backups(&vault)?;
             let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
             let mut vault_bytes = 0u64;
@@ -3284,7 +3291,7 @@ fn run() -> anyhow::Result<()> {
                     target_invalid(format!("operation id not found in history: {operation_id}"))
                 })?;
             let mut output = export_history(&[record], include_targets);
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             attach_backup_links(&mut output, &vault)?;
             let files = wcleaner_backup::list_file_backups(&vault)?;
             let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
@@ -3340,14 +3347,14 @@ fn run() -> anyhow::Result<()> {
         Command::Backup {
             command: BackupCommand::VerifyFile { vault, backup_id },
         } => {
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             let manifest = wcleaner_backup::verify_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
         }
         Command::Backup {
             command: BackupCommand::VerifyRegistry { vault, backup_id },
         } => {
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             let manifest = wcleaner_backup::registry::verify_registry_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
         }
@@ -3359,7 +3366,7 @@ fn run() -> anyhow::Result<()> {
                     select,
                 },
         } => {
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             let selection = (!select.is_empty()).then_some(select.as_slice());
             let manifest = wcleaner_backup::restore_backup_selective_with_security(
                 &vault,
@@ -3374,7 +3381,7 @@ fn run() -> anyhow::Result<()> {
         Command::Backup {
             command: BackupCommand::RestoreRegistry { vault, backup_id },
         } => {
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             let mut io = wcleaner_windows::WindowsRegistryBackupIo::default();
             let snapshot =
                 wcleaner_backup::registry::restore_registry_backup(&mut io, &vault, &backup_id)?;
@@ -3394,7 +3401,7 @@ fn run() -> anyhow::Result<()> {
                     "purging backups by age requires --confirm",
                 ));
             }
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
@@ -3463,7 +3470,7 @@ fn run() -> anyhow::Result<()> {
                     "backup is referenced by an unfinished operation; purge refused",
                 ));
             }
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             let purged = wcleaner_backup::purge_file_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&purged)?);
         }
@@ -3484,7 +3491,7 @@ fn run() -> anyhow::Result<()> {
                     "backup is referenced by an unfinished operation; purge refused",
                 ));
             }
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             let purged = wcleaner_backup::registry::purge_registry_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&purged)?);
         }
@@ -4710,7 +4717,7 @@ fn run() -> anyhow::Result<()> {
                 .map_err(|error| target_invalid(error.to_string()))?;
             let history = store.operation_history(limit)?;
             let mut output = export_history(&history, include_targets);
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             attach_backup_links(&mut output, &vault)?;
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
@@ -4731,7 +4738,7 @@ fn run() -> anyhow::Result<()> {
                     target_invalid(format!("operation id not found in history: {operation_id}"))
                 })?;
             let mut output = export_history(&[record], include_targets);
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             attach_backup_links(&mut output, &vault)?;
             println!("{}", serde_json::to_string_pretty(&output[0])?);
         }
@@ -4750,7 +4757,7 @@ fn run() -> anyhow::Result<()> {
                 .map_err(|error| target_invalid(error.to_string()))?;
             let history = store.operation_history(limit)?;
             let mut export = export_history(&history, include_targets);
-            let vault = vault.unwrap_or_else(default_backup_vault);
+            let vault = resolve_backup_vault(vault)?;
             attach_backup_links(&mut export, &vault)?;
             match format {
                 ExportFormat::Json => {
