@@ -2216,6 +2216,106 @@ pub fn resolve_revalidated_forced_msi_uninstall_invocations(
         .collect()
 }
 
+pub fn browser_privacy_category_relative_path(
+    browser: &wcleaner_browser::BrowserKind,
+    category: &str,
+) -> Result<&'static str, String> {
+    match browser {
+        wcleaner_browser::BrowserKind::Chrome
+        | wcleaner_browser::BrowserKind::Edge
+        | wcleaner_browser::BrowserKind::Opera => match category {
+            "history" => Ok("History"),
+            "cookies" => Ok("Network/Cookies"),
+            "cache" => Ok("Cache"),
+            "code-cache" => Ok("Code Cache"),
+            "local-storage" => Ok("Local Storage"),
+            "session-storage" => Ok("Session Storage"),
+            _ => Err(format!("unsupported Chromium privacy category: {category}")),
+        },
+        wcleaner_browser::BrowserKind::Firefox => match category {
+            "history" => Ok("places.sqlite"),
+            "cookies" => Ok("cookies.sqlite"),
+            "cache" => Ok("cache2"),
+            _ => Err(format!("unsupported Firefox privacy category: {category}")),
+        },
+        wcleaner_browser::BrowserKind::InternetExplorer => {
+            Err("Internet Explorer privacy cleanup is not implemented".into())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BrowserPrivacyTarget {
+    pub profile: wcleaner_browser::BrowserProfileRoot,
+    pub category_path: std::path::PathBuf,
+}
+
+pub fn resolve_browser_privacy_target(
+    browser_name: &str,
+    profile_id: &str,
+    expected_profile_root: &str,
+    category: &str,
+) -> Result<BrowserPrivacyTarget, String> {
+    let roots = browser_profile_roots_for_current_user();
+    let matches = roots
+        .into_iter()
+        .filter(|root| {
+            format!("{:?}", root.browser).eq_ignore_ascii_case(browser_name)
+                && root.profile_id == profile_id
+        })
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err(format!(
+            "browser/profile must resolve to exactly one profile, found {}",
+            matches.len()
+        ));
+    }
+    let profile = matches.into_iter().next().unwrap_or_else(|| unreachable!());
+    if wcleaner_core::normalize_path(&profile.root.to_string_lossy())
+        != wcleaner_core::normalize_path(expected_profile_root)
+    {
+        return Err("browser profile root changed since approval; mutation refused".into());
+    }
+    let relative = browser_privacy_category_relative_path(&profile.browser, category)?;
+    Ok(BrowserPrivacyTarget {
+        category_path: profile.root.join(relative),
+        profile,
+    })
+}
+
+pub fn cleanup_targets_for_path(
+    path: &std::path::Path,
+) -> Result<Vec<wcleaner_core::CleanupTarget>, String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if metadata.is_file() || metadata.file_type().is_symlink() {
+        return Ok(vec![wcleaner_core::CleanupTarget::File {
+            path: path.display().to_string(),
+        }]);
+    }
+    if !metadata.is_dir() {
+        return Err(format!(
+            "cleanup target is neither a file nor directory: {}",
+            path.display()
+        ));
+    }
+    let mut targets = Vec::new();
+    for child in std::fs::read_dir(path).map_err(|error| error.to_string())? {
+        let child = child.map_err(|error| error.to_string())?;
+        let child_path = child.path();
+        let metadata = std::fs::symlink_metadata(&child_path).map_err(|error| error.to_string())?;
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            targets.push(wcleaner_core::CleanupTarget::Directory {
+                path: child_path.display().to_string(),
+            });
+        } else {
+            targets.push(wcleaner_core::CleanupTarget::File {
+                path: child_path.display().to_string(),
+            });
+        }
+    }
+    Ok(targets)
+}
+
 pub fn browser_profile_roots_for_current_user() -> Vec<wcleaner_browser::BrowserProfileRoot> {
     let mut roots = Vec::new();
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
@@ -4020,6 +4120,61 @@ mod registry_encoding_tests {
             system_component: false,
             hidden: false,
         }
+    }
+
+    #[test]
+    fn browser_privacy_categories_are_browser_specific() {
+        assert_eq!(
+            browser_privacy_category_relative_path(&wcleaner_browser::BrowserKind::Edge, "cache")
+                .unwrap(),
+            "Cache"
+        );
+        assert_eq!(
+            browser_privacy_category_relative_path(
+                &wcleaner_browser::BrowserKind::Firefox,
+                "history"
+            )
+            .unwrap(),
+            "places.sqlite"
+        );
+        assert!(
+            browser_privacy_category_relative_path(
+                &wcleaner_browser::BrowserKind::Firefox,
+                "code-cache"
+            )
+            .is_err()
+        );
+        assert!(
+            browser_privacy_category_relative_path(
+                &wcleaner_browser::BrowserKind::InternetExplorer,
+                "history"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cleanup_targets_include_only_direct_children_of_selected_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("selected");
+        let child = selected.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("inside.txt"), b"inside").unwrap();
+        std::fs::write(selected.join("top.txt"), b"top").unwrap();
+        std::fs::write(temp.path().join("sibling.txt"), b"sibling").unwrap();
+        let targets = cleanup_targets_for_path(&selected).unwrap();
+        let paths = targets
+            .iter()
+            .map(|target| match target {
+                wcleaner_core::CleanupTarget::File { path }
+                | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().any(|path| path.ends_with("child")));
+        assert!(paths.iter().any(|path| path.ends_with("top.txt")));
+        assert!(!paths.iter().any(|path| path.ends_with("sibling.txt")));
     }
 
     #[test]

@@ -145,6 +145,12 @@ pub enum CleanupTarget {
         source: String,
         expected_enabled: bool,
     },
+    BrowserProfileCategoryCleanup {
+        browser: String,
+        profile_id: String,
+        profile_root: String,
+        category: String,
+    },
     InstallEntry {
         stable_id: StableInstallId,
         expected_identity_sha256: String,
@@ -292,6 +298,13 @@ pub enum PrivilegedOperation {
         source: String,
         expected_enabled: bool,
     },
+    CleanBrowserProfileCategory {
+        operation_id: OperationId,
+        browser: String,
+        profile_id: String,
+        profile_root: String,
+        category: String,
+    },
     RunVendorUninstaller {
         operation_id: OperationId,
     },
@@ -315,6 +328,7 @@ impl PrivilegedOperation {
             | Self::AddStartupEntry { operation_id, .. }
             | Self::RemoveStartupEntry { operation_id, .. }
             | Self::RemoveStartupFolderEntry { operation_id, .. }
+            | Self::CleanBrowserProfileCategory { operation_id, .. }
             | Self::RunVendorUninstaller { operation_id }
             | Self::RunForcedMsiUninstaller { operation_id } => operation_id,
         }
@@ -526,6 +540,32 @@ pub fn validate_privileged_request(
                             && approved_command == command
                             && approved_source == source
                             && approved_enabled == expected_enabled
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::CleanBrowserProfileCategory {
+            browser,
+            profile_id,
+            profile_root,
+            category,
+            ..
+        } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::BrowserProfileCategoryCleanup {
+                        browser: approved_browser,
+                        profile_id: approved_profile_id,
+                        profile_root: approved_profile_root,
+                        category: approved_category
+                    }
+                        if approved_browser == browser
+                            && approved_profile_id == profile_id
+                            && approved_profile_root == profile_root
+                            && approved_category == category
                 )
             });
             if !approved {
@@ -1074,6 +1114,45 @@ mod tests {
                 command: r"C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Other.lnk".into(),
                 source: r"startup-folder:C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup".into(),
                 expected_enabled: true,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn browser_category_cleanup_requires_exact_approved_target() {
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.module = Module::BrowserHistory;
+        plan.targets = vec![CleanupTarget::BrowserProfileCategoryCleanup {
+            browser: "Edge".into(),
+            profile_id: "Default".into(),
+            profile_root: r"C:\Users\Fixture\Edge".into(),
+            category: "cache".into(),
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::CleanBrowserProfileCategory {
+                operation_id: plan.id.clone(),
+                browser: "Edge".into(),
+                profile_id: "Default".into(),
+                profile_root: r"C:\Users\Fixture\Edge".into(),
+                category: "cache".into(),
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+        let invalid = request_for(
+            &plan,
+            PrivilegedOperation::CleanBrowserProfileCategory {
+                operation_id: plan.id.clone(),
+                browser: "Edge".into(),
+                profile_id: "Default".into(),
+                profile_root: r"C:\Users\Fixture\Edge".into(),
+                category: "cookies".into(),
             },
             100,
         );

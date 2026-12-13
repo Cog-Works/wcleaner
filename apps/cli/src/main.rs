@@ -1746,38 +1746,9 @@ fn run() -> anyhow::Result<()> {
                         .collect::<Vec<_>>()
                 )));
             }
-            let relative = match root.browser {
-                wcleaner_browser::BrowserKind::Chrome
-                | wcleaner_browser::BrowserKind::Edge
-                | wcleaner_browser::BrowserKind::Opera => match category.as_str() {
-                    "history" => "History",
-                    "cookies" => "Network/Cookies",
-                    "cache" => "Cache",
-                    "code-cache" => "Code Cache",
-                    "local-storage" => "Local Storage",
-                    "session-storage" => "Session Storage",
-                    _ => {
-                        return Err(target_invalid(format!(
-                            "unsupported Chromium privacy category: {category}"
-                        )));
-                    }
-                },
-                wcleaner_browser::BrowserKind::Firefox => match category.as_str() {
-                    "history" => "places.sqlite",
-                    "cookies" => "cookies.sqlite",
-                    "cache" => "cache2",
-                    _ => {
-                        return Err(target_invalid(format!(
-                            "unsupported Firefox privacy category: {category}"
-                        )));
-                    }
-                },
-                wcleaner_browser::BrowserKind::InternetExplorer => {
-                    return Err(target_invalid(
-                        "Internet Explorer privacy cleanup is not implemented",
-                    ));
-                }
-            };
+            let relative =
+                wcleaner_windows::browser_privacy_category_relative_path(&root.browser, &category)
+                    .map_err(target_invalid)?;
             let path = root.root.join(relative);
             if !path.exists() {
                 println!(
@@ -1794,8 +1765,8 @@ fn run() -> anyhow::Result<()> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            let targets = cleanup_targets_for_path(&path)?;
-            if targets.is_empty() {
+            let preview_targets = cleanup_targets_for_path(&path)?;
+            if preview_targets.is_empty() {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -1815,7 +1786,14 @@ fn run() -> anyhow::Result<()> {
                 module: wcleaner_core::Module::BrowserHistory,
                 account_scope: wcleaner_core::AccountScope::CurrentUser,
                 scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
-                targets,
+                targets: vec![
+                    wcleaner_core::CleanupTarget::BrowserProfileCategoryCleanup {
+                        browser: format!("{:?}", root.browser),
+                        profile_id: root.profile_id.clone(),
+                        profile_root: root.root.display().to_string(),
+                        category: category.clone(),
+                    },
+                ],
                 requested_by_sid: user_sid.clone(),
                 created_epoch_seconds: now,
             };

@@ -504,3 +504,48 @@ fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
         "missing forced-MSI identity must fail before execution: {output}"
     );
 }
+
+#[test]
+fn worker_rejects_browser_cleanup_for_missing_profile_before_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = OperationPlan {
+        id: "op-browser-clean-missing".into(),
+        module: Module::BrowserHistory,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::BrowserProfileCategoryCleanup {
+            browser: "Edge".into(),
+            profile_id: "definitely-missing-profile".into(),
+            profile_root: r"C:\Fixture\MissingProfile".into(),
+            category: "cache".into(),
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::CleanBrowserProfileCategory {
+            operation_id: plan.id.clone(),
+            browser: "Edge".into(),
+            profile_id: "definitely-missing-profile".into(),
+            profile_root: r"C:\Fixture\MissingProfile".into(),
+            category: "cache".into(),
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("exactly one profile"),
+        "missing browser profile identity must fail before mutation: {output}"
+    );
+}

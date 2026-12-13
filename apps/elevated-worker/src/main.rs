@@ -161,6 +161,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::AddStartupEntry { .. }
             | PrivilegedOperation::RemoveStartupEntry { .. }
             | PrivilegedOperation::RemoveStartupFolderEntry { .. }
+            | PrivilegedOperation::CleanBrowserProfileCategory { .. }
     );
     if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
         return serde_json::json!({
@@ -551,7 +552,8 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     CleanupTarget::StartupEntry { .. }
                     | CleanupTarget::StartupEntryAddition { .. }
                     | CleanupTarget::StartupEntryRemoval { .. }
-                    | CleanupTarget::StartupFolderEntryRemoval { .. } => {
+                    | CleanupTarget::StartupFolderEntryRemoval { .. }
+                    | CleanupTarget::BrowserProfileCategoryCleanup { .. } => {
                         Err("startup entries require typed startup state operations".into())
                     }
                     CleanupTarget::InstallEntry { .. } => unreachable!(),
@@ -777,6 +779,90 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "startup_id": target.startup_id,
                 "run_backup_id": run_backup_id,
                 "startup_approved_backup_id": startup_approved_backup_id,
+            }))
+        })(),
+        PrivilegedOperation::CleanBrowserProfileCategory {
+            operation_id,
+            browser,
+            profile_id,
+            profile_root,
+            category,
+        } => (|| -> Result<serde_json::Value, String> {
+            let resolved = wcleaner_windows::resolve_browser_privacy_target(
+                browser,
+                profile_id,
+                profile_root,
+                category,
+            )?;
+            let running = wcleaner_windows::browser_processes_running(&resolved.profile.browser);
+            if !running.is_empty() {
+                return Err(format!(
+                    "browser cleanup is blocked while browser processes are running: {:?}",
+                    running
+                        .iter()
+                        .map(|process| process.process_id)
+                        .collect::<Vec<_>>()
+                ));
+            }
+            if !resolved.category_path.exists() {
+                return Ok(serde_json::json!({
+                    "status_detail": "already_absent",
+                    "path": resolved.category_path,
+                }));
+            }
+            let cleanup_targets =
+                wcleaner_windows::cleanup_targets_for_path(&resolved.category_path)?;
+            if cleanup_targets.is_empty() {
+                return Ok(serde_json::json!({
+                    "status_detail": "already_clear",
+                    "path": resolved.category_path,
+                }));
+            }
+            let mut results = Vec::new();
+            for target in cleanup_targets {
+                let path = match &target {
+                    CleanupTarget::File { path } | CleanupTarget::Directory { path } => {
+                        path.clone()
+                    }
+                    _ => return Err("browser cleanup expansion produced a non-file target".into()),
+                };
+                if !std::path::Path::new(&path).exists() {
+                    results.push(serde_json::json!({
+                        "path": path,
+                        "file_backup": { "status": "already_absent" }
+                    }));
+                    continue;
+                }
+                let running =
+                    wcleaner_windows::browser_processes_running(&resolved.profile.browser);
+                if !running.is_empty() {
+                    return Err(format!(
+                        "browser process started during cleanup after {} completed target(s); mutation stopped; completed backup records: {}",
+                        results.len(),
+                        serde_json::to_string(&results).unwrap_or_else(|_| "unavailable".into())
+                    ));
+                }
+                let manifest = wcleaner_backup::quarantine_path_with_security(
+                    std::path::Path::new(&path),
+                    &vault,
+                    operation_id,
+                    &target,
+                    request.now_epoch_seconds,
+                    &WorkerDiskSpaceProbe,
+                    Some(&security_io),
+                )
+                .map_err(|error| error.to_string())?;
+                results.push(serde_json::json!({
+                    "path": path,
+                    "file_backup_id": manifest.backup_id,
+                }));
+            }
+            Ok(serde_json::json!({
+                "browser": format!("{:?}", resolved.profile.browser),
+                "profile_id": resolved.profile.profile_id,
+                "category": category,
+                "category_path": resolved.category_path,
+                "completed_targets": results,
             }))
         })(),
         PrivilegedOperation::RunVendorUninstaller { .. }

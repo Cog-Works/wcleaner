@@ -429,6 +429,18 @@ fn privileged_delete_operation_for_target(
             source: source.clone(),
             expected_enabled: *expected_enabled,
         }),
+        CleanupTarget::BrowserProfileCategoryCleanup {
+            browser,
+            profile_id,
+            profile_root,
+            category,
+        } => Ok(PrivilegedOperation::CleanBrowserProfileCategory {
+            operation_id: operation_id.into(),
+            browser: browser.clone(),
+            profile_id: profile_id.clone(),
+            profile_root: profile_root.clone(),
+            category: category.clone(),
+        }),
         CleanupTarget::InstallEntry { .. } => {
             Err("install entries require typed vendor uninstall orchestration".into())
         }
@@ -1185,6 +1197,16 @@ mod tests {
         assert!(matches!(
             privileged_delete_operation_for_target("op", &startup_folder_removal),
             Ok(PrivilegedOperation::RemoveStartupFolderEntry { .. })
+        ));
+        let browser_cleanup = CleanupTarget::BrowserProfileCategoryCleanup {
+            browser: "Edge".into(),
+            profile_id: "Default".into(),
+            profile_root: r"C:\Users\Fixture\Edge".into(),
+            category: "cache".into(),
+        };
+        assert!(matches!(
+            privileged_delete_operation_for_target("op", &browser_cleanup),
+            Ok(PrivilegedOperation::CleanBrowserProfileCategory { .. })
         ));
         let install = CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),
