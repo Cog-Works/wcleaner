@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
@@ -67,6 +67,8 @@ enum Command {
         contents: String,
         #[arg(long)]
         spawn_grandchild: bool,
+        #[arg(long)]
+        wait_trigger: Option<PathBuf>,
     },
 }
 
@@ -191,7 +193,8 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             path,
             contents,
             spawn_grandchild,
-        } => helper_write(&path, &contents, spawn_grandchild),
+            wait_trigger,
+        } => helper_write(&path, &contents, spawn_grandchild, wait_trigger.as_deref()),
     }
 }
 
@@ -264,8 +267,15 @@ fn run_synthetic(
         excluded_noise_files: 0,
         ..operation_options
     };
+    let (baseline_noise, baseline_noise_trigger) = start_preexisting_noise(&baseline_target)?;
     let (baseline_ms, baseline_result) = measure_wall_clock(|| {
-        perform_synthetic_operations(&baseline_target, &baseline_operation_options).map(|_| ())
+        perform_synthetic_operations_with_preexisting_noise(
+            &baseline_target,
+            &baseline_operation_options,
+            baseline_noise,
+            &baseline_noise_trigger,
+        )
+        .map(|_| ())
     });
     baseline_result?;
     let before_capture_snapshot = (lifecycle_files > 0)
@@ -275,20 +285,38 @@ fn run_synthetic(
     let session_name = format!("wc-capture-{}", std::process::id());
     let mut captured_ms = 0u128;
     let (operation_outcome, trace) = if include_registry {
+        let (noise, noise_trigger) = start_preexisting_noise(&captured_target)?;
         capture_kernel_file_and_registry_events_with_buffering(
             &session_name,
             &etl_path,
             &xml_path,
             buffering,
-            || timed_synthetic_operations(&captured_target, &operation_options, &mut captured_ms),
+            || {
+                timed_synthetic_operations(
+                    &captured_target,
+                    &operation_options,
+                    noise,
+                    &noise_trigger,
+                    &mut captured_ms,
+                )
+            },
         )?
     } else {
+        let (noise, noise_trigger) = start_preexisting_noise(&captured_target)?;
         capture_kernel_file_events_with_buffering(
             &session_name,
             &etl_path,
             &xml_path,
             buffering,
-            || timed_synthetic_operations(&captured_target, &operation_options, &mut captured_ms),
+            || {
+                timed_synthetic_operations(
+                    &captured_target,
+                    &operation_options,
+                    noise,
+                    &noise_trigger,
+                    &mut captured_ms,
+                )
+            },
         )?
     };
     let roles = operation_outcome.roles;
@@ -367,9 +395,13 @@ struct SyntheticOperationsOutcome {
 fn timed_synthetic_operations(
     root: &Path,
     options: &SyntheticOperationOptions,
+    noise: std::process::Child,
+    noise_trigger: &Path,
     captured_ms: &mut u128,
 ) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
-    let (elapsed, result) = measure_wall_clock(|| perform_synthetic_operations(root, options));
+    let (elapsed, result) = measure_wall_clock(|| {
+        perform_synthetic_operations_with_preexisting_noise(root, options, noise, noise_trigger)
+    });
     *captured_ms = elapsed;
     result
 }
@@ -400,9 +432,47 @@ fn prepare_lifecycle_fixture(
     Ok(())
 }
 
+fn start_preexisting_noise(
+    root: &Path,
+) -> Result<(std::process::Child, PathBuf), CaptureBenchmarkError> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let trigger_path = std::env::temp_dir().join(format!(
+        "wc-capture-noise-trigger-{}-{nonce}.tmp",
+        std::process::id()
+    ));
+    let noise = spawn_waiting_helper(
+        &root.join("noise").join("background.tmp"),
+        "background-noise",
+        &trigger_path,
+    )?;
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    Ok((noise, trigger_path))
+}
+
+fn perform_synthetic_operations_with_preexisting_noise(
+    root: &Path,
+    options: &SyntheticOperationOptions,
+    noise: std::process::Child,
+    trigger_path: &Path,
+) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
+    let result = perform_synthetic_operations(root, options, trigger_path);
+    if result.is_err() {
+        let _ = std::fs::write(trigger_path, b"noise-stop");
+    }
+    let wait_result = wait_helper(noise, "pre-existing unrelated noise");
+    let _ = std::fs::remove_file(trigger_path);
+    let outcome = result?;
+    wait_result?;
+    Ok(outcome)
+}
+
 fn perform_synthetic_operations(
     root: &Path,
     options: &SyntheticOperationOptions,
+    noise_trigger: &Path,
 ) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
     let SyntheticOperationOptions {
         bulk_files,
@@ -438,6 +508,7 @@ fn perform_synthetic_operations(
         )?;
     }
 
+    std::fs::write(noise_trigger, b"noise-start")?;
     let child = spawn_helper(
         &root.join("app").join("child-state.dat"),
         "child-state",
@@ -477,15 +548,9 @@ fn perform_synthetic_operations(
                 .spawn()?
         }
     };
-    let noise = spawn_helper(
-        &root.join("noise").join("background.tmp"),
-        "background-noise",
-        false,
-    )?;
     let roles = BTreeMap::from([
         (std::process::id(), ProcessRole::Installer),
         (child.id(), ProcessRole::ChildProcess),
-        (noise.id(), ProcessRole::Unrelated),
     ]);
     wait_helper(child, "child")?;
     if shell_first_launch && !script_first_launch {
@@ -494,7 +559,6 @@ fn perform_synthetic_operations(
     } else {
         wait_helper(first, "first launch")?;
     }
-    wait_helper(noise, "unrelated noise")?;
     let mut excluded_paths = Vec::new();
     if excluded_noise_files > 0 {
         let excluded_dir = root.join("excluded-noise");
@@ -529,12 +593,32 @@ fn perform_synthetic_operations(
     })
 }
 
+fn spawn_waiting_helper(
+    path: &Path,
+    contents: &str,
+    wait_trigger: &Path,
+) -> Result<std::process::Child, CaptureBenchmarkError> {
+    spawn_helper_with_exe(
+        &std::env::current_exe()?,
+        path,
+        contents,
+        false,
+        Some(wait_trigger),
+    )
+}
+
 fn spawn_helper(
     path: &Path,
     contents: &str,
     spawn_grandchild: bool,
 ) -> Result<std::process::Child, CaptureBenchmarkError> {
-    spawn_helper_with_exe(&std::env::current_exe()?, path, contents, spawn_grandchild)
+    spawn_helper_with_exe(
+        &std::env::current_exe()?,
+        path,
+        contents,
+        spawn_grandchild,
+        None,
+    )
 }
 
 fn spawn_helper_with_exe(
@@ -542,14 +626,20 @@ fn spawn_helper_with_exe(
     path: &Path,
     contents: &str,
     spawn_grandchild: bool,
+    wait_trigger: Option<&Path>,
 ) -> Result<std::process::Child, CaptureBenchmarkError> {
-    Ok(ProcessCommand::new(exe)
+    let mut command = ProcessCommand::new(exe);
+    command
         .arg("helper-write")
         .arg("--path")
         .arg(path)
         .arg("--contents")
         .arg(contents)
-        .args(spawn_grandchild.then_some("--spawn-grandchild"))
+        .args(spawn_grandchild.then_some("--spawn-grandchild"));
+    if let Some(wait_trigger) = wait_trigger {
+        command.arg("--wait-trigger").arg(wait_trigger);
+    }
+    Ok(command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()?)
@@ -599,7 +689,24 @@ fn helper_write(
     path: &Path,
     contents: &str,
     spawn_grandchild: bool,
+    wait_trigger: Option<&Path>,
 ) -> Result<(), CaptureBenchmarkError> {
+    if let Some(trigger) = wait_trigger {
+        let mut triggered = false;
+        for _ in 0..2000 {
+            if trigger.is_file() {
+                triggered = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !triggered {
+            return Err(CaptureBenchmarkError::InvalidInput(format!(
+                "timed out waiting for noise trigger {}",
+                trigger.display()
+            )));
+        }
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

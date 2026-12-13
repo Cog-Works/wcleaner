@@ -139,6 +139,18 @@ pub struct CaptureBenchmarkReport {
     pub exclusion_measurement: Option<CaptureExclusionMeasurement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_measurement: Option<CaptureLifecycleMeasurement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrent_noise_measurement: Option<ConcurrentNoiseMeasurement>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConcurrentNoiseMeasurement {
+    pub noise_processes: usize,
+    pub noise_process_start_events: usize,
+    pub noise_file_observations: usize,
+    pub unknown_noise_observations: usize,
+    pub unrelated_noise_observations: usize,
+    pub install_attributed_noise_observations: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1404,6 +1416,8 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
     });
     let inferred_roles = infer_process_roles(events, input.process_roles, input.root);
     let event_observations = kernel_file_observations(events, &inferred_roles, input.root);
+    let concurrent_noise_measurement =
+        concurrent_noise_measurement(events, &event_observations, input.root);
     let event_final_state_observations = final_state_observations(&event_observations);
     let lifecycle_measurement =
         (input.lifecycle_file_sets > 0).then_some(CaptureLifecycleMeasurement {
@@ -1454,7 +1468,79 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
         pause_measurement,
         exclusion_measurement,
         lifecycle_measurement,
+        concurrent_noise_measurement,
     }
+}
+
+fn concurrent_noise_measurement(
+    events: &[KernelFileEvent],
+    observations: &[CaptureObservation],
+    root: &Path,
+) -> Option<ConcurrentNoiseMeasurement> {
+    let root_identity = normalize_path_identity(&root.display().to_string());
+    let noise_process_ids = events
+        .iter()
+        .filter(|event| event_targets_synthetic_noise(event, &root_identity))
+        .filter_map(|event| event.process_id)
+        .collect::<BTreeSet<_>>();
+    if noise_process_ids.is_empty() {
+        return None;
+    }
+    let noise_process_start_events = events
+        .iter()
+        .filter(|event| {
+            event.provider == KERNEL_PROCESS_PROVIDER
+                && event.event_id == 1
+                && event
+                    .subject_process_id
+                    .is_some_and(|process_id| noise_process_ids.contains(&process_id))
+        })
+        .count();
+    let noise_observations = observations
+        .iter()
+        .filter(|observation| {
+            observation
+                .process_id
+                .is_some_and(|process_id| noise_process_ids.contains(&process_id))
+        })
+        .collect::<Vec<_>>();
+    Some(ConcurrentNoiseMeasurement {
+        noise_processes: noise_process_ids.len(),
+        noise_process_start_events,
+        noise_file_observations: noise_observations.len(),
+        unknown_noise_observations: noise_observations
+            .iter()
+            .filter(|observation| observation.process_role == ProcessRole::Unknown)
+            .count(),
+        unrelated_noise_observations: noise_observations
+            .iter()
+            .filter(|observation| observation.process_role == ProcessRole::Unrelated)
+            .count(),
+        install_attributed_noise_observations: noise_observations
+            .iter()
+            .filter(|observation| {
+                matches!(
+                    observation.process_role,
+                    ProcessRole::Installer | ProcessRole::ChildProcess | ProcessRole::FirstLaunch
+                )
+            })
+            .count(),
+    })
+}
+
+fn event_targets_synthetic_noise(event: &KernelFileEvent, root_identity: &str) -> bool {
+    event.provider == KERNEL_FILE_PROVIDER
+        && event
+            .file_name
+            .as_deref()
+            .and_then(|file_name| relative_event_path(file_name, root_identity))
+            .is_some_and(|relative| {
+                let normalized = relative
+                    .replace('/', "\\")
+                    .trim_matches('\\')
+                    .to_ascii_lowercase();
+                normalized == "noise" || normalized.starts_with("noise\\")
+            })
 }
 
 fn event_is_in_excluded_path(event: &KernelFileEvent, excluded_paths: &[PathBuf]) -> bool {
@@ -1800,6 +1886,39 @@ mod tests {
         assert_eq!(evaluation.first_launch_expected, 1);
         assert_eq!(evaluation.first_launch_attributed, 0);
         assert_eq!(evaluation.recall_milli, 500);
+    }
+
+    #[test]
+    fn concurrent_noise_measurement_separates_noise_attribution_roles() {
+        let root = Path::new(r"C:\Fixture");
+        let events = vec![KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            process_id: Some(77),
+            file_name: Some(r"C:\Fixture\noise\background.tmp".into()),
+            ..KernelFileEvent::default()
+        }];
+        let observation = |process_id, process_role| CaptureObservation {
+            method: CaptureMethod::WindowsEventTracing,
+            target_kind: CaptureTargetKind::File,
+            observed_path: r"noise\background.tmp".into(),
+            operation: CaptureOperation::Create,
+            process_id: Some(process_id),
+            process_role,
+            source_path: None,
+        };
+        let observations = vec![
+            observation(77, ProcessRole::Unknown),
+            observation(77, ProcessRole::Unrelated),
+            observation(77, ProcessRole::ChildProcess),
+            observation(78, ProcessRole::Installer),
+        ];
+        let measurement = concurrent_noise_measurement(&events, &observations, root).unwrap();
+        assert_eq!(measurement.noise_processes, 1);
+        assert_eq!(measurement.noise_process_start_events, 0);
+        assert_eq!(measurement.noise_file_observations, 3);
+        assert_eq!(measurement.unknown_noise_observations, 1);
+        assert_eq!(measurement.unrelated_noise_observations, 1);
+        assert_eq!(measurement.install_attributed_noise_observations, 1);
     }
 
     #[test]
