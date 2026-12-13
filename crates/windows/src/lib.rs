@@ -1990,6 +1990,303 @@ fn ipc_random_hex(byte_count: usize) -> Result<String, ElevatedIpcError> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct WindowsToolSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub program: &'static str,
+    pub arguments: &'static [&'static str],
+    pub requires_elevation: bool,
+    pub changes_system_state: bool,
+    pub server_unavailable: bool,
+    pub side_effect: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct WindowsToolStatus {
+    #[serde(flatten)]
+    pub spec: WindowsToolSpec,
+    pub available: bool,
+    pub availability_detail: String,
+}
+
+pub fn windows_tools_catalog() -> Vec<WindowsToolSpec> {
+    vec![
+        WindowsToolSpec {
+            id: "system-restore",
+            name: "System Restore",
+            program: r"C:\Windows\System32\rstrui.exe",
+            arguments: &[],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: true,
+            side_effect: "opens restore point management; launch does not restore anything",
+        },
+        WindowsToolSpec {
+            id: "network-information",
+            name: "Network Information",
+            program: r"C:\Windows\System32\ipconfig.exe",
+            arguments: &["/all"],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "read-only network inventory",
+        },
+        WindowsToolSpec {
+            id: "security-center",
+            name: "Security Center",
+            program: r"C:\Windows\explorer.exe",
+            arguments: &["windowsdefender:"],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: true,
+            side_effect: "opens Windows Security",
+        },
+        WindowsToolSpec {
+            id: "system-properties",
+            name: "System Properties",
+            program: r"C:\Windows\System32\SystemPropertiesAdvanced.exe",
+            arguments: &[],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "opens system properties",
+        },
+        WindowsToolSpec {
+            id: "system-information",
+            name: "System Information",
+            program: r"C:\Windows\System32\msinfo32.exe",
+            arguments: &[],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "read-only system inventory",
+        },
+        WindowsToolSpec {
+            id: "netstat",
+            name: "TCP/IP Netstat Command",
+            program: r"C:\Windows\System32\netstat.exe",
+            arguments: &["-ano"],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "read-only network socket inventory",
+        },
+        WindowsToolSpec {
+            id: "on-screen-keyboard",
+            name: "On-Screen Keyboard",
+            program: r"C:\Windows\System32\osk.exe",
+            arguments: &[],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "opens accessibility keyboard",
+        },
+        WindowsToolSpec {
+            id: "disk-defragmenter",
+            name: "Disk Defragmenter",
+            program: r"C:\Windows\System32\dfrgui.exe",
+            arguments: &[],
+            requires_elevation: true,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "opens optimizer; launch does not optimize drives",
+        },
+        WindowsToolSpec {
+            id: "services",
+            name: "Services",
+            program: r"C:\Windows\System32\mmc.exe",
+            arguments: &[r"C:\Windows\System32\services.msc"],
+            requires_elevation: true,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "opens services console; launch does not change services",
+        },
+        WindowsToolSpec {
+            id: "shared-folders",
+            name: "Shared Folders",
+            program: r"C:\Windows\System32\mmc.exe",
+            arguments: &[r"C:\Windows\System32\fsmgmt.msc"],
+            requires_elevation: true,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "opens shared folders console",
+        },
+        WindowsToolSpec {
+            id: "group-policy",
+            name: "Group Policy",
+            program: r"C:\Windows\System32\mmc.exe",
+            arguments: &[r"C:\Windows\System32\gpedit.msc"],
+            requires_elevation: true,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "opens policy editor; launch does not change policy",
+        },
+        WindowsToolSpec {
+            id: "windows-components",
+            name: "Add/Remove Windows Components",
+            program: r"C:\Windows\System32\control.exe",
+            arguments: &["appwiz.cpl"],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: true,
+            side_effect: "opens installed programs/features control panel",
+        },
+        WindowsToolSpec {
+            id: "malicious-software-removal",
+            name: "Microsoft Windows Malicious Software Removal Tool",
+            program: r"C:\Windows\System32\mrt.exe",
+            arguments: &[],
+            requires_elevation: true,
+            changes_system_state: true,
+            server_unavailable: false,
+            side_effect: "scan/removal choices are made in the tool after launch",
+        },
+        WindowsToolSpec {
+            id: "backup-restore",
+            name: "Windows Backup and Restore",
+            program: r"C:\Windows\System32\control.exe",
+            arguments: &["/name", "Microsoft.BackupAndRestore"],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: true,
+            side_effect: "opens backup settings; launch does not back up or restore",
+        },
+        WindowsToolSpec {
+            id: "task-scheduler",
+            name: "Task Scheduler",
+            program: r"C:\Windows\System32\mmc.exe",
+            arguments: &[r"C:\Windows\System32\taskschd.msc"],
+            requires_elevation: true,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "opens task scheduler; launch does not change tasks",
+        },
+        WindowsToolSpec {
+            id: "check-disk",
+            name: "Check Disk",
+            program: r"C:\Windows\System32\chkdsk.exe",
+            arguments: &[],
+            requires_elevation: true,
+            changes_system_state: true,
+            server_unavailable: false,
+            side_effect: "command-line disk checking requires explicit volume/options in the tool console",
+        },
+        WindowsToolSpec {
+            id: "system-file-checker",
+            name: "System File Checker",
+            program: r"C:\Windows\System32\sfc.exe",
+            arguments: &["/scannow"],
+            requires_elevation: true,
+            changes_system_state: true,
+            server_unavailable: false,
+            side_effect: "starts system file verification and may repair operating-system files",
+        },
+        WindowsToolSpec {
+            id: "disk-cleanup",
+            name: "Disk Cleanup",
+            program: r"C:\Windows\System32\cleanmgr.exe",
+            arguments: &[],
+            requires_elevation: false,
+            changes_system_state: true,
+            server_unavailable: false,
+            side_effect: "cleanup choices are made in the tool after launch",
+        },
+        WindowsToolSpec {
+            id: "resource-monitor",
+            name: "Resource Monitor",
+            program: r"C:\Windows\System32\resmon.exe",
+            arguments: &[],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "read-only resource monitoring",
+        },
+        WindowsToolSpec {
+            id: "dism-restore-health",
+            name: "Deployment Image Servicing and Management",
+            program: r"C:\Windows\System32\dism.exe",
+            arguments: &["/online", "/cleanup-image", "/restorehealth"],
+            requires_elevation: true,
+            changes_system_state: true,
+            server_unavailable: false,
+            side_effect: "starts image repair; launch is not proof of completed repair",
+        },
+        WindowsToolSpec {
+            id: "flush-dns",
+            name: "Flush DNS cache",
+            program: r"C:\Windows\System32\ipconfig.exe",
+            arguments: &["/flushdns"],
+            requires_elevation: false,
+            changes_system_state: true,
+            server_unavailable: false,
+            side_effect: "clears the local DNS resolver cache",
+        },
+        WindowsToolSpec {
+            id: "directx-diagnostic",
+            name: "DirectX info and diagnostic",
+            program: r"C:\Windows\System32\dxdiag.exe",
+            arguments: &[],
+            requires_elevation: false,
+            changes_system_state: false,
+            server_unavailable: false,
+            side_effect: "read-only DirectX diagnostics",
+        },
+    ]
+}
+
+pub fn windows_tools_status() -> Vec<WindowsToolStatus> {
+    let server = is_windows_server();
+    windows_tools_catalog()
+        .into_iter()
+        .map(|spec| {
+            let exists = std::path::Path::new(spec.program).is_file()
+                && spec.arguments.iter().all(|argument| {
+                    !argument.ends_with(".msc") && !argument.ends_with(".cpl")
+                        || (!argument.contains('\\') && !argument.contains(':'))
+                        || std::path::Path::new(argument).is_file()
+                });
+            let edition_blocked = server && spec.server_unavailable;
+            let available = exists && !edition_blocked;
+            let availability_detail = if edition_blocked {
+                "not available in the reference matrix for Windows Server".into()
+            } else if !exists {
+                "executable or management console file was not found".into()
+            } else {
+                "available".into()
+            };
+            WindowsToolStatus {
+                spec,
+                available,
+                availability_detail,
+            }
+        })
+        .collect()
+}
+
+fn is_windows_server() -> bool {
+    LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .and_then(|key| key.get_string("ProductName"))
+        .map(|name| name.to_ascii_lowercase().contains("server"))
+        .unwrap_or(false)
+}
+
+pub fn launch_windows_tool(id: &str) -> Result<WindowsToolStatus, String> {
+    let status = windows_tools_status()
+        .into_iter()
+        .find(|status| status.spec.id == id)
+        .ok_or_else(|| "unknown Windows tool id".to_string())?;
+    if !status.available {
+        return Err(status.availability_detail);
+    }
+    std::process::Command::new(status.spec.program)
+        .args(status.spec.arguments)
+        .spawn()
+        .map_err(|error| format!("failed to launch Windows tool: {error}"))?;
+    Ok(status)
+}
+
 pub struct WindowsSecurityMetadataIo;
 
 impl wcleaner_backup::SecurityMetadataIo for WindowsSecurityMetadataIo {
@@ -2279,6 +2576,18 @@ mod registry_encoding_tests {
     fn bundled_worker_path_uses_fixed_sibling_executable_name() {
         let path = bundled_elevated_worker_path().unwrap();
         assert_eq!(path.file_name().unwrap(), "wcleaner-elevated-worker.exe");
+    }
+
+    #[test]
+    fn windows_tools_catalog_has_reference_twenty_two_and_unique_ids() {
+        let tools = windows_tools_catalog();
+        assert_eq!(tools.len(), 22);
+        let mut ids = tools.iter().map(|tool| tool.id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 22);
+        assert!(tools.iter().any(|tool| tool.id == "dism-restore-health"));
+        assert!(tools.iter().any(|tool| tool.id == "directx-diagnostic"));
     }
 
     #[test]

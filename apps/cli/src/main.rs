@@ -27,6 +27,10 @@ enum Command {
         #[command(subcommand)]
         command: BackupCommand,
     },
+    Tools {
+        #[command(subcommand)]
+        command: ToolsCommand,
+    },
     Fixture {
         #[command(subcommand)]
         command: FixtureCommand,
@@ -42,6 +46,20 @@ enum Command {
     History {
         #[command(subcommand)]
         command: HistoryCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolsCommand {
+    List {
+        #[arg(long = "match")]
+        match_patterns: Vec<String>,
+    },
+    Launch {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        confirm_state_change: bool,
     },
 }
 
@@ -468,6 +486,51 @@ fn main() -> anyhow::Result<()> {
             let vault = vault.unwrap_or_else(default_backup_vault);
             let purged = wcleaner_backup::registry::purge_registry_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&purged)?);
+        }
+        Command::Tools {
+            command: ToolsCommand::List { match_patterns },
+        } => {
+            let tools = wcleaner_windows::windows_tools_status()
+                .into_iter()
+                .filter(|tool| {
+                    match_patterns.is_empty()
+                        || match_patterns.iter().any(|pattern| {
+                            wcleaner_exporters::wildcard_matches(pattern, tool.spec.name)
+                                || wcleaner_exporters::wildcard_matches(pattern, tool.spec.id)
+                        })
+                })
+                .collect::<Vec<_>>();
+            println!("{}", serde_json::to_string_pretty(&tools)?);
+        }
+        Command::Tools {
+            command:
+                ToolsCommand::Launch {
+                    id,
+                    confirm_state_change,
+                },
+        } => {
+            let status = wcleaner_windows::windows_tools_status()
+                .into_iter()
+                .find(|tool| tool.spec.id == id)
+                .ok_or_else(|| anyhow::anyhow!("unknown Windows tool id"))?;
+            if status.spec.changes_system_state && !confirm_state_change {
+                anyhow::bail!(
+                    "{} can change system state; pass --confirm-state-change. {}",
+                    status.spec.name,
+                    status.spec.side_effect
+                );
+            }
+            let launched = wcleaner_windows::launch_windows_tool(&id)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "launched": true,
+                    "repair_completed": false,
+                    "note": "process launch only; tool completion and repair results are separate",
+                    "tool": launched
+                }))?
+            );
         }
         Command::Scan {
             command:
