@@ -1,0 +1,38 @@
+# Traced programs library and exchange format
+
+`wcleaner-trace-library` implements the data and exchange layer for WC-52. It stores validated WC-51 normalized traces as self-contained `.wctrace.json` archives and provides local library operations without executing imported data.
+
+## Implemented
+
+- Schema-versioned trace-log archives containing log metadata plus a complete normalized trace.
+- Archive validation before import:
+  - maximum archive size of 16 MiB;
+  - maximum of 100,000 records;
+  - supported trace-log and normalized-trace schema versions;
+  - safe portable log identifiers;
+  - non-empty bounded display names;
+  - strictly increasing unique record sequences;
+  - replay summaries that exactly match record dispositions;
+  - scoped portable file paths with no unmapped scope, absolute path, drive component, backslash, empty component, or parent traversal;
+  - portable registry roots limited to `HKCU`, `HKLM`, or user-SID-redacted `HKU` forms;
+  - conservative rejection of unredacted user-profile paths, user SIDs, and credential-like assignments.
+- Local library operations: import, install, list, search, rename, delete, and export.
+- Immutable import behavior: an existing log id cannot be replaced by different content; reimporting identical content is idempotent.
+- Text export and escaped HTML export.
+- Portable round-trip between separate library roots using scoped placeholders rather than machine-specific profile roots.
+
+## Safety boundary
+
+The archive format is data only. It has no command, script, executable payload, shell verb, or automatic launch field. Importing a log only validates and writes that data file in the local library. Future replay/uninstall integration must treat the content as untrusted data and reapply ownership, scope, approval, and recovery policy before any mutation.
+
+Sensitive-content rejection is conservative and heuristic. Producers must still use WC-51 normalization/redaction; importers must not treat archives as proof of safe ownership.
+
+HTML output escapes metadata and trace record rendering. Text and HTML exports are generated locally and are not uploaded.
+
+## Remaining WC-52 gaps
+
+- No monitored-setup launch workflow, zgx UI, Explorer command, or CLI integration exists yet.
+- Icon selection/change metadata and UI are not implemented.
+- The acceptance round-trip across two real VMs with different profile roots has not been performed; current evidence is a portable-library round-trip test.
+- No zip-compatible multi-file archive exists. The current exchange artifact is intentionally a single self-contained JSON archive.
+- Imported logs are not yet connected to complete/advanced/custom traced uninstall workflows.

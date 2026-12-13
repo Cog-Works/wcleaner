@@ -18,6 +18,7 @@ members = [
     "crates/licensing",
     "crates/scanner",
     "crates/storage",
+    "crates/trace-library",
     "crates/tracing",
     "crates/windows",
 ]

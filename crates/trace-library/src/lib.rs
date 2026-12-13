@@ -1,0 +1,591 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use wcleaner_tracing::{
+    NormalizedOperation, NormalizedTarget, NormalizedTrace, ReplayDisposition, ScopedPath,
+    TRACE_SCHEMA_VERSION, TracePathScope,
+};
+
+pub const TRACE_LOG_SCHEMA_VERSION: u32 = 1;
+pub const MAX_TRACE_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_TRACE_RECORDS: usize = 100_000;
+pub const TRACE_LOG_EXTENSION: &str = "wctrace.json";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraceLog {
+    pub schema_version: u32,
+    pub log_id: String,
+    pub display_name: String,
+    pub product_id: Option<String>,
+    pub version: Option<String>,
+    pub created_epoch_seconds: u64,
+    pub normalized_trace: NormalizedTrace,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraceLogSummary {
+    pub log_id: String,
+    pub display_name: String,
+    pub product_id: Option<String>,
+    pub version: Option<String>,
+    pub created_epoch_seconds: u64,
+    pub record_count: usize,
+    pub automatic_records: usize,
+    pub review_records: usize,
+    pub blocked_records: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraceLibrary {
+    root: PathBuf,
+}
+
+#[derive(Debug, Error)]
+pub enum TraceLibraryError {
+    #[error("invalid trace archive: {0}")]
+    InvalidArchive(String),
+    #[error("trace log `{0}` already exists with different content")]
+    ImmutableConflict(String),
+    #[error("trace log `{0}` was not found")]
+    NotFound(String),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+impl TraceLibrary {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn import_archive(&self, bytes: &[u8]) -> Result<TraceLogSummary, TraceLibraryError> {
+        let log = decode_trace_log(bytes)?;
+        let path = self.log_path(&log.log_id)?;
+        if path.exists() {
+            let existing = decode_trace_log(&std::fs::read(&path)?)?;
+            if existing != log {
+                return Err(TraceLibraryError::ImmutableConflict(log.log_id));
+            }
+            return Ok(summary(&log));
+        }
+        write_bytes(&path, bytes)?;
+        Ok(summary(&log))
+    }
+
+    pub fn install_log(&self, log: &TraceLog) -> Result<TraceLogSummary, TraceLibraryError> {
+        let bytes = encode_trace_log(log)?;
+        self.import_archive(&bytes)
+    }
+
+    pub fn list(&self) -> Result<Vec<TraceLogSummary>, TraceLibraryError> {
+        let mut summaries = Vec::new();
+        if !self.root.exists() {
+            return Ok(summaries);
+        }
+        for entry in std::fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(TRACE_LOG_EXTENSION))
+            {
+                summaries.push(summary(&decode_trace_log(&std::fs::read(path)?)?));
+            }
+        }
+        summaries.sort_by(|left, right| {
+            left.display_name
+                .cmp(&right.display_name)
+                .then_with(|| left.log_id.cmp(&right.log_id))
+        });
+        Ok(summaries)
+    }
+
+    pub fn search(&self, text: &str) -> Result<Vec<TraceLogSummary>, TraceLibraryError> {
+        let needle = text.trim().to_lowercase();
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|log| {
+                needle.is_empty()
+                    || log.log_id.to_lowercase().contains(&needle)
+                    || log.display_name.to_lowercase().contains(&needle)
+                    || log
+                        .product_id
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains(&needle)
+                    || log
+                        .version
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains(&needle)
+            })
+            .collect())
+    }
+
+    pub fn rename(
+        &self,
+        log_id: &str,
+        display_name: &str,
+    ) -> Result<TraceLogSummary, TraceLibraryError> {
+        if display_name.trim().is_empty() || display_name.len() > 256 {
+            return Err(TraceLibraryError::InvalidArchive(
+                "display name must be non-empty and at most 256 characters".into(),
+            ));
+        }
+        let mut log = self.read_log(log_id)?;
+        log.display_name = display_name.into();
+        let bytes = encode_trace_log(&log)?;
+        write_bytes(&self.log_path(log_id)?, &bytes)?;
+        Ok(summary(&log))
+    }
+
+    pub fn delete(&self, log_id: &str) -> Result<bool, TraceLibraryError> {
+        let path = self.log_path(log_id)?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        std::fs::remove_file(path)?;
+        Ok(true)
+    }
+
+    pub fn export_archive(&self, log_id: &str) -> Result<Vec<u8>, TraceLibraryError> {
+        encode_trace_log(&self.read_log(log_id)?)
+    }
+
+    pub fn export_text(&self, log_id: &str) -> Result<String, TraceLibraryError> {
+        let log = self.read_log(log_id)?;
+        let mut output = format!(
+            "WCleaner trace log\nLog: {}\nName: {}\nVersion: {}\nCreated: {}\nRecords: {}\n\n",
+            log.log_id,
+            log.display_name,
+            log.version.as_deref().unwrap_or("unknown"),
+            log.created_epoch_seconds,
+            log.normalized_trace.records.len()
+        );
+        for record in &log.normalized_trace.records {
+            output.push_str(&format!(
+                "#{}\t{:?}\t{:?}\t{}\n",
+                record.sequence,
+                record.operation,
+                record.target,
+                disposition_text(record.disposition)
+            ));
+        }
+        Ok(output)
+    }
+
+    pub fn export_html(&self, log_id: &str) -> Result<String, TraceLibraryError> {
+        let log = self.read_log(log_id)?;
+        let mut rows = String::new();
+        for record in &log.normalized_trace.records {
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                record.sequence,
+                escape_html(&format!("{:?}", record.operation)),
+                escape_html(&format!("{:?}", record.target)),
+                disposition_text(record.disposition)
+            ));
+        }
+        Ok(format!(
+            "<!doctype html><meta charset=\"utf-8\"><title>{}</title><h1>{}</h1><p>Log {} · {} records</p><table><thead><tr><th>Sequence</th><th>Operation</th><th>Target</th><th>Disposition</th></tr></thead><tbody>{}</tbody></table>",
+            escape_html(&log.display_name),
+            escape_html(&log.display_name),
+            escape_html(&log.log_id),
+            log.normalized_trace.records.len(),
+            rows
+        ))
+    }
+
+    fn read_log(&self, log_id: &str) -> Result<TraceLog, TraceLibraryError> {
+        let path = self.log_path(log_id)?;
+        if !path.exists() {
+            return Err(TraceLibraryError::NotFound(log_id.into()));
+        }
+        decode_trace_log(&std::fs::read(path)?)
+    }
+
+    fn log_path(&self, log_id: &str) -> Result<PathBuf, TraceLibraryError> {
+        validate_log_id(log_id)?;
+        Ok(self.root.join(format!("{log_id}.{TRACE_LOG_EXTENSION}")))
+    }
+}
+
+pub fn encode_trace_log(log: &TraceLog) -> Result<Vec<u8>, TraceLibraryError> {
+    validate_trace_log(log)?;
+    let bytes = serde_json::to_vec_pretty(log)?;
+    if bytes.len() as u64 > MAX_TRACE_ARCHIVE_BYTES {
+        return Err(TraceLibraryError::InvalidArchive(format!(
+            "archive exceeds {} bytes",
+            MAX_TRACE_ARCHIVE_BYTES
+        )));
+    }
+    Ok(bytes)
+}
+
+pub fn decode_trace_log(bytes: &[u8]) -> Result<TraceLog, TraceLibraryError> {
+    if bytes.len() as u64 > MAX_TRACE_ARCHIVE_BYTES {
+        return Err(TraceLibraryError::InvalidArchive(format!(
+            "archive exceeds {} bytes",
+            MAX_TRACE_ARCHIVE_BYTES
+        )));
+    }
+    let log: TraceLog = serde_json::from_slice(bytes)?;
+    validate_trace_log(&log)?;
+    Ok(log)
+}
+
+pub fn validate_trace_log(log: &TraceLog) -> Result<(), TraceLibraryError> {
+    let invalid = |detail: &str| TraceLibraryError::InvalidArchive(detail.into());
+    if log.schema_version != TRACE_LOG_SCHEMA_VERSION {
+        return Err(invalid("unsupported trace log schema"));
+    }
+    validate_log_id(&log.log_id)?;
+    if log.display_name.trim().is_empty() || log.display_name.len() > 256 {
+        return Err(invalid(
+            "display name must be non-empty and at most 256 characters",
+        ));
+    }
+    let trace = &log.normalized_trace;
+    if trace.schema_version != TRACE_SCHEMA_VERSION {
+        return Err(invalid("unsupported normalized trace schema"));
+    }
+    if trace.trace_id.trim().is_empty() || trace.records.is_empty() {
+        return Err(invalid("normalized trace id and records must be non-empty"));
+    }
+    if trace.records.len() > MAX_TRACE_RECORDS {
+        return Err(invalid("archive contains too many trace records"));
+    }
+    let mut sequences = BTreeSet::new();
+    let mut automatic = 0usize;
+    let mut review = 0usize;
+    let mut blocked = 0usize;
+    let mut previous = 0u64;
+    for record in &trace.records {
+        if !sequences.insert(record.sequence) {
+            return Err(invalid("duplicate normalized trace sequence"));
+        }
+        if record.sequence <= previous {
+            return Err(invalid(
+                "normalized trace records must be sorted by sequence",
+            ));
+        }
+        previous = record.sequence;
+        validate_operation_target(&record.operation, &record.target)?;
+        match record.disposition {
+            ReplayDisposition::Automatic => automatic += 1,
+            ReplayDisposition::RequiresReview => review += 1,
+            ReplayDisposition::Blocked => blocked += 1,
+        }
+    }
+    if trace.replay.automatic != automatic
+        || trace.replay.requires_review != review
+        || trace.replay.blocked != blocked
+        || trace.replay.can_auto_apply != (review == 0 && blocked == 0)
+    {
+        return Err(invalid("normalized replay summary does not match records"));
+    }
+    let value = serde_json::to_value(log)?;
+    if contains_unredacted_identity(&value) {
+        return Err(invalid(
+            "archive contains potential unredacted user or machine identity",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_log_id(log_id: &str) -> Result<(), TraceLibraryError> {
+    if log_id.len() > 128
+        || log_id.trim().is_empty()
+        || log_id.starts_with('.')
+        || !log_id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+    {
+        return Err(TraceLibraryError::InvalidArchive(
+            "log id must be 1-128 ASCII alphanumeric, dash, underscore, or dot characters and must not start with a dot".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_operation_target(
+    operation: &NormalizedOperation,
+    target: &NormalizedTarget,
+) -> Result<(), TraceLibraryError> {
+    validate_target(target)?;
+    if let NormalizedOperation::Rename { to } = operation {
+        validate_target(to)?;
+    }
+    Ok(())
+}
+
+fn validate_target(target: &NormalizedTarget) -> Result<(), TraceLibraryError> {
+    match target {
+        NormalizedTarget::File { path, .. } => validate_scoped_path(path),
+        NormalizedTarget::RegistryKey { key_path, .. } => validate_registry_key(key_path),
+        NormalizedTarget::RegistryValue {
+            key_path,
+            value_name,
+            ..
+        } => {
+            validate_registry_key(key_path)?;
+            if value_name.len() > 512 {
+                return Err(TraceLibraryError::InvalidArchive(
+                    "registry value name is too long".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_scoped_path(path: &ScopedPath) -> Result<(), TraceLibraryError> {
+    let invalid = || {
+        TraceLibraryError::InvalidArchive(
+            "file trace target is unmapped or outside the scoped portable path format".into(),
+        )
+    };
+    if matches!(path.scope, TracePathScope::Unmapped)
+        || path.relative_path.trim().is_empty()
+        || path.relative_path.starts_with('/')
+        || path.relative_path.contains('\\')
+        || path
+            .relative_path
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+        || path.relative_path.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_registry_key(key_path: &str) -> Result<(), TraceLibraryError> {
+    let normalized = key_path.replace('/', "\\").to_uppercase();
+    let valid_root = [
+        "HKCU\\",
+        "HKLM\\",
+        "HKEY_CURRENT_USER\\",
+        "HKEY_LOCAL_MACHINE\\",
+        "HKU\\<USERSID>\\",
+        "HKEY_USERS\\<USERSID>\\",
+    ]
+    .iter()
+    .any(|prefix| normalized.starts_with(prefix));
+    if !valid_root || normalized.split('\\').any(|component| component == "..") {
+        return Err(TraceLibraryError::InvalidArchive(
+            "registry trace target is outside supported portable registry roots".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn contains_unredacted_identity(value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            let lower = text.to_lowercase();
+            lower.contains("c:\\users\\")
+                || lower.contains("s-1-5-21-")
+                || lower.contains("token=")
+                || lower.contains("password=")
+        }
+        Value::Array(values) => values.iter().any(contains_unredacted_identity),
+        Value::Object(values) => values.iter().any(|(key, value)| {
+            contains_unredacted_identity(&Value::String(key.clone()))
+                || contains_unredacted_identity(value)
+        }),
+        _ => false,
+    }
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), TraceLibraryError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("trace-log");
+    let temporary = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    std::fs::write(&temporary, bytes)?;
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn summary(log: &TraceLog) -> TraceLogSummary {
+    TraceLogSummary {
+        log_id: log.log_id.clone(),
+        display_name: log.display_name.clone(),
+        product_id: log.product_id.clone(),
+        version: log.version.clone(),
+        created_epoch_seconds: log.created_epoch_seconds,
+        record_count: log.normalized_trace.records.len(),
+        automatic_records: log.normalized_trace.replay.automatic,
+        review_records: log.normalized_trace.replay.requires_review,
+        blocked_records: log.normalized_trace.replay.blocked,
+    }
+}
+
+fn disposition_text(disposition: ReplayDisposition) -> &'static str {
+    match disposition {
+        ReplayDisposition::Automatic => "automatic",
+        ReplayDisposition::RequiresReview => "requires-review",
+        ReplayDisposition::Blocked => "blocked",
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+    use wcleaner_core::{Confidence, RegistryView};
+    use wcleaner_tracing::{
+        NormalizedOperation, NormalizedTarget, NormalizedTraceRecord, ReplaySummary,
+        TraceArchitecture, TraceBeforeState, TraceOs,
+    };
+
+    use super::*;
+
+    fn log() -> TraceLog {
+        TraceLog {
+            schema_version: TRACE_LOG_SCHEMA_VERSION,
+            log_id: "contoso-widget-1".into(),
+            display_name: "Contoso Widget".into(),
+            product_id: Some("contoso-widget".into()),
+            version: Some("1.0".into()),
+            created_epoch_seconds: 100,
+            normalized_trace: NormalizedTrace {
+                schema_version: TRACE_SCHEMA_VERSION,
+                trace_id: "trace-contoso-widget-1".into(),
+                architecture: TraceArchitecture::X64,
+                os: TraceOs {
+                    product: "Windows".into(),
+                    version: "10.0".into(),
+                    build: 20348,
+                },
+                records: vec![NormalizedTraceRecord {
+                    sequence: 1,
+                    operation: NormalizedOperation::Create,
+                    target: NormalizedTarget::RegistryKey {
+                        key_path: "HKCU\\Software\\Contoso\\Widget".into(),
+                        view: RegistryView::X64,
+                    },
+                    before_state: Some(TraceBeforeState::Absent),
+                    ownership_confidence: Confidence::High,
+                    shared_resource: false,
+                    metadata: Default::default(),
+                    disposition: ReplayDisposition::Automatic,
+                    review_reasons: Vec::new(),
+                }],
+                replay: ReplaySummary {
+                    automatic: 1,
+                    requires_review: 0,
+                    blocked: 0,
+                    can_auto_apply: true,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn library_round_trips_search_renames_exports_and_deletes_logs() {
+        let directory = tempdir().unwrap();
+        let library = TraceLibrary::new(directory.path());
+        let installed = library.install_log(&log()).unwrap();
+        assert_eq!(installed.record_count, 1);
+        assert_eq!(library.list().unwrap().len(), 1);
+        assert_eq!(library.search("contoso").unwrap().len(), 1);
+        let renamed = library
+            .rename("contoso-widget-1", "Contoso <Widget>")
+            .unwrap();
+        assert_eq!(renamed.display_name, "Contoso <Widget>");
+        let archive = library.export_archive("contoso-widget-1").unwrap();
+        assert_eq!(
+            decode_trace_log(&archive).unwrap().display_name,
+            "Contoso <Widget>"
+        );
+        assert!(
+            library
+                .export_text("contoso-widget-1")
+                .unwrap()
+                .contains("WCleaner trace log")
+        );
+        assert!(
+            library
+                .export_html("contoso-widget-1")
+                .unwrap()
+                .contains("Contoso &lt;Widget&gt;")
+        );
+        assert!(library.delete("contoso-widget-1").unwrap());
+        assert!(library.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_round_trip_is_portable_across_profile_roots() {
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        let first_library = TraceLibrary::new(first.path());
+        let second_library = TraceLibrary::new(second.path());
+        first_library.install_log(&log()).unwrap();
+        let archive = first_library.export_archive("contoso-widget-1").unwrap();
+        let imported = second_library.import_archive(&archive).unwrap();
+        assert_eq!(imported.log_id, "contoso-widget-1");
+        assert_eq!(second_library.list().unwrap()[0].record_count, 1);
+    }
+
+    #[test]
+    fn malformed_oversized_and_conflicting_archives_are_rejected() {
+        assert!(decode_trace_log(b"not json").is_err());
+        assert!(decode_trace_log(&vec![b' '; MAX_TRACE_ARCHIVE_BYTES as usize + 1]).is_err());
+        let directory = tempdir().unwrap();
+        let library = TraceLibrary::new(directory.path());
+        library.install_log(&log()).unwrap();
+        let mut changed = log();
+        changed.display_name = "Different".into();
+        assert!(matches!(
+            library.install_log(&changed),
+            Err(TraceLibraryError::ImmutableConflict(_))
+        ));
+    }
+
+    #[test]
+    fn unscoped_sensitive_and_inconsistent_records_are_rejected() {
+        let mut unscoped = log();
+        unscoped.normalized_trace.records[0].target = NormalizedTarget::File {
+            path: ScopedPath {
+                scope: TracePathScope::Unmapped,
+                placeholder: "<Unmapped>".into(),
+                relative_path: "file.txt".into(),
+            },
+            is_dir: false,
+        };
+        assert!(encode_trace_log(&unscoped).is_err());
+
+        let mut personal = log();
+        personal.normalized_trace.records[0]
+            .metadata
+            .insert("operator".into(), "C:\\Users\\alice\\trace.etl".into());
+        assert!(encode_trace_log(&personal).is_err());
+
+        let mut inconsistent = log();
+        inconsistent.normalized_trace.replay.automatic = 0;
+        assert!(encode_trace_log(&inconsistent).is_err());
+    }
+}
