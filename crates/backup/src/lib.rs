@@ -1,3 +1,5 @@
+pub mod registry;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -79,34 +81,7 @@ pub trait DiskSpaceProbe {
     fn ensure_free_space(&self, vault: &Path, required_bytes: u64) -> Result<(), String>;
 }
 
-pub struct WindowsDiskSpaceProbe;
-
-impl DiskSpaceProbe for WindowsDiskSpaceProbe {
-    fn ensure_free_space(&self, vault: &Path, required_bytes: u64) -> Result<(), String> {
-        wcleaner_windows::ensure_free_space(vault, required_bytes)
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-}
-
 pub fn quarantine_path(
-    source: &Path,
-    vault: &Path,
-    operation_id: &str,
-    item_key_seed: &wcleaner_core::CleanupTarget,
-    now_epoch_seconds: u64,
-) -> Result<BackupManifest, BackupError> {
-    quarantine_path_with_probe(
-        source,
-        vault,
-        operation_id,
-        item_key_seed,
-        now_epoch_seconds,
-        &WindowsDiskSpaceProbe,
-    )
-}
-
-pub fn quarantine_path_with_probe(
     source: &Path,
     vault: &Path,
     operation_id: &str,
@@ -435,6 +410,14 @@ mod tests {
     use super::*;
     use wcleaner_core::CleanupTarget;
 
+    struct AllowSpaceProbe;
+
+    impl DiskSpaceProbe for AllowSpaceProbe {
+        fn ensure_free_space(&self, _vault: &Path, _required_bytes: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     fn target(path: &Path) -> CleanupTarget {
         CleanupTarget::File {
             path: path.display().to_string(),
@@ -447,7 +430,15 @@ mod tests {
         let source = temp.path().join("unicodé-file.txt");
         fs::write(&source, "important fixture").unwrap();
         let vault = temp.path().join("vault");
-        let manifest = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-1",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
         assert!(!source.exists());
         verify_backup(&vault, &manifest.backup_id).unwrap();
         restore_backup(&vault, &manifest.backup_id, None).unwrap();
@@ -462,7 +453,15 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("ー.txt"), "nested content").unwrap();
         let vault = temp.path().join("vault");
-        let manifest = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-1",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
         assert!(!source.exists());
         restore_backup(&vault, &manifest.backup_id, None).unwrap();
         assert_eq!(
@@ -477,7 +476,15 @@ mod tests {
         let source = temp.path().join("file.txt");
         fs::write(&source, "original").unwrap();
         let vault = temp.path().join("vault");
-        let manifest = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-1",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
         fs::write(
             backup_root(&vault, &manifest.backup_id).join("content"),
             "corrupt",
@@ -493,7 +500,15 @@ mod tests {
         let source = temp.path().join("file.txt");
         fs::write(&source, "original").unwrap();
         let vault = temp.path().join("vault");
-        let manifest = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-1",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
         fs::write(&source, "newer").unwrap();
         assert!(matches!(
             restore_backup(&vault, &manifest.backup_id, None),
@@ -509,7 +524,14 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         let vault = source.join("vault");
         assert!(matches!(
-            quarantine_path(&source, &vault, "op-1", &target(&source), 10),
+            quarantine_path(
+                &source,
+                &vault,
+                "op-1",
+                &target(&source),
+                10,
+                &AllowSpaceProbe
+            ),
             Err(BackupError::OverlappingVault)
         ));
         assert!(source.exists());
@@ -521,8 +543,24 @@ mod tests {
         let source = temp.path().join("file.txt");
         fs::write(&source, "original").unwrap();
         let vault = temp.path().join("vault");
-        let first = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
-        let second = quarantine_path(&source, &vault, "op-1", &target(&source), 11).unwrap();
+        let first = quarantine_path(
+            &source,
+            &vault,
+            "op-1",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+        let second = quarantine_path(
+            &source,
+            &vault,
+            "op-1",
+            &target(&source),
+            11,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
         assert_eq!(first.backup_id, second.backup_id);
     }
 
@@ -541,7 +579,7 @@ mod tests {
         fs::write(&source, "original").unwrap();
         let vault = temp.path().join("vault");
         assert!(matches!(
-            quarantine_path_with_probe(
+            quarantine_path(
                 &source,
                 &vault,
                 "op-1",

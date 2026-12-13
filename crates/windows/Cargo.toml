@@ -7,13 +7,15 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+wcleaner-backup.workspace = true
 wcleaner-core.workspace = true
+sha2.workspace = true
 wcleaner-scanner.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 windows-registry = "0.101.0"
 windows-result = "0.101.0"
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Registry"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Security",

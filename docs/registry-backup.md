@@ -1,0 +1,22 @@
+# Registry backup and recovery
+
+Implementation anchors: `wcleaner-backup::registry` and `wcleaner_windows::WindowsRegistryBackupIo`
+
+Registry backup uses typed snapshots rather than text exports. The vault records the selected registry view, key path, machine fingerprint, SHA-256 snapshot hash, format version, operation ID, and timestamp.
+
+## Current guarantees
+
+- Snapshots preserve strings, expandable strings, multi-strings, DWORD/QWORD values, binary values, unknown value types, nested keys, and registry-view identity.
+- Backup verification fails on missing, corrupt, altered, wrong-view, or wrong-key snapshots.
+- Restoration rejects backups from another machine fingerprint before writing.
+- The Windows adapter enumerates within explicit depth and entry bounds.
+- The restore path uses a Kernel Transaction Manager transaction: existing keys are deleted deepest-first inside the transaction, snapshot keys/values are recreated, and the transaction commits only after all writes succeed. Dropping before commit rolls back the transacted writes.
+- Unknown value types round-trip with their original numeric type and raw bytes.
+- In-memory tests prove binary, expandable, multi-string, Unicode, nested-key, corruption, and wrong-machine behavior without changing the development machine registry.
+
+## Explicit gaps before WC-16 can close
+
+- No registry mutation or whole-hive destructive recovery rehearsal has run on this development machine; those tests require a disposable VM and synthetic keys.
+- ACLs, ownership, security descriptors, key classes, and hive-level files are not yet captured.
+- Transactional restoration is implemented but not yet validated against real disposable-registry fixtures.
+- Offline WinRE/hive recovery documentation and wrong-machine override UX remain future work.

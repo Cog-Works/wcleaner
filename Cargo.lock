@@ -3975,7 +3975,6 @@ dependencies = [
  "walkdir",
  "wcleaner-core",
  "wcleaner-storage",
- "wcleaner-windows",
 ]
 
 [[package]]
@@ -4035,6 +4034,7 @@ dependencies = [
  "wcleaner-backup",
  "wcleaner-core",
  "wcleaner-storage",
+ "wcleaner-windows",
 ]
 
 [[package]]
@@ -4074,9 +4074,11 @@ dependencies = [
 name = "wcleaner-windows"
 version = "0.1.0"
 dependencies = [
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "wcleaner-backup",
  "wcleaner-core",
  "wcleaner-scanner",
  "windows",

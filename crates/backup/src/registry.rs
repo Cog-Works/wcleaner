@@ -1,0 +1,362 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use wcleaner_core::{RegistryView, stable_hex_digest};
+
+const REGISTRY_BACKUP_FORMAT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RegistryValueData {
+    String(String),
+    ExpandString(String),
+    MultiString(Vec<String>),
+    U32(u32),
+    U64(u64),
+    Bytes(Vec<u8>),
+    Other { kind: u32, data: Vec<u8> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistryValueSnapshot {
+    pub name: String,
+    pub data: RegistryValueData,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistryKeySnapshot {
+    pub key_path: String,
+    pub view: RegistryView,
+    pub values: Vec<RegistryValueSnapshot>,
+    pub subkeys: BTreeMap<String, RegistryKeySnapshot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistryBackupManifest {
+    pub format_version: u32,
+    pub backup_id: String,
+    pub operation_id: String,
+    pub key_path: String,
+    pub view: RegistryView,
+    pub machine_fingerprint: String,
+    pub snapshot_sha256: String,
+    pub created_epoch_seconds: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum RegistryBackupError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("registry backup source failed: {0}")]
+    Source(String),
+    #[error("registry restore target failed: {0}")]
+    Target(String),
+    #[error("registry backup is corrupt or incomplete")]
+    CorruptBackup,
+    #[error("registry backup belongs to a different machine")]
+    WrongMachine,
+}
+
+pub trait RegistryBackupIo {
+    fn machine_fingerprint(&self) -> String;
+    fn snapshot_key(
+        &self,
+        view: &RegistryView,
+        key_path: &str,
+    ) -> Result<RegistryKeySnapshot, String>;
+    fn restore_key(&mut self, snapshot: &RegistryKeySnapshot) -> Result<(), String>;
+}
+
+pub fn backup_registry_key(
+    io: &dyn RegistryBackupIo,
+    vault: &Path,
+    operation_id: &str,
+    view: &RegistryView,
+    key_path: &str,
+    now_epoch_seconds: u64,
+) -> Result<RegistryBackupManifest, RegistryBackupError> {
+    let snapshot = io
+        .snapshot_key(view, key_path)
+        .map_err(RegistryBackupError::Source)?;
+    validate_snapshot_identity(&snapshot, view, key_path)?;
+    let snapshot_json = serde_json::to_string_pretty(&snapshot)?;
+    let snapshot_hash = sha256_hex(snapshot_json.as_bytes());
+    let backup_id = stable_hex_digest(
+        format!("registry:{operation_id}:{}:{key_path}", view_name(view)).as_bytes(),
+    );
+    let root = registry_backup_root(vault, &backup_id);
+    let staging = vault.join(format!(".registry-staging-{backup_id}"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
+    fs::write(staging.join("snapshot.json"), &snapshot_json)?;
+    let manifest = RegistryBackupManifest {
+        format_version: REGISTRY_BACKUP_FORMAT_VERSION,
+        backup_id,
+        operation_id: operation_id.into(),
+        key_path: key_path.into(),
+        view: view.clone(),
+        machine_fingerprint: io.machine_fingerprint(),
+        snapshot_sha256: snapshot_hash,
+        created_epoch_seconds: now_epoch_seconds,
+    };
+    fs::write(
+        staging.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+    verify_registry_backup_at(&staging)?;
+    if root.exists() {
+        fs::remove_dir_all(&root)?;
+    }
+    if let Some(parent) = root.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&staging, &root)?;
+    Ok(manifest)
+}
+
+pub fn restore_registry_backup(
+    io: &mut dyn RegistryBackupIo,
+    vault: &Path,
+    backup_id: &str,
+) -> Result<RegistryKeySnapshot, RegistryBackupError> {
+    let root = registry_backup_root(vault, backup_id);
+    let (manifest, snapshot) = verify_registry_backup_at(&root)?;
+    if manifest.machine_fingerprint != io.machine_fingerprint() {
+        return Err(RegistryBackupError::WrongMachine);
+    }
+    validate_snapshot_identity(&snapshot, &manifest.view, &manifest.key_path)?;
+    io.restore_key(&snapshot)
+        .map_err(RegistryBackupError::Target)?;
+    Ok(snapshot)
+}
+
+pub fn verify_registry_backup(
+    vault: &Path,
+    backup_id: &str,
+) -> Result<RegistryBackupManifest, RegistryBackupError> {
+    let (manifest, _) = verify_registry_backup_at(&registry_backup_root(vault, backup_id))?;
+    Ok(manifest)
+}
+
+fn verify_registry_backup_at(
+    root: &Path,
+) -> Result<(RegistryBackupManifest, RegistryKeySnapshot), RegistryBackupError> {
+    let manifest: RegistryBackupManifest =
+        serde_json::from_str(&fs::read_to_string(root.join("manifest.json"))?)?;
+    if manifest.format_version != REGISTRY_BACKUP_FORMAT_VERSION {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    let snapshot_json = fs::read_to_string(root.join("snapshot.json"))?;
+    if sha256_hex(snapshot_json.as_bytes()) != manifest.snapshot_sha256 {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    let snapshot: RegistryKeySnapshot = serde_json::from_str(&snapshot_json)?;
+    validate_snapshot_identity(&snapshot, &manifest.view, &manifest.key_path)?;
+    Ok((manifest, snapshot))
+}
+
+fn validate_snapshot_identity(
+    snapshot: &RegistryKeySnapshot,
+    view: &RegistryView,
+    key_path: &str,
+) -> Result<(), RegistryBackupError> {
+    if snapshot.view != *view || !snapshot.key_path.eq_ignore_ascii_case(key_path) {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn registry_backup_root(vault: &Path, backup_id: &str) -> PathBuf {
+    vault.join("registry-backups").join(backup_id)
+}
+
+fn view_name(view: &RegistryView) -> &'static str {
+    match view {
+        RegistryView::X64 => "x64",
+        RegistryView::X86 => "x86",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone)]
+    struct MemoryRegistry {
+        fingerprint: String,
+        snapshot: RegistryKeySnapshot,
+        restored: Option<RegistryKeySnapshot>,
+        fail_restore: bool,
+    }
+
+    impl RegistryBackupIo for MemoryRegistry {
+        fn machine_fingerprint(&self) -> String {
+            self.fingerprint.clone()
+        }
+
+        fn snapshot_key(
+            &self,
+            _view: &RegistryView,
+            _key_path: &str,
+        ) -> Result<RegistryKeySnapshot, String> {
+            Ok(self.snapshot.clone())
+        }
+
+        fn restore_key(&mut self, snapshot: &RegistryKeySnapshot) -> Result<(), String> {
+            if self.fail_restore {
+                return Err("injected restore failure".into());
+            }
+            self.restored = Some(snapshot.clone());
+            Ok(())
+        }
+    }
+
+    fn snapshot() -> RegistryKeySnapshot {
+        RegistryKeySnapshot {
+            key_path: r"HKCU\Software\Fixture".into(),
+            view: RegistryView::X64,
+            values: vec![
+                RegistryValueSnapshot {
+                    name: "Binary".into(),
+                    data: RegistryValueData::Bytes(vec![0, 1, 255]),
+                },
+                RegistryValueSnapshot {
+                    name: "Expand".into(),
+                    data: RegistryValueData::ExpandString("%APPDATA%\\Fixture".into()),
+                },
+                RegistryValueSnapshot {
+                    name: "Multi".into(),
+                    data: RegistryValueData::MultiString(vec!["one".into(), "unicode-ー".into()]),
+                },
+                RegistryValueSnapshot {
+                    name: "Word".into(),
+                    data: RegistryValueData::U32(32),
+                },
+                RegistryValueSnapshot {
+                    name: "QWord".into(),
+                    data: RegistryValueData::U64(64),
+                },
+                RegistryValueSnapshot {
+                    name: "UnknownType".into(),
+                    data: RegistryValueData::Other {
+                        kind: 99,
+                        data: vec![9, 8, 7],
+                    },
+                },
+            ],
+            subkeys: BTreeMap::from([(
+                "Child".into(),
+                RegistryKeySnapshot {
+                    key_path: r"HKCU\Software\Fixture\Child".into(),
+                    view: RegistryView::X64,
+                    values: vec![RegistryValueSnapshot {
+                        name: "Name".into(),
+                        data: RegistryValueData::String("value".into()),
+                    }],
+                    subkeys: BTreeMap::new(),
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn typed_registry_backup_restores_binary_expandable_and_multi_strings() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut registry = MemoryRegistry {
+            fingerprint: "machine".into(),
+            snapshot: snapshot(),
+            restored: None,
+            fail_restore: false,
+        };
+        let manifest = backup_registry_key(
+            &registry,
+            temp.path(),
+            "op-registry",
+            &RegistryView::X64,
+            r"HKCU\Software\Fixture",
+            10,
+        )
+        .unwrap();
+        verify_registry_backup(temp.path(), &manifest.backup_id).unwrap();
+        let restored =
+            restore_registry_backup(&mut registry, temp.path(), &manifest.backup_id).unwrap();
+        assert_eq!(restored, snapshot());
+        assert_eq!(registry.restored, Some(snapshot()));
+    }
+
+    #[test]
+    fn corrupt_registry_snapshot_fails_verification() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = MemoryRegistry {
+            fingerprint: "machine".into(),
+            snapshot: snapshot(),
+            restored: None,
+            fail_restore: false,
+        };
+        let manifest = backup_registry_key(
+            &registry,
+            temp.path(),
+            "op-registry",
+            &RegistryView::X64,
+            r"HKCU\Software\Fixture",
+            10,
+        )
+        .unwrap();
+        fs::write(
+            registry_backup_root(temp.path(), &manifest.backup_id).join("snapshot.json"),
+            "corrupt",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_registry_backup(temp.path(), &manifest.backup_id),
+            Err(RegistryBackupError::CorruptBackup)
+        ));
+    }
+
+    #[test]
+    fn wrong_machine_registry_backup_is_rejected_before_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = MemoryRegistry {
+            fingerprint: "machine-a".into(),
+            snapshot: snapshot(),
+            restored: None,
+            fail_restore: false,
+        };
+        let mut target = MemoryRegistry {
+            fingerprint: "machine-b".into(),
+            snapshot: snapshot(),
+            restored: None,
+            fail_restore: false,
+        };
+        let manifest = backup_registry_key(
+            &source,
+            temp.path(),
+            "op-registry",
+            &RegistryView::X64,
+            r"HKCU\Software\Fixture",
+            10,
+        )
+        .unwrap();
+        assert!(matches!(
+            restore_registry_backup(&mut target, temp.path(), &manifest.backup_id),
+            Err(RegistryBackupError::WrongMachine)
+        ));
+        assert!(target.restored.is_none());
+    }
+}

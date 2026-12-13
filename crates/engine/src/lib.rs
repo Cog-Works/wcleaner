@@ -19,6 +19,20 @@ pub struct ExecutionReport {
     pub cancelled: bool,
 }
 
+struct WindowsDiskSpaceProbe;
+
+impl wcleaner_backup::DiskSpaceProbe for WindowsDiskSpaceProbe {
+    fn ensure_free_space(
+        &self,
+        vault: &std::path::Path,
+        required_bytes: u64,
+    ) -> Result<(), String> {
+        wcleaner_windows::ensure_free_space(vault, required_bytes)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
 pub struct QuarantineExecutor<'a> {
     pub vault: &'a std::path::Path,
     pub operation_id: &'a str,
@@ -37,6 +51,7 @@ impl ItemExecutor for QuarantineExecutor<'_> {
             self.operation_id,
             target,
             self.now_epoch_seconds,
+            &WindowsDiskSpaceProbe,
         )
         .map_err(|error| error.to_string())?;
         serde_json::to_value(&manifest).map_err(|error| error.to_string())

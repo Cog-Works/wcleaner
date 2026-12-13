@@ -13,7 +13,6 @@ sha2.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 wcleaner-core.workspace = true
-wcleaner-windows.workspace = true
 wcleaner-storage.workspace = true
 
 [dev-dependencies]

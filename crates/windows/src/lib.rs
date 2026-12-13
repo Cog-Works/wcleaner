@@ -1005,3 +1005,320 @@ mod tests {
         assert!(!roots.iter().any(|root| root.path.ends_with("Alpha!")));
     }
 }
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = sha2::Sha256::default();
+    sha2::Digest::update(&mut hasher, bytes);
+    sha2::Digest::finalize(hasher)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub struct WindowsRegistryBackupIo {
+    pub max_depth: usize,
+    pub max_entries: usize,
+}
+
+impl Default for WindowsRegistryBackupIo {
+    fn default() -> Self {
+        Self {
+            max_depth: 64,
+            max_entries: 100_000,
+        }
+    }
+}
+
+impl wcleaner_backup::registry::RegistryBackupIo for WindowsRegistryBackupIo {
+    fn machine_fingerprint(&self) -> String {
+        let machine_guid = LOCAL_MACHINE
+            .open(r"SOFTWARE\Microsoft\Cryptography")
+            .and_then(|key| key.get_string("MachineGuid"))
+            .unwrap_or_else(|_| "machine-guid-unavailable".into());
+        let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown-host".into());
+        sha256_hex(format!("{machine_guid}|{computer_name}").as_bytes())
+    }
+
+    fn snapshot_key(
+        &self,
+        view: &RegistryView,
+        key_path: &str,
+    ) -> Result<wcleaner_backup::registry::RegistryKeySnapshot, String> {
+        let key = open_registry_path(view, key_path)?;
+        let mut entries = 0usize;
+        snapshot_registry_key_recursive(
+            &key,
+            key_path,
+            view,
+            0,
+            &mut entries,
+            self.max_depth,
+            self.max_entries,
+        )
+    }
+
+    fn restore_key(
+        &mut self,
+        snapshot: &wcleaner_backup::registry::RegistryKeySnapshot,
+    ) -> Result<(), String> {
+        let transaction =
+            windows_registry::Transaction::new().map_err(|error| error.to_string())?;
+        let (root, relative) = registry_root_parts(&snapshot.key_path)?;
+        let access = registry_view_access(&snapshot.view);
+        let mut existing = Vec::new();
+        if let Ok(key) = open_registry_path(&snapshot.view, &snapshot.key_path) {
+            collect_registry_paths(&key, &relative, &mut existing)?;
+        }
+        existing.sort_by_key(|path| std::cmp::Reverse(path.matches('\\').count()));
+        for path in existing {
+            delete_registry_key_transacted(root, &path, access, &transaction)?;
+        }
+        let key = create_registry_key_transacted(root, &relative, access, &transaction)?;
+        write_registry_snapshot(&key, snapshot, access, &transaction)?;
+        transaction.commit().map_err(|error| error.to_string())
+    }
+}
+
+fn registry_root_parts(key_path: &str) -> Result<(&'static windows_registry::Key, String), String> {
+    let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
+    if normalized.starts_with("hklm\\") {
+        let (_, relative) = normalized.split_once('\\').unwrap();
+        return Ok((LOCAL_MACHINE, relative.to_string()));
+    }
+    if normalized.starts_with("hkcu\\") {
+        let (_, relative) = normalized.split_once('\\').unwrap();
+        return Ok((CURRENT_USER, relative.to_string()));
+    }
+    Err("registry path must start with HKLM or HKCU".into())
+}
+
+fn registry_view_access(view: &RegistryView) -> u32 {
+    match view {
+        RegistryView::X64 => windows_sys::Win32::System::Registry::KEY_WOW64_64KEY,
+        RegistryView::X86 => windows_sys::Win32::System::Registry::KEY_WOW64_32KEY,
+    }
+}
+
+fn snapshot_registry_key_recursive(
+    key: &Key,
+    key_path: &str,
+    view: &RegistryView,
+    depth: usize,
+    entries: &mut usize,
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<wcleaner_backup::registry::RegistryKeySnapshot, String> {
+    if depth > max_depth || *entries >= max_entries {
+        return Err("registry backup depth or entry bound exceeded".into());
+    }
+    *entries += 1;
+    let mut values = Vec::new();
+    for (name, value) in key.values().map_err(|error| error.to_string())? {
+        values.push(wcleaner_backup::registry::RegistryValueSnapshot {
+            name,
+            data: registry_value_snapshot(value)?,
+        });
+    }
+    values.sort_by_key(|value| value.name.to_lowercase());
+    let mut subkeys = std::collections::BTreeMap::new();
+    for name in key.keys().map_err(|error| error.to_string())? {
+        let child_path = format!("{}\\{}", key_path.trim_end_matches('\\'), name);
+        let child = key.open(&name).map_err(|error| error.to_string())?;
+        subkeys.insert(
+            name,
+            snapshot_registry_key_recursive(
+                &child,
+                &child_path,
+                view,
+                depth + 1,
+                entries,
+                max_depth,
+                max_entries,
+            )?,
+        );
+    }
+    Ok(wcleaner_backup::registry::RegistryKeySnapshot {
+        key_path: key_path.into(),
+        view: view.clone(),
+        values,
+        subkeys,
+    })
+}
+
+fn registry_value_snapshot(
+    value: windows_registry::Value,
+) -> Result<wcleaner_backup::registry::RegistryValueData, String> {
+    let ty = value.ty();
+    match ty {
+        windows_registry::Type::String => String::try_from(value)
+            .map(wcleaner_backup::registry::RegistryValueData::String)
+            .map_err(|error| error.to_string()),
+        windows_registry::Type::ExpandString => String::try_from(value)
+            .map(wcleaner_backup::registry::RegistryValueData::ExpandString)
+            .map_err(|error| error.to_string()),
+        windows_registry::Type::MultiString => Vec::<String>::try_from(value)
+            .map(wcleaner_backup::registry::RegistryValueData::MultiString)
+            .map_err(|error| error.to_string()),
+        windows_registry::Type::U32 => u32::try_from(value)
+            .map(wcleaner_backup::registry::RegistryValueData::U32)
+            .map_err(|error| error.to_string()),
+        windows_registry::Type::U64 => u64::try_from(value)
+            .map(wcleaner_backup::registry::RegistryValueData::U64)
+            .map_err(|error| error.to_string()),
+        windows_registry::Type::Bytes => Ok(wcleaner_backup::registry::RegistryValueData::Bytes(
+            value.as_ref().to_vec(),
+        )),
+        windows_registry::Type::Other(kind) => {
+            Ok(wcleaner_backup::registry::RegistryValueData::Other {
+                kind,
+                data: value.as_ref().to_vec(),
+            })
+        }
+    }
+}
+
+fn collect_registry_paths(
+    key: &Key,
+    relative: &str,
+    output: &mut Vec<String>,
+) -> Result<(), String> {
+    output.push(relative.into());
+    for name in key.keys().map_err(|error| error.to_string())? {
+        let child = key.open(&name).map_err(|error| error.to_string())?;
+        collect_registry_paths(&child, &format!("{relative}\\{name}"), output)?;
+    }
+    Ok(())
+}
+
+fn registry_wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn delete_registry_key_transacted(
+    root: &Key,
+    relative: &str,
+    access: u32,
+    transaction: &windows_registry::Transaction,
+) -> Result<(), String> {
+    let wide = registry_wide(relative);
+    // SAFETY: `wide` is a null-terminated UTF-16 buffer that outlives the
+    // call. The key and transaction handles are valid borrowed handles and
+    // the extended parameter is absent.
+    let result = unsafe {
+        windows_sys::Win32::System::Registry::RegDeleteKeyTransactedW(
+            root.as_raw(),
+            wide.as_ptr(),
+            access,
+            0,
+            transaction.as_raw(),
+            std::ptr::null(),
+        )
+    };
+    if result == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if result != 0 {
+        return Err(std::io::Error::from_raw_os_error(result as i32).to_string());
+    }
+    Ok(())
+}
+
+fn create_registry_key_transacted(
+    parent: &Key,
+    relative: &str,
+    access: u32,
+    transaction: &windows_registry::Transaction,
+) -> Result<Key, String> {
+    let mut options = parent.options();
+    options.read().write().create().transaction(transaction);
+    if access == windows_sys::Win32::System::Registry::KEY_WOW64_64KEY {
+        options.wow64_64();
+    } else {
+        options.wow64_32();
+    }
+    options.open(relative).map_err(|error| error.to_string())
+}
+
+fn write_registry_snapshot(
+    key: &Key,
+    snapshot: &wcleaner_backup::registry::RegistryKeySnapshot,
+    access: u32,
+    transaction: &windows_registry::Transaction,
+) -> Result<(), String> {
+    for value in &snapshot.values {
+        write_registry_value(key, value)?;
+    }
+    for (name, child_snapshot) in &snapshot.subkeys {
+        let child = create_registry_key_transacted(key, name, access, transaction)?;
+        write_registry_snapshot(&child, child_snapshot, access, transaction)?;
+    }
+    Ok(())
+}
+
+fn write_registry_value(
+    key: &Key,
+    value: &wcleaner_backup::registry::RegistryValueSnapshot,
+) -> Result<(), String> {
+    use wcleaner_backup::registry::RegistryValueData;
+    let (ty, bytes) = match &value.data {
+        RegistryValueData::String(data) => {
+            (windows_registry::Type::String, registry_string_bytes(data))
+        }
+        RegistryValueData::ExpandString(data) => (
+            windows_registry::Type::ExpandString,
+            registry_string_bytes(data),
+        ),
+        RegistryValueData::MultiString(data) => (
+            windows_registry::Type::MultiString,
+            registry_wide_bytes(data),
+        ),
+        RegistryValueData::U32(data) => (windows_registry::Type::U32, data.to_le_bytes().to_vec()),
+        RegistryValueData::U64(data) => (windows_registry::Type::U64, data.to_le_bytes().to_vec()),
+        RegistryValueData::Bytes(data) => (windows_registry::Type::Bytes, data.clone()),
+        RegistryValueData::Other { kind, data } => {
+            (windows_registry::Type::Other(*kind), data.clone())
+        }
+    };
+    key.set_bytes(&value.name, ty, &bytes)
+        .map_err(|error| error.to_string())
+}
+
+fn registry_string_bytes(value: &str) -> Vec<u8> {
+    value
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
+}
+
+fn registry_wide_bytes(values: &[String]) -> Vec<u8> {
+    let mut wide = Vec::new();
+    for value in values {
+        wide.extend(value.encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
+    wide.iter().flat_map(|unit| unit.to_le_bytes()).collect()
+}
+
+#[cfg(test)]
+mod registry_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn string_encoding_has_one_terminator_and_multi_string_has_two() {
+        let string = registry_string_bytes("A");
+        assert_eq!(string, vec![65, 0, 0, 0]);
+        let multi = registry_wide_bytes(&["A".into(), "B".into()]);
+        assert_eq!(multi, vec![65, 0, 0, 0, 66, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn machine_fingerprint_is_stable_and_nonempty() {
+        let io = WindowsRegistryBackupIo::default();
+        let first = wcleaner_backup::registry::RegistryBackupIo::machine_fingerprint(&io);
+        let second = wcleaner_backup::registry::RegistryBackupIo::machine_fingerprint(&io);
+        assert_eq!(first, second);
+        assert!(first.len() >= 32);
+    }
+}
