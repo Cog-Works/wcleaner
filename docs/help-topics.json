@@ -72,31 +72,34 @@
       "module": "leftovers",
       "title": "Ownership and exclusions",
       "summary": "Understand why shared, protected, ambiguous, or excluded items are skipped rather than guessed.",
-      "document": "docs/ownership-policy.md",
+      "document": "docs/help/leftover-review.md",
       "keywords": [
         "ownership",
         "exclude",
         "shared",
-        "protected"
+        "protected",
+        "manual review"
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli scan files --root <PATH>"
     },
     {
       "topic_id": "backup-manager",
       "module": "backup-manager",
       "title": "Backup Manager",
       "summary": "Inspect backup integrity, retention, size, and restore options before changing leftovers.",
-      "document": "docs/backup-manager.md",
+      "document": "docs/help/backup-verification.md",
       "keywords": [
         "backup",
         "manager",
-        "restore backup"
+        "restore backup",
+        "verify backup",
+        "retention"
       ],
-      "destructive": false,
+      "destructive": true,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli backup list-files"
     },
     {
       "topic_id": "selective-restore",
@@ -134,28 +137,30 @@
       "module": "backup-manager",
       "title": "Registry backup and rollback",
       "summary": "Understand typed registry backup, selective value rollback, and recovery limits.",
-      "document": "docs/registry-backup.md",
+      "document": "docs/help/selective-restore.md",
       "keywords": [
         "registry backup",
         "restore backup",
-        "rollback"
+        "rollback",
+        "registry rollback"
       ],
-      "destructive": false,
+      "destructive": true,
       "requires_elevation": true,
-      "cli_command": null
+      "cli_command": "wcleaner-cli backup verify-registry --backup-id <BACKUP_ID>"
     },
     {
       "topic_id": "restore-points",
       "module": "recovery",
       "title": "Restore point preflight",
       "summary": "Check whether Windows restore points are available before destructive cleanup.",
-      "document": "docs/restore-points.md",
+      "document": "docs/help/restore-points.md",
       "keywords": [
         "restore point",
         "preflight",
-        "recovery"
+        "recovery",
+        "system protection"
       ],
-      "destructive": false,
+      "destructive": true,
       "requires_elevation": true,
       "cli_command": null
     },
@@ -392,30 +397,33 @@
       "module": "cli",
       "title": "Command line",
       "summary": "Use CLI inventory, export, preview, and machine-readable output without bypassing approval policy.",
-      "document": "docs/cli.md",
+      "document": "docs/help/command-line.md",
       "keywords": [
         "cli",
         "command line",
-        "export"
+        "export",
+        "exit codes",
+        "automation"
       ],
-      "destructive": false,
+      "destructive": true,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli --help"
     },
     {
       "topic_id": "diagnostics",
       "module": "support",
       "title": "Support diagnostics",
       "summary": "Review a redacted diagnostic export before sharing it; nothing is uploaded automatically.",
-      "document": "docs/diagnostics.md",
+      "document": "docs/help/support-diagnostics.md",
       "keywords": [
         "diagnostics",
         "support",
-        "redacted export"
+        "redacted export",
+        "reviewed export"
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-diagnostics-export --output diagnostics.json"
     },
     {
       "topic_id": "reviewed-diagnostic-export",
@@ -438,11 +446,12 @@
       "module": "support",
       "title": "Licensing and distribution",
       "summary": "Understand the free MIT distribution model and absence of activation or entitlement gates.",
-      "document": "docs/licensing-decision.md",
+      "document": "docs/help/licensing.md",
       "keywords": [
         "license",
         "activation",
-        "commercial"
+        "commercial",
+        "mit"
       ],
       "destructive": false,
       "requires_elevation": false,

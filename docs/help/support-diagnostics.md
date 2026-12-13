@@ -22,6 +22,17 @@ The diagnostic library recursively rewrites credential-like assignments, email a
 
 The implementation binds write approval to the exact reviewed bytes. This prevents integration code from silently changing the export after preparing the preview. It does not prove a person read the preview; CLI and desktop integrations must display it and require explicit confirmation.
 
+## Crate-local review utility
+
+A validation utility can demonstrate the intended terminal review flow without being product CLI integration:
+
+```powershell
+wcleaner-diagnostics-export --output diagnostics.json
+wcleaner-diagnostics-export --database <HISTORY_DATABASE> --output diagnostics.json
+```
+
+It prints the complete redacted export, then writes only after the exact typed confirmation `EXPORT`. Any other input cancels without writing. The optional `--database` is opened through the read-only storage interface and is never created, migrated, written, or checkpointed by diagnostics.
+
 ## Current availability
 
-No product CLI or desktop diagnostic-export command exists yet. The library supports local temporary-file export only, and callers currently supply already summarized diagnostic sections. Do not represent this as a complete support workflow until real operation-history collection, UI/CLI review, and independent tester acceptance are implemented.
+No product CLI or desktop diagnostic-export command exists yet. The utility and library are local validation infrastructure only. Do not represent this as a complete support workflow until product UI/CLI review integration and independent tester acceptance are implemented.
