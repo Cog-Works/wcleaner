@@ -779,8 +779,11 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             }
             let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
             let backup_value = |key_path: &str| -> Result<Option<String>, String> {
-                match wcleaner_windows::registry_key_exists(registry_view, key_path) {
-                    Ok(true) => Ok(Some(
+                match (
+                    wcleaner_windows::registry_key_exists(registry_view, key_path),
+                    wcleaner_windows::registry_value_exists(registry_view, key_path, &target.name),
+                ) {
+                    (Ok(true), Ok(true)) => Ok(Some(
                         wcleaner_backup::registry::backup_registry_values(
                             &registry_io,
                             &vault,
@@ -793,8 +796,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                         .map_err(|error| error.to_string())?
                         .backup_id,
                     )),
-                    Ok(false) => Ok(None),
-                    Err(error) => Err(format!(
+                    (Ok(_), Ok(false)) => Ok(None),
+                    (Ok(false), Ok(_)) => Ok(None),
+                    (Err(error), _) | (_, Err(error)) => Err(format!(
                         "startup registry revalidation failed before removal: {error}"
                     )),
                 }

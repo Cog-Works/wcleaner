@@ -603,8 +603,8 @@ enum UninstallCommand {
         exclusions: Vec<String>,
     },
     ExecuteVendor {
-        #[arg(long)]
-        stable_id: String,
+        #[arg(long, required = true)]
+        stable_id: Vec<String>,
         #[arg(long)]
         database: PathBuf,
         #[arg(long)]
@@ -1330,27 +1330,52 @@ fn run() -> anyhow::Result<()> {
                 ));
             }
             let entries = wcleaner_windows::discover_desktop_installs()?;
-            let matches = entries
-                .iter()
-                .filter(|entry| entry.stable_id == stable_id)
-                .collect::<Vec<_>>();
-            if matches.len() != 1 {
-                return Err(target_invalid(format!(
-                    "stable install ID must resolve to exactly one entry, found {}",
-                    matches.len()
-                )));
+            let mut seen_stable_ids = std::collections::BTreeSet::new();
+            let mut selected_entries = Vec::new();
+            for stable_id in &stable_id {
+                if !seen_stable_ids.insert(stable_id.clone()) {
+                    return Err(target_invalid(format!(
+                        "duplicate stable install ID in batch: {stable_id}"
+                    )));
+                }
+                let matches = entries
+                    .iter()
+                    .filter(|entry| entry.stable_id == *stable_id)
+                    .collect::<Vec<_>>();
+                if matches.len() != 1 {
+                    return Err(target_invalid(format!(
+                        "stable install ID must resolve to exactly one entry, found {}: {stable_id}",
+                        matches.len()
+                    )));
+                }
+                selected_entries.push((*matches[0]).clone());
             }
-            let entry = matches[0];
-            if forced_msi {
-                wcleaner_windows::resolve_forced_msi_uninstall_invocation(
-                    &entries,
-                    &entry.stable_id,
-                )
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            } else {
-                wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id)
+            if selected_entries
+                .windows(2)
+                .any(|pair| pair[0].account_scope != pair[1].account_scope)
+            {
+                return Err(target_invalid(
+                    "batch vendor uninstall entries must share one account scope",
+                ));
+            }
+            for entry in &selected_entries {
+                if forced_msi {
+                    wcleaner_windows::resolve_forced_msi_uninstall_invocation(
+                        &entries,
+                        &entry.stable_id,
+                    )
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                } else {
+                    wcleaner_windows::resolve_vendor_uninstall_invocation(
+                        &entries,
+                        &entry.stable_id,
+                    )
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                }
             }
+            let Some(first_entry) = selected_entries.first() else {
+                return Err(target_invalid("at least one stable install ID is required"));
+            };
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
             let now = std::time::SystemTime::now()
@@ -1360,13 +1385,16 @@ fn run() -> anyhow::Result<()> {
                 id: format!(
                     "cli-vendor-uninstall-{}",
                     wcleaner_core::stable_hex_digest(
-                        format!("{}|{now}|{user_sid}", entry.stable_id).as_bytes()
+                        format!("{}|{now}|{user_sid}", stable_id.join(";")).as_bytes()
                     )
                 ),
                 module: wcleaner_core::Module::DesktopUninstall,
-                account_scope: entry.account_scope.clone(),
+                account_scope: first_entry.account_scope.clone(),
                 scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
-                targets: vec![wcleaner_core::install_entry_cleanup_target(entry)],
+                targets: selected_entries
+                    .iter()
+                    .map(wcleaner_core::install_entry_cleanup_target)
+                    .collect(),
                 requested_by_sid: user_sid.clone(),
                 created_epoch_seconds: now,
             };
@@ -1418,6 +1446,7 @@ fn run() -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "restore_point": restore_point,
                     "forced_msi": forced_msi,
+                    "stable_ids": stable_id,
                     "vendor": report,
                 }))?
             );
