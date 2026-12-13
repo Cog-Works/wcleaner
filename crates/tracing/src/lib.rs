@@ -394,33 +394,36 @@ fn normalized_before_state_matches_target(
     before_state: &TraceBeforeState,
     target: &NormalizedTarget,
 ) -> bool {
-    matches!(
-        (before_state, target),
-        (TraceBeforeState::File { .. }, NormalizedTarget::File { .. })
-            | (
-                TraceBeforeState::RegistryKey,
-                NormalizedTarget::RegistryKey { .. }
-            )
-            | (
-                TraceBeforeState::RegistryValue { .. },
-                NormalizedTarget::RegistryValue { .. }
-            )
-    )
+    match (before_state, target) {
+        (
+            TraceBeforeState::File {
+                is_dir: before_is_dir,
+                ..
+            },
+            NormalizedTarget::File { is_dir, .. },
+        ) => before_is_dir == is_dir,
+        (TraceBeforeState::RegistryKey, NormalizedTarget::RegistryKey { .. }) => true,
+        (TraceBeforeState::RegistryValue { .. }, NormalizedTarget::RegistryValue { .. }) => true,
+        _ => false,
+    }
 }
 
 fn same_normalized_target_kind(left: &NormalizedTarget, right: &NormalizedTarget) -> bool {
-    matches!(
-        (left, right),
-        (NormalizedTarget::File { .. }, NormalizedTarget::File { .. })
-            | (
-                NormalizedTarget::RegistryKey { .. },
-                NormalizedTarget::RegistryKey { .. }
-            )
-            | (
-                NormalizedTarget::RegistryValue { .. },
-                NormalizedTarget::RegistryValue { .. }
-            )
-    )
+    match (left, right) {
+        (
+            NormalizedTarget::File {
+                is_dir: left_is_dir,
+                ..
+            },
+            NormalizedTarget::File {
+                is_dir: right_is_dir,
+                ..
+            },
+        ) => left_is_dir == right_is_dir,
+        (NormalizedTarget::RegistryKey { .. }, NormalizedTarget::RegistryKey { .. }) => true,
+        (NormalizedTarget::RegistryValue { .. }, NormalizedTarget::RegistryValue { .. }) => true,
+        _ => false,
+    }
 }
 
 fn validate_replay_disposition(record: &NormalizedTraceRecord) -> Result<(), TraceValidationError> {
@@ -779,33 +782,36 @@ fn retained_metadata_key(key: &str) -> bool {
 }
 
 fn before_state_matches_target(before_state: &TraceBeforeState, target: &TraceTarget) -> bool {
-    matches!(
-        (before_state, target),
-        (TraceBeforeState::File { .. }, TraceTarget::File { .. })
-            | (
-                TraceBeforeState::RegistryKey,
-                TraceTarget::RegistryKey { .. }
-            )
-            | (
-                TraceBeforeState::RegistryValue { .. },
-                TraceTarget::RegistryValue { .. }
-            )
-    )
+    match (before_state, target) {
+        (
+            TraceBeforeState::File {
+                is_dir: before_is_dir,
+                ..
+            },
+            TraceTarget::File { is_dir, .. },
+        ) => before_is_dir == is_dir,
+        (TraceBeforeState::RegistryKey, TraceTarget::RegistryKey { .. }) => true,
+        (TraceBeforeState::RegistryValue { .. }, TraceTarget::RegistryValue { .. }) => true,
+        _ => false,
+    }
 }
 
 fn same_target_kind(left: &TraceTarget, right: &TraceTarget) -> bool {
-    matches!(
-        (left, right),
-        (TraceTarget::File { .. }, TraceTarget::File { .. })
-            | (
-                TraceTarget::RegistryKey { .. },
-                TraceTarget::RegistryKey { .. }
-            )
-            | (
-                TraceTarget::RegistryValue { .. },
-                TraceTarget::RegistryValue { .. }
-            )
-    )
+    match (left, right) {
+        (
+            TraceTarget::File {
+                is_dir: left_is_dir,
+                ..
+            },
+            TraceTarget::File {
+                is_dir: right_is_dir,
+                ..
+            },
+        ) => left_is_dir == right_is_dir,
+        (TraceTarget::RegistryKey { .. }, TraceTarget::RegistryKey { .. }) => true,
+        (TraceTarget::RegistryValue { .. }, TraceTarget::RegistryValue { .. }) => true,
+        _ => false,
+    }
 }
 
 fn normalize_path_text(path: &str) -> String {
@@ -1071,6 +1077,36 @@ mod tests {
             Err(TraceValidationError::InvalidNormalizedTrace(_))
         ));
 
+        let mut mismatched_file_shape = normalized.clone();
+        mismatched_file_shape.records[0].operation = NormalizedOperation::Modify;
+        mismatched_file_shape.records[0].before_state = Some(file_before());
+        let Some(TraceBeforeState::File { is_dir, .. }) =
+            &mut mismatched_file_shape.records[0].before_state
+        else {
+            panic!("expected file before-state");
+        };
+        *is_dir = true;
+        assert!(matches!(
+            validate_normalized_trace(&mismatched_file_shape, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut mismatched_rename_shape = normalized.clone();
+        let rename_target = match &mismatched_rename_shape.records[0].target {
+            NormalizedTarget::File { path, .. } => NormalizedTarget::File {
+                path: path.clone(),
+                is_dir: true,
+            },
+            _ => panic!("fixture target must be a file"),
+        };
+        mismatched_rename_shape.records[0].operation =
+            NormalizedOperation::Rename { to: rename_target };
+        mismatched_rename_shape.records[0].before_state = Some(file_before());
+        assert!(matches!(
+            validate_normalized_trace(&mismatched_rename_shape, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
         let mut invalid_path = normalized.clone();
         let NormalizedTarget::File { path, .. } = &mut invalid_path.records[0].target else {
             panic!("fixture target must be a file");
@@ -1224,6 +1260,35 @@ mod tests {
         );
         assert!(
             record
+                .review_reasons
+                .contains(&ReviewReason::RenameTargetKindMismatch)
+        );
+
+        let mut wrong_file_shape = file_record(1, TraceOperation::Modify, Some(file_before()));
+        let Some(TraceBeforeState::File { is_dir, .. }) = &mut wrong_file_shape.before_state else {
+            panic!("expected file before-state");
+        };
+        *is_dir = true;
+        let normalized = normalize_trace(&capture(vec![wrong_file_shape])).unwrap();
+        assert!(
+            normalized.records[0]
+                .review_reasons
+                .contains(&ReviewReason::BeforeStateKindMismatch)
+        );
+
+        let file_to_directory_rename = file_record(
+            1,
+            TraceOperation::Rename {
+                to: TraceTarget::File {
+                    path: r"C:\Users\Ada\AppData\Roaming\Fixture\directory".into(),
+                    is_dir: true,
+                },
+            },
+            Some(file_before()),
+        );
+        let normalized = normalize_trace(&capture(vec![file_to_directory_rename])).unwrap();
+        assert!(
+            normalized.records[0]
                 .review_reasons
                 .contains(&ReviewReason::RenameTargetKindMismatch)
         );
