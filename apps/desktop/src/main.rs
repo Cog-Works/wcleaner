@@ -6,7 +6,7 @@ use zgx::background::BackgroundPool;
 use zgx::compose::prelude::*;
 use zgx::frame::FrameClock;
 use zgx::reactive::Signal;
-use zgx_desktop::{Application, WindowOptions};
+use zgx_desktop::{Application, TaskSpawner, WindowOptions};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DesktopModule {
@@ -84,9 +84,9 @@ fn load_desktop_data() -> DesktopDataLoad {
 }
 
 impl DesktopData {
-    fn loaded(loaded: DesktopDataLoad) -> Self {
+    fn loaded(loaded: DesktopDataLoad, revision: u64) -> Self {
         Self {
-            revision: 1,
+            revision,
             entries: Rc::new(loaded.entries),
             tools: Rc::new(loaded.tools),
             autoruns: Rc::new(loaded.autoruns),
@@ -95,6 +95,44 @@ impl DesktopData {
             hunter_windows: Rc::new(loaded.hunter_windows),
             windows_apps: Rc::new(loaded.windows_apps),
             operation_history: Rc::new(loaded.operation_history),
+        }
+    }
+}
+
+fn start_desktop_inventory_load(
+    pool: &BackgroundPool,
+    tasks: &TaskSpawner,
+    desktop_data: Signal<DesktopData>,
+    inventory_status: Signal<String>,
+    scan_running: Signal<bool>,
+) {
+    if scan_running.with_untracked(|running| *running) {
+        return;
+    }
+    scan_running.set(true);
+    inventory_status.set("Loading local inventories in the background...".into());
+    match pool.spawn(load_desktop_data) {
+        Ok(job) => {
+            let data_result = desktop_data;
+            let status_result = inventory_status.clone();
+            let running_result = scan_running.clone();
+            tasks.spawn(async move {
+                match job.await {
+                    Ok(loaded) => {
+                        let revision = data_result.with_untracked(|data| data.revision) + 1;
+                        data_result.set(DesktopData::loaded(loaded, revision));
+                        status_result.set(String::new());
+                    }
+                    Err(error) => {
+                        status_result.set(format!("Inventory loading failed: {error}"));
+                    }
+                }
+                running_result.set(false);
+            });
+        }
+        Err(error) => {
+            inventory_status.set(format!("Inventory could not be queued: {error}"));
+            scan_running.set(false);
         }
     }
 }
@@ -119,36 +157,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inventory_status = cx
                 .ui
                 .signal("Loading local inventories in the background...".to_string());
-            match BackgroundPool::new(2, 4) {
+            let scan_running = cx.ui.signal(false);
+            let refresh_control = match BackgroundPool::new(2, 4) {
                 Ok(pool) => {
                     let pool_retained = pool.clone();
                     cx.on_closed(move || drop(pool_retained));
-                    match pool.spawn(load_desktop_data) {
-                        Ok(job) => {
-                            let data_result = desktop_data.clone();
-                            let status_result = inventory_status.clone();
-                            cx.tasks.spawn(async move {
-                                match job.await {
-                                    Ok(loaded) => {
-                                        data_result.set(DesktopData::loaded(loaded));
-                                        status_result.set(String::new());
-                                    }
-                                    Err(error) => {
-                                        status_result
-                                            .set(format!("Inventory loading failed: {error}"));
-                                    }
-                                }
-                            });
-                        }
-                        Err(error) => {
-                            inventory_status.set(format!("Inventory could not be queued: {error}"));
-                        }
-                    }
+                    start_desktop_inventory_load(
+                        &pool,
+                        &cx.tasks,
+                        desktop_data.clone(),
+                        inventory_status.clone(),
+                        scan_running.clone(),
+                    );
+                    let refresh_pool = pool.clone();
+                    let refresh_tasks = cx.tasks.clone();
+                    let refresh_data = desktop_data.clone();
+                    let refresh_status = inventory_status.clone();
+                    let refresh_running = scan_running.clone();
+                    button()
+                        .w_full()
+                        .px(10.)
+                        .py(7.)
+                        .child(text("Refresh inventory").text_size(14.))
+                        .on_click(move || {
+                            start_desktop_inventory_load(
+                                &refresh_pool,
+                                &refresh_tasks,
+                                refresh_data.clone(),
+                                refresh_status.clone(),
+                                refresh_running.clone(),
+                            );
+                        })
                 }
                 Err(error) => {
                     inventory_status.set(format!("Inventory worker startup failed: {error}"));
+                    button()
+                        .w_full()
+                        .px(10.)
+                        .py(7.)
+                        .disabled(true)
+                        .child(text("Refresh unavailable").text_size(14.))
                 }
-            }
+            };
             let content_data = desktop_data.clone();
             let content_status = inventory_status.clone();
             let content_offset = offset.clone();
@@ -158,7 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 row()
                     .w_full()
                     .h_full()
-                    .child(module_navigation(module.clone()))
+                    .child(module_navigation(module.clone(), refresh_control))
                     .child(switch(
                         move || {
                             (
@@ -332,7 +382,7 @@ fn inventory_entries() -> Vec<InstallEntry> {
     wcleaner_windows::discover_desktop_installs().unwrap_or_default()
 }
 
-fn module_navigation(selected: Signal<DesktopModule>) -> View {
+fn module_navigation(selected: Signal<DesktopModule>, refresh_control: View) -> View {
     column()
         .w(220.)
         .h_full()
@@ -381,6 +431,7 @@ fn module_navigation(selected: Signal<DesktopModule>) -> View {
             DesktopModule::Autoruns,
             "Startup programs",
         ))
+        .child(refresh_control)
 }
 
 fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: &'static str) -> View {
