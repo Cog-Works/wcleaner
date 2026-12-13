@@ -102,7 +102,7 @@ pub struct OperationPlan {
 impl OperationPlan {
     pub fn fingerprint(&self) -> String {
         let encoded = serde_json::to_string(self).unwrap_or_default();
-        stable_hex_digest(encoded.as_bytes())
+        approval_fingerprint(encoded.as_bytes())
     }
 }
 
@@ -455,9 +455,18 @@ pub fn assess_candidate(
     }
 }
 
+fn approval_fingerprint(bytes: &[u8]) -> String {
+    let mut hasher = sha2::Sha256::default();
+    sha2::Digest::update(&mut hasher, bytes);
+    sha2::Digest::finalize(hasher)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 pub fn stable_hex_digest(bytes: &[u8]) -> String {
-    // FNV-1a is sufficient for plan invalidation fingerprints; it is not a
-    // security boundary and avoids pulling a hashing dependency into core.
+    // FNV-1a is suitable for non-security identity helpers only. Approval
+    // fingerprints use SHA-256 because they invalidate consent.
     let mut hash = 0xcbf29ce484222325u64;
     for byte in bytes {
         hash ^= u64::from(*byte);

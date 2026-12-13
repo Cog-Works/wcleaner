@@ -4000,6 +4000,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -4021,6 +4022,7 @@ dependencies = [
  "serde_json",
  "tracing-subscriber",
  "wcleaner-core",
+ "wcleaner-windows",
 ]
 
 [[package]]

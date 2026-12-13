@@ -1301,6 +1301,104 @@ fn registry_wide_bytes(values: &[String]) -> Vec<u8> {
     wide.iter().flat_map(|unit| unit.to_le_bytes()).collect()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestorePointReceipt {
+    pub sequence_number: i64,
+    pub begin_status: u32,
+    pub end_status: u32,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RestorePointError {
+    #[error("restore point description is too long")]
+    DescriptionTooLong,
+    #[error("restore point {stage} call failed: {message}")]
+    Api {
+        stage: &'static str,
+        message: String,
+    },
+    #[error("restore point {stage} returned status {status}")]
+    Status { stage: &'static str, status: u32 },
+}
+
+pub fn create_uninstall_restore_point(
+    description: &str,
+) -> Result<RestorePointReceipt, RestorePointError> {
+    use windows_sys::Win32::System::Restore::{
+        APPLICATION_UNINSTALL, BEGIN_NESTED_SYSTEM_CHANGE, END_NESTED_SYSTEM_CHANGE,
+        RESTOREPOINTINFOW, SRSetRestorePointW, STATEMGRSTATUS,
+    };
+
+    let description_wide = restore_point_description(description)?;
+    let begin = RESTOREPOINTINFOW {
+        dwEventType: BEGIN_NESTED_SYSTEM_CHANGE,
+        dwRestorePtType: APPLICATION_UNINSTALL,
+        llSequenceNumber: 0,
+        szDescription: description_wide,
+    };
+    let mut status = STATEMGRSTATUS::default();
+    // SAFETY: `begin` and `status` are valid, correctly sized output/input
+    // structures that outlive the call. The description is a fixed-size
+    // null-terminated UTF-16 array inside `begin`.
+    let ok = unsafe { SRSetRestorePointW(&begin, &mut status) };
+    if ok == 0 {
+        return Err(restore_point_api_error("begin"));
+    }
+    if status.nStatus != 0 {
+        return Err(RestorePointError::Status {
+            stage: "begin",
+            status: status.nStatus,
+        });
+    }
+    let sequence_number = status.llSequenceNumber;
+
+    let end = RESTOREPOINTINFOW {
+        dwEventType: END_NESTED_SYSTEM_CHANGE,
+        dwRestorePtType: APPLICATION_UNINSTALL,
+        llSequenceNumber: sequence_number,
+        szDescription: description_wide,
+    };
+    let mut end_status = STATEMGRSTATUS::default();
+    // SAFETY: `end` and `end_status` are valid, correctly sized structures
+    // that outlive the call; the sequence number was returned by begin.
+    let ok = unsafe { SRSetRestorePointW(&end, &mut end_status) };
+    if ok == 0 {
+        return Err(restore_point_api_error("end"));
+    }
+    if end_status.nStatus != 0 {
+        return Err(RestorePointError::Status {
+            stage: "end",
+            status: end_status.nStatus,
+        });
+    }
+    Ok(RestorePointReceipt {
+        sequence_number,
+        begin_status: status.nStatus,
+        end_status: end_status.nStatus,
+    })
+}
+
+fn restore_point_description(description: &str) -> Result<[u16; 256], RestorePointError> {
+    let mut output = [0u16; 256];
+    let units = description.encode_utf16().collect::<Vec<_>>();
+    if units.len() >= output.len() {
+        return Err(RestorePointError::DescriptionTooLong);
+    }
+    output[..units.len()].copy_from_slice(&units);
+    Ok(output)
+}
+
+fn restore_point_api_error(stage: &'static str) -> RestorePointError {
+    // SAFETY: GetLastError must be called before another Windows API call can
+    // overwrite the thread error state; it is called immediately by this
+    // helper after the failed restore-point API call.
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    RestorePointError::Api {
+        stage,
+        message: std::io::Error::from_raw_os_error(error as i32).to_string(),
+    }
+}
+
 #[cfg(test)]
 mod registry_encoding_tests {
     use super::*;
@@ -1311,6 +1409,14 @@ mod registry_encoding_tests {
         assert_eq!(string, vec![65, 0, 0, 0]);
         let multi = registry_wide_bytes(&["A".into(), "B".into()]);
         assert_eq!(multi, vec![65, 0, 0, 0, 66, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn restore_point_descriptions_preserve_unicode_and_enforce_bounds() {
+        let description = restore_point_description("WCleaner uninstall ✓").unwrap();
+        assert_eq!(description[0], 'W' as u16);
+        assert!(description.contains(&0));
+        assert!(restore_point_description(&"x".repeat(256)).is_err());
     }
 
     #[test]

@@ -14,7 +14,7 @@ WCleaner separates discovery, preview, approval, execution, and recovery. GUI an
 | `OperationPlan.account_scope` | `CurrentUser`, `AllUsers`, or `Machine`. Changing scope is a new plan and invalidates approval. |
 | `OperationPlan.targets` | Typed file, directory, registry key/value, or install-entry records only. Parent context visible in review is not implicitly selected. |
 | `OperationPlan.requested_by_sid` | Interactive user who requested the plan. Worker execution for another user fails closed. |
-| `OperationPlan.fingerprint()` | Canonical invalidation fingerprint. Any target, scope, module, or requesting-user change invalidates prior approval. |
+| `OperationPlan.fingerprint()` | SHA-256 invalidation fingerprint over the serialized plan. Any target, scope, module, or requesting-user change invalidates prior approval. |
 | `Approval` | Short-lived, user-bound approval for exactly one plan fingerprint. It is not reusable after expiry, cancellation, restart, mutation, or scope change. |
 
 ## Privilege decision table
