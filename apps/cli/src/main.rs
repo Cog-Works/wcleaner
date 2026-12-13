@@ -190,6 +190,8 @@ enum BackupCommand {
         days: u64,
         #[arg(long)]
         confirm: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
     },
     PurgeFile {
         #[arg(long)]
@@ -198,6 +200,8 @@ enum BackupCommand {
         backup_id: String,
         #[arg(long)]
         confirm: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
     },
     PurgeRegistry {
         #[arg(long)]
@@ -206,6 +210,8 @@ enum BackupCommand {
         backup_id: String,
         #[arg(long)]
         confirm: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
     },
 }
 
@@ -227,6 +233,52 @@ fn junk_candidate_meets_age(
         .elapsed()
         .map(|age| age >= minimum_age)
         .unwrap_or(false)
+}
+
+fn collect_backup_id_strings(
+    value: &serde_json::Value,
+    ids: &mut std::collections::HashSet<String>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if key.contains("backup_id")
+                    && let Some(id) = child.as_str()
+                {
+                    ids.insert(id.to_string());
+                }
+                collect_backup_id_strings(child, ids);
+            }
+        }
+        serde_json::Value::Array(children) => {
+            for child in children {
+                collect_backup_id_strings(child, ids);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn active_recovery_backup_ids(
+    database: &std::path::Path,
+) -> Result<std::collections::HashSet<String>, anyhow::Error> {
+    let mut ids = std::collections::HashSet::new();
+    if !database.exists() {
+        return Ok(ids);
+    }
+    let store = wcleaner_storage::Store::open(database)
+        .map_err(|error| anyhow::anyhow!("active operation database unavailable: {error}"))?;
+    for (operation_id, _) in store.unfinished_operations()? {
+        for item in store.all_operation_items(&operation_id)? {
+            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&item.payload_json) {
+                collect_backup_id_strings(&payload, &mut ids);
+            }
+        }
+        if let Some(plan) = store.operation_plan(&operation_id)? {
+            collect_backup_id_strings(&serde_json::to_value(plan)?, &mut ids);
+        }
+    }
+    Ok(ids)
 }
 
 fn infer_junk_account_scope(roots: &[PathBuf]) -> wcleaner_core::AccountScope {
@@ -1642,6 +1694,7 @@ fn main() -> anyhow::Result<()> {
                     vault,
                     days,
                     confirm,
+                    database,
                 },
         } => {
             if !confirm {
@@ -1652,15 +1705,20 @@ fn main() -> anyhow::Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
             let cutoff = now.saturating_sub(days.saturating_mul(86_400));
+            let active_backup_ids = active_recovery_backup_ids(&database)?;
             let files = wcleaner_backup::list_file_backups(&vault)?;
             let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
+            let mut protected_files = Vec::new();
+            let mut protected_registry = Vec::new();
             let mut purged_files = Vec::new();
             for backup in files
                 .backups
                 .iter()
                 .filter(|backup| backup.created_epoch_seconds < cutoff)
             {
-                if wcleaner_backup::purge_file_backup(&vault, &backup.backup_id)? {
+                if active_backup_ids.contains(&backup.backup_id) {
+                    protected_files.push(backup.backup_id.clone());
+                } else if wcleaner_backup::purge_file_backup(&vault, &backup.backup_id)? {
                     purged_files.push(backup.backup_id.clone());
                 }
             }
@@ -1670,16 +1728,25 @@ fn main() -> anyhow::Result<()> {
                 .iter()
                 .filter(|backup| backup.created_epoch_seconds < cutoff)
             {
-                if wcleaner_backup::registry::purge_registry_backup(&vault, &backup.backup_id)? {
+                if active_backup_ids.contains(&backup.backup_id) {
+                    protected_registry.push(backup.backup_id.clone());
+                } else if wcleaner_backup::registry::purge_registry_backup(
+                    &vault,
+                    &backup.backup_id,
+                )? {
                     purged_registry.push(backup.backup_id.clone());
                 }
             }
+            protected_files.sort();
+            protected_registry.sort();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "cutoff_epoch_seconds": cutoff,
                     "purged_files": purged_files,
                     "purged_registry": purged_registry,
+                    "active_file_backup_ids_retained": protected_files,
+                    "active_registry_backup_ids_retained": protected_registry,
                     "corrupt_file_backup_ids_retained": files.corrupt_backup_ids,
                     "corrupt_registry_backup_ids_retained": registry.corrupt_backup_ids,
                 }))?
@@ -1691,10 +1758,14 @@ fn main() -> anyhow::Result<()> {
                     vault,
                     backup_id,
                     confirm,
+                    database,
                 },
         } => {
             if !confirm {
                 anyhow::bail!("purging a backup requires --confirm");
+            }
+            if active_recovery_backup_ids(&database)?.contains(&backup_id) {
+                anyhow::bail!("backup is referenced by an unfinished operation; purge refused");
             }
             let vault = vault.unwrap_or_else(default_backup_vault);
             let purged = wcleaner_backup::purge_file_backup(&vault, &backup_id)?;
@@ -1706,10 +1777,14 @@ fn main() -> anyhow::Result<()> {
                     vault,
                     backup_id,
                     confirm,
+                    database,
                 },
         } => {
             if !confirm {
                 anyhow::bail!("purging a backup requires --confirm");
+            }
+            if active_recovery_backup_ids(&database)?.contains(&backup_id) {
+                anyhow::bail!("backup is referenced by an unfinished operation; purge refused");
             }
             let vault = vault.unwrap_or_else(default_backup_vault);
             let purged = wcleaner_backup::registry::purge_registry_backup(&vault, &backup_id)?;
@@ -2633,6 +2708,52 @@ mod tests {
         attach_backup_links(&mut export, &vault).unwrap();
         assert_eq!(export[0].file_backup_ids, vec![manifest.backup_id]);
         assert_eq!(export[0].reclaimed_bytes, 5);
+    }
+
+    #[test]
+    fn active_recovery_backup_ids_include_unfinished_operation_payloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("history.db");
+        let mut store = wcleaner_storage::Store::open(&database).unwrap();
+        let target = wcleaner_core::CleanupTarget::File {
+            path: r"C:\Fixture\file.tmp".into(),
+        };
+        let plan = wcleaner_core::OperationPlan {
+            id: "op-active-backup".into(),
+            module: wcleaner_core::Module::JunkFiles,
+            account_scope: wcleaner_core::AccountScope::CurrentUser,
+            scan_intensity: None,
+            targets: vec![target.clone()],
+            requested_by_sid: "S-1-5-18".into(),
+            created_epoch_seconds: 1,
+        };
+        store
+            .record_operation(&plan, wcleaner_storage::OperationState::Running, 1)
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &target,
+                wcleaner_storage::OperationItemState::Completed,
+                &serde_json::json!({"result":{"file_backup_id":"file-backup-active"}}),
+                2,
+            )
+            .unwrap();
+        let active = active_recovery_backup_ids(&database).unwrap();
+        assert!(active.contains("file-backup-active"));
+        store
+            .update_operation_state(
+                &plan.id,
+                wcleaner_storage::OperationState::Completed,
+                &serde_json::json!({}),
+                3,
+            )
+            .unwrap();
+        assert!(
+            !active_recovery_backup_ids(&database)
+                .unwrap()
+                .contains("file-backup-active")
+        );
     }
 
     #[test]
