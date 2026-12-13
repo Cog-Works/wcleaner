@@ -459,6 +459,7 @@ ile.txt"
         ));
         let install = CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),
+            expected_identity_sha256: "test-identity".into(),
         };
         assert!(privileged_delete_operation_for_target("op", &install).is_err());
     }

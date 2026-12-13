@@ -1719,6 +1719,8 @@ pub enum VendorUninstallPlanError {
     UnsafeCommand(String),
     #[error("uninstall command parse failed: {0}")]
     Parse(#[from] VendorCommandError),
+    #[error("install entry changed or disappeared after approval: {0}")]
+    TargetChanged(String),
 }
 
 pub fn resolve_vendor_uninstall_invocation(
@@ -1795,6 +1797,25 @@ pub fn resolve_vendor_uninstall_invocation(
         windows_installer: parsed.windows_installer,
         quiet_command,
     })
+}
+
+pub fn resolve_revalidated_vendor_uninstall_invocations(
+    entries: &[InstallEntry],
+    targets: &[(String, String)],
+) -> Result<Vec<VendorUninstallInvocation>, VendorUninstallPlanError> {
+    targets
+        .iter()
+        .map(|(stable_id, expected_identity_sha256)| {
+            let current = entries
+                .iter()
+                .find(|entry| &entry.stable_id == stable_id)
+                .ok_or_else(|| VendorUninstallPlanError::TargetChanged(stable_id.clone()))?;
+            if wcleaner_core::install_entry_identity_hash(current) != *expected_identity_sha256 {
+                return Err(VendorUninstallPlanError::TargetChanged(stable_id.clone()));
+            }
+            resolve_vendor_uninstall_invocation(entries, stable_id)
+        })
+        .collect()
 }
 
 pub fn browser_profile_roots_for_current_user() -> Vec<wcleaner_browser::BrowserProfileRoot> {
@@ -3029,7 +3050,7 @@ mod registry_encoding_tests {
             hidden: false,
         };
         assert!(matches!(
-            resolve_vendor_uninstall_invocation(&[entry.clone()], "fixture"),
+            resolve_vendor_uninstall_invocation(std::slice::from_ref(&entry), "fixture"),
             Err(VendorUninstallPlanError::UnsafeCommand(_))
         ));
         entry.uninstall_command =
@@ -3038,6 +3059,72 @@ mod registry_encoding_tests {
             resolve_vendor_uninstall_invocation(&[entry], "fixture"),
             Err(VendorUninstallPlanError::UnsafeCommand(_))
         ));
+    }
+
+    #[test]
+    fn revalidated_vendor_resolution_rejects_changed_targets() {
+        let entry = crate::InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Fixture".into(),
+            version: Some("1.0".into()),
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some("msiexec.exe /x{FIXTURE-GUID} /qn".into()),
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: crate::AccountScope::Machine,
+            kind: crate::InstallKind::Msi,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let hash = wcleaner_core::install_entry_identity_hash(&entry);
+        let resolved = resolve_revalidated_vendor_uninstall_invocations(
+            std::slice::from_ref(&entry),
+            &[("fixture".into(), hash)],
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 1);
+
+        let mut changed = entry;
+        changed.version = Some("2.0".into());
+        assert!(matches!(
+            resolve_revalidated_vendor_uninstall_invocations(
+                &[changed],
+                &[(
+                    "fixture".into(),
+                    wcleaner_core::install_entry_identity_hash(&crate::InstallEntry {
+                        version: Some("1.0".into()),
+                        ..resolved_identity_fixture()
+                    })
+                )]
+            ),
+            Err(VendorUninstallPlanError::TargetChanged(_))
+        ));
+    }
+
+    fn resolved_identity_fixture() -> crate::InstallEntry {
+        crate::InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Fixture".into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some("msiexec.exe /x{FIXTURE-GUID} /qn".into()),
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: crate::AccountScope::Machine,
+            kind: crate::InstallKind::Msi,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        }
     }
 
     #[test]

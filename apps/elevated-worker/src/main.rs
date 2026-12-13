@@ -401,27 +401,26 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             }))
         }
         PrivilegedOperation::RunVendorUninstaller { .. } => {
-            let stable_ids = request
+            let install_targets = request
                 .plan
                 .targets
                 .iter()
                 .filter_map(|target| match target {
-                    CleanupTarget::InstallEntry { stable_id } => Some(stable_id.clone()),
+                    CleanupTarget::InstallEntry {
+                        stable_id,
+                        expected_identity_sha256,
+                    } => Some((stable_id.clone(), expected_identity_sha256.clone())),
                     _ => None,
                 })
                 .collect::<std::collections::BTreeSet<_>>();
             let resolution = wcleaner_windows::discover_desktop_installs()
                 .map_err(|error| error.to_string())
                 .and_then(|entries| {
-                    stable_ids
-                        .iter()
-                        .map(|stable_id| {
-                            wcleaner_windows::resolve_vendor_uninstall_invocation(
-                                &entries, stable_id,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|error| error.to_string())
+                    wcleaner_windows::resolve_revalidated_vendor_uninstall_invocations(
+                        &entries,
+                        &install_targets.into_iter().collect::<Vec<_>>(),
+                    )
+                    .map_err(|error| error.to_string())
                 });
             resolution.and_then(|invocations| {
                 let mut results = Vec::new();

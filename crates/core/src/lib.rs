@@ -44,6 +44,32 @@ pub struct InstallEntry {
     pub hidden: bool,
 }
 
+pub fn install_entry_identity_hash(entry: &InstallEntry) -> String {
+    let identity = serde_json::json!({
+        "stable_id": entry.stable_id,
+        "display_name": entry.display_name,
+        "version": entry.version,
+        "publisher": entry.publisher,
+        "install_location": entry.install_location,
+        "uninstall_command": entry.uninstall_command,
+        "quiet_uninstall_command": entry.quiet_uninstall_command,
+        "registry_key": entry.registry_key,
+        "product_id": entry.product_id,
+        "owner_sid": entry.owner_sid,
+        "registry_view": entry.registry_view,
+        "account_scope": entry.account_scope,
+        "kind": entry.kind,
+        "size_bytes": entry.size_bytes,
+        "system_component": entry.system_component,
+        "hidden": entry.hidden,
+    });
+    approval_fingerprint(
+        serde_json::to_string(&identity)
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Module {
     DesktopUninstall,
@@ -85,6 +111,7 @@ pub enum CleanupTarget {
     },
     InstallEntry {
         stable_id: StableInstallId,
+        expected_identity_sha256: String,
     },
 }
 
@@ -705,6 +732,7 @@ mod tests {
         let mut install_plan = plan.clone();
         install_plan.targets = vec![CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),
+            expected_identity_sha256: "test-identity".into(),
         }];
         let valid = request_for(
             &install_plan,
