@@ -1,0 +1,697 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use wcleaner_catalog_matching::{
+    CatalogMatchOutcome, CatalogMatcher, InstalledProgramQuery, MatchRecommendation,
+};
+use wcleaner_tracing::TraceArchitecture;
+
+pub const COMPARISON_CORPUS_SCHEMA_VERSION: u32 = 1;
+pub const REQUIRED_COMPARISON_TARGET_COUNT: usize = 50;
+pub const MINIMUM_LONG_TAIL_TARGETS: usize = 10;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CorpusTier {
+    Core,
+    Extended,
+    LongTail,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcquisitionChannel {
+    VendorArchive,
+    VendorCdn,
+    MicrosoftStore,
+    ManualLicense,
+    PackageManager,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceVariant {
+    pub version_constraint: String,
+    pub locale: String,
+    pub architecture: TraceArchitecture,
+    pub acquisition_channel: AcquisitionChannel,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ComparisonTarget {
+    pub target_id: String,
+    pub product_name: String,
+    pub publisher: String,
+    pub category: String,
+    pub tier: CorpusTier,
+    pub reference_variants: Vec<ReferenceVariant>,
+    pub rationale: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ComparisonCorpus {
+    pub schema_version: u32,
+    pub corpus_id: String,
+    pub generated_epoch_seconds: u64,
+    pub entries: Vec<ComparisonTarget>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MatchOutcomeKind {
+    Exact,
+    Ambiguous,
+    Mismatched,
+    Revoked,
+    NoMatch,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkCase {
+    pub case_id: String,
+    pub target_id: String,
+    pub tier: CorpusTier,
+    pub query: InstalledProgramQuery,
+    pub expected: MatchOutcomeKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MatchCaseResult {
+    pub case_id: String,
+    pub target_id: String,
+    pub tier: CorpusTier,
+    pub version: String,
+    pub expected: MatchOutcomeKind,
+    pub actual: MatchOutcomeKind,
+    pub correct: bool,
+    pub false_positive: bool,
+    pub false_negative: bool,
+    pub recommendation: MatchRecommendation,
+    pub explanations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MatchVersionStats {
+    pub version: String,
+    pub total: usize,
+    pub correct: usize,
+    pub misses: usize,
+    pub false_positives: usize,
+    pub false_negatives: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MatchTierStats {
+    pub tier: CorpusTier,
+    pub total: usize,
+    pub correct: usize,
+    pub misses: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MatchBenchmarkReport {
+    pub total_cases: usize,
+    pub correct_cases: usize,
+    pub false_positives: usize,
+    pub false_negatives: usize,
+    pub cases: Vec<MatchCaseResult>,
+    pub per_version: Vec<MatchVersionStats>,
+    pub per_tier: Vec<MatchTierStats>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkRegression {
+    pub case_id: String,
+    pub target_id: String,
+    pub version: String,
+    pub baseline_actual: MatchOutcomeKind,
+    pub current_actual: MatchOutcomeKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupObservation {
+    pub case_id: String,
+    pub target_id: String,
+    pub tier: CorpusTier,
+    pub version: String,
+    pub expected_residual_count: usize,
+    pub actual_residual_count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupFailure {
+    pub case_id: String,
+    pub target_id: String,
+    pub version: String,
+    pub expected_residual_count: usize,
+    pub actual_residual_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupVersionStats {
+    pub version: String,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupBenchmarkReport {
+    pub total_cases: usize,
+    pub passed_cases: usize,
+    pub pass_rate_basis_points: u32,
+    pub failures: Vec<CleanupFailure>,
+    pub per_version: Vec<CleanupVersionStats>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogMaintenancePolicy {
+    pub refresh_after_seconds: u64,
+    pub withdraw_after_seconds: u64,
+    pub max_consecutive_refresh_failures: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogRecordMaintenanceState {
+    pub record_id: String,
+    pub last_successful_capture_epoch_seconds: u64,
+    pub consecutive_refresh_failures: u32,
+    pub withdrawn: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MaintenanceAction {
+    Current,
+    RefreshDue,
+    WithdrawalReview,
+    Withdraw,
+    AlreadyWithdrawn,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MaintenanceDecision {
+    pub record_id: String,
+    pub action: MaintenanceAction,
+    pub reason: String,
+}
+
+#[derive(Debug, Error)]
+pub enum BenchmarkError {
+    #[error("invalid comparison corpus: {0}")]
+    InvalidCorpus(String),
+    #[error("invalid catalog maintenance policy: {0}")]
+    InvalidMaintenancePolicy(String),
+}
+
+pub fn validate_comparison_corpus(corpus: &ComparisonCorpus) -> Result<(), BenchmarkError> {
+    let invalid = |detail: &str| BenchmarkError::InvalidCorpus(detail.into());
+    if corpus.schema_version != COMPARISON_CORPUS_SCHEMA_VERSION {
+        return Err(invalid("unsupported comparison corpus schema"));
+    }
+    if corpus.corpus_id.trim().is_empty() {
+        return Err(invalid("corpus id must be non-empty"));
+    }
+    if corpus.entries.len() < REQUIRED_COMPARISON_TARGET_COUNT {
+        return Err(invalid(
+            "comparison corpus must contain at least 50 targets",
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    let mut categories = BTreeSet::new();
+    let mut long_tail = 0usize;
+    for entry in &corpus.entries {
+        if !ids.insert(entry.target_id.clone()) {
+            return Err(invalid("duplicate comparison target id"));
+        }
+        if entry.target_id.trim().is_empty()
+            || entry.product_name.trim().is_empty()
+            || entry.publisher.trim().is_empty()
+            || entry.category.trim().is_empty()
+            || entry.rationale.trim().is_empty()
+        {
+            return Err(invalid(
+                "comparison target identity and rationale must be non-empty",
+            ));
+        }
+        if entry.reference_variants.is_empty() {
+            return Err(invalid("comparison target requires reference variants"));
+        }
+        categories.insert(entry.category.clone());
+        if entry.tier == CorpusTier::LongTail {
+            long_tail += 1;
+        }
+        let mut variants = BTreeSet::new();
+        for variant in &entry.reference_variants {
+            if variant.version_constraint.trim().is_empty() || variant.locale.trim().is_empty() {
+                return Err(invalid(
+                    "reference variants require version constraint and locale",
+                ));
+            }
+            variants.insert(format!(
+                "{}|{}|{:?}|{:?}",
+                variant.version_constraint,
+                variant.locale,
+                variant.architecture,
+                variant.acquisition_channel
+            ));
+        }
+        if variants.len() != entry.reference_variants.len() {
+            return Err(invalid("reference variants must be unique"));
+        }
+    }
+    if long_tail < MINIMUM_LONG_TAIL_TARGETS {
+        return Err(invalid(
+            "comparison corpus requires at least ten long-tail targets",
+        ));
+    }
+    if categories.len() < 8 {
+        return Err(invalid(
+            "comparison corpus must span at least eight categories",
+        ));
+    }
+    Ok(())
+}
+
+pub fn evaluate_matches(matcher: &CatalogMatcher, cases: &[BenchmarkCase]) -> MatchBenchmarkReport {
+    let mut results = Vec::new();
+    for case in cases {
+        let report = matcher.match_program(&case.query);
+        let actual = outcome_kind(&report.outcome);
+        let correct = actual == case.expected;
+        let false_positive =
+            actual == MatchOutcomeKind::Exact && case.expected != MatchOutcomeKind::Exact;
+        let false_negative =
+            case.expected == MatchOutcomeKind::Exact && actual != MatchOutcomeKind::Exact;
+        results.push(MatchCaseResult {
+            case_id: case.case_id.clone(),
+            target_id: case.target_id.clone(),
+            tier: case.tier,
+            version: case
+                .query
+                .version
+                .clone()
+                .unwrap_or_else(|| "<missing>".into()),
+            expected: case.expected,
+            actual,
+            correct,
+            false_positive,
+            false_negative,
+            recommendation: report.recommendation,
+            explanations: report.explanations,
+        });
+    }
+    summarize_match_results(results)
+}
+
+pub fn compare_match_reports(
+    baseline: &MatchBenchmarkReport,
+    current: &MatchBenchmarkReport,
+) -> Vec<BenchmarkRegression> {
+    let current_by_id = current
+        .cases
+        .iter()
+        .map(|case| (case.case_id.as_str(), case))
+        .collect::<BTreeMap<_, _>>();
+    baseline
+        .cases
+        .iter()
+        .filter(|baseline_case| baseline_case.correct)
+        .filter_map(|baseline_case| {
+            let current_case = current_by_id.get(baseline_case.case_id.as_str())?;
+            (!current_case.correct).then(|| BenchmarkRegression {
+                case_id: baseline_case.case_id.clone(),
+                target_id: baseline_case.target_id.clone(),
+                version: baseline_case.version.clone(),
+                baseline_actual: baseline_case.actual,
+                current_actual: current_case.actual,
+            })
+        })
+        .collect()
+}
+
+pub fn evaluate_cleanup(observations: &[CleanupObservation]) -> CleanupBenchmarkReport {
+    let mut failures = Vec::new();
+    let mut per_version: BTreeMap<String, CleanupVersionStats> = BTreeMap::new();
+    let mut passed_cases = 0usize;
+    for observation in observations {
+        let passed = observation.actual_residual_count <= observation.expected_residual_count;
+        if passed {
+            passed_cases += 1;
+        } else {
+            failures.push(CleanupFailure {
+                case_id: observation.case_id.clone(),
+                target_id: observation.target_id.clone(),
+                version: observation.version.clone(),
+                expected_residual_count: observation.expected_residual_count,
+                actual_residual_count: observation.actual_residual_count,
+            });
+        }
+        let stats = per_version
+            .entry(observation.version.clone())
+            .or_insert_with(|| CleanupVersionStats {
+                version: observation.version.clone(),
+                ..CleanupVersionStats::default()
+            });
+        stats.total += 1;
+        if passed {
+            stats.passed += 1;
+        } else {
+            stats.failed += 1;
+        }
+    }
+    let total_cases = observations.len();
+    CleanupBenchmarkReport {
+        total_cases,
+        passed_cases,
+        pass_rate_basis_points: if total_cases == 0 {
+            0
+        } else {
+            ((passed_cases as u64 * 10_000) / total_cases as u64) as u32
+        },
+        failures,
+        per_version: per_version.into_values().collect(),
+    }
+}
+
+pub fn evaluate_maintenance(
+    state: &CatalogRecordMaintenanceState,
+    policy: &CatalogMaintenancePolicy,
+    now_epoch_seconds: u64,
+) -> Result<MaintenanceDecision, BenchmarkError> {
+    if policy.refresh_after_seconds == 0
+        || policy.withdraw_after_seconds == 0
+        || policy.withdraw_after_seconds <= policy.refresh_after_seconds
+    {
+        return Err(BenchmarkError::InvalidMaintenancePolicy(
+            "refresh and withdrawal intervals must be positive and withdrawal must exceed refresh"
+                .into(),
+        ));
+    }
+    if state.withdrawn {
+        return Ok(MaintenanceDecision {
+            record_id: state.record_id.clone(),
+            action: MaintenanceAction::AlreadyWithdrawn,
+            reason: "record is already withdrawn".into(),
+        });
+    }
+    let age = now_epoch_seconds.saturating_sub(state.last_successful_capture_epoch_seconds);
+    let (action, reason) = if age >= policy.withdraw_after_seconds {
+        (
+            MaintenanceAction::Withdraw,
+            "record exceeded the unverified withdrawal age".into(),
+        )
+    } else if state.consecutive_refresh_failures >= policy.max_consecutive_refresh_failures
+        && policy.max_consecutive_refresh_failures != 0
+    {
+        (
+            MaintenanceAction::WithdrawalReview,
+            "repeated refresh failures require withdrawal review".into(),
+        )
+    } else if age >= policy.refresh_after_seconds {
+        (
+            MaintenanceAction::RefreshDue,
+            "record capture age reached the refresh interval".into(),
+        )
+    } else {
+        (
+            MaintenanceAction::Current,
+            "record remains within the verified freshness interval".into(),
+        )
+    };
+    Ok(MaintenanceDecision {
+        record_id: state.record_id.clone(),
+        action,
+        reason,
+    })
+}
+
+pub fn outcome_kind(outcome: &CatalogMatchOutcome) -> MatchOutcomeKind {
+    match outcome {
+        CatalogMatchOutcome::Exact { .. } => MatchOutcomeKind::Exact,
+        CatalogMatchOutcome::Ambiguous { .. } => MatchOutcomeKind::Ambiguous,
+        CatalogMatchOutcome::Mismatched { .. } => MatchOutcomeKind::Mismatched,
+        CatalogMatchOutcome::Revoked { .. } => MatchOutcomeKind::Revoked,
+        CatalogMatchOutcome::NoMatch { .. } => MatchOutcomeKind::NoMatch,
+    }
+}
+
+fn summarize_match_results(results: Vec<MatchCaseResult>) -> MatchBenchmarkReport {
+    let correct_cases = results.iter().filter(|case| case.correct).count();
+    let false_positives = results.iter().filter(|case| case.false_positive).count();
+    let false_negatives = results.iter().filter(|case| case.false_negative).count();
+    let mut per_version: BTreeMap<String, MatchVersionStats> = BTreeMap::new();
+    let mut per_tier: BTreeMap<CorpusTier, MatchTierStats> = BTreeMap::new();
+    for case in &results {
+        let version_stats =
+            per_version
+                .entry(case.version.clone())
+                .or_insert_with(|| MatchVersionStats {
+                    version: case.version.clone(),
+                    ..MatchVersionStats::default()
+                });
+        version_stats.total += 1;
+        version_stats.correct += usize::from(case.correct);
+        version_stats.misses += usize::from(!case.correct);
+        version_stats.false_positives += usize::from(case.false_positive);
+        version_stats.false_negatives += usize::from(case.false_negative);
+
+        let tier_stats = per_tier.entry(case.tier).or_insert_with(|| MatchTierStats {
+            tier: case.tier,
+            total: 0,
+            correct: 0,
+            misses: 0,
+        });
+        tier_stats.total += 1;
+        tier_stats.correct += usize::from(case.correct);
+        tier_stats.misses += usize::from(!case.correct);
+    }
+    MatchBenchmarkReport {
+        total_cases: results.len(),
+        correct_cases,
+        false_positives,
+        false_negatives,
+        cases: results,
+        per_version: per_version.into_values().collect(),
+        per_tier: per_tier.into_values().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use wcleaner_catalog::{CachedCatalog, CatalogFreshness, CatalogRecord};
+    use wcleaner_core::{Confidence, RegistryView};
+    use wcleaner_tracing::{
+        NormalizedOperation, NormalizedTarget, NormalizedTrace, NormalizedTraceRecord,
+        ReplayDisposition, ReplaySummary, TRACE_SCHEMA_VERSION, TraceArchitecture,
+        TraceBeforeState, TraceOs,
+    };
+
+    use super::*;
+
+    fn record(product_id: &str, display_name: &str, version: &str) -> CatalogRecord {
+        CatalogRecord {
+            record_id: format!("{product_id}-{version}"),
+            product_id: product_id.into(),
+            display_name: display_name.into(),
+            version: version.into(),
+            locale: "en-US".into(),
+            architecture: TraceArchitecture::X64,
+            normalized_trace: NormalizedTrace {
+                schema_version: TRACE_SCHEMA_VERSION,
+                trace_id: format!("trace-{product_id}-{version}"),
+                architecture: TraceArchitecture::X64,
+                os: TraceOs {
+                    product: "Windows".into(),
+                    version: "10.0".into(),
+                    build: 20348,
+                },
+                records: vec![NormalizedTraceRecord {
+                    sequence: 1,
+                    operation: NormalizedOperation::Create,
+                    target: NormalizedTarget::RegistryKey {
+                        key_path: "HKCU\\Software\\Contoso\\Widget".into(),
+                        view: RegistryView::X64,
+                    },
+                    before_state: Some(TraceBeforeState::Absent),
+                    ownership_confidence: Confidence::High,
+                    shared_resource: false,
+                    metadata: Default::default(),
+                    disposition: ReplayDisposition::Automatic,
+                    review_reasons: Vec::new(),
+                }],
+                replay: ReplaySummary {
+                    automatic: 1,
+                    requires_review: 0,
+                    blocked: 0,
+                    can_auto_apply: true,
+                },
+            },
+        }
+    }
+
+    fn make_matcher(records: Vec<CatalogRecord>) -> CatalogMatcher {
+        CatalogMatcher::from_cached(&CachedCatalog {
+            index_version: 1,
+            freshness: CatalogFreshness::Fresh,
+            records,
+            revoked_records: Vec::new(),
+            revoked_record_ids: BTreeSet::new(),
+            issues: Vec::new(),
+        })
+    }
+
+    fn query() -> InstalledProgramQuery {
+        InstalledProgramQuery {
+            product_id: Some("contoso-widget".into()),
+            display_name: "Contoso Widget".into(),
+            version: Some("1.0".into()),
+            locale: Some("en-US".into()),
+            architecture: Some(TraceArchitecture::X64),
+        }
+    }
+
+    fn case(
+        case_id: &str,
+        expected: MatchOutcomeKind,
+        query: InstalledProgramQuery,
+    ) -> BenchmarkCase {
+        BenchmarkCase {
+            case_id: case_id.into(),
+            target_id: "contoso-widget".into(),
+            tier: CorpusTier::Core,
+            query,
+            expected,
+        }
+    }
+
+    #[test]
+    fn checked_in_comparison_corpus_expands_beyond_initial_targets() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../catalog/comparison-corpus.json");
+        let corpus: ComparisonCorpus =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        validate_comparison_corpus(&corpus).unwrap();
+        assert_eq!(corpus.entries.len(), 56);
+        assert!(
+            corpus
+                .entries
+                .iter()
+                .filter(|entry| entry.tier == CorpusTier::LongTail)
+                .count()
+                >= MINIMUM_LONG_TAIL_TARGETS
+        );
+    }
+
+    #[test]
+    fn match_benchmark_reports_per_version_false_positives_and_negatives() {
+        let matcher = make_matcher(vec![record("contoso-widget", "Contoso Widget", "1.0")]);
+        let mut missing_query = query();
+        missing_query.product_id = Some("other-product".into());
+        missing_query.display_name = "Other Product".into();
+        missing_query.version = Some("2.0".into());
+        let report = evaluate_matches(
+            &matcher,
+            &[
+                case("exact", MatchOutcomeKind::Exact, query()),
+                case("miss", MatchOutcomeKind::NoMatch, missing_query),
+                case("false-positive", MatchOutcomeKind::NoMatch, query()),
+            ],
+        );
+        assert_eq!(report.total_cases, 3);
+        assert_eq!(report.correct_cases, 2);
+        assert_eq!(report.false_positives, 1);
+        assert_eq!(report.false_negatives, 0);
+        let version = report
+            .per_version
+            .iter()
+            .find(|stats| stats.version == "1.0")
+            .unwrap();
+        assert_eq!(version.total, 2);
+        assert_eq!(version.misses, 1);
+        assert_eq!(version.false_positives, 1);
+    }
+
+    #[test]
+    fn regressions_are_reported_when_a_previously_correct_case_misses() {
+        let matcher = make_matcher(vec![record("contoso-widget", "Contoso Widget", "1.0")]);
+        let cases = vec![case("exact", MatchOutcomeKind::Exact, query())];
+        let baseline = evaluate_matches(&matcher, &cases);
+        let empty_matcher = make_matcher(Vec::new());
+        let current = evaluate_matches(&empty_matcher, &cases);
+        let regressions = compare_match_reports(&baseline, &current);
+        assert_eq!(regressions.len(), 1);
+        assert_eq!(regressions[0].case_id, "exact");
+        assert_eq!(regressions[0].baseline_actual, MatchOutcomeKind::Exact);
+        assert_eq!(regressions[0].current_actual, MatchOutcomeKind::NoMatch);
+        assert_eq!(current.false_negatives, 1);
+    }
+
+    #[test]
+    fn cleanup_benchmark_compares_residuals_to_reference() {
+        let report = evaluate_cleanup(&[
+            CleanupObservation {
+                case_id: "pass".into(),
+                target_id: "contoso-widget".into(),
+                tier: CorpusTier::Core,
+                version: "1.0".into(),
+                expected_residual_count: 2,
+                actual_residual_count: 1,
+            },
+            CleanupObservation {
+                case_id: "fail".into(),
+                target_id: "contoso-widget".into(),
+                tier: CorpusTier::Core,
+                version: "1.1".into(),
+                expected_residual_count: 0,
+                actual_residual_count: 3,
+            },
+        ]);
+        assert_eq!(report.total_cases, 2);
+        assert_eq!(report.passed_cases, 1);
+        assert_eq!(report.pass_rate_basis_points, 5_000);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].case_id, "fail");
+    }
+
+    #[test]
+    fn maintenance_policy_schedules_refresh_review_and_withdrawal() {
+        let policy = CatalogMaintenancePolicy {
+            refresh_after_seconds: 100,
+            withdraw_after_seconds: 500,
+            max_consecutive_refresh_failures: 2,
+        };
+        let state = |age, failures| CatalogRecordMaintenanceState {
+            record_id: "record".into(),
+            last_successful_capture_epoch_seconds: 1_000u64 - age,
+            consecutive_refresh_failures: failures,
+            withdrawn: false,
+        };
+        assert_eq!(
+            evaluate_maintenance(&state(50, 0), &policy, 1_000)
+                .unwrap()
+                .action,
+            MaintenanceAction::Current
+        );
+        assert_eq!(
+            evaluate_maintenance(&state(150, 0), &policy, 1_000)
+                .unwrap()
+                .action,
+            MaintenanceAction::RefreshDue
+        );
+        assert_eq!(
+            evaluate_maintenance(&state(150, 2), &policy, 1_000)
+                .unwrap()
+                .action,
+            MaintenanceAction::WithdrawalReview
+        );
+        assert_eq!(
+            evaluate_maintenance(&state(500, 0), &policy, 1_000)
+                .unwrap()
+                .action,
+            MaintenanceAction::Withdraw
+        );
+    }
+}

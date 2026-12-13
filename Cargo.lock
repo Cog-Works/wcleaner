@@ -4242,6 +4242,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcleaner-catalog-benchmark"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wcleaner-catalog",
+ "wcleaner-catalog-matching",
+ "wcleaner-core",
+ "wcleaner-tracing",
+]
+
+[[package]]
 name = "wcleaner-catalog-matching"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,921 @@
+{
+  "schema_version": 1,
+  "corpus_id": "wcleaner-comparison-corpus-v1",
+  "generated_epoch_seconds": 1797173600,
+  "entries": [
+    {
+      "target_id": "7zip",
+      "product_name": "7-Zip",
+      "publisher": "Igor Pavlov",
+      "category": "archive-tools",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "winrar",
+      "product_name": "WinRAR",
+      "publisher": "win.rar GmbH",
+      "category": "archive-tools",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "peazip",
+      "product_name": "PeaZip",
+      "publisher": "Giorgio Tani",
+      "category": "archive-tools",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "notepad-plus-plus",
+      "product_name": "Notepad++",
+      "publisher": "Notepad++ Team",
+      "category": "editors",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "visual-studio-code",
+      "product_name": "Visual Studio Code",
+      "publisher": "Microsoft",
+      "category": "editors",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "sublime-text",
+      "product_name": "Sublime Text",
+      "publisher": "Sublime HQ",
+      "category": "editors",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "vlc",
+      "product_name": "VLC media player",
+      "publisher": "VideoLAN",
+      "category": "media",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "audacity",
+      "product_name": "Audacity",
+      "publisher": "Audacity Team",
+      "category": "media",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "obs-studio",
+      "product_name": "OBS Studio",
+      "publisher": "OBS Project",
+      "category": "media",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "handbrake",
+      "product_name": "HandBrake",
+      "publisher": "HandBrake Team",
+      "category": "media",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "kdenlive",
+      "product_name": "Kdenlive",
+      "publisher": "KDE",
+      "category": "media",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "firefox",
+      "product_name": "Mozilla Firefox",
+      "publisher": "Mozilla",
+      "category": "browsers",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "chrome",
+      "product_name": "Google Chrome",
+      "publisher": "Google",
+      "category": "browsers",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "brave",
+      "product_name": "Brave",
+      "publisher": "Brave Software",
+      "category": "browsers",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "opera",
+      "product_name": "Opera",
+      "publisher": "Opera Norway",
+      "category": "browsers",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "keepass",
+      "product_name": "KeePass",
+      "publisher": "Dominik Reichl",
+      "category": "security",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "bitwarden",
+      "product_name": "Bitwarden",
+      "publisher": "Bitwarden",
+      "category": "security",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "malwarebytes",
+      "product_name": "Malwarebytes",
+      "publisher": "Malwarebytes",
+      "category": "security",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "gimp",
+      "product_name": "GIMP",
+      "publisher": "GNOME",
+      "category": "design",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "inkscape",
+      "product_name": "Inkscape",
+      "publisher": "Inkscape",
+      "category": "design",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "blender",
+      "product_name": "Blender",
+      "publisher": "Blender Foundation",
+      "category": "design",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "paint-net",
+      "product_name": "Paint.NET",
+      "publisher": "dotPDN",
+      "category": "design",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "libreoffice",
+      "product_name": "LibreOffice",
+      "publisher": "The Document Foundation",
+      "category": "office",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "microsoft-365-apps",
+      "product_name": "Microsoft 365 Apps",
+      "publisher": "Microsoft",
+      "category": "office",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "microsoft-store"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "onlyoffice",
+      "product_name": "ONLYOFFICE",
+      "publisher": "Ascensio System",
+      "category": "office",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "git-for-windows",
+      "product_name": "Git for Windows",
+      "publisher": "The Git Project",
+      "category": "developer-tools",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        },
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X86",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "python",
+      "product_name": "Python",
+      "publisher": "Python Software Foundation",
+      "category": "developer-tools",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        },
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X86",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "nodejs",
+      "product_name": "Node.js",
+      "publisher": "OpenJS Foundation",
+      "category": "developer-tools",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        },
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X86",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "powertoys",
+      "product_name": "Microsoft PowerToys",
+      "publisher": "Microsoft",
+      "category": "developer-tools",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "docker-desktop",
+      "product_name": "Docker Desktop",
+      "publisher": "Docker",
+      "category": "developer-tools",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "intellij-idea",
+      "product_name": "IntelliJ IDEA",
+      "publisher": "JetBrains",
+      "category": "developer-tools",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "eclipse",
+      "product_name": "Eclipse IDE",
+      "publisher": "Eclipse Foundation",
+      "category": "developer-tools",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "android-studio",
+      "product_name": "Android Studio",
+      "publisher": "Google",
+      "category": "developer-tools",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "zoom",
+      "product_name": "Zoom Workplace",
+      "publisher": "Zoom",
+      "category": "communication",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "slack",
+      "product_name": "Slack",
+      "publisher": "Salesforce",
+      "category": "communication",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "discord",
+      "product_name": "Discord",
+      "publisher": "Discord",
+      "category": "communication",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "teams",
+      "product_name": "Microsoft Teams",
+      "publisher": "Microsoft",
+      "category": "communication",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "microsoft-store"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "telegram",
+      "product_name": "Telegram Desktop",
+      "publisher": "Telegram FZ-LLC",
+      "category": "communication",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "steam",
+      "product_name": "Steam",
+      "publisher": "Valve",
+      "category": "gaming",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "epic-games-launcher",
+      "product_name": "Epic Games Launcher",
+      "publisher": "Epic Games",
+      "category": "gaming",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "gog-galaxy",
+      "product_name": "GOG GALAXY",
+      "publisher": "GOG",
+      "category": "gaming",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "ubisoft-connect",
+      "product_name": "Ubisoft Connect",
+      "publisher": "Ubisoft",
+      "category": "gaming",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "ea-app",
+      "product_name": "EA app",
+      "publisher": "Electronic Arts",
+      "category": "gaming",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "autocad",
+      "product_name": "AutoCAD",
+      "publisher": "Autodesk",
+      "category": "enterprise",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "manual-license"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "quickbooks-desktop",
+      "product_name": "QuickBooks Desktop",
+      "publisher": "Intuit",
+      "category": "enterprise",
+      "tier": "core",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "manual-license"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "photoshop",
+      "product_name": "Adobe Photoshop",
+      "publisher": "Adobe",
+      "category": "enterprise",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "manual-license"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "lightroom",
+      "product_name": "Adobe Lightroom",
+      "publisher": "Adobe",
+      "category": "enterprise",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "manual-license"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "illustrator",
+      "product_name": "Adobe Illustrator",
+      "publisher": "Adobe",
+      "category": "enterprise",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "manual-license"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "fusion",
+      "product_name": "Autodesk Fusion",
+      "publisher": "Autodesk",
+      "category": "enterprise",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "manual-license"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "everything",
+      "product_name": "Everything",
+      "publisher": "voidtools",
+      "category": "utilities",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "sharex",
+      "product_name": "ShareX",
+      "publisher": "ShareX Team",
+      "category": "utilities",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "winscp",
+      "product_name": "WinSCP",
+      "publisher": "Martin Prikryl",
+      "category": "utilities",
+      "tier": "extended",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "filezilla",
+      "product_name": "FileZilla",
+      "publisher": "Tim Kosse",
+      "category": "utilities",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "putty",
+      "product_name": "PuTTY",
+      "publisher": "Simon Tatham",
+      "category": "utilities",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-archive"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "teamviewer",
+      "product_name": "TeamViewer",
+      "publisher": "TeamViewer",
+      "category": "utilities",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    },
+    {
+      "target_id": "anydesk",
+      "product_name": "AnyDesk",
+      "publisher": "AnyDesk Software",
+      "category": "utilities",
+      "tier": "long-tail",
+      "reference_variants": [
+        {
+          "version_constraint": "stable-major-pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64",
+          "acquisition_channel": "vendor-cdn"
+        }
+      ],
+      "rationale": "Representative installed-application comparison target; exact installer and version evidence must be captured before use in parity claims."
+    }
+  ]
+}
