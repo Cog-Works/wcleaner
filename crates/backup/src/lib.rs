@@ -48,6 +48,72 @@ pub enum BackupError {
     EmptySelection,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BackupTimestamps {
+    pub accessed_unix_seconds: i64,
+    pub accessed_unix_nanos: u32,
+    pub modified_unix_seconds: i64,
+    pub modified_unix_nanos: u32,
+}
+
+impl BackupTimestamps {
+    fn system_time_parts(time: std::time::SystemTime) -> (i64, u32) {
+        match time.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+            Ok(duration) => (duration.as_secs() as i64, duration.subsec_nanos()),
+            Err(error) => {
+                let duration = error.duration();
+                if duration.subsec_nanos() == 0 {
+                    (-(duration.as_secs() as i64), 0)
+                } else {
+                    (
+                        -(duration.as_secs() as i64) - 1,
+                        1_000_000_000 - duration.subsec_nanos(),
+                    )
+                }
+            }
+        }
+    }
+
+    fn system_time(seconds: i64, nanos: u32) -> std::time::SystemTime {
+        let base = if seconds >= 0 {
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds as u64)
+        } else {
+            std::time::SystemTime::UNIX_EPOCH
+                - std::time::Duration::from_secs(seconds.unsigned_abs())
+        };
+        base + std::time::Duration::from_nanos(u64::from(nanos))
+    }
+
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        let accessed = metadata
+            .accessed()
+            .map(Self::system_time_parts)
+            .unwrap_or((0, 0));
+        let modified = metadata
+            .modified()
+            .map(Self::system_time_parts)
+            .unwrap_or((0, 0));
+        Self {
+            accessed_unix_seconds: accessed.0,
+            accessed_unix_nanos: accessed.1,
+            modified_unix_seconds: modified.0,
+            modified_unix_nanos: modified.1,
+        }
+    }
+
+    fn file_times(&self) -> std::fs::FileTimes {
+        std::fs::FileTimes::new()
+            .set_accessed(Self::system_time(
+                self.accessed_unix_seconds,
+                self.accessed_unix_nanos,
+            ))
+            .set_modified(Self::system_time(
+                self.modified_unix_seconds,
+                self.modified_unix_nanos,
+            ))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BackupEntry {
     pub relative_path: String,
@@ -57,6 +123,8 @@ pub struct BackupEntry {
     pub readonly: bool,
     #[serde(default)]
     pub security_descriptor_sddl: Option<String>,
+    #[serde(default)]
+    pub timestamps: Option<BackupTimestamps>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -70,6 +138,8 @@ pub struct BackupManifest {
     pub entries: Vec<BackupEntry>,
     #[serde(default)]
     pub root_security_descriptor_sddl: Option<String>,
+    #[serde(default)]
+    pub root_timestamps: Option<BackupTimestamps>,
     pub created_epoch_seconds: u64,
 }
 
@@ -175,6 +245,7 @@ pub fn quarantine_path_with_security(
     fs::create_dir_all(&staging)?;
 
     let root_security_descriptor_sddl = capture_security_descriptor(security_io, source)?;
+    let root_timestamps = BackupTimestamps::from_metadata(&fs::symlink_metadata(source)?);
     let mut entries = Vec::new();
     if source_meta.is_dir() {
         copy_directory_verified(source, &staging.join("content"), &mut entries, security_io)?;
@@ -199,6 +270,7 @@ pub fn quarantine_path_with_security(
         original_is_directory: source_meta.is_dir(),
         entries,
         root_security_descriptor_sddl,
+        root_timestamps: Some(root_timestamps),
         created_epoch_seconds: now_epoch_seconds,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
@@ -282,6 +354,7 @@ pub fn restore_backup_selective_with_security(
             directories.push((
                 entry.relative_path.clone(),
                 entry.security_descriptor_sddl.clone(),
+                entry.timestamps,
             ));
         }
     }
@@ -313,6 +386,7 @@ pub fn restore_backup_selective_with_security(
     }
 
     let mut security_restores = Vec::new();
+    let mut timestamp_restores = Vec::new();
     for entry in manifest
         .entries
         .iter()
@@ -343,17 +417,31 @@ pub fn restore_backup_selective_with_security(
             permissions.set_readonly(true);
             fs::set_permissions(&target, permissions)?;
         }
+        if let Some(timestamps) = entry.timestamps {
+            timestamp_restores.push((target.clone(), timestamps));
+        }
         if let Some(sddl) = &entry.security_descriptor_sddl {
             security_restores.push((target, sddl.clone()));
         }
     }
-    for (relative, sddl) in directories {
-        if let Some(sddl) = sddl {
-            security_restores.push((destination.join(Path::new(&relative)), sddl));
+    for (relative, sddl, timestamps) in directories {
+        let path = destination.join(Path::new(&relative));
+        if let Some(timestamps) = timestamps {
+            timestamp_restores.push((path.clone(), timestamps));
         }
+        if let Some(sddl) = sddl {
+            security_restores.push((path, sddl));
+        }
+    }
+    if let Some(timestamps) = manifest.root_timestamps {
+        timestamp_restores.push((destination.clone(), timestamps));
     }
     if let Some(sddl) = &manifest.root_security_descriptor_sddl {
         security_restores.push((destination.clone(), sddl.clone()));
+    }
+    timestamp_restores.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, timestamps) in timestamp_restores {
+        fs::set_times(&path, timestamps.file_times())?;
     }
     if let Some(io) = security_io {
         security_restores.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
@@ -505,6 +593,7 @@ fn copy_directory_verified(
                 size_bytes: 0,
                 sha256: None,
                 readonly: metadata.permissions().readonly(),
+                timestamps: Some(BackupTimestamps::from_metadata(&metadata)),
             });
         } else if metadata.is_file() {
             copy_file_verified(
@@ -545,6 +634,7 @@ fn copy_file_verified(
         size_bytes: metadata.len(),
         sha256: Some(source_hash),
         readonly: metadata.permissions().readonly(),
+        timestamps: Some(BackupTimestamps::from_metadata(&metadata)),
     });
     if metadata.permissions().readonly() {
         let mut permissions = fs::metadata(destination)?.permissions();
@@ -1155,6 +1245,49 @@ mod tests {
             Err(BackupError::EmptySelection)
         ));
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn file_timestamps_round_trip_through_quarantine_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("timestamps.txt");
+        let vault = temp.path().join("vault");
+        std::fs::write(&source, b"timestamps").unwrap();
+        let modified = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::new(1_600_000_123, 456_000_000);
+        let accessed = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::new(1_600_000_124, 457_000_000);
+        std::fs::set_times(
+            &source,
+            std::fs::FileTimes::new()
+                .set_accessed(accessed)
+                .set_modified(modified),
+        )
+        .unwrap();
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "operation",
+            &target(&source),
+            1,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(
+            manifest.entries[0]
+                .timestamps
+                .expect("timestamps captured")
+                .modified_unix_seconds,
+            1_600_000_123
+        );
+        restore_backup(&vault, &manifest.backup_id, None).unwrap();
+        let restored = std::fs::metadata(&source).unwrap().modified().unwrap();
+        let delta = restored
+            .duration_since(modified)
+            .or_else(|_| modified.duration_since(restored))
+            .unwrap();
+        assert!(delta < std::time::Duration::from_millis(1));
     }
 
     #[test]
