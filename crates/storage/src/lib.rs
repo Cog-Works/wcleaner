@@ -86,6 +86,17 @@ pub fn operation_item_key(target: &CleanupTarget) -> Result<String, StorageError
     Ok(stable_hex_digest(serde_json::to_string(target)?.as_bytes()))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OperationHistoryRecord {
+    pub operation_id: String,
+    pub module: String,
+    pub account_scope: String,
+    pub state: String,
+    pub created_epoch_seconds: u64,
+    pub updated_epoch_seconds: u64,
+    pub items: Vec<OperationItemRecord>,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -413,6 +424,64 @@ impl Store {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
+    pub fn all_operation_items(
+        &self,
+        operation_id: &str,
+    ) -> Result<Vec<OperationItemRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_key, state, target_json, payload_json, updated_epoch_seconds
+             FROM operation_items
+             WHERE operation_id = ?1
+             ORDER BY item_key",
+        )?;
+        let rows = stmt.query_map(params![operation_id], |row| {
+            Ok(OperationItemRecord {
+                item_key: row.get(0)?,
+                state: row.get(1)?,
+                target_json: row.get(2)?,
+                payload_json: row.get(3)?,
+                updated_epoch_seconds: row.get::<_, i64>(4)?.max(0) as u64,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn operation_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<OperationHistoryRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, module, account_scope, state, created_epoch_seconds, updated_epoch_seconds
+             FROM operations
+             ORDER BY created_epoch_seconds DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?.max(0) as u64,
+                row.get::<_, i64>(5)?.max(0) as u64,
+            ))
+        })?;
+        let mut history = Vec::new();
+        for row in rows {
+            let (operation_id, module, account_scope, state, created, updated) = row?;
+            history.push(OperationHistoryRecord {
+                items: self.all_operation_items(&operation_id)?,
+                operation_id,
+                module,
+                account_scope,
+                state,
+                created_epoch_seconds: created,
+                updated_epoch_seconds: updated,
+            });
+        }
+        Ok(history)
+    }
+
     pub fn operation_state(&self, operation_id: &str) -> Result<Option<String>, StorageError> {
         self.conn
             .query_row(
@@ -648,6 +717,34 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert!(store.resumable_items("op-complete").unwrap().is_empty());
         assert_eq!(store.journal_len("op-complete").unwrap(), 2);
+    }
+
+    #[test]
+    fn history_includes_item_states_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history.db");
+        let plan = plan("op-history");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .record_operation(&plan, OperationState::Running, 2)
+                .unwrap();
+            store
+                .record_item_checkpoint(
+                    "op-history",
+                    &plan.targets[0],
+                    OperationItemState::Failed,
+                    &serde_json::json!({"error":"fixture failure"}),
+                    3,
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let history = store.operation_history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].operation_id, "op-history");
+        assert_eq!(history[0].items[0].state, "failed");
+        assert!(history[0].items[0].payload_json.contains("fixture failure"));
     }
 
     #[test]

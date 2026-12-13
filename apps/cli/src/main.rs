@@ -31,6 +31,10 @@ enum Command {
         #[command(subcommand)]
         command: RecoverCommand,
     },
+    History {
+        #[command(subcommand)]
+        command: HistoryCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -94,6 +98,22 @@ impl From<ScanLevel> for wcleaner_core::ScanIntensity {
 }
 
 #[derive(Subcommand)]
+enum HistoryCommand {
+    Export {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long, value_enum, default_value_t = ExportFormat::Json)]
+        format: ExportFormat,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        include_targets: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum RecoverCommand {
     Reconcile {
         #[arg(long)]
@@ -127,6 +147,98 @@ enum FixtureCommand {
 enum ExportFormat {
     Json,
     Txt,
+}
+
+#[derive(serde::Serialize)]
+struct HistoryExportItem {
+    item_key: String,
+    state: String,
+    updated_epoch_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+struct HistoryExportOperation {
+    operation_id: String,
+    module: String,
+    account_scope: String,
+    state: String,
+    created_epoch_seconds: u64,
+    updated_epoch_seconds: u64,
+    items: Vec<HistoryExportItem>,
+}
+
+fn export_history(
+    history: &[wcleaner_storage::OperationHistoryRecord],
+    include_targets: bool,
+) -> Vec<HistoryExportOperation> {
+    history
+        .iter()
+        .map(|operation| HistoryExportOperation {
+            operation_id: operation.operation_id.clone(),
+            module: operation.module.clone(),
+            account_scope: operation.account_scope.clone(),
+            state: operation.state.clone(),
+            created_epoch_seconds: operation.created_epoch_seconds,
+            updated_epoch_seconds: operation.updated_epoch_seconds,
+            items: operation
+                .items
+                .iter()
+                .map(|item| HistoryExportItem {
+                    item_key: item.item_key.clone(),
+                    state: item.state.clone(),
+                    updated_epoch_seconds: item.updated_epoch_seconds,
+                    target: include_targets
+                        .then(|| serde_json::from_str(&item.target_json).ok())
+                        .flatten(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn history_text(operations: &[HistoryExportOperation]) -> String {
+    let mut output = String::new();
+    for operation in operations {
+        output.push_str(&format!(
+            "operation={} module={} scope={} state={} created={} updated={}
+",
+            escape_text(&operation.operation_id),
+            escape_text(&operation.module),
+            escape_text(&operation.account_scope),
+            escape_text(&operation.state),
+            operation.created_epoch_seconds,
+            operation.updated_epoch_seconds,
+        ));
+        for item in &operation.items {
+            output.push_str(&format!(
+                "  item={} state={} updated={}
+",
+                escape_text(&item.item_key),
+                escape_text(&item.state),
+                item.updated_epoch_seconds,
+            ));
+        }
+    }
+    output
+}
+
+fn escape_text(value: &str) -> String {
+    let mut escaped = String::new();
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character.is_control() => {
+                escaped.push_str(&format!("\\u{{{:04x}}}", character as u32));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 fn main() -> anyhow::Result<()> {
@@ -230,6 +342,28 @@ fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
 
+        Command::History {
+            command:
+                HistoryCommand::Export {
+                    database,
+                    format,
+                    output,
+                    limit,
+                    include_targets,
+                },
+        } => {
+            let store = wcleaner_storage::Store::open(&database)?;
+            let history = store.operation_history(limit)?;
+            let export = export_history(&history, include_targets);
+            match format {
+                ExportFormat::Json => {
+                    std::fs::write(&output, serde_json::to_string_pretty(&export)?)?;
+                }
+                ExportFormat::Txt => {
+                    std::fs::write(&output, history_text(&export))?;
+                }
+            }
+        }
         Command::Recover {
             command: RecoverCommand::Reconcile { database },
         } => {
@@ -253,4 +387,39 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_export_escapes_control_characters_and_backslashes() {
+        let bs = '\\';
+        let input = format!("a\nb{}c\td", bs);
+        let expected = format!("a{}nb{}{}c{}td", bs, bs, bs, bs);
+        assert_eq!(escape_text(&input), expected);
+    }
+    #[test]
+    fn history_export_omits_target_details_by_default() {
+        let history = vec![wcleaner_storage::OperationHistoryRecord {
+            operation_id: "op".into(),
+            module: "DesktopUninstall".into(),
+            account_scope: "CurrentUser".into(),
+            state: "failed".into(),
+            created_epoch_seconds: 1,
+            updated_epoch_seconds: 2,
+            items: vec![wcleaner_storage::OperationItemRecord {
+                item_key: "item".into(),
+                state: "failed".into(),
+                target_json: r#"{"File":{"path":"C:\\secret"}}"#.into(),
+                payload_json: "{}".into(),
+                updated_epoch_seconds: 2,
+            }],
+        }];
+        let export = export_history(&history, false);
+        assert!(export[0].items[0].target.is_none());
+        let export = export_history(&history, true);
+        assert!(export[0].items[0].target.is_some());
+    }
 }
