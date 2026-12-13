@@ -489,6 +489,18 @@ impl CatalogCache {
         Ok(path)
     }
 
+    pub fn cached_bundle_download_is_valid(
+        &self,
+        descriptor: &BundleDescriptor,
+    ) -> Result<bool, CatalogError> {
+        let path = self.bundle_path(&descriptor.sha256);
+        if !path.exists() {
+            return Ok(false);
+        }
+        validate_downloaded_bundle(descriptor, &std::fs::read(path)?)?;
+        Ok(true)
+    }
+
     pub fn install_signed_index(
         &self,
         index: &SignedCatalogIndex,
@@ -902,6 +914,7 @@ mod tests {
         ));
 
         cache.install_bundle_download(&descriptor, &bytes).unwrap();
+        assert!(cache.cached_bundle_download_is_valid(&descriptor).unwrap());
         let index = signed_index(1, 200, vec![descriptor.clone()], BTreeSet::new());
         cache
             .install_signed_index(&index, &trusted_keys(), 150)
@@ -911,6 +924,7 @@ mod tests {
             .join("bundles")
             .join(format!("{}.bundle", descriptor.sha256));
         std::fs::write(&path, b"corrupt").unwrap();
+        assert!(cache.cached_bundle_download_is_valid(&descriptor).is_err());
         let cached = cache.load_last_known_good(&trusted_keys(), 150).unwrap();
         assert!(cached.records.is_empty());
         assert_eq!(cached.issues.len(), 1);

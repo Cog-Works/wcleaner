@@ -58,9 +58,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         now,
     )?;
     println!(
-        "catalog index {} installed: {} bundles, {} index bytes, {} bundle bytes",
+        "catalog index {} installed: {} bundles downloaded, {} reused, {} index bytes, {} bundle bytes",
         report.index_version,
         report.bundles_installed,
+        report.bundles_reused,
         report.index_bytes,
         report.bundle_bytes_downloaded
     );

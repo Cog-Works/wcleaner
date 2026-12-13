@@ -131,10 +131,15 @@ impl<T: StaticTransport> CatalogDownloader<T> {
         validate_index(&index, keys, now_epoch_seconds, StalePolicy::Reject)?;
 
         let mut bundles_installed = 0usize;
+        let mut bundles_reused = 0usize;
         let mut bundle_bytes_downloaded = 0u64;
         for descriptor in &index.payload.bundles {
             if should_cancel() {
                 return Err(TransportError::Cancelled);
+            }
+            if cache.cached_bundle_download_is_valid(descriptor)? {
+                bundles_reused += 1;
+                continue;
             }
             let bundle_url =
                 join_static_url(&base_url, &format!("bundles/{}.json", descriptor.sha256))?;
@@ -153,6 +158,7 @@ impl<T: StaticTransport> CatalogDownloader<T> {
         Ok(CatalogDownloadReport {
             index_version: index.payload.index_version,
             bundles_installed,
+            bundles_reused,
             index_bytes: index_bytes.len() as u64,
             bundle_bytes_downloaded,
             index_path,
@@ -164,6 +170,7 @@ impl<T: StaticTransport> CatalogDownloader<T> {
 pub struct CatalogDownloadReport {
     pub index_version: u64,
     pub bundles_installed: usize,
+    pub bundles_reused: usize,
     pub index_bytes: u64,
     pub bundle_bytes_downloaded: u64,
     pub index_path: PathBuf,
@@ -462,6 +469,33 @@ mod tests {
         assert!(matches!(result, Err(TransportError::Cancelled)));
         assert_eq!(calls.lock().unwrap().len(), 2);
         assert!(!temp.path().join("indexes").exists());
+    }
+
+    #[test]
+    fn valid_cached_bundle_is_reused_without_download() {
+        let (bytes, mut descriptor) = bundle_bytes();
+        descriptor.bytes = bytes.len() as u64;
+        let index = signed_index(&descriptor, 400);
+        let base_url = "http://catalog.test";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: BTreeMap::from([(
+                format!("{base_url}/index.json"),
+                serde_json::to_vec(&index).unwrap(),
+            )]),
+            calls: calls.clone(),
+            cancel_flag: None,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        cache.install_bundle_download(&descriptor, &bytes).unwrap();
+        let report = CatalogDownloader::new(transport)
+            .download_and_install(base_url, &cache, &trusted_keys(), 150)
+            .unwrap();
+        assert_eq!(report.bundles_installed, 0);
+        assert_eq!(report.bundles_reused, 1);
+        assert_eq!(report.bundle_bytes_downloaded, 0);
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
     #[test]
