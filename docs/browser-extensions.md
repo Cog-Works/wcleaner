@@ -28,3 +28,10 @@ cargo run -p wcleaner-cli -- browser extensions
 - Locked-store behavior is not yet covered by a controlled concurrent-access fixture.
 - Source/location semantics need differential validation against real browser releases in the fixture VM lab.
 - Removal, running-browser handling, sync reinstall behavior, and profile-isolated mutation belong to WC-44 and are not implemented.
+
+## Removal planning foundation for WC-44
+
+`wcleaner-cli browser extension-plan --stable-id ...` is read-only. It resolves exactly one inventoried extension, reports managed/policy state, running-browser process IDs, the exact profile, preference database file, preference record ID, extension path when safely available, and explicit blockers/uncertainty. Output sets `read_only: true` and `mutation_enabled: false`; other profiles and extensions are explicitly out of scope.
+
+Local Windows Server 2022 x64 evidence: a current Edge extension plan resolved one stable ID without mutation, reported policy control and missing safe path as blockers, and a missing stable ID exited 4. Actual removal, browser-native uninstall brokering, sync reinstall handling, residue review, and before/after fixture validation remain unimplemented.
+

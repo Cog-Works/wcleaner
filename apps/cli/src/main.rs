@@ -305,6 +305,10 @@ fn default_backup_vault() -> PathBuf {
 #[derive(Subcommand)]
 enum BrowserCommand {
     Extensions,
+    ExtensionPlan {
+        #[arg(long)]
+        stable_id: String,
+    },
     Clean {
         #[arg(long)]
         browser: String,
@@ -1834,6 +1838,89 @@ fn run() -> anyhow::Result<()> {
                 now,
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Browser {
+            command: BrowserCommand::ExtensionPlan { stable_id },
+        } => {
+            let roots = wcleaner_windows::browser_profile_roots_for_current_user();
+            let report = wcleaner_browser::inventory_browser_profiles(&roots);
+            let matches = report
+                .extensions
+                .iter()
+                .filter(|extension| extension.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(target_invalid(format!(
+                    "browser extension stable ID must resolve to exactly one extension, found {}",
+                    matches.len()
+                )));
+            }
+            let extension = matches[0];
+            let running = wcleaner_windows::browser_processes_running(&extension.browser);
+            let mut blockers = Vec::new();
+            if extension.managed_or_policy {
+                blockers.push("managed-or-policy-controlled");
+            }
+            if !running.is_empty() {
+                blockers.push("browser-running");
+            }
+            if matches!(
+                extension.browser,
+                wcleaner_browser::BrowserKind::InternetExplorer
+            ) {
+                blockers.push("unsupported-browser");
+            }
+            if extension.path.is_none() {
+                blockers.push("extension-path-unavailable");
+            }
+            let preferences_file = match extension.browser {
+                wcleaner_browser::BrowserKind::Chrome
+                | wcleaner_browser::BrowserKind::Edge
+                | wcleaner_browser::BrowserKind::Opera => roots
+                    .iter()
+                    .find(|root| {
+                        root.browser == extension.browser && root.profile_id == extension.profile_id
+                    })
+                    .map(|root| {
+                        let secure = root.root.join("Secure Preferences");
+                        if secure.is_file() {
+                            secure
+                        } else {
+                            root.root.join("Preferences")
+                        }
+                    }),
+                wcleaner_browser::BrowserKind::Firefox => roots
+                    .iter()
+                    .find(|root| {
+                        root.browser == extension.browser && root.profile_id == extension.profile_id
+                    })
+                    .map(|root| root.root.join("extensions.json")),
+                wcleaner_browser::BrowserKind::InternetExplorer => None,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "read_only": true,
+                    "mutation_enabled": false,
+                    "extension": extension,
+                    "browser_running": !running.is_empty(),
+                    "running_process_ids": running.iter().map(|process| process.process_id).collect::<Vec<_>>(),
+                    "blockers": blockers,
+                    "proposed_scope": {
+                        "preference_file": preferences_file,
+                        "preference_record_id": extension.extension_id,
+                        "extension_path": extension.path,
+                        "profile_id": extension.profile_id,
+                        "other_profiles_out_of_scope": true,
+                        "other_extensions_out_of_scope": true,
+                    },
+                    "uncertainty": [
+                        "browser sync or extension-store policy may reinstall managed items",
+                        "browser-native uninstall completion is not yet brokered",
+                        "residue cleanup requires separate review"
+                    ]
+                }))?
+            );
         }
         Command::Browser {
             command: BrowserCommand::Extensions,
