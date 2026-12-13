@@ -833,6 +833,8 @@ enum UninstallCommand {
         max_entries: usize,
         #[arg(long = "exclude")]
         exclusions: Vec<String>,
+        #[arg(long = "cleanup-target")]
+        selected_cleanup_targets: Vec<String>,
     },
     ForcedClean {
         #[arg(long)]
@@ -857,6 +859,8 @@ enum UninstallCommand {
         approve_automatic_cleanup: bool,
         #[arg(long)]
         approval_fingerprint: String,
+        #[arg(long = "cleanup-target")]
+        selected_cleanup_targets: Vec<String>,
     },
 }
 
@@ -2129,6 +2133,7 @@ fn run() -> anyhow::Result<()> {
                     approve,
                     approve_automatic_cleanup,
                     approval_fingerprint,
+                    selected_cleanup_targets,
                 },
         } => {
             if !approve || !approve_automatic_cleanup {
@@ -2155,8 +2160,12 @@ fn run() -> anyhow::Result<()> {
                     "forced cleanup scan was cancelled; no cleanup mutation was started",
                 ));
             }
-            let targets = outcome.automatic_cleanup_targets;
+            let targets = select_automatic_cleanup_targets(
+                &outcome.automatic_cleanup_targets,
+                &selected_cleanup_targets,
+            )?;
             require_reviewed_target_set(&targets, &approval_fingerprint, "forced cleanup")?;
+            let selected_target_count = targets.len();
             if targets.is_empty() {
                 println!(
                     "{}",
@@ -2208,6 +2217,7 @@ fn run() -> anyhow::Result<()> {
             print_operation_output(&serde_json::json!({
                 "target_kind": outcome.target_kind,
                 "target": outcome.target_identity,
+                "selected_target_count": selected_target_count,
                 "cleanup": report,
             }))?;
         }
@@ -2221,6 +2231,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     exclusions,
+                    selected_cleanup_targets,
                 },
         } => {
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
@@ -2236,6 +2247,10 @@ fn run() -> anyhow::Result<()> {
                     exclusions: &exclusions,
                     cancel_requested: Some(cancel_requested),
                 },
+            )?;
+            let selected_targets = select_automatic_cleanup_targets(
+                &outcome.automatic_cleanup_targets,
+                &selected_cleanup_targets,
             )?;
             let file_report = &outcome.file_report;
             let registry_report = &outcome.registry_report;
@@ -2265,8 +2280,11 @@ fn run() -> anyhow::Result<()> {
                     },
                     "automatic_cleanup": {
                         "candidate_count": outcome.automatic_cleanup_targets.len(),
-                        "targets": outcome.automatic_cleanup_targets,
-                        "approval_fingerprint": cleanup_target_set_fingerprint(&outcome.automatic_cleanup_targets),
+                        "target_identity_preview": outcome.automatic_cleanup_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
+                        "selected_target_count": selected_targets.len(),
+                        "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
+                        "targets": selected_targets,
+                        "approval_fingerprint": cleanup_target_set_fingerprint(&selected_targets),
                     }
                 }))?
             );
