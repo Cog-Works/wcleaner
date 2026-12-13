@@ -18,6 +18,7 @@
 - Local temporary-file export writing. The crate has no network or upload functionality.
 - Read-only operation-history adaptation from existing `OperationHistoryRecord` values. The adapter summarizes operation identity/status/module/scope/timestamps and item-state counts, plus bounded item-state failure references using truncated opaque item keys. For failed, interrupted, or pending-restart items it extracts only top-level string `error`, `reason`, and `message` details from item payload JSON, normalizes control whitespace, and caps each detail at 180 characters. It intentionally does not copy target JSON, arbitrary payload JSON, raw paths, or unbounded item payload details into diagnostics.
 - `operation_history_section_from_store(path, limit)` collects those records through `wcleaner_storage::ReadOnlyStore`, adds an unfinished-operation count, propagates fail-closed storage errors, and never creates a missing database.
+- A crate-local `wcleaner-diagnostics-export` utility demonstrates the user-review workflow. It prints the complete redacted review text, requires the exact typed confirmation `EXPORT`, and only then passes the library approval token to the atomic local writer. It consumes optional read-only history snapshots through `--database`; it is not product CLI integration and does not create, migrate, write, or checkpoint the history database.
 
 ## Trust and privacy boundary
 
@@ -43,7 +44,7 @@ Error semantics: `open_existing` fails closed when the database is absent, unrea
 
 ## Remaining WC-76 gaps
 
-- No CLI or desktop diagnostic-export command exists yet.
+- No product CLI or desktop diagnostic-export command exists yet; the crate-local utility is validation infrastructure only.
 - No contextual help integration exists yet.
 - The independent tester acceptance exercise is still missing. Task-oriented irreversible-action, backup/startup-recovery, and diagnostic-review guides now exist, but complete task-oriented documentation for every module is not independently validated.
-- Read-only operation-history collection exists as library infrastructure, but it is not integrated into a product CLI/desktop diagnostic-export command yet.
+- Typed confirmation demonstrates the intended explicit-review UX in a terminal, but it is not proof that an independent human reviewed the complete output.

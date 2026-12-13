@@ -4411,6 +4411,7 @@ dependencies = [
 name = "wcleaner-diagnostics"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "regex",
  "serde",
  "serde_json",
