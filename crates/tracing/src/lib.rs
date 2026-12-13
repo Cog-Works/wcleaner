@@ -292,6 +292,7 @@ pub fn validate_normalized_trace(
             ));
         }
         previous = Some(record.sequence);
+        validate_record_review_evidence(record)?;
         validate_replay_disposition(record)?;
         validate_normalized_operation_target(&record.operation, &record.target)?;
         match record.disposition {
@@ -315,6 +316,90 @@ pub fn validate_normalized_trace(
         ));
     }
     Ok(())
+}
+
+fn validate_record_review_evidence(
+    record: &NormalizedTraceRecord,
+) -> Result<(), TraceValidationError> {
+    let mut required = Vec::new();
+    if record.shared_resource {
+        required.push(ReviewReason::SharedModification);
+    }
+    if record.ownership_confidence == Confidence::Low {
+        required.push(ReviewReason::LowOwnershipConfidence);
+    }
+    let before_required = matches!(
+        record.operation,
+        NormalizedOperation::Modify
+            | NormalizedOperation::Delete
+            | NormalizedOperation::Rename { .. }
+    );
+    if before_required {
+        match &record.before_state {
+            None | Some(TraceBeforeState::Absent) => {
+                required.push(ReviewReason::MissingBeforeState)
+            }
+            Some(before_state)
+                if !normalized_before_state_matches_target(before_state, &record.target) =>
+            {
+                required.push(ReviewReason::BeforeStateKindMismatch);
+            }
+            Some(_) => {}
+        }
+    } else if record
+        .before_state
+        .as_ref()
+        .is_some_and(|state| !matches!(state, TraceBeforeState::Absent))
+    {
+        required.push(ReviewReason::UnexpectedBeforeState);
+    }
+    if let NormalizedOperation::Rename { to } = &record.operation
+        && !same_normalized_target_kind(&record.target, to)
+    {
+        required.push(ReviewReason::RenameTargetKindMismatch);
+    }
+    if required
+        .iter()
+        .any(|reason| !record.review_reasons.contains(reason))
+    {
+        return Err(TraceValidationError::InvalidNormalizedTrace(
+            "normalized trace record omits required review evidence".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalized_before_state_matches_target(
+    before_state: &TraceBeforeState,
+    target: &NormalizedTarget,
+) -> bool {
+    matches!(
+        (before_state, target),
+        (TraceBeforeState::File { .. }, NormalizedTarget::File { .. })
+            | (
+                TraceBeforeState::RegistryKey,
+                NormalizedTarget::RegistryKey { .. }
+            )
+            | (
+                TraceBeforeState::RegistryValue { .. },
+                NormalizedTarget::RegistryValue { .. }
+            )
+    )
+}
+
+fn same_normalized_target_kind(left: &NormalizedTarget, right: &NormalizedTarget) -> bool {
+    matches!(
+        (left, right),
+        (NormalizedTarget::File { .. }, NormalizedTarget::File { .. })
+            | (
+                NormalizedTarget::RegistryKey { .. },
+                NormalizedTarget::RegistryKey { .. }
+            )
+            | (
+                NormalizedTarget::RegistryValue { .. },
+                NormalizedTarget::RegistryValue { .. }
+            )
+    )
 }
 
 fn validate_replay_disposition(record: &NormalizedTraceRecord) -> Result<(), TraceValidationError> {
@@ -906,6 +991,48 @@ mod tests {
         };
         assert!(matches!(
             validate_normalized_trace(&duplicate_reason, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut shared_with_review = normalized.clone();
+        shared_with_review.records[0].shared_resource = true;
+        shared_with_review.records[0].disposition = ReplayDisposition::RequiresReview;
+        shared_with_review.records[0].review_reasons = vec![ReviewReason::SharedModification];
+        shared_with_review.replay = ReplaySummary {
+            automatic: 0,
+            requires_review: 1,
+            blocked: 0,
+            can_auto_apply: false,
+        };
+        validate_normalized_trace(&shared_with_review, 100_000).unwrap();
+
+        let mut shared_without_reason = normalized.clone();
+        shared_without_reason.records[0].shared_resource = true;
+        assert!(matches!(
+            validate_normalized_trace(&shared_without_reason, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut missing_before = normalized.clone();
+        missing_before.records[0].operation = NormalizedOperation::Modify;
+        missing_before.records[0].before_state = None;
+        assert!(matches!(
+            validate_normalized_trace(&missing_before, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut mismatched_before = normalized.clone();
+        mismatched_before.records[0].operation = NormalizedOperation::Modify;
+        mismatched_before.records[0].before_state = Some(TraceBeforeState::RegistryKey);
+        assert!(matches!(
+            validate_normalized_trace(&mismatched_before, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut unexpected_before = normalized.clone();
+        unexpected_before.records[0].before_state = Some(file_before());
+        assert!(matches!(
+            validate_normalized_trace(&unexpected_before, 100_000),
             Err(TraceValidationError::InvalidNormalizedTrace(_))
         ));
 
