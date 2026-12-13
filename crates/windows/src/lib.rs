@@ -1477,6 +1477,31 @@ pub fn browser_processes_running(browser: &wcleaner_browser::BrowserKind) -> Vec
 
 #[cfg(test)]
 #[test]
+fn service_addition_validation_rejects_bad_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("svc.exe");
+    std::fs::write(&binary, b"fixture").unwrap();
+    let binary = binary.display().to_string();
+    validate_service_addition_input("fixture-svc", "Fixture Service", &binary, 3).unwrap();
+    for (name, display, path, start) in [
+        ("", "Fixture Service", binary.as_str(), 3u32),
+        ("bad/name", "Fixture Service", binary.as_str(), 3),
+        ("fixture-svc", "", binary.as_str(), 3),
+        ("fixture-svc", "Fixture Service", "relative.exe", 3),
+        ("fixture-svc", "Fixture Service", binary.as_str(), 0),
+        ("fixture-svc", "Fixture Service", binary.as_str(), 5),
+    ] {
+        assert!(
+            validate_service_addition_input(name, display, path, start).is_err(),
+            "accepted name={name:?} display={display:?} path={path:?} start={start}"
+        );
+    }
+    let protected = validate_service_addition_input("EventLog", "x", &binary, 3);
+    assert!(protected.unwrap_err().contains("protected"));
+}
+
+#[cfg(test)]
+#[test]
 fn shortcut_creation_roundtrips_in_tempdir_and_rejects_overwrite() {
     let temp = tempfile::tempdir().unwrap();
     let target = temp.path().join("fixture-target.exe");
@@ -4315,6 +4340,120 @@ impl ScheduledTaskIo for WindowsScheduledTaskIo {
 }
 
 pub struct WindowsServiceConfigIo;
+
+pub fn validate_service_addition_input(
+    service_name: &str,
+    display_name: &str,
+    binary_path: &str,
+    start_type: u32,
+) -> Result<(), String> {
+    if !valid_service_name(service_name) {
+        return Err("service name is empty, too long, or contains invalid characters".into());
+    }
+    if let Some(reason) = service_protection_reason(service_name) {
+        return Err(format!(
+            "service {service_name} is protected as {reason}; creation under a protected name is refused"
+        ));
+    }
+    if display_name.is_empty()
+        || display_name.len() > 256
+        || display_name.chars().any(|c| c.is_control())
+    {
+        return Err(
+            "service display name is empty, too long, or contains control characters".into(),
+        );
+    }
+    if binary_path.is_empty()
+        || binary_path.len() > 1024
+        || binary_path.chars().any(|c| c.is_control())
+    {
+        return Err(
+            "service binary path is empty, too long, or contains control characters".into(),
+        );
+    }
+    let binary = std::path::Path::new(binary_path);
+    if !binary.is_absolute() {
+        return Err("service binary path must be absolute".into());
+    }
+    if !binary.is_file() {
+        return Err("service binary does not exist or is not a file".into());
+    }
+    if !valid_service_control_start_type(start_type) {
+        return Err("service start type must be automatic (2), manual (3), or disabled (4)".into());
+    }
+    Ok(())
+}
+
+pub fn create_service(
+    service_name: &str,
+    display_name: &str,
+    binary_path: &str,
+    start_type: u32,
+) -> Result<serde_json::Value, String> {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, CreateServiceW, OpenSCManagerW, OpenServiceW,
+        SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ERROR, SERVICE_QUERY_CONFIG,
+        SERVICE_START_TYPE, SERVICE_WIN32_OWN_PROCESS,
+    };
+    use windows::core::PCWSTR;
+
+    validate_service_addition_input(service_name, display_name, binary_path, start_type)?;
+    let wide =
+        |value: &str| -> Vec<u16> { value.encode_utf16().chain(std::iter::once(0)).collect() };
+    let name_wide = wide(service_name);
+    let display_wide = wide(display_name);
+    let binary_wide = wide(binary_path);
+    let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map_err(|error| format!("service control manager unavailable: {error}"))?;
+    if unsafe { OpenServiceW(manager, PCWSTR(name_wide.as_ptr()), SERVICE_QUERY_CONFIG) }.is_ok() {
+        return Err(format!(
+            "service {service_name} already exists; refusing to overwrite"
+        ));
+    }
+    let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+        .map_err(|error| format!("service control manager unavailable for creation: {error}"))?;
+    // SAFETY: all wide strings are valid null-terminated UTF-16 buffers that outlive the
+    // call; the manager handle is valid; the returned service handle is closed before return.
+    let service = unsafe {
+        CreateServiceW(
+            manager,
+            PCWSTR(name_wide.as_ptr()),
+            PCWSTR(display_wide.as_ptr()),
+            SERVICE_QUERY_CONFIG,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_START_TYPE(start_type),
+            SERVICE_ERROR(1),
+            PCWSTR(binary_wide.as_ptr()),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    }
+    .map_err(|error| format!("service {service_name} creation failed: {error}"))?;
+    unsafe {
+        let _ = CloseServiceHandle(service);
+    }
+    let mut io = WindowsServiceConfigIo;
+    let verified = io
+        .query_start_type(service_name)
+        .map_err(|error| format!("service creation did not verify afterwards: {error}"))?;
+    if verified != start_type {
+        return Err(format!(
+            "service created but verification shows start type {verified}, expected {start_type}"
+        ));
+    }
+    Ok(serde_json::json!({
+        "service_name": service_name,
+        "display_name": display_name,
+        "binary_path": binary_path,
+        "start_type": start_type,
+        "service_type": "win32-own-process",
+        "error_control": "normal",
+        "reversal": format!("delete the created service exactly: sc.exe delete {service_name} after stopping it")
+    }))
+}
 
 impl ServiceConfigIo for WindowsServiceConfigIo {
     fn query_start_type(&mut self, service_name: &str) -> Result<u32, String> {

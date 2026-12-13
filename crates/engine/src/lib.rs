@@ -570,6 +570,18 @@ fn privileged_delete_operation_for_target(
             action_program: action_program.clone(),
             action_arguments: action_arguments.clone(),
         }),
+        CleanupTarget::ServiceAddition {
+            service_name,
+            display_name,
+            binary_path,
+            desired_start_type,
+        } => Ok(PrivilegedOperation::CreateService {
+            operation_id: operation_id.into(),
+            service_name: service_name.clone(),
+            display_name: display_name.clone(),
+            binary_path: binary_path.clone(),
+            desired_start_type: *desired_start_type,
+        }),
         CleanupTarget::StartupFolderEntryRemoval {
             startup_id,
             name,

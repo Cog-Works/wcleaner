@@ -219,6 +219,20 @@ enum AutorunsCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
+    ServiceAdd {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        display_name: String,
+        #[arg(long)]
+        binary_path: String,
+        #[arg(long, value_enum, default_value_t = ServiceStartTypeArg::Manual)]
+        start_type: ServiceStartTypeArg,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
     TaskAdd {
         #[arg(long, default_value = "\\")]
         path: String,
@@ -4515,6 +4529,61 @@ fn run() -> anyhow::Result<()> {
                 "task_path": path,
                 "task_name": name,
                 "desired_enabled": desired_enabled,
+                "execution": report,
+            }))?;
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::ServiceAdd {
+                    name,
+                    display_name,
+                    binary_path,
+                    start_type,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "service additions require --approve after reviewing the exact service name, binary, and start type",
+                ));
+            }
+            wcleaner_windows::validate_service_addition_input(
+                &name,
+                &display_name,
+                &binary_path,
+                start_type.as_u32(),
+            )
+            .map_err(target_invalid)?;
+            if wcleaner_windows::enumerate_startup_entries()
+                .into_iter()
+                .any(|entry| {
+                    entry
+                        .source
+                        .eq_ignore_ascii_case(&format!("service:{name}"))
+                })
+            {
+                return Err(target_invalid(format!(
+                    "service {name} already exists in the service inventory"
+                )));
+            }
+            let target = wcleaner_core::CleanupTarget::ServiceAddition {
+                service_name: name.clone(),
+                display_name: display_name.clone(),
+                binary_path: binary_path.clone(),
+                desired_start_type: start_type.as_u32(),
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![target],
+                &database,
+                "service-add",
+                wcleaner_core::AccountScope::Machine,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "service_name": name,
+                "display_name": display_name,
+                "binary_path": binary_path,
                 "execution": report,
             }))?;
         }

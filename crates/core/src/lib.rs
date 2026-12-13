@@ -162,6 +162,12 @@ pub enum CleanupTarget {
         action_program: String,
         action_arguments: String,
     },
+    ServiceAddition {
+        service_name: String,
+        display_name: String,
+        binary_path: String,
+        desired_start_type: u32,
+    },
     ScheduledTaskState {
         task_path: String,
         task_name: String,
@@ -372,6 +378,13 @@ pub enum PrivilegedOperation {
         action_program: String,
         action_arguments: String,
     },
+    CreateService {
+        operation_id: OperationId,
+        service_name: String,
+        display_name: String,
+        binary_path: String,
+        desired_start_type: u32,
+    },
     SetScheduledTaskEnabled {
         operation_id: OperationId,
         task_path: String,
@@ -453,6 +466,7 @@ impl PrivilegedOperation {
             | Self::SetServiceStartType { operation_id, .. }
             | Self::CreateStartupFolderShortcut { operation_id, .. }
             | Self::CreateScheduledTask { operation_id, .. }
+            | Self::CreateService { operation_id, .. }
             | Self::SetScheduledTaskEnabled { operation_id, .. }
             | Self::RemoveInstallListing { operation_id, .. }
             | Self::RenameInstallListing { operation_id, .. }
@@ -761,6 +775,46 @@ pub fn validate_privileged_request(
                         && approved_name == task_name
                         && approved_program.eq_ignore_ascii_case(action_program)
                         && approved_arguments == action_arguments
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::CreateService {
+            service_name,
+            display_name,
+            binary_path,
+            desired_start_type,
+            ..
+        } => {
+            let valid = !service_name.is_empty()
+                && service_name.len() <= 256
+                && !service_name
+                    .chars()
+                    .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+                && !display_name.is_empty()
+                && display_name.len() <= 256
+                && !display_name.chars().any(|character| character.is_control())
+                && !binary_path.is_empty()
+                && binary_path.len() <= 1024
+                && !binary_path.chars().any(|character| character.is_control())
+                && matches!(desired_start_type, 2..=4);
+            if !valid {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::ServiceAddition {
+                        service_name: approved_name,
+                        display_name: approved_display,
+                        binary_path: approved_binary,
+                        desired_start_type: approved_type
+                    } if approved_name.eq_ignore_ascii_case(service_name)
+                        && approved_display == display_name
+                        && approved_binary.eq_ignore_ascii_case(binary_path)
+                        && approved_type == desired_start_type
                 )
             });
             if !approved {
