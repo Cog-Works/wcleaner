@@ -369,6 +369,8 @@ enum BrowserCommand {
         database: PathBuf,
         #[arg(long)]
         approve: bool,
+        #[arg(long)]
+        approval_fingerprint: String,
     },
     HistoryScan {
         #[arg(long, default_value_t = 6)]
@@ -1806,6 +1808,7 @@ fn run() -> anyhow::Result<()> {
                             cancel_after_entries: None,
                             cancel_requested: None,
                         });
+                    let exact_targets = cleanup_targets_for_path(&path).unwrap_or_default();
                     categories.push(serde_json::json!({
                         "browser": root.browser,
                         "profile_id": root.profile_id,
@@ -1815,6 +1818,8 @@ fn run() -> anyhow::Result<()> {
                         "logical_bytes": report.candidates.iter().map(|candidate| candidate.logical_bytes).sum::<u64>(),
                         "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&report),
                         "entries": report.candidates.len(),
+                        "approval_fingerprint": cleanup_target_set_fingerprint(&exact_targets),
+                        "approved_target_count": exact_targets.len(),
                         "issues": report.issues,
                         "truncated": report.truncated,
                         "content_enumerated": true,
@@ -1835,6 +1840,7 @@ fn run() -> anyhow::Result<()> {
                     category,
                     database,
                     approve,
+                    approval_fingerprint,
                 },
         } => {
             if !approve {
@@ -1887,6 +1893,11 @@ fn run() -> anyhow::Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
             let preview_targets = cleanup_targets_for_path(&path)?;
+            require_reviewed_target_set(
+                &preview_targets,
+                &approval_fingerprint,
+                "browser privacy cleanup",
+            )?;
             if preview_targets.is_empty() {
                 println!(
                     "{}",
