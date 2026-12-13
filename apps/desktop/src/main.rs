@@ -10,6 +10,7 @@ use zgx_desktop::{Application, WindowOptions};
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DesktopModule {
     Programs,
+    Hunter,
     BrowserExtensions,
     Backups,
     Tools,
@@ -27,6 +28,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &wcleaner_windows::browser_profile_roots_for_current_user(),
     ));
     let backup_rows = Rc::new(load_backup_rows());
+    let hunter_windows = Rc::new(wcleaner_windows::enumerate_hunter_window_identities(
+        &entries,
+    ));
 
     Application::new()
         .window(WindowOptions {
@@ -44,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_tools = tools.clone();
             let content_autoruns = autoruns.clone();
             let content_browser_inventory = browser_inventory.clone();
+            let content_hunter_windows = hunter_windows.clone();
             let content_backup_rows = backup_rows.clone();
             let content_offset = offset.clone();
             let content_query = query.clone();
@@ -64,6 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &search,
                                     content_offset.clone(),
                                 ),
+                            ),
+                            DesktopModule::Hunter => module_shell(
+                                "Hunter mode",
+                                query.clone(),
+                                hunter_windows_list(content_hunter_windows.clone(), &search),
                             ),
                             DesktopModule::BrowserExtensions => module_shell(
                                 "Browser extensions",
@@ -202,6 +212,11 @@ fn module_navigation(selected: Signal<DesktopModule>) -> View {
             selected.clone(),
             DesktopModule::Programs,
             "Programs",
+        ))
+        .child(nav_button(
+            selected.clone(),
+            DesktopModule::Hunter,
+            "Hunter mode",
         ))
         .child(nav_button(
             selected.clone(),
@@ -586,6 +601,84 @@ fn autoruns_list(entries: Rc<Vec<wcleaner_windows::StartupEntry>>, search: &str)
         .gap(6.)
         .child(text(format!(
             "{} entries shown; results are capped at 200",
+            rows.len()
+        )))
+        .children_vec(rows)
+}
+
+fn hunter_windows_list(
+    entries: Rc<Vec<wcleaner_windows::HunterWindowIdentity>>,
+    search: &str,
+) -> View {
+    let filtered = entries
+        .iter()
+        .filter(|entry| {
+            search.is_empty()
+                || entry.title.to_lowercase().contains(search)
+                || entry
+                    .process_path
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(search)
+                || entry
+                    .install_matches
+                    .iter()
+                    .any(|matched| matched.display_name.to_lowercase().contains(search))
+        })
+        .take(200)
+        .cloned()
+        .collect::<Vec<_>>();
+    let rows = filtered
+        .into_iter()
+        .map(|entry| {
+            let matches = entry
+                .install_matches
+                .iter()
+                .map(|matched| matched.display_name.clone())
+                .collect::<Vec<_>>()
+                .join(", ");
+            row()
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .gap(12.)
+                .items_center()
+                .child(
+                    column()
+                        .w_full()
+                        .gap(2.)
+                        .child(text(entry.title).text_size(15.))
+                        .child(
+                            text(
+                                entry
+                                    .process_path
+                                    .unwrap_or_else(|| "process path unavailable".into()),
+                            )
+                            .text_size(12.),
+                        ),
+                )
+                .child(
+                    text(if matches.is_empty() {
+                        if entry.ambiguous {
+                            "Ambiguous".to_string()
+                        } else {
+                            "No inventory match".to_string()
+                        }
+                    } else {
+                        matches
+                    })
+                    .w(220.)
+                    .text_size(12.),
+                )
+        })
+        .collect::<Vec<_>>();
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!(
+            "{} windows shown; read-only identity resolution; results are capped at 200",
             rows.len()
         )))
         .children_vec(rows)
