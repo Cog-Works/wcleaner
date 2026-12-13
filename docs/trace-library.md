@@ -32,10 +32,23 @@ HTML output escapes metadata and trace record rendering. Text and HTML exports a
 
 Icon bytes are validated as data at import, but they are not decoded by this library. A future renderer must still treat them as untrusted image input, use a hardened decoder, and enforce dimension/resource limits before display.
 
+## Operator archive utility
+
+`wcleaner-trace-archive` is a crate-local validation/exchange utility, not the product CLI and not a traced-uninstall integration. It can create a deterministic synthetic exchange fixture, export it, import an archive into another library root, and inspect archive identity:
+
+```powershell
+wcleaner-trace-archive create-fixture --library <LIBRARY_DIR> --log-id fixture-exchange-1 --display-name "Fixture Exchange"
+wcleaner-trace-archive export --library <LIBRARY_DIR> --log-id fixture-exchange-1 --output trace-export.wctrace.json
+wcleaner-trace-archive import --library <OTHER_LIBRARY_DIR> --archive trace-export.wctrace.json
+wcleaner-trace-archive inspect --archive trace-export.wctrace.json
+```
+
+The fixture is synthetic and contains no machine inventory or private user data.
+
 ## Remaining WC-52 gaps
 
 - No monitored-setup launch workflow, zgx UI, Explorer command, or CLI integration exists yet.
 - Icon selection/change UI is not implemented; the archive/library metadata primitive is implemented.
-- The acceptance round-trip across two real VMs with different profile roots has not been performed; current evidence is a portable-library round-trip test.
+- The acceptance round-trip across two real VMs with different profile roots has not been performed; current evidence is a byte-identical archive round trip between separate local library roots plus portable-library tests.
 - No zip-compatible multi-file archive exists. The current exchange artifact is intentionally a single self-contained JSON archive.
 - Imported logs are not yet connected to complete/advanced/custom traced uninstall workflows.
