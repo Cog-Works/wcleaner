@@ -1,6 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView};
 use zgx::background::BackgroundPool;
 use zgx::compose::prelude::*;
@@ -66,25 +74,63 @@ struct DesktopDataLoad {
     operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
 }
 
-fn load_desktop_data() -> DesktopDataLoad {
+enum DesktopLoadOutcome {
+    Loaded(Box<DesktopDataLoad>),
+    Cancelled,
+}
+
+fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
     let entries = inventory_entries();
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
     let hunter_windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
-    DesktopDataLoad {
-        tools: wcleaner_windows::windows_tools_status(),
-        autoruns: wcleaner_windows::enumerate_startup_entries(),
-        browser_inventory: wcleaner_browser::inventory_browser_profiles(
-            &wcleaner_windows::browser_profile_roots_for_current_user(),
-        ),
-        backup_rows: load_backup_rows(),
-        windows_apps: wcleaner_windows::discover_store_apps().unwrap_or_default(),
-        operation_history: load_operation_history(),
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
+    let tools = wcleaner_windows::windows_tools_status();
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
+    let autoruns = wcleaner_windows::enumerate_startup_entries();
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
+    let browser_inventory = wcleaner_browser::inventory_browser_profiles(
+        &wcleaner_windows::browser_profile_roots_for_current_user(),
+    );
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
+    let backup_rows = load_backup_rows();
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
+    let windows_apps = wcleaner_windows::discover_store_apps().unwrap_or_default();
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
+    let operation_history = load_operation_history();
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
+    DesktopLoadOutcome::Loaded(Box::new(DesktopDataLoad {
+        tools,
+        autoruns,
+        browser_inventory,
+        backup_rows,
+        windows_apps,
+        operation_history,
         hunter_windows,
         entries,
-    }
+    }))
 }
 
 impl DesktopData {
-    fn loaded(loaded: DesktopDataLoad, revision: u64) -> Self {
+    fn loaded(loaded: Box<DesktopDataLoad>, revision: u64) -> Self {
         Self {
             revision,
             entries: Rc::new(loaded.entries),
@@ -105,32 +151,56 @@ fn start_desktop_inventory_load(
     desktop_data: Signal<DesktopData>,
     inventory_status: Signal<String>,
     scan_running: Signal<bool>,
+    cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
 ) {
     if scan_running.with_untracked(|running| *running) {
         return;
     }
     scan_running.set(true);
     inventory_status.set("Loading local inventories in the background...".into());
-    match pool.spawn(load_desktop_data) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    *cancel_state.borrow_mut() = Some(cancel.clone());
+    let worker_cancel = cancel.clone();
+    match pool.spawn(move || load_desktop_data(worker_cancel)) {
         Ok(job) => {
             let data_result = desktop_data;
             let status_result = inventory_status.clone();
             let running_result = scan_running.clone();
+            let completion_cancel = cancel.clone();
+            let completion_state = cancel_state.clone();
             tasks.spawn(async move {
-                match job.await {
-                    Ok(loaded) => {
+                let outcome = job.await;
+                let is_current = completion_state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &completion_cancel));
+                if !is_current {
+                    return;
+                }
+                completion_state.borrow_mut().take();
+                running_result.set(false);
+                if completion_cancel.load(Ordering::Acquire) {
+                    status_result.set("Inventory scan cancelled; partial results discarded".into());
+                    return;
+                }
+                match outcome {
+                    Ok(DesktopLoadOutcome::Loaded(loaded)) => {
                         let revision = data_result.with_untracked(|data| data.revision) + 1;
                         data_result.set(DesktopData::loaded(loaded, revision));
                         status_result.set(String::new());
+                    }
+                    Ok(DesktopLoadOutcome::Cancelled) => {
+                        status_result
+                            .set("Inventory scan cancelled; partial results discarded".into());
                     }
                     Err(error) => {
                         status_result.set(format!("Inventory loading failed: {error}"));
                     }
                 }
-                running_result.set(false);
             });
         }
         Err(error) => {
+            cancel_state.borrow_mut().take();
             inventory_status.set(format!("Inventory could not be queued: {error}"));
             scan_running.set(false);
         }
@@ -158,6 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ui
                 .signal("Loading local inventories in the background...".to_string());
             let scan_running = cx.ui.signal(false);
+            let cancel_state = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
             let refresh_control = match BackgroundPool::new(2, 4) {
                 Ok(pool) => {
                     let pool_retained = pool.clone();
@@ -168,13 +239,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         desktop_data.clone(),
                         inventory_status.clone(),
                         scan_running.clone(),
+                        cancel_state.clone(),
                     );
                     let refresh_pool = pool.clone();
                     let refresh_tasks = cx.tasks.clone();
                     let refresh_data = desktop_data.clone();
                     let refresh_status = inventory_status.clone();
                     let refresh_running = scan_running.clone();
-                    button()
+                    let refresh_cancel_state = cancel_state.clone();
+                    let cancel_button_state = cancel_state.clone();
+                    let cancel_status = inventory_status.clone();
+                    let cancel_running = scan_running.clone();
+                    let refresh_button = button()
                         .w_full()
                         .px(10.)
                         .py(7.)
@@ -186,8 +262,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 refresh_data.clone(),
                                 refresh_status.clone(),
                                 refresh_running.clone(),
+                                refresh_cancel_state.clone(),
                             );
-                        })
+                        });
+                    let cancel_button = button()
+                        .w_full()
+                        .px(10.)
+                        .py(7.)
+                        .child(text("Cancel scan").text_size(14.))
+                        .on_click(move || {
+                            if !cancel_running.with_untracked(|running| *running) {
+                                return;
+                            }
+                            if let Some(token) = cancel_button_state.borrow().as_ref() {
+                                token.store(true, Ordering::Release);
+                            }
+                            cancel_running.set(false);
+                            cancel_status.set("Inventory scan cancellation requested".into());
+                        });
+                    column()
+                        .w_full()
+                        .gap(6.)
+                        .child(refresh_button)
+                        .child(cancel_button)
                 }
                 Err(error) => {
                     inventory_status.set(format!("Inventory worker startup failed: {error}"));
