@@ -3514,6 +3514,7 @@ pub struct ServiceEntry {
     pub state: String,
     pub start_mode: String,
     pub path_name: Option<String>,
+    pub publisher: Option<String>,
     pub start_name: Option<String>,
     pub process_id: Option<u32>,
 }
@@ -3571,6 +3572,7 @@ fn parse_service_entries_json(value: serde_json::Value) -> Vec<ServiceEntry> {
                 state: json_string(value, "State").unwrap_or_default(),
                 start_mode: json_string(value, "StartMode").unwrap_or_default(),
                 path_name: json_string(value, "PathName"),
+                publisher: json_string(value, "Publisher"),
                 start_name: json_string(value, "StartName"),
                 process_id: json_u32(value, "ProcessId"),
             })
@@ -3642,7 +3644,7 @@ pub fn scheduled_task_protection_reason(task_path: &str, task_name: &str) -> Opt
 
 pub fn enumerate_services() -> Result<Vec<ServiceEntry>, String> {
     let value = run_readonly_powershell_json(
-        "Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,StartName,ProcessId | ConvertTo-Json -Compress",
+        r#"Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,@{Name='Publisher';Expression={$path=$_.PathName; if ([string]::IsNullOrWhiteSpace($path)) { $null } else { $exe=$null; if ($path -match '^\s*"([^"]+)"') { $exe=$Matches[1] } elseif ($path -match '^\s*([^\s]+)') { $exe=$Matches[1] }; if ($exe) { $exe=[Environment]::ExpandEnvironmentVariables($exe) }; if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { (Get-Item -LiteralPath $exe).VersionInfo.CompanyName } else { $null } }}},StartName,ProcessId | ConvertTo-Json -Compress"#,
         "service inventory",
     )?;
     Ok(parse_service_entries_json(value))
@@ -3651,7 +3653,7 @@ pub fn enumerate_services() -> Result<Vec<ServiceEntry>, String> {
 pub fn enumerate_services_and_tasks() -> Result<(Vec<ServiceEntry>, Vec<ScheduledTaskEntry>), String>
 {
     let value = run_readonly_powershell_json(
-        "[pscustomobject]@{ services = @(Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,StartName,ProcessId); tasks = @(Get-ScheduledTask | Select-Object TaskName,TaskPath,State,Author,Description) } | ConvertTo-Json -Compress -Depth 5",
+        r#"[pscustomobject]@{ services = @(Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,@{Name='Publisher';Expression={$path=$_.PathName; if ([string]::IsNullOrWhiteSpace($path)) { $null } else { $exe=$null; if ($path -match '^\s*"([^"]+)"') { $exe=$Matches[1] } elseif ($path -match '^\s*([^\s]+)') { $exe=$Matches[1] }; if ($exe) { $exe=[Environment]::ExpandEnvironmentVariables($exe) }; if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { (Get-Item -LiteralPath $exe).VersionInfo.CompanyName } else { $null } }}},StartName,ProcessId); tasks = @(Get-ScheduledTask | Select-Object TaskName,TaskPath,State,Author,Description) } | ConvertTo-Json -Compress -Depth 5"#,
         "service and scheduled task inventory",
     )?;
     let services = value
@@ -5045,11 +5047,13 @@ mod registry_encoding_tests {
             "State": "Running",
             "StartMode": "Auto",
             "PathName": r"C:\Fixture\svc.exe",
+            "Publisher": "Fixture Corp",
             "StartName": "LocalSystem",
             "ProcessId": 123
         }));
         assert_eq!(services.len(), 1);
         assert_eq!(services[0].process_id, Some(123));
+        assert_eq!(services[0].publisher.as_deref(), Some("Fixture Corp"));
 
         let tasks = parse_scheduled_task_entries_json(serde_json::json!([
             {"TaskName":"B","TaskPath":"\\","State":"Ready","Author":null,"Description":null},

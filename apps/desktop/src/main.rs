@@ -1514,8 +1514,11 @@ fn autoruns_list(
                     .child(text(entry.display_name).text_size(15.))
                     .child(
                         text(format!(
-                            "{} · {} · {}",
+                            "{} · {} · {} · {}",
                             entry.name,
+                            entry
+                                .publisher
+                                .unwrap_or_else(|| "publisher unknown".into()),
                             entry.start_mode,
                             entry.path_name.unwrap_or_default()
                         ))
