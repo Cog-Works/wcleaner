@@ -3004,6 +3004,28 @@ pub fn resolve_revalidated_forced_msi_uninstall_invocations(
         .collect()
 }
 
+pub fn revalidate_install_listing_entry(
+    entries: &[InstallEntry],
+    stable_id: &str,
+    expected_identity_sha256: &str,
+) -> Result<InstallEntry, String> {
+    let current = entries
+        .iter()
+        .find(|entry| entry.stable_id == stable_id)
+        .ok_or_else(|| format!("install entry {stable_id} disappeared before mutation"))?;
+    if wcleaner_core::install_entry_identity_hash(current) != expected_identity_sha256 {
+        return Err(format!(
+            "install entry {stable_id} identity changed since approval; mutation refused"
+        ));
+    }
+    if current.system_component {
+        return Err(format!(
+            "install entry {stable_id} is a system component; listing maintenance is refused"
+        ));
+    }
+    Ok(current.clone())
+}
+
 pub fn browser_privacy_category_relative_path(
     browser: &wcleaner_browser::BrowserKind,
     category: &str,
@@ -6190,6 +6212,49 @@ mod registry_encoding_tests {
         let vault = temp.path().join("vault");
         ensure_protected_backup_vault(&vault).unwrap();
         assert!(vault.is_dir());
+    }
+
+    #[test]
+    fn install_listing_revalidation_rejects_changed_missing_and_system_entries() {
+        let entry = InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Fixture".into(),
+            version: Some("1.0".into()),
+            publisher: None,
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: Some(r"HKCU\Software\Fixture".into()),
+            product_id: None,
+            owner_sid: None,
+            registry_view: Some(RegistryView::X64),
+            account_scope: AccountScope::CurrentUser,
+            kind: InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let hash = wcleaner_core::install_entry_identity_hash(&entry);
+        let entries = vec![entry.clone()];
+        assert!(revalidate_install_listing_entry(&entries, "fixture", &hash).is_ok());
+        assert!(
+            revalidate_install_listing_entry(&entries, "fixture", "wrong-hash")
+                .unwrap_err()
+                .contains("identity changed")
+        );
+        assert!(
+            revalidate_install_listing_entry(&entries, "missing", &hash)
+                .unwrap_err()
+                .contains("disappeared")
+        );
+        let mut system = entry.clone();
+        system.system_component = true;
+        let system_hash = wcleaner_core::install_entry_identity_hash(&system);
+        assert!(
+            revalidate_install_listing_entry(&[system], "fixture", &system_hash)
+                .unwrap_err()
+                .contains("system component")
+        );
     }
 
     struct MemoryServiceConfig {

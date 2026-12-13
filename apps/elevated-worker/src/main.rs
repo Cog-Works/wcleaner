@@ -167,6 +167,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::RemoveStartupEntry { .. }
             | PrivilegedOperation::RemoveStartupFolderEntry { .. }
             | PrivilegedOperation::CleanBrowserProfileCategory { .. }
+            | PrivilegedOperation::RemoveInstallListing { .. }
     );
     if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
         return serde_json::json!({
@@ -594,6 +595,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::StartupFolderEntryRemoval { .. }
                     | CleanupTarget::ServiceStartType { .. }
                     | CleanupTarget::ScheduledTaskState { .. }
+                    | CleanupTarget::InstallListingRemoval { .. }
                     | CleanupTarget::BrowserProfileCategoryCleanup { .. }
                     | CleanupTarget::SecureErasure { .. } => {
                         Err("startup entries require typed startup state operations".into())
@@ -1061,6 +1063,53 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     expected_identity_sha256,
                 )
             })
+        }
+        PrivilegedOperation::RemoveInstallListing {
+            operation_id,
+            stable_id,
+            expected_identity_sha256,
+            registry_key,
+            view,
+        } => {
+            wcleaner_windows::discover_desktop_installs()
+                .map_err(|error| error.to_string())
+                .and_then(|entries| {
+                    wcleaner_windows::revalidate_install_listing_entry(
+                        &entries,
+                        stable_id,
+                        expected_identity_sha256,
+                    )
+                })
+                .and_then(|entry| {
+                    let current_key = entry.registry_key.clone().unwrap_or_default();
+                    if !current_key.eq_ignore_ascii_case(registry_key) {
+                        return Err(format!(
+                            "install listing registry key changed since approval; removal refused (approved {registry_key}, current {current_key})"
+                        ));
+                    }
+                    let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+                    let manifest = wcleaner_backup::registry::backup_registry_key(
+                        &registry_io,
+                        &vault,
+                        operation_id,
+                        view,
+                        registry_key,
+                        request.now_epoch_seconds,
+                    )
+                    .map_err(|error| format!("registry backup failed before listing removal: {error}"))?;
+                    wcleaner_windows::delete_registry_key(view, registry_key)
+                        .map_err(|error| format!("listing removal failed after backup {}: {error}", manifest.backup_id))?;
+                    Ok(serde_json::json!({
+                        "install_listing_removal": {
+                            "stable_id": stable_id,
+                            "registry_key": registry_key,
+                            "registry_backup_id": manifest.backup_id,
+                            "identity_revalidated": true,
+                            "restorable": true,
+                            "does_not_uninstall": true,
+                        }
+                    }))
+                })
         }
         PrivilegedOperation::SetScheduledTaskEnabled {
             task_path,
