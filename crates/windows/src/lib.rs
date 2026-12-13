@@ -3280,6 +3280,67 @@ pub fn reset_appx_package_available() -> bool {
         .unwrap_or(false)
 }
 
+pub fn reset_store_app_package(
+    package_full_name: &str,
+    expected_identity_sha256: &str,
+) -> Result<serde_json::Value, String> {
+    let before = discover_store_apps()?;
+    let Some(current) = before
+        .iter()
+        .find(|entry| entry.package_full_name == package_full_name)
+    else {
+        return Err("store app package is absent; reset cannot verify an installed target".into());
+    };
+    let actual_identity = store_app_identity_sha256(current);
+    if actual_identity != expected_identity_sha256 {
+        return Err(
+            "store app package identity changed since approval; reset was not started".into(),
+        );
+    }
+    validate_store_app_removable(current)?;
+
+    let output = std::process::Command::new(
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    )
+    .args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$package = $env:WCLEANER_STORE_APP_PACKAGE; if ([string]::IsNullOrWhiteSpace($package)) { Write-Error 'missing approved package identity'; exit 2 }; try { Reset-AppxPackage -Package $package -ErrorAction Stop } catch { Write-Error $_; exit 1 }",
+    ])
+    .env("WCLEANER_STORE_APP_PACKAGE", package_full_name)
+    .output()
+    .map_err(|error| format!("failed to start PowerShell package reset: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "PowerShell package reset failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let after = discover_store_apps()?;
+    let Some(remaining) = after
+        .iter()
+        .find(|entry| entry.package_full_name == package_full_name)
+    else {
+        return Err(
+            "package is absent after reset command; reset unexpectedly behaved like removal".into(),
+        );
+    };
+    if store_app_identity_sha256(remaining) != expected_identity_sha256 {
+        return Err("package identity changed during reset; manual review required".into());
+    }
+    Ok(serde_json::json!({
+        "package_full_name": package_full_name,
+        "status": "reset",
+        "identity_verified_before_reset": true,
+        "package_remains_installed": true,
+        "provisioning_unchanged": true,
+        "data_loss": "current-user app data was reset",
+        "stdout": String::from_utf8_lossy(&output.stdout).trim(),
+    }))
+}
+
 pub fn discover_store_apps() -> Result<Vec<StoreAppEntry>, String> {
     let output = std::process::Command::new(
         r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",

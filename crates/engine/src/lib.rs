@@ -479,6 +479,14 @@ fn privileged_delete_operation_for_target(
             package_full_name: package_full_name.clone(),
             expected_identity_sha256: expected_identity_sha256.clone(),
         }),
+        CleanupTarget::StoreAppPackageReset {
+            package_full_name,
+            expected_identity_sha256,
+        } => Ok(PrivilegedOperation::ResetStoreAppPackage {
+            operation_id: operation_id.into(),
+            package_full_name: package_full_name.clone(),
+            expected_identity_sha256: expected_identity_sha256.clone(),
+        }),
         CleanupTarget::SecureErasure {
             path,
             passes,

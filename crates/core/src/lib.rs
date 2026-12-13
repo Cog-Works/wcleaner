@@ -166,6 +166,10 @@ pub enum CleanupTarget {
         package_full_name: String,
         expected_identity_sha256: String,
     },
+    StoreAppPackageReset {
+        package_full_name: String,
+        expected_identity_sha256: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -337,6 +341,11 @@ pub enum PrivilegedOperation {
         package_full_name: String,
         expected_identity_sha256: String,
     },
+    ResetStoreAppPackage {
+        operation_id: OperationId,
+        package_full_name: String,
+        expected_identity_sha256: String,
+    },
 }
 
 impl PrivilegedOperation {
@@ -358,7 +367,8 @@ impl PrivilegedOperation {
             | Self::SecurelyDeletePath { operation_id, .. }
             | Self::RunVendorUninstaller { operation_id, .. }
             | Self::RunForcedMsiUninstaller { operation_id, .. }
-            | Self::RemoveStoreAppPackage { operation_id, .. } => operation_id,
+            | Self::RemoveStoreAppPackage { operation_id, .. }
+            | Self::ResetStoreAppPackage { operation_id, .. } => operation_id,
         }
     }
 }
@@ -638,6 +648,26 @@ pub fn validate_privileged_request(
                 matches!(
                     target,
                     CleanupTarget::StoreAppPackage {
+                        package_full_name: approved_package,
+                        expected_identity_sha256: approved_identity,
+                    }
+                        if approved_package == package_full_name
+                            && approved_identity == expected_identity_sha256
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::ResetStoreAppPackage {
+            package_full_name,
+            expected_identity_sha256,
+            ..
+        } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::StoreAppPackageReset {
                         package_full_name: approved_package,
                         expected_identity_sha256: approved_identity,
                     }
@@ -1428,6 +1458,39 @@ mod tests {
         );
         assert_eq!(
             validate_privileged_request(&changed_identity),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn privileged_request_separates_store_app_reset_from_removal_approval() {
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.module = Module::WindowsApps;
+        plan.targets = vec![CleanupTarget::StoreAppPackageReset {
+            package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
+            expected_identity_sha256: "identity".into(),
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::ResetStoreAppPackage {
+                operation_id: plan.id.clone(),
+                package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
+                expected_identity_sha256: "identity".into(),
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+        let removal_instead = request_for(
+            &plan,
+            PrivilegedOperation::RemoveStoreAppPackage {
+                operation_id: plan.id.clone(),
+                package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
+                expected_identity_sha256: "identity".into(),
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&removal_instead),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
     }

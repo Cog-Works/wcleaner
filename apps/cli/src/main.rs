@@ -111,6 +111,16 @@ enum WindowsAppsCommand {
         #[arg(long, required = true)]
         package_full_name: Vec<String>,
     },
+    Reset {
+        #[arg(long, required = true)]
+        package_full_name: Vec<String>,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        confirm_data_loss: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
+    },
     Remove {
         #[arg(long, required = true)]
         package_full_name: Vec<String>,
@@ -2919,6 +2929,80 @@ fn run() -> anyhow::Result<()> {
                     })).collect::<Vec<_>>(),
                 }))?
             );
+        }
+        Command::WindowsApps {
+            command:
+                WindowsAppsCommand::Reset {
+                    package_full_name,
+                    approve,
+                    confirm_data_loss,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "Windows app reset requires --approve after reviewing the exact package identities",
+                ));
+            }
+            if !confirm_data_loss {
+                return Err(approval_required(
+                    "Windows app reset deletes current-user app data and requires --confirm-data-loss",
+                ));
+            }
+            if !wcleaner_windows::reset_appx_package_available() {
+                return Err(blocked_by_state(
+                    "Reset-AppxPackage is unavailable on this Windows installation",
+                ));
+            }
+            let entries =
+                wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
+            let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let plan = wcleaner_core::OperationPlan {
+                id: format!(
+                    "cli-windows-app-reset-{}",
+                    wcleaner_core::stable_hex_digest(
+                        format!("{}|{now}|{user_sid}", package_full_name.join(";")).as_bytes()
+                    )
+                ),
+                module: wcleaner_core::Module::WindowsApps,
+                account_scope: wcleaner_core::AccountScope::CurrentUser,
+                scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+                targets: selected
+                    .iter()
+                    .map(|entry| wcleaner_core::CleanupTarget::StoreAppPackageReset {
+                        package_full_name: entry.package_full_name.clone(),
+                        expected_identity_sha256: wcleaner_windows::store_app_identity_sha256(
+                            entry,
+                        ),
+                    })
+                    .collect(),
+                requested_by_sid: user_sid.clone(),
+                created_epoch_seconds: now,
+            };
+            let approval = wcleaner_core::Approval {
+                operation_id: plan.id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 300,
+            };
+            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let cancellation = cli_cancellation_token()?;
+            let report = wcleaner_engine::execute_plan(
+                &mut store,
+                &plan,
+                &approval,
+                &mut executor,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                now,
+            )?;
+            print_operation_output(&report)?;
         }
         Command::WindowsApps {
             command:
