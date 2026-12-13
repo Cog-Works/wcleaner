@@ -10,6 +10,7 @@ use zgx_desktop::{Application, WindowOptions};
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DesktopModule {
     Programs,
+    BrowserExtensions,
     Tools,
     Autoruns,
 }
@@ -21,6 +22,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let entries = Rc::new(inventory_entries());
     let tools = Rc::new(wcleaner_windows::windows_tools_status());
     let autoruns = Rc::new(wcleaner_windows::enumerate_startup_entries());
+    let browser_inventory = Rc::new(wcleaner_browser::inventory_browser_profiles(
+        &wcleaner_windows::browser_profile_roots_for_current_user(),
+    ));
 
     Application::new()
         .window(WindowOptions {
@@ -37,6 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_entries = entries.clone();
             let content_tools = tools.clone();
             let content_autoruns = autoruns.clone();
+            let content_browser_inventory = browser_inventory.clone();
             let content_offset = offset.clone();
             let content_query = query.clone();
             let content_module = module.clone();
@@ -56,6 +61,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &search,
                                     content_offset.clone(),
                                 ),
+                            ),
+                            DesktopModule::BrowserExtensions => module_shell(
+                                "Browser extensions",
+                                query.clone(),
+                                browser_extensions_list(content_browser_inventory.clone(), &search),
                             ),
                             DesktopModule::Tools => module_shell(
                                 "Windows tools",
@@ -187,6 +197,11 @@ fn module_navigation(selected: Signal<DesktopModule>) -> View {
         ))
         .child(nav_button(
             selected.clone(),
+            DesktopModule::BrowserExtensions,
+            "Browser extensions",
+        ))
+        .child(nav_button(
+            selected.clone(),
             DesktopModule::Tools,
             "Windows tools",
         ))
@@ -271,6 +286,77 @@ fn inventory_list_filtered(
             .keyboard_navigation(true)
             .id("inventory-list"),
         )
+}
+
+fn browser_extensions_list(
+    report: Rc<wcleaner_browser::BrowserInventoryReport>,
+    search: &str,
+) -> View {
+    let filtered = report
+        .extensions
+        .iter()
+        .filter(|entry| {
+            search.is_empty()
+                || entry
+                    .name
+                    .as_deref()
+                    .unwrap_or(&entry.extension_id)
+                    .to_lowercase()
+                    .contains(search)
+                || entry.extension_id.to_lowercase().contains(search)
+                || format!("{:?}", entry.browser)
+                    .to_lowercase()
+                    .contains(search)
+        })
+        .take(200)
+        .cloned()
+        .collect::<Vec<_>>();
+    let rows = filtered
+        .into_iter()
+        .map(|entry| {
+            row()
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .gap(12.)
+                .items_center()
+                .child(
+                    column()
+                        .w_full()
+                        .gap(2.)
+                        .child(text(entry.name.unwrap_or(entry.extension_id)).text_size(15.))
+                        .child(
+                            text(format!(
+                                "{:?} · {} · {}",
+                                entry.browser,
+                                entry.profile_name.unwrap_or(entry.profile_id),
+                                entry.version.unwrap_or_default()
+                            ))
+                            .text_size(12.),
+                        ),
+                )
+                .child(
+                    text(if entry.managed_or_policy {
+                        "Managed"
+                    } else if entry.enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    })
+                    .w(90.)
+                    .text_size(13.),
+                )
+        })
+        .collect::<Vec<_>>();
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!(
+            "{} extensions shown; results are capped at 200; read-only inventory",
+            rows.len()
+        )))
+        .children_vec(rows)
 }
 
 fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, search: &str) -> View {
