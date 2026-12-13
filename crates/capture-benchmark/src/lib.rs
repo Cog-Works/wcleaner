@@ -665,6 +665,7 @@ pub fn infer_process_roles(
     let root_identity = normalize_path_identity(&install_root.display().to_string());
     let reused_process_ids = process_ids_with_reuse(events);
     let mut process_starts = BTreeMap::new();
+    let mut sequence_process_starts = BTreeMap::new();
     for event in events {
         if event.provider != KERNEL_PROCESS_PROVIDER || event.event_id != 1 {
             continue;
@@ -672,10 +673,14 @@ pub fn infer_process_roles(
         let Some(subject) = event.subject_process_id else {
             continue;
         };
-        if reused_process_ids.contains(&subject) {
-            continue;
+        if !reused_process_ids.contains(&subject) {
+            process_starts.entry(subject).or_insert(event);
         }
-        process_starts.entry(subject).or_insert(event);
+        if let Some(sequence) = event.process_sequence_number {
+            sequence_process_starts
+                .entry((subject, sequence))
+                .or_insert(event);
+        }
     }
     let script_evidence_process_ids = script_evidence_process_ids(events, &root_identity);
     let mut roles = seed_roles
@@ -683,6 +688,20 @@ pub fn infer_process_roles(
         .filter(|(process_id, _)| !reused_process_ids.contains(*process_id))
         .map(|(process_id, role)| (*process_id, *role))
         .collect::<BTreeMap<_, _>>();
+    let mut instance_roles = BTreeMap::new();
+    for event in events {
+        if event.provider != KERNEL_PROCESS_PROVIDER || event.event_id != 1 {
+            continue;
+        }
+        let (Some(subject), Some(sequence)) =
+            (event.subject_process_id, event.process_sequence_number)
+        else {
+            continue;
+        };
+        if let Some(role) = roles.get(&subject) {
+            instance_roles.entry((subject, sequence)).or_insert(*role);
+        }
+    }
     let mut changed = true;
     while changed {
         changed = false;
@@ -694,10 +713,25 @@ pub fn infer_process_roles(
             else {
                 continue;
             };
-            if reused_process_ids.contains(&subject) || reused_process_ids.contains(&parent) {
+            let subject_instance = event
+                .process_sequence_number
+                .map(|sequence| (subject, sequence));
+            if roles.contains_key(&subject)
+                || subject_instance.is_some_and(|instance| instance_roles.contains_key(&instance))
+            {
                 continue;
             }
-            if roles.contains_key(&subject) {
+            let parent_start = event
+                .parent_process_sequence_number
+                .and_then(|sequence| sequence_process_starts.get(&(parent, sequence)).copied())
+                .or_else(|| {
+                    (!reused_process_ids.contains(&parent))
+                        .then(|| process_starts.get(&parent).copied())
+                        .flatten()
+                });
+            if parent_start
+                .is_some_and(|parent_start| process_token_privilege_differs(event, parent_start))
+            {
                 continue;
             }
             let image_is_installed = event
@@ -705,34 +739,40 @@ pub fn infer_process_roles(
                 .as_deref()
                 .and_then(|image| relative_event_path(image, &root_identity))
                 .is_some_and(|relative| !relative.is_empty());
-            if process_starts
-                .get(&parent)
-                .is_some_and(|parent_start| process_token_privilege_differs(event, parent_start))
-            {
-                continue;
-            }
             let image_is_script_interpreter = event
                 .image_name
                 .as_deref()
                 .is_some_and(is_script_interpreter_image);
+            let parent_role = event
+                .parent_process_sequence_number
+                .and_then(|sequence| instance_roles.get(&(parent, sequence)).copied())
+                .or_else(|| {
+                    (!reused_process_ids.contains(&parent))
+                        .then(|| roles.get(&parent).copied())
+                        .flatten()
+                });
             let inferred = if image_is_installed
                 || (image_is_script_interpreter && script_evidence_process_ids.contains(&subject))
             {
                 Some(ProcessRole::FirstLaunch)
             } else {
-                roles
-                    .get(&parent)
-                    .copied()
-                    .map(|parent_role| match parent_role {
-                        ProcessRole::Installer => ProcessRole::ChildProcess,
-                        other => other,
-                    })
+                parent_role.map(|parent_role| match parent_role {
+                    ProcessRole::Installer => ProcessRole::ChildProcess,
+                    other => other,
+                })
             };
             let Some(role) = inferred else {
                 continue;
             };
-            roles.insert(subject, role);
-            changed = true;
+            let mut added = false;
+            if let Some(instance) = subject_instance {
+                added |= instance_roles.insert(instance, role).is_none();
+            }
+            if !reused_process_ids.contains(&subject) && !roles.contains_key(&subject) {
+                roles.insert(subject, role);
+                added = true;
+            }
+            changed |= added;
         }
     }
     roles
@@ -2552,6 +2592,35 @@ mod tests {
         assert_eq!(roles.get(&1), Some(&ProcessRole::Installer));
         assert!(!roles.contains_key(&42));
         assert!(!roles.contains_key(&43));
+    }
+
+    #[test]
+    fn exact_parent_sequence_propagates_through_reused_intermediate_pid() {
+        let process_start = |subject, parent, sequence, parent_sequence| KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            subject_process_id: Some(subject),
+            parent_process_id: Some(parent),
+            process_sequence_number: sequence,
+            parent_process_sequence_number: parent_sequence,
+            image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            process_start(42, 1, Some(700), Some(100)),
+            process_start(42, 99, Some(701), Some(900)),
+            process_start(43, 42, Some(702), Some(700)),
+            process_start(44, 42, Some(703), Some(701)),
+        ];
+        assert!(process_ids_with_reuse(&events).contains(&42));
+        let roles = infer_process_roles(
+            &events,
+            &BTreeMap::from([(1, ProcessRole::Installer)]),
+            Path::new("C:/Fixture"),
+        );
+        assert!(!roles.contains_key(&42));
+        assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
+        assert!(!roles.contains_key(&44));
     }
 
     #[test]
