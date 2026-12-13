@@ -27,3 +27,12 @@ Windows and Office scans now bind exact reviewed target sets to cleanup through 
 Windows and Office scans now accept optional `--category` plus repeatable exact `--cleanup-target <identity>` selections. A category-specific read-only scan emits target identity previews and the fingerprint for the selected subset; cleanup rescans and requires every selection to match exactly one current target before mutation. Omitting `--category` with selections exits target-invalid because Windows/Office scans otherwise combine independent target sets. Synthetic APPDATA evidence on Windows Server 2022 x64: two Recent-file targets produced one full-set fingerprint, selecting only `one.lnk` produced one selected target and a different fingerprint, and omitting `--category` exited 4 as structured `target_invalid`. Correct-fingerprint destructive validation remains disposable-VM-only.
 
 Windows and Office privacy scans now wire the shared Ctrl-C cancellation token into bounded file scanning. Scan JSON includes per-category `cancelled` state and is printed before exit classification, so cancellation produces machine-readable partial evidence followed by exit 6 rather than a false success. Synthetic APPDATA read-only evidence after the change still exited 0 with `cancelled: false` and one approved target. Cancellation cannot stop a single in-flight filesystem metadata operation, only traversal between entries.
+
+
+## Live selected-target cleanup evidence (Windows Server 2022 x64)
+
+A synthetic `.lnk` fixture seeded into the real per-user `Recent` folder was cleaned through the real elevated worker using exact-target selection: scan with `--category recent-files --cleanup-target <exact identity>` produced the approval fingerprint; clean with the same selection completed exactly 1 item. Post-state verified independently: the fixture was removed while `AutomaticDestinations`, `CustomDestinations`, and `desktop.ini` in the same folder survived untouched — proving selection precision inside a live system directory with real usage noise present.
+
+Negative-path evidence collected in the same session: `--cleanup-target` without `--category` exits 4 (`target_invalid`) because the reviewed target set would be ambiguous.
+
+Still unverified: jump-list content semantics (these fixtures are synthetic files, not real jump-list binary structure), locked-file behavior inside live privacy categories, and Office application history (no Office installation exists on this host).
