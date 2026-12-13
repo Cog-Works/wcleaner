@@ -13,6 +13,7 @@ pub const DEFAULT_MAX_INDEX_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 pub const TRANSPORT_CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const MAX_TRANSPORT_CONFIG_BYTES: usize = 64 * 1024;
+pub const DEFAULT_NETWORK_PHASE_TIMEOUT_SECONDS: u64 = 30;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogTransportConfig {
@@ -104,6 +105,25 @@ impl UreqTransport {
         }
     }
 
+    pub fn with_network_phase_timeout(timeout: Duration) -> Self {
+        let tls_config = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
+        Self {
+            agent: ureq::Agent::config_builder()
+                .tls_config(tls_config)
+                .timeout_resolve(Some(timeout))
+                .timeout_connect(Some(timeout))
+                .timeout_send_request(Some(timeout))
+                .timeout_recv_response(Some(timeout))
+                .timeout_per_read(Some(timeout))
+                .build()
+                .new_agent(),
+            max_bytes_per_second: None,
+        }
+    }
+
     pub fn with_bandwidth_limit(mut self, bytes_per_second: u64) -> Self {
         self.max_bytes_per_second = (bytes_per_second != 0).then_some(bytes_per_second);
         self
@@ -112,17 +132,7 @@ impl UreqTransport {
 
 impl Default for UreqTransport {
     fn default() -> Self {
-        let tls_config = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::NativeTls)
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build();
-        Self {
-            agent: ureq::Agent::config_builder()
-                .tls_config(tls_config)
-                .build()
-                .new_agent(),
-            max_bytes_per_second: None,
-        }
+        Self::with_network_phase_timeout(Duration::from_secs(DEFAULT_NETWORK_PHASE_TIMEOUT_SECONDS))
     }
 }
 
@@ -785,6 +795,27 @@ mod tests {
             .unwrap();
         assert_eq!(downloaded, body);
         assert!(started.elapsed() >= std::time::Duration::from_millis(750));
+    }
+
+    #[test]
+    fn ureq_network_timeout_bounds_stalled_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let transport = UreqTransport::with_network_phase_timeout(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let result = transport.get(&format!("http://{address}/stalled"), 1024);
+        let elapsed = started.elapsed();
+        assert!(matches!(
+            result,
+            Err(TransportError::Http(ureq::Error::Timeout(_)))
+        ));
+        assert!(elapsed >= Duration::from_millis(100));
+        assert!(elapsed < Duration::from_secs(2));
     }
 
     #[test]

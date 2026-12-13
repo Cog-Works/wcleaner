@@ -4,7 +4,7 @@
 
 ## Implemented
 
-- HTTP/HTTPS static transport through `ureq` using the operating-system TLS implementation and platform certificate roots.
+- HTTP/HTTPS static transport through `ureq` using the operating-system TLS implementation and platform certificate roots. The default transport applies a 30 second deadline independently to DNS resolution, connection/TLS setup, request-header sending, response-header waiting, and each socket read so a silent or stalled mirror fails instead of blocking forever. This is not a total body-transfer deadline: large or deliberately throttled downloads may continue while they are making progress, and byte-range resume remains available after failure.
 - Fixed static layout:
   - `<base>/index.json`
   - `<base>/bundles/<sha256>.json` for uncompressed bundles
