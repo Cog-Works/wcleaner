@@ -25,3 +25,7 @@ Backup payloads belong in a separate protected vault rather than the SQLite data
 ## Covered tests
 
 The storage test suite covers first-run creation, migration repeatability, interrupted migration rollback and restart, corrupt database fail-closed behavior, account-scoped settings, concurrent readers, offline startup, operation-level transition journaling, per-target pending rows, checkpoint rollback before commit, completed checkpoints surviving restart, and reopening unfinished operations.
+
+## Read-only snapshots
+
+`ReadOnlyStore::open_existing(path)` is the diagnostics/reporting interface. It requires an existing file, opens SQLite with `SQLITE_OPEN_READ_ONLY`, verifies `quick_check` and exact schema version 3, validates required operation tables, and exposes only `operation_history(limit)` and `unfinished_operations()` snapshot reads. It does not create missing databases, run migrations, write, checkpoint, or recover operations. Tests cover missing-database non-creation, snapshot contents, and future-schema rejection without migration.

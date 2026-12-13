@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wcleaner_core::{CleanupTarget, OperationPlan, stable_hex_digest};
@@ -95,6 +95,118 @@ pub struct OperationHistoryRecord {
     pub created_epoch_seconds: u64,
     pub updated_epoch_seconds: u64,
     pub items: Vec<OperationItemRecord>,
+}
+
+fn query_readonly_operation_items(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Vec<OperationItemRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT item_key, state, target_json, payload_json, updated_epoch_seconds
+         FROM operation_items
+         WHERE operation_id = ?1
+         ORDER BY item_key",
+    )?;
+    let rows = stmt.query_map(params![operation_id], |row| {
+        Ok(OperationItemRecord {
+            item_key: row.get(0)?,
+            state: row.get(1)?,
+            target_json: row.get(2)?,
+            payload_json: row.get(3)?,
+            updated_epoch_seconds: row.get::<_, i64>(4)?.max(0) as u64,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Snapshot-only operation storage for diagnostics and reporting.
+///
+/// This type intentionally has no migration, write, checkpoint, or recovery API.
+pub struct ReadOnlyStore {
+    conn: Connection,
+}
+
+impl ReadOnlyStore {
+    pub fn open_existing(path: impl AsRef<std::path::Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Err(StorageError::CorruptDatabase(format!(
+                "database is missing: {}",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
+        let integrity: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            return Err(StorageError::CorruptDatabase(integrity));
+        }
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(StorageError::UnsupportedSchema(version));
+        }
+        // Validate required relations before callers depend on snapshots. Opening
+        // an empty versioned SQLite file must fail rather than fabricate history.
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('operations', 'operation_items')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .and_then(|count| {
+            if count == 2 {
+                Ok(())
+            } else {
+                Err(rusqlite::Error::InvalidQuery)
+            }
+        })?;
+        Ok(Self { conn })
+    }
+
+    pub fn operation_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<OperationHistoryRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, module, account_scope, state, created_epoch_seconds, updated_epoch_seconds
+             FROM operations
+             ORDER BY created_epoch_seconds DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?.max(0) as u64,
+                row.get::<_, i64>(5)?.max(0) as u64,
+            ))
+        })?;
+        let mut history = Vec::new();
+        for row in rows {
+            let (operation_id, module, account_scope, state, created, updated) = row?;
+            history.push(OperationHistoryRecord {
+                items: query_readonly_operation_items(&self.conn, &operation_id)?,
+                operation_id,
+                module,
+                account_scope,
+                state,
+                created_epoch_seconds: created,
+                updated_epoch_seconds: updated,
+            });
+        }
+        Ok(history)
+    }
+
+    pub fn unfinished_operations(&self) -> Result<Vec<(String, String)>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, state FROM operations
+             WHERE state IN ('planned', 'awaiting_approval', 'running', 'interrupted', 'pending_restart')
+             ORDER BY created_epoch_seconds",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
 }
 
 pub struct Store {
@@ -543,6 +655,51 @@ mod tests {
     #[test]
     fn migration_is_repeatable_in_memory() {
         Store::in_memory().unwrap();
+    }
+
+    #[test]
+    fn read_only_store_reads_snapshots_and_never_creates_missing_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing.db");
+        assert!(ReadOnlyStore::open_existing(&missing).is_err());
+        assert!(!missing.exists());
+
+        let path = temp.path().join("wcleaner.db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .record_operation(&plan("op-readonly"), OperationState::Running, 2)
+                .unwrap();
+        }
+        let readonly = ReadOnlyStore::open_existing(&path).unwrap();
+        assert_eq!(
+            readonly.unfinished_operations().unwrap(),
+            vec![("op-readonly".to_string(), "running".to_string())]
+        );
+        let history = readonly.operation_history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].operation_id, "op-readonly");
+        assert_eq!(history[0].items.len(), 1);
+    }
+
+    #[test]
+    fn read_only_store_rejects_unsupported_schema_without_migrating() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("future.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        assert!(matches!(
+            ReadOnlyStore::open_existing(&path),
+            Err(StorageError::UnsupportedSchema(version)) if version == SCHEMA_VERSION + 1
+        ));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION + 1);
     }
 
     #[test]
