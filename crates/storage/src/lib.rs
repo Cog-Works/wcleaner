@@ -262,6 +262,23 @@ impl Store {
         Ok(())
     }
 
+    pub fn operation_plan(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<OperationPlan>, StorageError> {
+        let plan_json = self
+            .conn
+            .query_row(
+                "SELECT plan_json FROM operations WHERE id = ?1",
+                params![operation_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        plan_json
+            .map(|json| serde_json::from_str(&json).map_err(StorageError::Json))
+            .transpose()
+    }
+
     pub fn update_operation_state(
         &mut self,
         operation_id: &str,

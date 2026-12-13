@@ -20,3 +20,5 @@ The engine does not yet run vendor uninstallers, delete files, alter registry da
 
 
 The engine includes an `ElevatedItemExecutor` that maps exact targets to typed worker operations while retaining per-item checkpoints outside the worker.
+
+The engine now supports approved restart resume: interrupted or pending-restart operations reload their stored plan, require a fresh valid approval, skip completed item checkpoints, retry interrupted/pending items once, and journal cancellation/failure separately. A unit test proves completed items are not executed twice after restart. Executors must remain idempotent; file quarantine already returns the existing verified backup when the source disappeared after a crash.

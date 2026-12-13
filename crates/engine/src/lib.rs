@@ -9,6 +9,10 @@ use wcleaner_storage::{OperationItemState, OperationState, StorageError, Store};
 pub enum EngineError {
     #[error("approval rejected: {0:?}")]
     Approval(ApprovalError),
+    #[error("operation is missing: {0}")]
+    MissingOperation(String),
+    #[error("operation cannot resume from state: {0}")]
+    InvalidResumeState(String),
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -251,6 +255,105 @@ pub fn execute_plan(
     Ok(report)
 }
 
+pub fn resume_interrupted_operation(
+    store: &mut Store,
+    operation_id: &str,
+    approval: &Approval,
+    executor: &mut dyn ItemExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+) -> Result<ExecutionReport, EngineError> {
+    let plan = store
+        .operation_plan(operation_id)?
+        .ok_or_else(|| EngineError::MissingOperation(operation_id.into()))?;
+    let state = store
+        .operation_state(operation_id)?
+        .unwrap_or_else(|| "missing".into());
+    if state != "interrupted" && state != "pending_restart" {
+        return Err(EngineError::InvalidResumeState(state));
+    }
+    approval
+        .validate(&plan, &plan.requested_by_sid, now_epoch_seconds)
+        .map_err(EngineError::Approval)?;
+    store.update_operation_state(
+        operation_id,
+        OperationState::Running,
+        &serde_json::json!({"reason":"approved restart resume"}),
+        now_epoch_seconds,
+    )?;
+    let completed_keys = store
+        .all_operation_items(operation_id)?
+        .into_iter()
+        .filter(|item| item.state == "completed")
+        .map(|item| item.item_key)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut report = ExecutionReport {
+        operation_id: operation_id.into(),
+        completed_items: 0,
+        failed_items: 0,
+        cancelled: false,
+    };
+    for target in &plan.targets {
+        let item_key = wcleaner_storage::operation_item_key(target)?;
+        if completed_keys.contains(&item_key) {
+            continue;
+        }
+        if should_cancel() {
+            store.update_operation_state(
+                operation_id,
+                OperationState::Cancelled,
+                &serde_json::json!({"reason":"cancelled before resumed target"}),
+                now_epoch_seconds + 1,
+            )?;
+            report.cancelled = true;
+            return Ok(report);
+        }
+        store.record_item_checkpoint(
+            operation_id,
+            target,
+            OperationItemState::InProgress,
+            &serde_json::json!({"resumed": true}),
+            now_epoch_seconds + 1,
+        )?;
+        match executor.execute(target) {
+            Ok(result) => {
+                store.record_item_checkpoint(
+                    operation_id,
+                    target,
+                    OperationItemState::Completed,
+                    &result,
+                    now_epoch_seconds + 2,
+                )?;
+                report.completed_items += 1;
+            }
+            Err(error) => {
+                store.record_item_checkpoint(
+                    operation_id,
+                    target,
+                    OperationItemState::Failed,
+                    &serde_json::json!({"error": error, "resumed": true}),
+                    now_epoch_seconds + 2,
+                )?;
+                store.update_operation_state(
+                    operation_id,
+                    OperationState::Failed,
+                    &serde_json::json!({"reason":"resumed target execution failed"}),
+                    now_epoch_seconds + 3,
+                )?;
+                report.failed_items += 1;
+                return Ok(report);
+            }
+        }
+    }
+    store.update_operation_state(
+        operation_id,
+        OperationState::Completed,
+        &serde_json::json!({"resumed_completed_items": report.completed_items}),
+        now_epoch_seconds + 3,
+    )?;
+    Ok(report)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct StartupRecovery {
     pub operation_id: String,
@@ -444,6 +547,57 @@ mod tests {
                 .unfinished_operations()
                 .unwrap()
                 .contains(&("op-reconcile".into(), "interrupted".into()))
+        );
+    }
+
+    #[test]
+    fn resume_skips_completed_items_and_retries_interrupted_items_once() {
+        let mut store = Store::in_memory().unwrap();
+        let plan = plan("op-resume");
+        store
+            .record_operation(&plan, OperationState::Running, 2)
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &plan.targets[0],
+                OperationItemState::Completed,
+                &serde_json::json!({"completed_before_crash": true}),
+                3,
+            )
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &plan.targets[1],
+                OperationItemState::InProgress,
+                &serde_json::json!({}),
+                4,
+            )
+            .unwrap();
+        reconcile_startup(&mut store, 5).unwrap();
+        let mut executor = RecordingExecutor {
+            executed: vec![],
+            fail_on: None,
+        };
+        let report = resume_interrupted_operation(
+            &mut store,
+            &plan.id,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            6,
+        )
+        .unwrap();
+        assert_eq!(report.completed_items, 1);
+        assert_eq!(executor.executed.len(), 1);
+        assert_eq!(
+            executor.executed[0],
+            wcleaner_storage::operation_item_key(&plan.targets[1]).unwrap()
+        );
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("completed")
         );
     }
 
