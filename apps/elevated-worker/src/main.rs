@@ -591,6 +591,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::SecureErasure { .. } => {
                         Err("startup entries require typed startup state operations".into())
                     }
+                    CleanupTarget::StoreAppPackage { .. } => {
+                        Err("store app packages require the typed removal operation".into())
+                    }
                     CleanupTarget::InstallEntry { .. } => unreachable!(),
                 };
                 match item {
@@ -981,6 +984,26 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "completed_targets": results,
             }))
         })(),
+        PrivilegedOperation::RemoveStoreAppPackage {
+            package_full_name,
+            expected_identity_sha256,
+            ..
+        } => {
+            let current_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| "elevated worker user SID unavailable".to_string());
+            current_sid.and_then(|current_sid| {
+                if current_sid != request.executing_user_sid {
+                    return Err(
+                        "store app removal requires the elevated helper to run as the same user; approval-context elevation is not supported"
+                            .to_string(),
+                    );
+                }
+                wcleaner_windows::remove_store_app_package(
+                    package_full_name,
+                    expected_identity_sha256,
+                )
+            })
+        }
         PrivilegedOperation::RunVendorUninstaller { stable_id, .. }
         | PrivilegedOperation::RunForcedMsiUninstaller { stable_id, .. } => {
             let install_targets = request

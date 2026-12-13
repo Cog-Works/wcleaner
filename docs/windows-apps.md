@@ -10,7 +10,8 @@ Explicit gaps:
 
 - This is a compatibility adapter, not the final native Windows.Management.Deployment implementation.
 - Inventory is current-user only; all-user package staging and per-user installation state are not separated.
-- No zgx Windows Apps page, reset/remove operations, protected-package execution policy, leftovers scan, batch flow, or history integration exists yet.
-- Removal must remain blocked for non-removable/system/framework packages until a typed operation with package identity revalidation and disposable-VM evidence exists.
+- No zgx Windows Apps reset/remove actions, protected-package execution policy UI, leftovers scan, or batch GUI flow exists yet.
+- CLI removal now uses a typed `RemoveStoreAppPackage` operation rather than arbitrary shell execution. It binds each target to a SHA-256 inventory identity, re-enumerates packages in the elevated worker immediately before mutation, rejects non-removable/SystemApps/framework/resource packages, and verifies post-removal absence. Batch removal accepts repeated `--package-full-name` values, rejects duplicates, is journaled per package, and checks Ctrl-C between packages. Removal is current-user only and fails if UAC elevation switches to a different user context.
 
 A read-only searchable zgx Windows apps page now shows name, package identity, version, and protected/framework metadata with results capped at 200. Removal/reset actions remain absent.
+Non-mutating CLI evidence: omitting `--approve` exits `3` before inventory or worker launch; a missing exact package with approval exits `4` before worker launch. Real package removal, reboot interaction, all-user/staged package handling, and negative-control validation require a resettable disposable Windows VM and are not claimed here.

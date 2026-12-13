@@ -469,6 +469,14 @@ fn privileged_delete_operation_for_target(
             category: category.clone(),
             expected_paths: expected_paths.clone(),
         }),
+        CleanupTarget::StoreAppPackage {
+            package_full_name,
+            expected_identity_sha256,
+        } => Ok(PrivilegedOperation::RemoveStoreAppPackage {
+            operation_id: operation_id.into(),
+            package_full_name: package_full_name.clone(),
+            expected_identity_sha256: expected_identity_sha256.clone(),
+        }),
         CleanupTarget::SecureErasure {
             path,
             passes,
@@ -1301,6 +1309,14 @@ mod tests {
         assert!(matches!(
             privileged_delete_operation_for_target("op", &secure_erasure),
             Ok(PrivilegedOperation::SecurelyDeletePath { .. })
+        ));
+        let store_app = CleanupTarget::StoreAppPackage {
+            package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
+            expected_identity_sha256: "identity".into(),
+        };
+        assert!(matches!(
+            privileged_delete_operation_for_target("op", &store_app),
+            Ok(PrivilegedOperation::RemoveStoreAppPackage { .. })
         ));
         let install = CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),

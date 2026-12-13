@@ -3,7 +3,7 @@ use std::os::windows::ffi::OsStrExt;
 use thiserror::Error;
 use wcleaner_core::{
     AccountScope, Confidence, EvidenceKind, InstallEntry, InstallKind, OwnershipEvidence,
-    RegistryView, stable_hex_digest,
+    RegistryView, approval_fingerprint, stable_hex_digest,
 };
 use wcleaner_scanner::{FileScanRoot, RegistryScanRoot};
 use windows::Win32::Foundation::{
@@ -3176,6 +3176,97 @@ pub struct StoreAppEntry {
     pub signature_kind: u32,
 }
 
+pub fn store_app_identity_sha256(entry: &StoreAppEntry) -> String {
+    let encoded = serde_json::to_vec(entry).unwrap_or_default();
+    approval_fingerprint(&encoded)
+}
+
+pub fn store_app_cleanup_target(entry: &StoreAppEntry) -> wcleaner_core::CleanupTarget {
+    wcleaner_core::CleanupTarget::StoreAppPackage {
+        package_full_name: entry.package_full_name.clone(),
+        expected_identity_sha256: store_app_identity_sha256(entry),
+    }
+}
+
+pub fn validate_store_app_removable(entry: &StoreAppEntry) -> Result<(), String> {
+    if entry.non_removable {
+        return Err("package is marked non-removable by Windows".into());
+    }
+    if entry.system_app {
+        return Err("SystemApps package removal is protected".into());
+    }
+    if entry.framework {
+        return Err(
+            "framework package removal is protected because other apps may depend on it".into(),
+        );
+    }
+    if entry.resource_package {
+        return Err(
+            "resource package removal is protected; remove the parent package instead".into(),
+        );
+    }
+    if entry.package_full_name.trim().is_empty() {
+        return Err("package full name is empty".into());
+    }
+    Ok(())
+}
+
+pub fn remove_store_app_package(
+    package_full_name: &str,
+    expected_identity_sha256: &str,
+) -> Result<serde_json::Value, String> {
+    let before = discover_store_apps()?;
+    let Some(current) = before
+        .iter()
+        .find(|entry| entry.package_full_name == package_full_name)
+    else {
+        return Ok(serde_json::json!({
+            "package_full_name": package_full_name,
+            "status": "already_absent"
+        }));
+    };
+    let actual_identity = store_app_identity_sha256(current);
+    if actual_identity != expected_identity_sha256 {
+        return Err(
+            "store app package identity changed since approval; removal was not started".into(),
+        );
+    }
+    validate_store_app_removable(current)?;
+
+    let output = std::process::Command::new(
+        r"C:\Windows\System32\WindowsPowerShell1.0\powershell.exe",
+    )
+    .args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$package = $env:WCLEANER_STORE_APP_PACKAGE; if ([string]::IsNullOrWhiteSpace($package)) { Write-Error 'missing approved package identity'; exit 2 }; try { Remove-AppxPackage -Package $package -ErrorAction Stop } catch { Write-Error $_; exit 1 }",
+    ])
+    .env("WCLEANER_STORE_APP_PACKAGE", package_full_name)
+    .output()
+    .map_err(|error| format!("failed to start PowerShell package removal: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "PowerShell package removal failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let after = discover_store_apps()?;
+    if after
+        .iter()
+        .any(|entry| entry.package_full_name == package_full_name)
+    {
+        return Err("package still exists after removal command completed".into());
+    }
+    Ok(serde_json::json!({
+        "package_full_name": package_full_name,
+        "status": "removed",
+        "identity_verified_before_removal": true,
+        "stdout": String::from_utf8_lossy(&output.stdout).trim(),
+    }))
+}
+
 pub fn discover_store_apps() -> Result<Vec<StoreAppEntry>, String> {
     let output = std::process::Command::new(
         r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
@@ -3982,6 +4073,55 @@ mod registry_encoding_tests {
         assert_eq!(entries.len(), 1);
         assert!(entries[0].system_app);
         assert!(entries[0].non_removable);
+    }
+
+    #[test]
+    fn store_app_identity_tracks_exact_inventory_metadata() {
+        let entry = StoreAppEntry {
+            name: "Fixture".into(),
+            package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
+            version: "1.0.0.0".into(),
+            publisher: "CN=Fixture".into(),
+            install_location: Some(r"C:\Program Files\WindowsApps\Fixture".into()),
+            framework: false,
+            resource_package: false,
+            non_removable: false,
+            system_app: false,
+            signature_kind: 3,
+        };
+        let mut changed = entry.clone();
+        changed.version = "1.0.0.1".into();
+        assert_ne!(
+            store_app_identity_sha256(&entry),
+            store_app_identity_sha256(&changed)
+        );
+        assert!(validate_store_app_removable(&entry).is_ok());
+    }
+
+    #[test]
+    fn protected_store_app_shapes_are_rejected_before_removal() {
+        let base = StoreAppEntry {
+            name: "Fixture".into(),
+            package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
+            version: "1.0.0.0".into(),
+            publisher: "CN=Fixture".into(),
+            install_location: None,
+            framework: false,
+            resource_package: false,
+            non_removable: false,
+            system_app: false,
+            signature_kind: 3,
+        };
+        for mutate in [
+            (|entry: &mut StoreAppEntry| entry.non_removable = true) as fn(&mut StoreAppEntry),
+            (|entry: &mut StoreAppEntry| entry.framework = true) as fn(&mut StoreAppEntry),
+            (|entry: &mut StoreAppEntry| entry.resource_package = true) as fn(&mut StoreAppEntry),
+            (|entry: &mut StoreAppEntry| entry.system_app = true) as fn(&mut StoreAppEntry),
+        ] {
+            let mut entry = base.clone();
+            mutate(&mut entry);
+            assert!(validate_store_app_removable(&entry).is_err());
+        }
     }
 
     #[test]

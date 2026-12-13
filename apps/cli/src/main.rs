@@ -103,6 +103,14 @@ enum WindowsAppsCommand {
         #[arg(long = "match")]
         match_patterns: Vec<String>,
     },
+    Remove {
+        #[arg(long, required = true)]
+        package_full_name: Vec<String>,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2332,6 +2340,85 @@ fn run() -> anyhow::Result<()> {
                 })
                 .collect::<Vec<_>>();
             println!("{}", serde_json::to_string_pretty(&entries)?);
+        }
+        Command::WindowsApps {
+            command:
+                WindowsAppsCommand::Remove {
+                    package_full_name,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "Windows app removal requires --approve after reviewing the exact package identities",
+                ));
+            }
+            let entries =
+                wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
+            let mut seen = std::collections::BTreeSet::new();
+            let mut selected = Vec::new();
+            for package in &package_full_name {
+                if !seen.insert(package.clone()) {
+                    return Err(target_invalid(format!(
+                        "duplicate package identity in removal batch: {package}"
+                    )));
+                }
+                let matches = entries
+                    .iter()
+                    .filter(|entry| entry.package_full_name == *package)
+                    .collect::<Vec<_>>();
+                if matches.len() != 1 {
+                    return Err(target_invalid(format!(
+                        "package identity must resolve to exactly one current-user package, found {}: {package}",
+                        matches.len()
+                    )));
+                }
+                wcleaner_windows::validate_store_app_removable(matches[0])
+                    .map_err(|error| target_invalid(format!("{package}: {error}")))?;
+                selected.push((*matches[0]).clone());
+            }
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let plan = wcleaner_core::OperationPlan {
+                id: format!(
+                    "cli-windows-app-remove-{}",
+                    wcleaner_core::stable_hex_digest(
+                        format!("{}|{now}|{user_sid}", package_full_name.join(";")).as_bytes()
+                    )
+                ),
+                module: wcleaner_core::Module::WindowsApps,
+                account_scope: wcleaner_core::AccountScope::CurrentUser,
+                scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+                targets: selected
+                    .iter()
+                    .map(wcleaner_windows::store_app_cleanup_target)
+                    .collect(),
+                requested_by_sid: user_sid.clone(),
+                created_epoch_seconds: now,
+            };
+            let approval = wcleaner_core::Approval {
+                operation_id: plan.id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 300,
+            };
+            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let cancellation = cli_cancellation_token()?;
+            let report = wcleaner_engine::execute_plan(
+                &mut store,
+                &plan,
+                &approval,
+                &mut executor,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                now,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Autoruns {
             command: AutorunsCommand::List { match_patterns },
