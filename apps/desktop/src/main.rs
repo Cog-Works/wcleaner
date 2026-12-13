@@ -9,31 +9,50 @@ use std::{
     },
     time::Duration,
 };
+
 use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView};
+
 use zgx::background::BackgroundPool;
+
 use zgx::compose::prelude::*;
+
 use zgx::frame::FrameClock;
+
 use zgx::reactive::Signal;
+
 use zgx_desktop::{Application, TaskSpawner, WindowOptions};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+
 enum DesktopModule {
     Programs,
+
     Hunter,
+
     WindowsApps,
+
     OperationHistory,
+
     BrowserExtensions,
+
     Backups,
+
     JunkFiles,
+
     Tools,
+
     Autoruns,
 }
 
 #[derive(Clone)]
+
 struct JunkInventory {
     rows: Vec<wcleaner_scanner::FileCandidate>,
+
     eligible_bytes: u64,
+
     issue_count: usize,
+
     truncated: bool,
 }
 
@@ -41,24 +60,41 @@ impl JunkInventory {
     fn empty() -> Self {
         Self {
             rows: Vec::new(),
+
             eligible_bytes: 0,
+
             issue_count: 0,
+
             truncated: false,
         }
     }
 }
 
 #[derive(Clone)]
+
 struct DesktopData {
     revision: u64,
+
     entries: Rc<Vec<InstallEntry>>,
+
     tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>,
+
     autoruns: Rc<Vec<wcleaner_windows::StartupEntry>>,
+
+    services: Rc<Vec<wcleaner_windows::ServiceEntry>>,
+
+    scheduled_tasks: Rc<Vec<wcleaner_windows::ScheduledTaskEntry>>,
+
     browser_inventory: Rc<wcleaner_browser::BrowserInventoryReport>,
+
     backup_rows: Rc<Vec<BackupRow>>,
+
     junk_inventory: Rc<JunkInventory>,
+
     hunter_windows: Rc<Vec<wcleaner_windows::HunterWindowIdentity>>,
+
     windows_apps: Rc<Vec<wcleaner_windows::StoreAppEntry>>,
+
     operation_history: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
 }
 
@@ -72,14 +108,27 @@ impl DesktopData {
     fn empty() -> Self {
         Self {
             revision: 0,
+
             entries: Rc::new(Vec::new()),
+
             tools: Rc::new(Vec::new()),
+
             autoruns: Rc::new(Vec::new()),
+
+            services: Rc::new(Vec::new()),
+
+            scheduled_tasks: Rc::new(Vec::new()),
+
             browser_inventory: Rc::new(wcleaner_browser::BrowserInventoryReport::default()),
+
             backup_rows: Rc::new(Vec::new()),
+
             junk_inventory: Rc::new(JunkInventory::empty()),
+
             hunter_windows: Rc::new(Vec::new()),
+
             windows_apps: Rc::new(Vec::new()),
+
             operation_history: Rc::new(Vec::new()),
         }
     }
@@ -87,18 +136,31 @@ impl DesktopData {
 
 struct DesktopDataLoad {
     entries: Vec<InstallEntry>,
+
     tools: Vec<wcleaner_windows::WindowsToolStatus>,
+
     autoruns: Vec<wcleaner_windows::StartupEntry>,
+
+    services: Vec<wcleaner_windows::ServiceEntry>,
+
+    scheduled_tasks: Vec<wcleaner_windows::ScheduledTaskEntry>,
+
     browser_inventory: wcleaner_browser::BrowserInventoryReport,
+
     backup_rows: Vec<BackupRow>,
+
     junk_inventory: JunkInventory,
+
     hunter_windows: Vec<wcleaner_windows::HunterWindowIdentity>,
+
     windows_apps: Vec<wcleaner_windows::StoreAppEntry>,
+
     operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
 }
 
 enum DesktopLoadOutcome {
     Loaded(Box<DesktopDataLoad>),
+
     Cancelled,
 }
 
@@ -106,53 +168,94 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
     let entries = inventory_entries();
+
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
     let hunter_windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
+
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
     let tools = wcleaner_windows::windows_tools_status();
+
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
     let autoruns = wcleaner_windows::enumerate_startup_entries();
+
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
+    let (services, scheduled_tasks) = if std::env::args().any(|arg| arg == "--smoke-test") {
+        (Vec::new(), Vec::new())
+    } else {
+        wcleaner_windows::enumerate_services_and_tasks().unwrap_or_default()
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
+
     let browser_inventory = wcleaner_browser::inventory_browser_profiles(
         &wcleaner_windows::browser_profile_roots_for_current_user(),
     );
+
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
     let backup_rows = load_backup_rows();
+
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
     let junk_inventory = load_junk_inventory(cancel.clone());
+
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
     let windows_apps = wcleaner_windows::discover_store_apps().unwrap_or_default();
+
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
     let operation_history = load_operation_history();
+
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+
     DesktopLoadOutcome::Loaded(Box::new(DesktopDataLoad {
         tools,
+
         autoruns,
+
+        services,
+
+        scheduled_tasks,
+
         browser_inventory,
+
         backup_rows,
+
         junk_inventory,
+
         windows_apps,
+
         operation_history,
+
         hunter_windows,
+
         entries,
     }))
 }
@@ -161,14 +264,27 @@ impl DesktopData {
     fn loaded(loaded: Box<DesktopDataLoad>, revision: u64) -> Self {
         Self {
             revision,
+
             entries: Rc::new(loaded.entries),
+
             tools: Rc::new(loaded.tools),
+
             autoruns: Rc::new(loaded.autoruns),
+
+            services: Rc::new(loaded.services),
+
+            scheduled_tasks: Rc::new(loaded.scheduled_tasks),
+
             browser_inventory: Rc::new(loaded.browser_inventory),
+
             backup_rows: Rc::new(loaded.backup_rows),
+
             junk_inventory: Rc::new(loaded.junk_inventory),
+
             hunter_windows: Rc::new(loaded.hunter_windows),
+
             windows_apps: Rc::new(loaded.windows_apps),
+
             operation_history: Rc::new(loaded.operation_history),
         }
     }
@@ -176,61 +292,91 @@ impl DesktopData {
 
 fn start_desktop_inventory_load(
     pool: &BackgroundPool,
+
     tasks: &TaskSpawner,
+
     desktop_data: Signal<DesktopData>,
+
     inventory_status: Signal<String>,
+
     scan_running: Signal<bool>,
+
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
 ) {
     if scan_running.with_untracked(|running| *running) {
         return;
     }
+
     scan_running.set(true);
+
     inventory_status.set("Loading local inventories in the background...".into());
+
     let cancel = Arc::new(AtomicBool::new(false));
+
     *cancel_state.borrow_mut() = Some(cancel.clone());
+
     let worker_cancel = cancel.clone();
+
     match pool.spawn(move || load_desktop_data(worker_cancel)) {
         Ok(job) => {
             let data_result = desktop_data;
+
             let status_result = inventory_status.clone();
+
             let running_result = scan_running.clone();
+
             let completion_cancel = cancel.clone();
+
             let completion_state = cancel_state.clone();
+
             tasks.spawn(async move {
                 let outcome = job.await;
+
                 let is_current = completion_state
                     .borrow()
                     .as_ref()
                     .is_some_and(|active| Arc::ptr_eq(active, &completion_cancel));
+
                 if !is_current {
                     return;
                 }
+
                 completion_state.borrow_mut().take();
+
                 running_result.set(false);
+
                 if completion_cancel.load(Ordering::Acquire) {
                     status_result.set("Inventory scan cancelled; partial results discarded".into());
+
                     return;
                 }
+
                 match outcome {
                     Ok(DesktopLoadOutcome::Loaded(loaded)) => {
                         let revision = data_result.with_untracked(|data| data.revision) + 1;
+
                         data_result.set(DesktopData::loaded(loaded, revision));
+
                         status_result.set(String::new());
                     }
+
                     Ok(DesktopLoadOutcome::Cancelled) => {
                         status_result
                             .set("Inventory scan cancelled; partial results discarded".into());
                     }
+
                     Err(error) => {
                         status_result.set(format!("Inventory loading failed: {error}"));
                     }
                 }
             });
         }
+
         Err(error) => {
             cancel_state.borrow_mut().take();
+
             inventory_status.set(format!("Inventory could not be queued: {error}"));
+
             scan_running.set(false);
         }
     }
@@ -240,28 +386,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+
     Application::new()
         .window(WindowOptions {
             title: "WCleaner".into(),
+
             width: 1120.,
+
             height: 720.,
+
             ..Default::default()
         })
         .run(move |cx| {
             let smoke = std::env::args().any(|arg| arg == "--smoke-test");
+
             let offset = cx.ui.signal(0.);
+
             let module = cx.ui.signal(DesktopModule::Programs);
+
             let query = cx.ui.signal(String::new());
+
             let desktop_data = cx.ui.signal(DesktopData::empty());
+
             let inventory_status = cx
                 .ui
                 .signal("Loading local inventories in the background...".to_string());
+
             let scan_running = cx.ui.signal(false);
+
             let cancel_state = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
+
             let refresh_control = match BackgroundPool::new(2, 4) {
                 Ok(pool) => {
                     let pool_retained = pool.clone();
+
                     cx.on_closed(move || drop(pool_retained));
+
                     start_desktop_inventory_load(
                         &pool,
                         &cx.tasks,
@@ -270,15 +430,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         scan_running.clone(),
                         cancel_state.clone(),
                     );
+
                     let refresh_pool = pool.clone();
+
                     let refresh_tasks = cx.tasks.clone();
+
                     let refresh_data = desktop_data.clone();
+
                     let refresh_status = inventory_status.clone();
+
                     let refresh_running = scan_running.clone();
+
                     let refresh_cancel_state = cancel_state.clone();
+
                     let cancel_button_state = cancel_state.clone();
+
                     let cancel_status = inventory_status.clone();
+
                     let cancel_running = scan_running.clone();
+
                     let refresh_button = button()
                         .w_full()
                         .px(10.)
@@ -294,6 +464,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 refresh_cancel_state.clone(),
                             );
                         });
+
                     let cancel_button = button()
                         .w_full()
                         .px(10.)
@@ -303,20 +474,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if !cancel_running.with_untracked(|running| *running) {
                                 return;
                             }
+
                             if let Some(token) = cancel_button_state.borrow().as_ref() {
                                 token.store(true, Ordering::Release);
                             }
+
                             cancel_running.set(false);
+
                             cancel_status.set("Inventory scan cancellation requested".into());
                         });
+
                     column()
                         .w_full()
                         .gap(6.)
                         .child(refresh_button)
                         .child(cancel_button)
                 }
+
                 Err(error) => {
                     inventory_status.set(format!("Inventory worker startup failed: {error}"));
+
                     button()
                         .w_full()
                         .px(10.)
@@ -325,11 +502,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .child(text("Refresh unavailable").text_size(14.))
                 }
             };
+
             let content_data = desktop_data.clone();
+
             let content_status = inventory_status.clone();
+
             let content_offset = offset.clone();
+
             let content_query = query.clone();
+
             let content_module = module.clone();
+
             let view = cx.render(
                 row()
                     .w_full()
@@ -356,63 +539,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     inventory_status.clone(),
                                 ),
                             ),
+
                             DesktopModule::Hunter => module_shell(
                                 "Hunter mode",
                                 query.clone(),
                                 &status,
                                 hunter_windows_list(data.hunter_windows.clone(), &search),
                             ),
+
                             DesktopModule::WindowsApps => module_shell(
                                 "Windows apps",
                                 query.clone(),
                                 &status,
                                 windows_apps_list(data.windows_apps.clone(), &search),
                             ),
+
                             DesktopModule::OperationHistory => module_shell(
                                 "Operation history",
                                 query.clone(),
                                 &status,
                                 operation_history_list(data.operation_history.clone(), &search),
                             ),
+
                             DesktopModule::BrowserExtensions => module_shell(
                                 "Browser extensions",
                                 query.clone(),
                                 &status,
                                 browser_extensions_list(data.browser_inventory.clone(), &search),
                             ),
+
                             DesktopModule::Backups => module_shell(
                                 "Backup Manager",
                                 query.clone(),
                                 &status,
                                 backup_list(data.backup_rows.clone(), &search),
                             ),
+
                             DesktopModule::JunkFiles => module_shell(
                                 "Junk files",
                                 query.clone(),
                                 &status,
                                 junk_files_list(data.junk_inventory.clone(), &search),
                             ),
+
                             DesktopModule::Tools => module_shell(
                                 "Windows tools",
                                 query.clone(),
                                 &status,
                                 windows_tools_list(data.tools.clone(), &search),
                             ),
+
                             DesktopModule::Autoruns => module_shell(
                                 "Startup programs",
                                 query.clone(),
                                 &status,
-                                autoruns_list(data.autoruns.clone(), &search),
+                                autoruns_list(
+                                    data.autoruns.clone(),
+                                    data.services.clone(),
+                                    data.scheduled_tasks.clone(),
+                                    &search,
+                                ),
                             ),
                         },
                     )),
             );
+
             if smoke {
                 let scene = cx.ui.scene.clone();
+
                 let semantics = cx.ui.semantics.clone();
+
                 cx.on_closed(move || {
                     if let Some(node) = view.find("inventory-list") {
                         println!("SMOKE inventory_bounds {:?}", scene.borrow().bounds(node));
+
                         println!(
                             "SMOKE inventory_semantics {:?}",
                             semantics.borrow().get(node)
@@ -421,27 +621,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("SMOKE inventory-list node missing");
                     }
                 });
+
                 let window = cx.window.clone();
+
                 let frames = cx.frames.clone();
+
                 let offset = offset.clone();
+
                 let data_ready = desktop_data.clone();
+
                 cx.tasks.spawn(async move {
                     for _ in 0..100 {
                         if data_ready.with_untracked(|data| data.revision != 0) {
                             break;
                         }
+
                         zgx::timer::sleep(Duration::from_millis(50)).await;
                     }
+
                     zgx::timer::sleep(Duration::from_millis(100)).await;
+
                     let memory_before = wcleaner_windows::current_process_memory_usage().ok();
+
                     let measurement = measure_scrolling_frames(&frames, offset, 2.5).await;
+
                     let memory_after = wcleaner_windows::current_process_memory_usage().ok();
+
                     println!(
                         "SMOKE frames={} fps={:.1} max_frame_gap_ms={:.2}",
                         measurement.frames,
                         measurement.frames_per_second,
                         measurement.max_frame_gap_ms
                     );
+
                     if let (Some(before), Some(after)) = (memory_before, memory_after) {
                         println!(
                             "SMOKE memory_before_bytes={} memory_after_bytes={} peak_bytes={}",
@@ -450,6 +662,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             after.peak_working_set_bytes
                         );
                     }
+
                     window.close();
                 });
             }
@@ -458,56 +671,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 struct FrameMeasurement {
     frames: usize,
+
     frames_per_second: f64,
+
     max_frame_gap_ms: f64,
 }
 
 async fn measure_scrolling_frames(
     frames: &FrameClock,
+
     offset: Signal<f32>,
+
     seconds: f64,
 ) -> FrameMeasurement {
     let first = frames.next().await;
+
     let mut last = first;
+
     let mut count = 0usize;
+
     let mut max_gap = std::time::Duration::ZERO;
+
     while (last.time - first.time).as_secs_f64() < seconds {
         let frame = frames.next().await;
+
         max_gap = max_gap.max(frame.time - last.time);
+
         count += 1;
+
         offset.set((count % 10_000) as f32 * 44.);
+
         last = frame;
     }
+
     let elapsed = (last.time - first.time).as_secs_f64().max(0.001);
+
     FrameMeasurement {
         frames: count,
+
         frames_per_second: count as f64 / elapsed,
+
         max_frame_gap_ms: max_gap.as_secs_f64() * 1000.,
     }
 }
 
 fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
     let mut roots = Vec::new();
+
     if let Some(temp) = std::env::var_os("TEMP") {
         roots.push(std::path::PathBuf::from(temp));
     }
+
     roots.push(std::path::PathBuf::from(r"C:\Windows\Temp"));
+
     let scan_roots = roots
         .into_iter()
         .map(|path| {
             wcleaner_scanner::FileScanRoot::owned_install_path(path, "default junk scan root")
         })
         .collect();
+
     let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
         roots: scan_roots,
+
         intensity: wcleaner_core::ScanIntensity::Safe,
+
         custom_exclusions: Vec::new(),
+
         max_depth: 6,
+
         max_entries: 5_000,
+
         cancel_after_entries: None,
+
         cancel_requested: Some(cancel),
     });
+
     let patterns = ["*.tmp", "*.dmp", "*.chk", "~*.*"];
+
     let mut rows = report
         .candidates
         .into_iter()
@@ -516,6 +757,7 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
                 .file_name()
                 .map(|name| name.to_string_lossy())
                 .unwrap_or_default();
+
             candidate.logical_bytes > 0
                 && !wcleaner_core::is_protected_user_document_name(&name)
                 && patterns
@@ -523,6 +765,7 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
                     .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
         })
         .collect::<Vec<_>>();
+
     rows.sort_by(|left, right| {
         right
             .reclaimable_bytes
@@ -530,14 +773,19 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
             .then(right.logical_bytes.cmp(&left.logical_bytes))
             .then(left.path.cmp(&right.path))
     });
+
     let eligible_bytes = rows
         .iter()
         .map(|candidate| candidate.reclaimable_bytes)
         .sum();
+
     JunkInventory {
         rows,
+
         eligible_bytes,
+
         issue_count: report.issues.len(),
+
         truncated: report.truncated,
     }
 }
@@ -550,24 +798,40 @@ fn inventory_entries() -> Vec<InstallEntry> {
         return (0..rows)
             .map(|index| InstallEntry {
                 stable_id: format!("fixture-{index}"),
+
                 display_name: format!("Fixture Program {index:05}"),
+
                 version: Some("1.0".into()),
+
                 publisher: Some("Fixture Publisher".into()),
+
                 install_location: Some(r"C:\Program Files\Fixture".into()),
+
                 uninstall_command: None,
+
                 quiet_uninstall_command: None,
+
                 registry_key: None,
+
                 product_id: Some(format!("{{FIXTURE-{index:05}}}")),
+
                 owner_sid: None,
+
                 registry_view: Some(RegistryView::X64),
+
                 account_scope: AccountScope::Machine,
+
                 kind: InstallKind::Exe,
+
                 size_bytes: Some(1024),
+
                 system_component: false,
+
                 hidden: false,
             })
             .collect();
     }
+
     wcleaner_windows::discover_desktop_installs().unwrap_or_default()
 }
 
@@ -653,8 +917,11 @@ fn module_shell(title: &'static str, query: Signal<String>, status: &str, conten
 
 fn inventory_list_filtered(
     entries: Rc<Vec<InstallEntry>>,
+
     search: &str,
+
     offset: Signal<f32>,
+
     export_status: Signal<String>,
 ) -> View {
     let filtered = entries
@@ -671,10 +938,15 @@ fn inventory_list_filtered(
         })
         .cloned()
         .collect::<Vec<_>>();
+
     let count = filtered.len();
+
     let row_entries = Rc::new(filtered);
+
     let list_entries = row_entries.clone();
+
     let export_entries = row_entries.clone();
+
     column()
         .w_full()
         .h_full()
@@ -692,25 +964,33 @@ fn inventory_list_filtered(
                         .child(text("Export HTML").text_size(13.))
                         .on_click(move || {
                             let rows = wcleaner_exporters::inventory_rows(&export_entries);
+
                             let contents = wcleaner_exporters::export_inventory(
                                 &rows,
                                 wcleaner_exporters::InventoryExportFormat::Html,
                             );
+
                             let Some(base) = std::env::var_os("LOCALAPPDATA") else {
                                 export_status.set("Export failed: LOCALAPPDATA unavailable".into());
+
                                 return;
                             };
+
                             let directory = std::path::PathBuf::from(base)
                                 .join("WCleaner")
                                 .join("Exports");
+
                             let result = std::fs::create_dir_all(&directory).and_then(|_| {
                                 let stamp = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|duration| duration.as_secs())
                                     .unwrap_or(0);
+
                                 let path = directory.join(format!("inventory-{stamp}.html"));
+
                                 std::fs::write(&path, contents).map(|_| path)
                             });
+
                             match result {
                                 Ok(path) => {
                                     export_status.set(format!(
@@ -719,6 +999,7 @@ fn inventory_list_filtered(
                                         path.display()
                                     ));
                                 }
+
                                 Err(error) => {
                                     export_status.set(format!("Inventory export failed: {error}"));
                                 }
@@ -735,6 +1016,7 @@ fn inventory_list_filtered(
                 |index| index,
                 move |_, index, _| {
                     let entry = &list_entries[index];
+
                     row()
                         .w_full()
                         .h_full()
@@ -755,6 +1037,7 @@ fn inventory_list_filtered(
 
 fn browser_extensions_list(
     report: Rc<wcleaner_browser::BrowserInventoryReport>,
+
     search: &str,
 ) -> View {
     let filtered = report
@@ -776,6 +1059,7 @@ fn browser_extensions_list(
         .take(200)
         .cloned()
         .collect::<Vec<_>>();
+
     let rows = filtered
         .into_iter()
         .map(|entry| {
@@ -792,7 +1076,7 @@ fn browser_extensions_list(
                         .child(text(entry.name.unwrap_or(entry.extension_id)).text_size(15.))
                         .child(
                             text(format!(
-                                "{:?} · {} · {}",
+                                "{:?} Â· {} Â· {}",
                                 entry.browser,
                                 entry.profile_name.unwrap_or(entry.profile_id),
                                 entry.version.unwrap_or_default()
@@ -813,6 +1097,7 @@ fn browser_extensions_list(
                 )
         })
         .collect::<Vec<_>>();
+
     column()
         .w_full()
         .h_full()
@@ -825,13 +1110,20 @@ fn browser_extensions_list(
 }
 
 #[derive(Clone)]
+
 struct BackupRow {
     kind: &'static str,
+
     backup_id: String,
+
     operation_id: String,
+
     source: String,
+
     detail: String,
+
     verification: String,
+
     created_epoch_seconds: u64,
 }
 
@@ -839,38 +1131,56 @@ fn load_backup_rows() -> Vec<BackupRow> {
     let vault = std::path::Path::new(r"C:\ProgramData")
         .join("WCleaner")
         .join("BackupVault");
+
     let mut rows = Vec::new();
+
     if let Ok(catalog) = wcleaner_backup::list_file_backups(&vault) {
         rows.extend(catalog.backups.into_iter().map(|backup| {
             let verification = match wcleaner_backup::verify_backup(&vault, &backup.backup_id) {
                 Ok(_) => "verified".to_string(),
+
                 Err(error) => format!("verification failed: {error}"),
             };
+
             BackupRow {
                 kind: "file",
+
                 backup_id: backup.backup_id,
+
                 operation_id: backup.operation_id,
+
                 detail: format!("{} entries", backup.entries.len()),
+
                 verification,
+
                 source: backup.original_path,
+
                 created_epoch_seconds: backup.created_epoch_seconds,
             }
         }));
+
         rows.extend(
             catalog
                 .corrupt_backup_ids
                 .into_iter()
                 .map(|backup_id| BackupRow {
                     kind: "file",
+
                     detail: "corrupt backup".into(),
+
                     backup_id,
+
                     operation_id: "unknown".into(),
+
                     verification: "corrupt catalog entry".into(),
+
                     source: "unavailable".into(),
+
                     created_epoch_seconds: 0,
                 }),
         );
     }
+
     if let Ok(catalog) = wcleaner_backup::registry::list_registry_backups(&vault) {
         rows.extend(catalog.backups.into_iter().map(|backup| {
             let verification = match wcleaner_backup::registry::verify_registry_backup(
@@ -878,34 +1188,51 @@ fn load_backup_rows() -> Vec<BackupRow> {
                 &backup.backup_id,
             ) {
                 Ok(_) => "verified".to_string(),
+
                 Err(error) => format!("verification failed: {error}"),
             };
+
             BackupRow {
                 kind: "registry",
+
                 backup_id: backup.backup_id,
+
                 operation_id: backup.operation_id,
-                detail: format!("{:?} · hash {}", backup.view, &backup.snapshot_sha256[..8]),
+
+                detail: format!("{:?} Â· hash {}", backup.view, &backup.snapshot_sha256[..8]),
+
                 verification,
+
                 source: backup.key_path,
+
                 created_epoch_seconds: backup.created_epoch_seconds,
             }
         }));
+
         rows.extend(
             catalog
                 .corrupt_backup_ids
                 .into_iter()
                 .map(|backup_id| BackupRow {
                     kind: "registry",
+
                     detail: "corrupt backup".into(),
+
                     backup_id,
+
                     operation_id: "unknown".into(),
+
                     verification: "corrupt catalog entry".into(),
+
                     source: "unavailable".into(),
+
                     created_epoch_seconds: 0,
                 }),
         );
     }
+
     rows.sort_by_key(|row| std::cmp::Reverse(row.created_epoch_seconds));
+
     rows
 }
 
@@ -917,10 +1244,12 @@ fn junk_files_list(inventory: Rc<JunkInventory>, search: &str) -> View {
         .take(200)
         .cloned()
         .collect::<Vec<_>>();
+
     let rows = filtered
         .into_iter()
         .map(|candidate| {
             let disposition = format!("{:?}", candidate.assessment.disposition);
+
             row().w_full().px(10.).py(8.).gap(12.).items_center().child(
                 column()
                     .w_full()
@@ -928,7 +1257,7 @@ fn junk_files_list(inventory: Rc<JunkInventory>, search: &str) -> View {
                     .child(text(candidate.path).text_size(14.))
                     .child(
                         text(format!(
-                            "{} · logical {} bytes · reclaimable {} bytes",
+                            "{} Â· logical {} bytes Â· reclaimable {} bytes",
                             disposition, candidate.logical_bytes, candidate.reclaimable_bytes
                         ))
                         .text_size(12.),
@@ -936,17 +1265,29 @@ fn junk_files_list(inventory: Rc<JunkInventory>, search: &str) -> View {
             )
         })
         .collect::<Vec<_>>();
+
     column()
+
         .w_full()
+
         .h_full()
+
         .gap(6.)
+
         .child(text(format!(
+
             "{} eligible junk files shown from {} bytes; {} scan issues{}; read-only preview, results capped at 200",
+
             rows.len(),
+
             inventory.eligible_bytes,
+
             inventory.issue_count,
+
             if inventory.truncated { "; scan truncated" } else { "" }
+
         )))
+
         .children_vec(rows)
 }
 
@@ -962,6 +1303,7 @@ fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
         .take(200)
         .cloned()
         .collect::<Vec<_>>();
+
     let rows = filtered
         .into_iter()
         .map(|backup| {
@@ -978,7 +1320,7 @@ fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
                         .child(text(backup.source).text_size(15.))
                         .child(
                             text(format!(
-                                "{} · {} · {} · operation {}",
+                                "{} Â· {} Â· {} Â· operation {}",
                                 backup.kind,
                                 backup.detail,
                                 backup.verification,
@@ -990,6 +1332,7 @@ fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
                 .child(text(backup.backup_id).w(220.).text_size(12.))
         })
         .collect::<Vec<_>>();
+
     column()
         .w_full()
         .h_full()
@@ -1011,10 +1354,14 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
         })
         .cloned()
         .collect::<Vec<_>>();
+
     let mut rows = Vec::new();
+
     for tool in filtered {
         let launch_id = tool.spec.id;
+
         let can_launch = tool.available;
+
         rows.push(
             row()
                 .w_full()
@@ -1029,7 +1376,7 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
                         .child(text(tool.spec.name).text_size(15.))
                         .child(
                             text(format!(
-                                "{} · {}",
+                                "{} Â· {}",
                                 tool.availability_detail, tool.spec.side_effect
                             ))
                             .text_size(12.),
@@ -1055,6 +1402,7 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
                 ),
         );
     }
+
     column()
         .w_full()
         .h_full()
@@ -1063,7 +1411,15 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
         .children_vec(rows)
 }
 
-fn autoruns_list(entries: Rc<Vec<wcleaner_windows::StartupEntry>>, search: &str) -> View {
+fn autoruns_list(
+    entries: Rc<Vec<wcleaner_windows::StartupEntry>>,
+
+    services: Rc<Vec<wcleaner_windows::ServiceEntry>>,
+
+    scheduled_tasks: Rc<Vec<wcleaner_windows::ScheduledTaskEntry>>,
+
+    search: &str,
+) -> View {
     let filtered = entries
         .iter()
         .filter(|entry| {
@@ -1075,37 +1431,139 @@ fn autoruns_list(entries: Rc<Vec<wcleaner_windows::StartupEntry>>, search: &str)
         .take(200)
         .cloned()
         .collect::<Vec<_>>();
-    let rows = filtered
-        .into_iter()
-        .map(|entry| {
-            row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .gap(12.)
-                .items_center()
-                .child(
-                    column()
-                        .w_full()
-                        .gap(2.)
-                        .child(text(entry.name).text_size(15.))
-                        .child(text(entry.command).text_size(12.)),
-                )
-                .child(
-                    text(if entry.enabled { "Enabled" } else { "Disabled" })
-                        .w(90.)
-                        .text_size(13.),
-                )
+
+    let filtered_services = services
+        .iter()
+        .filter(|entry| {
+            search.is_empty()
+                || entry.name.to_lowercase().contains(search)
+                || entry.display_name.to_lowercase().contains(search)
+                || entry
+                    .path_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(search)
         })
+        .take(100)
+        .cloned()
         .collect::<Vec<_>>();
+
+    let filtered_tasks = scheduled_tasks
+        .iter()
+        .filter(|entry| {
+            search.is_empty()
+                || entry.task_name.to_lowercase().contains(search)
+                || entry.task_path.to_lowercase().contains(search)
+                || entry
+                    .author
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(search)
+        })
+        .take(100)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let startup_count = filtered.len();
+
+    let service_count = filtered_services.len();
+
+    let task_count = filtered_tasks.len();
+
+    let mut rows = Vec::new();
+
+    rows.push(text("Startup entries").text_size(15.));
+
+    rows.extend(filtered.into_iter().map(|entry| {
+        row()
+            .w_full()
+            .px(10.)
+            .py(8.)
+            .gap(12.)
+            .items_center()
+            .child(
+                column()
+                    .w_full()
+                    .gap(2.)
+                    .child(text(entry.name).text_size(15.))
+                    .child(text(entry.command).text_size(12.)),
+            )
+            .child(
+                text(if entry.enabled { "Enabled" } else { "Disabled" })
+                    .w(90.)
+                    .text_size(13.),
+            )
+    }));
+
+    rows.push(text("Services").text_size(15.));
+
+    rows.extend(filtered_services.into_iter().map(|entry| {
+        row()
+            .w_full()
+            .px(10.)
+            .py(8.)
+            .gap(12.)
+            .items_center()
+            .child(
+                column()
+                    .w_full()
+                    .gap(2.)
+                    .child(text(entry.display_name).text_size(15.))
+                    .child(
+                        text(format!(
+                            "{} · {} · {}",
+                            entry.name,
+                            entry.start_mode,
+                            entry.path_name.unwrap_or_default()
+                        ))
+                        .text_size(12.),
+                    ),
+            )
+            .child(text(entry.state).w(90.).text_size(13.))
+    }));
+
+    rows.push(text("Scheduled tasks").text_size(15.));
+
+    rows.extend(filtered_tasks.into_iter().map(|entry| {
+        row()
+            .w_full()
+            .px(10.)
+            .py(8.)
+            .gap(12.)
+            .items_center()
+            .child(
+                column()
+                    .w_full()
+                    .gap(2.)
+                    .child(text(entry.task_name).text_size(15.))
+                    .child(
+                        text(format!(
+                            "{} · {}",
+                            entry.task_path,
+                            entry.author.unwrap_or_default()
+                        ))
+                        .text_size(12.),
+                    ),
+            )
+            .child(text(entry.state).w(90.).text_size(13.))
+    }));
+
     column()
+
         .w_full()
+
         .h_full()
+
         .gap(6.)
+
         .child(text(format!(
-            "{} entries shown; results are capped at 200",
-            rows.len()
+
+            "{startup_count} startup entries, {service_count} services, {task_count} tasks shown; service/task results are read-only and capped at 100 each"
+
         )))
+
         .children_vec(rows)
 }
 
@@ -1113,12 +1571,15 @@ fn load_operation_history() -> Vec<wcleaner_storage::OperationHistoryRecord> {
     let Some(base) = std::env::var_os("LOCALAPPDATA") else {
         return Vec::new();
     };
+
     let path = std::path::PathBuf::from(base)
         .join("WCleaner")
         .join("history.db");
+
     if !path.exists() {
         return Vec::new();
     }
+
     wcleaner_storage::ReadOnlyStore::open_existing(path)
         .and_then(|store| store.operation_history(200))
         .unwrap_or_default()
@@ -1126,6 +1587,7 @@ fn load_operation_history() -> Vec<wcleaner_storage::OperationHistoryRecord> {
 
 fn hunter_windows_list(
     entries: Rc<Vec<wcleaner_windows::HunterWindowIdentity>>,
+
     search: &str,
 ) -> View {
     let filtered = entries
@@ -1147,6 +1609,7 @@ fn hunter_windows_list(
         .take(200)
         .cloned()
         .collect::<Vec<_>>();
+
     let rows = filtered
         .into_iter()
         .map(|entry| {
@@ -1156,6 +1619,7 @@ fn hunter_windows_list(
                 .map(|matched| matched.display_name.clone())
                 .collect::<Vec<_>>()
                 .join(", ");
+
             row()
                 .w_full()
                 .px(10.)
@@ -1191,6 +1655,7 @@ fn hunter_windows_list(
                 )
         })
         .collect::<Vec<_>>();
+
     column()
         .w_full()
         .h_full()
@@ -1214,6 +1679,7 @@ fn windows_apps_list(entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>, search: 
         .take(200)
         .cloned()
         .collect::<Vec<_>>();
+
     let rows = filtered
         .into_iter()
         .map(|entry| {
@@ -1244,6 +1710,7 @@ fn windows_apps_list(entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>, search: 
                 )
         })
         .collect::<Vec<_>>();
+
     column()
         .w_full()
         .h_full()
@@ -1257,6 +1724,7 @@ fn windows_apps_list(entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>, search: 
 
 fn operation_history_list(
     entries: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
+
     search: &str,
 ) -> View {
     let filtered = entries
@@ -1270,6 +1738,7 @@ fn operation_history_list(
         .take(200)
         .cloned()
         .collect::<Vec<_>>();
+
     let rows = filtered
         .into_iter()
         .map(|entry| {
@@ -1286,7 +1755,7 @@ fn operation_history_list(
                         .child(text(entry.operation_id).text_size(15.))
                         .child(
                             text(format!(
-                                "{} · {} · {} items",
+                                "{} Â· {} Â· {} items",
                                 entry.module,
                                 entry.account_scope,
                                 entry.items.len()
@@ -1302,6 +1771,7 @@ fn operation_history_list(
                 )
         })
         .collect::<Vec<_>>();
+
     column()
         .w_full()
         .h_full()

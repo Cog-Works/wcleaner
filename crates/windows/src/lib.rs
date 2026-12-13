@@ -3367,6 +3367,25 @@ pub fn enumerate_services() -> Result<Vec<ServiceEntry>, String> {
     Ok(parse_service_entries_json(value))
 }
 
+pub fn enumerate_services_and_tasks() -> Result<(Vec<ServiceEntry>, Vec<ScheduledTaskEntry>), String>
+{
+    let value = run_readonly_powershell_json(
+        "[pscustomobject]@{ services = @(Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,StartName,ProcessId); tasks = @(Get-ScheduledTask | Select-Object TaskName,TaskPath,State,Author,Description) } | ConvertTo-Json -Compress -Depth 5",
+        "service and scheduled task inventory",
+    )?;
+    let services = value
+        .get("services")
+        .cloned()
+        .map(parse_service_entries_json)
+        .unwrap_or_default();
+    let tasks = value
+        .get("tasks")
+        .cloned()
+        .map(parse_scheduled_task_entries_json)
+        .unwrap_or_default();
+    Ok((services, tasks))
+}
+
 pub fn enumerate_scheduled_tasks() -> Result<Vec<ScheduledTaskEntry>, String> {
     let value = run_readonly_powershell_json(
         "Get-ScheduledTask | Select-Object TaskName,TaskPath,State,Author,Description | ConvertTo-Json -Compress",
