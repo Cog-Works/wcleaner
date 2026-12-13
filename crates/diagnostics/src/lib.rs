@@ -6,8 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use wcleaner_storage::OperationHistoryRecord;
 
 pub const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
+pub const OPERATION_HISTORY_SECTION_ID: &str = "operation-history";
+const MAX_OPERATION_ITEM_ERRORS: usize = 100;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticApplication {
@@ -163,6 +166,79 @@ pub fn write_approved_export(
     Ok(())
 }
 
+pub fn operation_history_section(records: &[OperationHistoryRecord]) -> DiagnosticSection {
+    let mut entries = Vec::new();
+    let mut item_errors = 0usize;
+    let mut omitted_item_errors = 0usize;
+    for record in records {
+        let total = record.items.len();
+        let completed = count_item_state(record, "completed");
+        let failed = count_item_state(record, "failed");
+        let interrupted = count_item_state(record, "interrupted");
+        let pending_restart = count_item_state(record, "pending_restart");
+        entries.push(DiagnosticEntry::Operation {
+            operation_id: record.operation_id.clone(),
+            status: record.state.clone(),
+            summary: format!(
+                "module={} scope={} created={} updated={} items={} completed={} failed={} interrupted={} pending-restart={}",
+                record.module,
+                record.account_scope,
+                record.created_epoch_seconds,
+                record.updated_epoch_seconds,
+                total,
+                completed,
+                failed,
+                interrupted,
+                pending_restart
+            ),
+        });
+        for item in record.items.iter().filter(|item| {
+            matches!(
+                item.state.as_str(),
+                "failed" | "interrupted" | "pending_restart"
+            )
+        }) {
+            if item_errors >= MAX_OPERATION_ITEM_ERRORS {
+                omitted_item_errors += 1;
+                continue;
+            }
+            item_errors += 1;
+            entries.push(DiagnosticEntry::Error {
+                operation_id: Some(record.operation_id.clone()),
+                code: format!("operation-item-{}", item.state),
+                message: format!(
+                    "operation item {} ended in state {}",
+                    item_key_reference(&item.item_key),
+                    item.state
+                ),
+            });
+        }
+    }
+    if omitted_item_errors != 0 {
+        entries.push(DiagnosticEntry::Text {
+            label: "omitted-operation-item-errors".into(),
+            value: omitted_item_errors.to_string(),
+        });
+    }
+    DiagnosticSection {
+        section_id: OPERATION_HISTORY_SECTION_ID.into(),
+        title: "Operation history".into(),
+        entries,
+    }
+}
+
+fn count_item_state(record: &OperationHistoryRecord, state: &str) -> usize {
+    record
+        .items
+        .iter()
+        .filter(|item| item.state == state)
+        .count()
+}
+
+fn item_key_reference(item_key: &str) -> String {
+    item_key.chars().take(12).collect()
+}
+
 fn validate_input(input: &DiagnosticInput) -> Result<(), DiagnosticError> {
     let invalid = |detail: &str| DiagnosticError::InvalidInput(detail.into());
     if input.export_id.trim().is_empty()
@@ -313,6 +389,7 @@ impl Redactor {
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
+    use wcleaner_storage::{OperationHistoryRecord, OperationItemRecord};
 
     use super::*;
 
@@ -377,6 +454,45 @@ mod tests {
         let prepared = prepare_export(input()).unwrap();
         write_approved_export(&path, &prepared, &prepared.approval()).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), prepared.canonical_json());
+    }
+
+    #[test]
+    fn operation_history_section_summarizes_without_target_payloads() {
+        let records = vec![OperationHistoryRecord {
+            operation_id: "op-1".into(),
+            module: "leftovers".into(),
+            account_scope: "user".into(),
+            state: "failed".into(),
+            created_epoch_seconds: 10,
+            updated_epoch_seconds: 20,
+            items: vec![
+                OperationItemRecord {
+                    item_key: "0123456789abcdef9999".into(),
+                    state: "completed".into(),
+                    target_json: r#"{"path":"C:\\Users\\alice\\secret.txt"}"#.into(),
+                    payload_json: r#"{"token":"secret123"}"#.into(),
+                    updated_epoch_seconds: 15,
+                },
+                OperationItemRecord {
+                    item_key: "fedcba98765432109999".into(),
+                    state: "failed".into(),
+                    target_json: r#"{"path":"C:\\Users\\alice\\secret2.txt"}"#.into(),
+                    payload_json: r#"{"password":"secret456"}"#.into(),
+                    updated_epoch_seconds: 18,
+                },
+            ],
+        }];
+        let section = operation_history_section(&records);
+        assert_eq!(section.section_id, OPERATION_HISTORY_SECTION_ID);
+        let json = serde_json::to_string(&section).unwrap();
+        assert!(json.contains("items=2 completed=1 failed=1 interrupted=0"));
+        assert!(json.contains("fedcba987654"));
+        assert!(!json.contains("fedcba9876543210"));
+        assert!(!json.contains("secret.txt"));
+        assert!(!json.contains("secret2.txt"));
+        assert!(!json.contains("secret123"));
+        assert!(!json.contains("secret456"));
+        assert!(!json.contains("alice"));
     }
 
     #[test]

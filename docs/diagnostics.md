@@ -16,6 +16,7 @@
 - A review representation containing the exact redacted JSON and redaction counts.
 - A private `ReviewApproval` token derived from the reviewed bytes. `write_approved_export` rejects an approval for different content, so callers cannot silently mutate the export after preparing the review.
 - Local temporary-file export writing. The crate has no network or upload functionality.
+- Read-only operation-history adaptation from existing `OperationHistoryRecord` values. The adapter summarizes operation identity/status/module/scope/timestamps and item-state counts, plus bounded item-state failure references using truncated opaque item keys. It intentionally does not copy target JSON, payload JSON, raw paths, or item payload details into diagnostics.
 
 ## Trust and privacy boundary
 
@@ -25,9 +26,23 @@ Redaction is conservative but not a formal guarantee that every possible secret 
 
 Exports are local files only. There is no automatic upload, telemetry endpoint, account linkage, or hidden transmission path.
 
+## Proposed read-only history interface
+
+Diagnostics must not use the initializing read/write `Store::open` path. The agreed future storage interface is:
+
+```rust
+impl ReadOnlyStore {
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self, StorageError>;
+    pub fn operation_history(&self, limit: usize) -> Result<Vec<OperationHistoryRecord>, StorageError>;
+    pub fn unfinished_operations(&self) -> Result<Vec<(String, String)>, StorageError>;
+}
+```
+
+Proposed error semantics: `open_existing` fails closed when the database is absent, unreadable, corrupt, or has an unsupported schema; it opens SQLite read-only and performs no creation, migrations, writes, checkpointing, or schema repair. Existing structured `StorageError` variants should distinguish SQLite/open failures, integrity corruption, and unsupported schema. Snapshot reads return empty vectors when no matching operations exist; they must not create or mutate the database as a side effect.
+
 ## Remaining WC-76 gaps
 
 - No CLI or desktop diagnostic-export command exists yet.
 - No contextual help integration exists yet.
 - The independent tester acceptance exercise is still missing. Task-oriented irreversible-action, backup/startup-recovery, and diagnostic-review guides now exist, but complete task-oriented documentation for every module is not independently validated.
-- Real operation-history collection is not integrated; callers currently supply already summarized diagnostic sections.
+- Real operation-history collection is not integrated into a product CLI/desktop command. The adapter consumes already loaded history records; a deliberately read-only storage API is still needed because `Store::open` is an initializing read/write interface, not a safe diagnostics collection API.
