@@ -343,6 +343,26 @@ pub fn snapshot_observations(diff: &FileSystemSnapshotDiff) -> Vec<CaptureObserv
     observations
 }
 
+fn correlated_kernel_file_name(
+    event: &KernelFileEvent,
+    names_by_file_object: &BTreeMap<String, String>,
+    names_by_file_key: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<String> {
+    event
+        .file_object
+        .as_deref()
+        .and_then(|file_object| names_by_file_object.get(file_object))
+        .or_else(|| {
+            event
+                .file_key
+                .as_deref()
+                .and_then(|file_key| names_by_file_key.get(file_key))
+                .filter(|names| names.len() == 1)
+                .and_then(|names| names.iter().next())
+        })
+        .cloned()
+}
+
 pub fn kernel_file_observations(
     events: &[KernelFileEvent],
     process_roles: &BTreeMap<u32, ProcessRole>,
@@ -354,22 +374,10 @@ pub fn kernel_file_observations(
     let mut names_by_file_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut names_by_file_object = BTreeMap::new();
     for event in events {
+        let correlated_name =
+            correlated_kernel_file_name(event, &names_by_file_object, &names_by_file_key);
         let rename_source = (event.task == "RenamePath")
-            .then(|| {
-                event
-                    .file_object
-                    .as_deref()
-                    .and_then(|file_object| names_by_file_object.get(file_object))
-                    .or_else(|| {
-                        event
-                            .file_key
-                            .as_deref()
-                            .and_then(|file_key| names_by_file_key.get(file_key))
-                            .filter(|names| names.len() == 1)
-                            .and_then(|names| names.iter().next())
-                    })
-                    .cloned()
-            })
+            .then_some(correlated_name.clone())
             .flatten();
         if let (Some(file_object), Some(file_name)) = (&event.file_object, &event.file_name) {
             names_by_file_object.insert(file_object.clone(), file_name.clone());
@@ -384,7 +392,11 @@ pub fn kernel_file_observations(
         let Some(operation) = kernel_file_operation(event) else {
             continue;
         };
-        let Some(file_name) = &event.file_name else {
+        let write_name = (event.task == "Write" && event.file_name.is_none())
+            .then_some(correlated_name)
+            .flatten();
+        let file_name = event.file_name.as_deref().or(write_name.as_deref());
+        let Some(file_name) = file_name else {
             continue;
         };
         let Some(relative_path) = relative_event_path(file_name, &root_identity) else {
@@ -1822,6 +1834,73 @@ mod tests {
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].operation, CaptureOperation::Rename);
         assert_eq!(observations[0].source_path, None);
+    }
+
+    #[test]
+    fn file_object_identity_resolves_pathless_writes() {
+        let events = vec![
+            KernelFileEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 12,
+                process_id: Some(42),
+                task: "Create".into(),
+                file_name: Some(r"\Device\HarddiskVolume3\Fixture\modified.txt".into()),
+                file_object: Some("0xABC".into()),
+                file_key: Some("0xKEY".into()),
+                ..KernelFileEvent::default()
+            },
+            KernelFileEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 16,
+                process_id: Some(42),
+                task: "Write".into(),
+                file_name: None,
+                file_object: Some("0xABC".into()),
+                file_key: Some("0xKEY".into()),
+                ..KernelFileEvent::default()
+            },
+        ];
+        let observations = kernel_file_observations(
+            &events,
+            &BTreeMap::from([(42, ProcessRole::Installer)]),
+            Path::new(r"\Device\HarddiskVolume3\Fixture"),
+        );
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].operation, CaptureOperation::Modify);
+        assert_eq!(observations[0].observed_path, "modified.txt");
+        assert_eq!(observations[0].process_role, ProcessRole::Installer);
+    }
+
+    #[test]
+    fn ambiguous_file_key_names_do_not_guess_write_paths() {
+        let name_event = |file_name: &str| KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 10,
+            process_id: Some(42),
+            task: "NameCreate".into(),
+            file_name: Some(file_name.into()),
+            file_key: Some("0xKEY".into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            name_event(r"\Device\HarddiskVolume3\Fixture\before-one.txt"),
+            name_event(r"\Device\HarddiskVolume3\Fixture\before-two.txt"),
+            KernelFileEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 16,
+                process_id: Some(42),
+                task: "Write".into(),
+                file_name: None,
+                file_key: Some("0xKEY".into()),
+                ..KernelFileEvent::default()
+            },
+        ];
+        let observations = kernel_file_observations(
+            &events,
+            &BTreeMap::from([(42, ProcessRole::Installer)]),
+            Path::new(r"\Device\HarddiskVolume3\Fixture"),
+        );
+        assert!(observations.is_empty());
     }
 
     #[test]

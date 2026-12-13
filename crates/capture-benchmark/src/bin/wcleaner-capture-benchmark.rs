@@ -5,9 +5,9 @@ use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
-    CaptureBenchmarkError, CaptureComparisonInput, CapturePauseRange, CaptureSessionRecovery,
-    KERNEL_REGISTRY_PROVIDER, KernelCaptureBuffering, ProcessRole, TraceCompleteness,
-    capture_kernel_file_and_registry_events_with_buffering,
+    CaptureBenchmarkError, CaptureComparisonInput, CaptureOperation, CapturePauseRange,
+    CaptureSessionRecovery, KERNEL_REGISTRY_PROVIDER, KernelCaptureBuffering, ProcessRole,
+    TraceCompleteness, capture_kernel_file_and_registry_events_with_buffering,
     capture_kernel_file_events_with_buffering, capture_session_state_path,
     compare_snapshot_with_events, format_capture_system_time, inspect_capture_session_state,
     kernel_file_observations, kernel_registry_observations, measure_wall_clock,
@@ -131,34 +131,42 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                 .iter()
                 .filter(|event| event.task == "DeletePath")
                 .count();
+            let write_path_events = parsed
+                .events
+                .iter()
+                .filter(|event| event.task == "Write")
+                .count();
             let registry_mutations = registry_root.as_deref().map(|root| {
                 kernel_registry_observations(&parsed.events, &BTreeMap::new(), root).len()
             });
-            let rename_observation_counts = file_root
+            let (rename_observation_counts, modification_count) = file_root
                 .as_deref()
                 .map(|root| {
                     let observations =
                         kernel_file_observations(&parsed.events, &BTreeMap::new(), root);
-                    let renames = observations
-                        .iter()
-                        .filter(|observation| {
-                            observation.operation
-                                == wcleaner_capture_benchmark::CaptureOperation::Rename
-                        })
-                        .count();
+                    let operation_count = |operation| {
+                        observations
+                            .iter()
+                            .filter(|observation| observation.operation == operation)
+                            .count()
+                    };
+                    let renames = operation_count(CaptureOperation::Rename);
                     let with_sources = observations
                         .iter()
                         .filter(|observation| {
-                            observation.operation
-                                == wcleaner_capture_benchmark::CaptureOperation::Rename
+                            observation.operation == CaptureOperation::Rename
                                 && observation.source_path.is_some()
                         })
                         .count();
-                    format!("{renames}/{with_sources}")
+                    let modifications = operation_count(CaptureOperation::Modify);
+                    (
+                        format!("{renames}/{with_sources}"),
+                        modifications.to_string(),
+                    )
                 })
-                .unwrap_or_else(|| "not-scoped".into());
+                .unwrap_or_else(|| ("not-scoped".into(), "not-scoped".into()));
             println!(
-                "events={} registry-events={} registry-mutations={} rename-path-events={} delete-path-events={} rename-observations/with-sources={} events-lost={} buffers-lost={}",
+                "events={} registry-events={} registry-mutations={} rename-path-events={} delete-path-events={} write-path-events={} rename-observations/with-sources={} modify-observations={} events-lost={} buffers-lost={}",
                 parsed.events.len(),
                 registry_events,
                 registry_mutations
@@ -166,7 +174,9 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                     .unwrap_or_else(|| "not-scoped".into()),
                 rename_path_events,
                 delete_path_events,
+                write_path_events,
                 rename_observation_counts,
+                modification_count,
                 parsed.events_lost,
                 parsed.buffers_lost
             );
