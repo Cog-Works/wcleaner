@@ -5,10 +5,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use wcleaner_catalog::{CatalogCache, TrustedKey, TrustedKeys, trusted_key_from_hex};
 use wcleaner_catalog_benchmark::{
-    BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, CatalogMaintenancePolicy, ComparisonCorpus,
+    BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, CatalogMaintenancePolicy,
+    CatalogMaintenanceState, ComparisonCorpus, MAINTENANCE_STATE_SCHEMA_VERSION,
     MatchBenchmarkReport, MatchBenchmarkRun, apply_maintenance_withdrawals, compare_match_reports,
-    evaluate_maintenance_plan, evaluate_matches, validate_benchmark_cases,
-    validate_comparison_corpus,
+    evaluate_maintenance_plan, evaluate_matches, maintenance_failure_counts, record_refresh_result,
+    validate_benchmark_cases, validate_comparison_corpus, validate_maintenance_state,
 };
 use wcleaner_catalog_matching::CatalogMatcher;
 use wcleaner_catalog_pipeline::CatalogProductionManifest;
@@ -40,6 +41,20 @@ enum Command {
         max_consecutive_refresh_failures: u32,
         #[arg(long = "refresh-failure")]
         refresh_failures: Vec<String>,
+        #[arg(long)]
+        failure_state: Option<PathBuf>,
+        #[arg(long)]
+        now_epoch_seconds: Option<u64>,
+    },
+    RecordRefreshResult {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        record_id: String,
+        #[arg(long)]
+        success: bool,
+        #[arg(long)]
+        failure: bool,
         #[arg(long)]
         now_epoch_seconds: Option<u64>,
     },
@@ -74,18 +89,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             refresh_after_seconds,
             withdraw_after_seconds,
             max_consecutive_refresh_failures,
-            refresh_failures,
+            refresh_failures: refresh_failure_args,
+            failure_state,
             now_epoch_seconds,
         } => {
             let manifest: CatalogProductionManifest =
                 serde_json::from_slice(&std::fs::read(manifest)?)?;
-            let refresh_failures = parse_refresh_failures(&refresh_failures)?;
-            let now = now_epoch_seconds.unwrap_or_else(|| {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or_default()
-            });
+            let mut refresh_failures = match failure_state {
+                Some(path) => {
+                    let state: CatalogMaintenanceState =
+                        serde_json::from_slice(&std::fs::read(path)?)?;
+                    maintenance_failure_counts(&state)?
+                }
+                None => BTreeMap::new(),
+            };
+            for (record_id, count) in parse_refresh_failures(&refresh_failure_args)? {
+                refresh_failures.insert(record_id, count);
+            }
+            let now = now_epoch_seconds.unwrap_or_else(current_epoch_seconds);
             let policy = CatalogMaintenancePolicy {
                 refresh_after_seconds,
                 withdraw_after_seconds,
@@ -110,6 +131,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 plan.action_counts.withdrawal_review,
                 plan.action_counts.withdraw,
                 plan.action_counts.already_withdrawn
+            );
+        }
+        Command::RecordRefreshResult {
+            state,
+            record_id,
+            success,
+            failure,
+            now_epoch_seconds,
+        } => {
+            if success == failure {
+                return Err("exactly one of --success or --failure is required".into());
+            }
+            let mut maintenance_state = if state.exists() {
+                serde_json::from_slice::<CatalogMaintenanceState>(&std::fs::read(&state)?)?
+            } else {
+                CatalogMaintenanceState {
+                    schema_version: MAINTENANCE_STATE_SCHEMA_VERSION,
+                    records: Vec::new(),
+                }
+            };
+            let now = now_epoch_seconds.unwrap_or_else(current_epoch_seconds);
+            record_refresh_result(&mut maintenance_state, &record_id, success, now)?;
+            validate_maintenance_state(&maintenance_state)?;
+            if let Some(parent) = state.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&state, serde_json::to_vec_pretty(&maintenance_state)?)?;
+            let failures = maintenance_failure_counts(&maintenance_state)?;
+            println!(
+                "refresh state: {} consecutive failures for {}",
+                failures.get(&record_id).copied().unwrap_or_default(),
+                record_id
             );
         }
         Command::EvaluateMatches {
@@ -163,6 +216,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn current_epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 fn read_baseline_report(

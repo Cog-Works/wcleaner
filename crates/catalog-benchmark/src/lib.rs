@@ -12,6 +12,7 @@ pub const COMPARISON_CORPUS_SCHEMA_VERSION: u32 = 1;
 pub const BENCHMARK_CASE_SET_SCHEMA_VERSION: u32 = 1;
 pub const BENCHMARK_RUN_SCHEMA_VERSION: u32 = 1;
 pub const MAINTENANCE_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const MAINTENANCE_STATE_SCHEMA_VERSION: u32 = 1;
 pub const REQUIRED_COMPARISON_TARGET_COUNT: usize = 50;
 pub const MINIMUM_LONG_TAIL_TARGETS: usize = 10;
 
@@ -229,6 +230,20 @@ pub struct CatalogMaintenancePlan {
     pub policy: CatalogMaintenancePolicy,
     pub decisions: Vec<MaintenanceDecision>,
     pub action_counts: MaintenanceActionCounts,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogRecordRefreshState {
+    pub record_id: String,
+    pub consecutive_refresh_failures: u32,
+    pub last_attempt_epoch_seconds: Option<u64>,
+    pub last_success_epoch_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogMaintenanceState {
+    pub schema_version: u32,
+    pub records: Vec<CatalogRecordRefreshState>,
 }
 
 #[derive(Debug, Error)]
@@ -557,6 +572,109 @@ pub fn evaluate_maintenance_plan(
         decisions,
         action_counts,
     })
+}
+
+pub fn validate_maintenance_state(state: &CatalogMaintenanceState) -> Result<(), BenchmarkError> {
+    let invalid = |detail: &str| BenchmarkError::InvalidMaintenanceInput(detail.into());
+    if state.schema_version != MAINTENANCE_STATE_SCHEMA_VERSION {
+        return Err(invalid("unsupported catalog maintenance state schema"));
+    }
+    let mut ids = BTreeSet::new();
+    for record in &state.records {
+        if !valid_maintenance_record_id(&record.record_id) {
+            return Err(invalid("maintenance state contains an invalid record id"));
+        }
+        if !ids.insert(record.record_id.clone()) {
+            return Err(invalid("maintenance state contains a duplicate record id"));
+        }
+        if let (Some(success), Some(attempt)) = (
+            record.last_success_epoch_seconds,
+            record.last_attempt_epoch_seconds,
+        ) && success > attempt
+        {
+            return Err(invalid(
+                "maintenance state has a successful refresh after its last attempt",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn maintenance_failure_counts(
+    state: &CatalogMaintenanceState,
+) -> Result<BTreeMap<String, u32>, BenchmarkError> {
+    validate_maintenance_state(state)?;
+    Ok(state
+        .records
+        .iter()
+        .map(|record| {
+            (
+                record.record_id.clone(),
+                record.consecutive_refresh_failures,
+            )
+        })
+        .collect())
+}
+
+pub fn record_refresh_result(
+    state: &mut CatalogMaintenanceState,
+    record_id: &str,
+    succeeded: bool,
+    now_epoch_seconds: u64,
+) -> Result<(), BenchmarkError> {
+    validate_maintenance_state(state)?;
+    if !valid_maintenance_record_id(record_id) {
+        return Err(BenchmarkError::InvalidMaintenanceInput(
+            "refresh result record id is invalid".into(),
+        ));
+    }
+    if let Some(existing) = state
+        .records
+        .iter()
+        .find(|record| record.record_id == record_id)
+        && existing
+            .last_attempt_epoch_seconds
+            .is_some_and(|last_attempt| now_epoch_seconds < last_attempt)
+    {
+        return Err(BenchmarkError::InvalidMaintenanceInput(
+            "refresh result timestamp moves backwards".into(),
+        ));
+    }
+    let index = state
+        .records
+        .iter()
+        .position(|record| record.record_id == record_id);
+    let record = match index {
+        Some(index) => &mut state.records[index],
+        None => {
+            state.records.push(CatalogRecordRefreshState {
+                record_id: record_id.into(),
+                consecutive_refresh_failures: 0,
+                last_attempt_epoch_seconds: None,
+                last_success_epoch_seconds: None,
+            });
+            state.records.last_mut().expect("record was just pushed")
+        }
+    };
+    if succeeded {
+        record.consecutive_refresh_failures = 0;
+        record.last_success_epoch_seconds = Some(now_epoch_seconds);
+    } else {
+        record.consecutive_refresh_failures = record.consecutive_refresh_failures.saturating_add(1);
+    }
+    record.last_attempt_epoch_seconds = Some(now_epoch_seconds);
+    state
+        .records
+        .sort_by(|left, right| left.record_id.cmp(&right.record_id));
+    validate_maintenance_state(state)
+}
+
+fn valid_maintenance_record_id(record_id: &str) -> bool {
+    !record_id.is_empty()
+        && record_id.len() <= 200
+        && record_id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
 }
 
 pub fn apply_maintenance_withdrawals(
@@ -969,5 +1087,57 @@ mod tests {
                 .action,
             MaintenanceAction::Withdraw
         );
+    }
+
+    #[test]
+    fn refresh_state_tracks_failures_and_success_resets() {
+        let mut state = CatalogMaintenanceState {
+            schema_version: MAINTENANCE_STATE_SCHEMA_VERSION,
+            records: Vec::new(),
+        };
+        record_refresh_result(&mut state, "record-b", false, 100).unwrap();
+        record_refresh_result(&mut state, "record-a", false, 110).unwrap();
+        record_refresh_result(&mut state, "record-b", false, 120).unwrap();
+        let counts = maintenance_failure_counts(&state).unwrap();
+        assert_eq!(counts.get("record-b"), Some(&2));
+        assert_eq!(counts.get("record-a"), Some(&1));
+        assert_eq!(state.records[0].record_id, "record-a");
+        assert_eq!(state.records[1].record_id, "record-b");
+        record_refresh_result(&mut state, "record-b", true, 130).unwrap();
+        let counts = maintenance_failure_counts(&state).unwrap();
+        assert_eq!(counts.get("record-b"), Some(&0));
+        let record = state
+            .records
+            .iter()
+            .find(|record| record.record_id == "record-b")
+            .unwrap();
+        assert_eq!(record.last_success_epoch_seconds, Some(130));
+        assert_eq!(record.last_attempt_epoch_seconds, Some(130));
+    }
+
+    #[test]
+    fn refresh_state_rejects_duplicate_records_and_backward_time() {
+        let mut state = CatalogMaintenanceState {
+            schema_version: MAINTENANCE_STATE_SCHEMA_VERSION,
+            records: vec![
+                CatalogRecordRefreshState {
+                    record_id: "record".into(),
+                    consecutive_refresh_failures: 0,
+                    last_attempt_epoch_seconds: None,
+                    last_success_epoch_seconds: None,
+                },
+                CatalogRecordRefreshState {
+                    record_id: "record".into(),
+                    consecutive_refresh_failures: 0,
+                    last_attempt_epoch_seconds: None,
+                    last_success_epoch_seconds: None,
+                },
+            ],
+        };
+        assert!(validate_maintenance_state(&state).is_err());
+        state.records.pop();
+        record_refresh_result(&mut state, "record", false, 100).unwrap();
+        assert!(record_refresh_result(&mut state, "record", false, 99).is_err());
+        assert!(record_refresh_result(&mut state, "bad id", false, 100).is_err());
     }
 }

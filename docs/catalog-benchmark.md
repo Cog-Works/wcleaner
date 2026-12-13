@@ -20,6 +20,7 @@
 - `evaluate_maintenance` deterministically classifies records as current, refresh-due, withdrawal-review, withdraw, or already withdrawn from capture age and consecutive refresh failures.
 - `evaluate_maintenance_plan` derives those states from validated production-manifest capture provenance and explicit refresh-failure inputs, emits a schema-versioned maintenance plan, and counts each action.
 - `apply_maintenance_withdrawals` produces an updated production-manifest copy with only automatic `withdraw` decisions added to `revoked_record_ids`; withdrawal-review decisions remain manual and are not automatically revoked.
+- Schema-versioned `CatalogMaintenanceState` stores per-record consecutive refresh failures, last refresh-attempt time, and last refresh-success time. State validation rejects unsupported schema versions, duplicate/invalid record IDs, and inconsistent success/attempt ordering. Explicit one-off failure counts can override persisted counts for planning.
 
 ## Semantics and limits
 
@@ -55,18 +56,27 @@ Passing trusted keys on the command line is an operator/testing convenience. Pro
 ## Maintenance planning
 
 ```powershell
+wcleaner-catalog-benchmark record-refresh-result `
+  --state catalog-refresh-state.json `
+  --record-id <record-id> `
+  --failure `
+  --now-epoch-seconds <unix-seconds>
+
 wcleaner-catalog-benchmark plan-maintenance `
   --manifest production-manifest.json `
   --output maintenance-plan.json `
   --updated-manifest production-manifest-withdrawals.json `
+  --failure-state catalog-refresh-state.json `
   --refresh-failure <record-id>=<consecutive-failure-count>
 ```
 
-`plan-maintenance` validates the unsigned production manifest before deriving maintenance state from its replay-approved capture provenance. `--refresh-failure` may be repeated and references only record IDs present in that manifest. The plan is schema-versioned JSON and records the exact freshness policy used. When `--updated-manifest` is supplied, automatic stale withdrawals are written as revoked IDs for a subsequent operator review/versioning/signing/publishing step. The command deliberately does not update scheduler state, increment `index_version`, alter expiry, or publish output.
+Use exactly one of `--success` or `--failure` with `record-refresh-result`. A successful result resets the consecutive failure count and records both success and attempt time; failures increment the count. The command validates existing state before updating it, writes deterministic schema-versioned JSON, and rejects backwards timestamps. This is operator tooling, not an automated scheduler: a scheduler does not exist yet.
+
+`plan-maintenance` validates the unsigned production manifest before deriving maintenance state from its replay-approved capture provenance. `--failure-state` supplies persisted consecutive failure counts, and repeated `--refresh-failure` values can override those counts for a one-off review. Every final failure entry must reference a record ID present in that manifest. The plan is schema-versioned JSON and records the exact freshness policy used. When `--updated-manifest` is supplied, automatic stale withdrawals are written as revoked IDs for a subsequent operator review/versioning/signing/publishing step. The command deliberately does not update scheduler state, increment `index_version`, alter expiry, or publish output.
 
 ## Remaining WC-58 gaps
 
 - No real comparison benchmark report exists yet because licensed reference installers, exact version pins, reproducible VM capture/replay evidence, and reviewed cleanup observations do not exist.
 - No persistent baseline store or CI regression gate exists yet.
-- No automated refresh scheduler, persistent refresh-failure store, or signed withdrawal publishing automation exists yet; the planner only prepares an operator-reviewed manifest handoff.
+- No automated refresh scheduler or signed withdrawal publishing automation exists yet; the persistent refresh-failure store is written only by explicit operator commands, and the planner only prepares an operator-reviewed manifest handoff.
 - Long-tail coverage cannot be claimed until exact references are acquired lawfully and measured; the current corpus only ensures that long-tail misses are visible when measurement exists.
