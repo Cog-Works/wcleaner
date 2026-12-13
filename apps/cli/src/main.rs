@@ -461,12 +461,16 @@ fn main() -> anyhow::Result<()> {
                         "issues": file_report.issues.len(),
                         "truncated": file_report.truncated,
                         "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&file_report),
+                        "preview": file_report.candidates.iter().take(100).collect::<Vec<_>>(),
+                        "issue_preview": file_report.issues.iter().take(20).collect::<Vec<_>>(),
                     },
                     "registry_scan": {
                         "candidates": registry_report.candidates.len(),
                         "issues": registry_report.issues.len(),
                         "truncated": registry_report.truncated,
                         "cancelled": registry_report.cancelled,
+                        "preview": registry_report.candidates.iter().take(100).collect::<Vec<_>>(),
+                        "issue_preview": registry_report.issues.iter().take(20).collect::<Vec<_>>(),
                     },
                     "execution_enabled": false,
                     "note": "read-only plan; execution is not exposed until guided recovery and scan selection are complete"
