@@ -764,12 +764,18 @@ enum HistoryCommand {
 
 #[derive(Subcommand)]
 enum RecoverCommand {
-    Reconcile {
+    Plan {
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
         #[arg(long)]
+        operation_id: String,
+    },
+    Reconcile {
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
     Resume {
-        #[arg(long)]
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
         #[arg(long)]
         operation_id: String,
@@ -4430,6 +4436,35 @@ fn run() -> anyhow::Result<()> {
                     "purged_count": report.purged_operation_ids.len(),
                     "retained_unfinished_count": report.retained_unfinished_operation_ids.len(),
                     "report": report,
+                }))?
+            );
+        }
+        Command::Recover {
+            command:
+                RecoverCommand::Plan {
+                    database,
+                    operation_id,
+                },
+        } => {
+            let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
+                .map_err(|error| target_invalid(error.to_string()))?;
+            let plan = store
+                .operation_plan(&operation_id)?
+                .ok_or_else(|| target_invalid(format!("operation is missing: {operation_id}")))?;
+            let history = store.operation_history_record(&operation_id)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "operation_id": operation_id,
+                    "state": history.as_ref().map(|record| record.state.as_str()),
+                    "plan_fingerprint": plan.fingerprint(),
+                    "plan": plan,
+                    "items": history.map(|record| record.items.iter().map(|item| serde_json::json!({
+                        "item_key": item.item_key,
+                        "state": item.state,
+                        "updated_epoch_seconds": item.updated_epoch_seconds,
+                    })).collect::<Vec<_>>()),
+                    "read_only": true,
                 }))?
             );
         }

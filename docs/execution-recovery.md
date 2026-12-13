@@ -23,6 +23,9 @@ The engine includes an `ElevatedItemExecutor` that maps exact targets to typed w
 
 The engine now supports approved restart resume: interrupted or pending-restart operations reload their stored plan, require a fresh valid approval, skip completed item checkpoints, retry interrupted/pending items once, and journal cancellation/failure separately. A unit test proves completed items are not executed twice after restart. Executors must remain idempotent; file quarantine already returns the existing verified backup when the source disappeared after a crash.
 
+
+`recover plan --operation-id <id>` is the read-only review companion to resume. It uses `ReadOnlyStore` without creating/migrating/writing the database and prints the exact journaled plan, current item states, and recomputed plan fingerprint before the operator passes `--approve`. `--database` now defaults to the same `%LOCALAPPDATA%\WCleaner\history.db` path as other recovery commands. Synthetic SQLite evidence on Windows Server 2022 x64: an interrupted one-file plan printed one target with a 64-character fingerprint and `read_only: true`; an unknown operation exited 4 as structured `target_invalid`.
+
 `wcleaner-cli recover resume` now exposes approved restart recovery. It requires `--approve`, reloads the journaled plan, creates a short-lived current-user approval, uses the typed elevated executor, and refuses closed before touching the database when approval is absent. Locally verified: omitting `--approve` fails before opening or mutating the database.
 
 File quarantine execution now treats post-uninstall targets that are already absent as journaled no-ops (`already_absent`) instead of failures. This is intentional for vendor-uninstall cleanup races and remains idempotent; registry/shared targets are unchanged.

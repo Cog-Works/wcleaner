@@ -204,6 +204,23 @@ impl ReadOnlyStore {
         Ok(history)
     }
 
+    pub fn operation_plan(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<OperationPlan>, StorageError> {
+        let plan_json = self
+            .conn
+            .query_row(
+                "SELECT plan_json FROM operations WHERE id = ?1",
+                params![operation_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        plan_json
+            .map(|json| serde_json::from_str(&json).map_err(StorageError::from))
+            .transpose()
+    }
+
     pub fn operation_history_record(
         &self,
         operation_id: &str,
@@ -770,6 +787,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let exact_plan = readonly.operation_plan("op-readonly").unwrap().unwrap();
+        assert_eq!(exact_plan.id, "op-readonly");
+        assert!(readonly.operation_plan("missing").unwrap().is_none());
     }
 
     #[test]
