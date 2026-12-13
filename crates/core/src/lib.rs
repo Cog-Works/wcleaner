@@ -825,7 +825,7 @@ pub fn assess_candidate(
     }
 }
 
-fn approval_fingerprint(bytes: &[u8]) -> String {
+pub fn approval_fingerprint(bytes: &[u8]) -> String {
     let mut hasher = sha2::Sha256::default();
     sha2::Digest::update(&mut hasher, bytes);
     sha2::Digest::finalize(hasher)

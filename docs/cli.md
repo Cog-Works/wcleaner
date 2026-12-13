@@ -41,6 +41,7 @@ The CLI now uses stable process exit codes for broad machine-consumable failure 
 | 3 | Required approval or confirmation was not supplied; no operation starts |
 | 4 | Requested target identity is missing, ambiguous, unknown, or unsupported |
 | 5 | Execution is blocked by current machine/operation state, such as an active browser/Office process, failed restore-point preflight, or a backup still referenced by unfinished recovery |
+| 6 | Cancelled before mutation or completion |
 
 Local Windows Server 2022 x64 evidence: omitting `--approve` for vendor uninstall or startup state changes exited 3, a missing stable install ID exited 4, an unsupported Chromium privacy category exited 4, an unknown Windows tool ID exited 4, invalid `--limit` input exited 2, omitting both startup `--enable`/`--disable` exited 2 through clap, and successful inventory listing exited 0. Coverage is not yet uniform across all legacy errors; uncategorized operational failures remain exit 1 rather than being guessed.
 

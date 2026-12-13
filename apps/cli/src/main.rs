@@ -227,6 +227,29 @@ enum BackupCommand {
     },
 }
 
+fn cleanup_target_set_fingerprint(targets: &[wcleaner_core::CleanupTarget]) -> String {
+    let mut encoded = targets
+        .iter()
+        .map(|target| serde_json::to_string(target).unwrap_or_default())
+        .collect::<Vec<_>>();
+    encoded.sort();
+    wcleaner_core::approval_fingerprint(encoded.join("\n").as_bytes())
+}
+
+fn automatic_junk_targets(
+    report: &wcleaner_scanner::FileScanReport,
+) -> Vec<wcleaner_core::CleanupTarget> {
+    wcleaner_scanner::automatic_cleanup_targets(
+        report,
+        &wcleaner_scanner::RegistryScanReport {
+            candidates: Vec::new(),
+            issues: Vec::new(),
+            truncated: false,
+            cancelled: false,
+        },
+    )
+}
+
 fn junk_candidate_meets_age(
     candidate: &wcleaner_scanner::FileCandidate,
     min_age_days: Option<u64>,
@@ -378,6 +401,8 @@ enum JunkCommand {
         approve: bool,
         #[arg(long)]
         approve_automatic_cleanup: bool,
+        #[arg(long)]
+        approval_fingerprint: String,
     },
 }
 
@@ -975,6 +1000,7 @@ const EXIT_OPERATIONAL_FAILURE: u8 = 1;
 const EXIT_APPROVAL_REQUIRED: u8 = 3;
 const EXIT_TARGET_INVALID: u8 = 4;
 const EXIT_BLOCKED_BY_STATE: u8 = 5;
+const EXIT_CANCELLED: u8 = 6;
 
 #[derive(Debug)]
 struct CliExitError {
@@ -1008,6 +1034,19 @@ fn target_invalid(message: impl Into<String>) -> anyhow::Error {
 
 fn blocked_by_state(message: impl Into<String>) -> anyhow::Error {
     cli_exit_error(EXIT_BLOCKED_BY_STATE, message)
+}
+
+fn operation_cancelled(message: impl Into<String>) -> anyhow::Error {
+    cli_exit_error(EXIT_CANCELLED, message)
+}
+
+fn cli_cancellation_token() -> anyhow::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handler_cancel = cancel.clone();
+    ctrlc::set_handler(move || {
+        handler_cancel.store(true, std::sync::atomic::Ordering::Release);
+    })?;
+    Ok(cancel)
 }
 
 fn main() -> std::process::ExitCode {
@@ -2383,6 +2422,7 @@ fn run() -> anyhow::Result<()> {
                     database,
                     approve,
                     approve_automatic_cleanup,
+                    approval_fingerprint,
                 },
         } => {
             if !approve || !approve_automatic_cleanup {
@@ -2419,6 +2459,7 @@ fn run() -> anyhow::Result<()> {
                     )
                 })
                 .collect();
+            let cancel_requested = cli_cancellation_token()?;
             let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                 roots: scan_roots,
                 intensity: wcleaner_core::ScanIntensity::Safe,
@@ -2426,8 +2467,13 @@ fn run() -> anyhow::Result<()> {
                 max_depth,
                 max_entries,
                 cancel_after_entries: None,
-                cancel_requested: None,
+                cancel_requested: Some(cancel_requested),
             });
+            if report.cancelled {
+                return Err(operation_cancelled(
+                    "junk cleanup scan was cancelled; no cleanup mutation was started",
+                ));
+            }
             let mut filtered = report.clone();
             filtered.candidates.retain(|candidate| {
                 let name = std::path::Path::new(&candidate.path)
@@ -2440,15 +2486,13 @@ fn run() -> anyhow::Result<()> {
                         .iter()
                         .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
             });
-            let targets = wcleaner_scanner::automatic_cleanup_targets(
-                &filtered,
-                &wcleaner_scanner::RegistryScanReport {
-                    candidates: Vec::new(),
-                    issues: Vec::new(),
-                    truncated: false,
-                    cancelled: false,
-                },
-            );
+            let targets = automatic_junk_targets(&filtered);
+            let actual_fingerprint = cleanup_target_set_fingerprint(&targets);
+            if approval_fingerprint != actual_fingerprint {
+                return Err(approval_required(format!(
+                    "junk cleanup target set changed since review; rerun junk scan and pass the new approval fingerprint (expected {approval_fingerprint}, actual {actual_fingerprint})"
+                )));
+            }
             if targets.is_empty() {
                 println!(
                     "{}",
@@ -2549,6 +2593,7 @@ fn run() -> anyhow::Result<()> {
                     )
                 })
                 .collect();
+            let cancel_requested = cli_cancellation_token()?;
             let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                 roots: scan_roots,
                 intensity: wcleaner_core::ScanIntensity::Safe,
@@ -2556,7 +2601,7 @@ fn run() -> anyhow::Result<()> {
                 max_depth,
                 max_entries,
                 cancel_after_entries: None,
-                cancel_requested: None,
+                cancel_requested: Some(cancel_requested),
             });
             let mut candidates = report
                 .candidates
@@ -2586,6 +2631,16 @@ fn run() -> anyhow::Result<()> {
                 }),
                 JunkScanSort::Path => candidates.sort_by(|left, right| left.path.cmp(&right.path)),
             }
+            let filtered_report = wcleaner_scanner::FileScanReport {
+                candidates: candidates
+                    .iter()
+                    .map(|candidate| (*candidate).clone())
+                    .collect(),
+                issues: report.issues.clone(),
+                truncated: report.truncated,
+                cancelled: report.cancelled,
+            };
+            let automatic_targets = automatic_junk_targets(&filtered_report);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -2594,6 +2649,8 @@ fn run() -> anyhow::Result<()> {
                     "min_age_days": min_age_days,
                     "exclusions": exclusions,
                     "candidates": candidates,
+                    "approval_fingerprint": cleanup_target_set_fingerprint(&automatic_targets),
+                    "automatic_candidate_count": automatic_targets.len(),
                     "candidate_count": candidates.len(),
                     "reclaimable_bytes": candidates.iter().map(|candidate| candidate.reclaimable_bytes).sum::<u64>(),
                     "issues": report.issues,
@@ -2655,6 +2712,7 @@ fn run() -> anyhow::Result<()> {
                     exclusions,
                 },
         } => {
+            let cancel_requested = cli_cancellation_token()?;
             let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                 roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
                     &root,
@@ -2665,7 +2723,7 @@ fn run() -> anyhow::Result<()> {
                 max_depth,
                 max_entries,
                 cancel_after_entries: None,
-                cancel_requested: None,
+                cancel_requested: Some(cancel_requested),
             });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -3076,6 +3134,32 @@ fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn junk_approval_fingerprint_is_sha256_order_independent_and_exact() {
+        let first = wcleaner_core::CleanupTarget::File {
+            path: "one.tmp".into(),
+        };
+        let second = wcleaner_core::CleanupTarget::File {
+            path: "two.tmp".into(),
+        };
+        let fingerprint = cleanup_target_set_fingerprint(&[first.clone(), second.clone()]);
+        assert_eq!(fingerprint.len(), 64);
+        assert_eq!(
+            fingerprint,
+            cleanup_target_set_fingerprint(&[second.clone(), first.clone()])
+        );
+        assert_ne!(
+            fingerprint,
+            cleanup_target_set_fingerprint(&[
+                first,
+                second,
+                wcleaner_core::CleanupTarget::File {
+                    path: "three.tmp".into(),
+                }
+            ])
+        );
+    }
 
     #[test]
     fn text_export_escapes_control_characters_and_backslashes() {

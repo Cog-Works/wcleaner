@@ -49,6 +49,7 @@ wcleaner-windows = { path = "crates/windows" }
 
 anyhow = "1.0.100"
 base64 = "0.23.1"
+ctrlc = "3.4.5"
 clap = { version = "4.5.53", features = ["derive"] }
 regex = "1.12.2"
 roxmltree = "0.21.3"

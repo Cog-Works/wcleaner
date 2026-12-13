@@ -6,3 +6,7 @@
 
 File scanning now exposes cooperative cancellation through a shared cancellation token plus deterministic entry-count cancellation for tests. Cancelled scans are explicit (`cancelled: true`) instead of indistinguishable from successful partial results. Scanner tests cover both deterministic cancellation and an already-requested shared token on disposable fixture trees. `junk scan` sorts preview candidates by reclaimable/logical size descending by default, with `--sort path` for path order; disposable-root evidence ordered a 200-byte file before 9-byte and 5-byte files and reported the exact 214-byte total.
 
+
+`junk scan` now emits a SHA-256 `approval_fingerprint` over the exact automatic cleanup target serialization, independent of display ordering. `junk clean` requires `--approval-fingerprint` and exits `3` before worker launch, backup creation, or deletion if a rescan produces a different target set. This binds the reviewed preview to execution and makes post-preview additions visible as a changed fingerprint. Disposable-root negative-control evidence: a wrong fingerprint exited `3` and the matching `.tmp` file survived. End-to-end correct-fingerprint mutation evidence is intentionally not claimed here because destructive validation must run in a resettable disposable fixture environment.
+
+Console Ctrl+C now feeds the scanner's cooperative cancellation token for file/junk scans. `junk clean` refuses to start mutation after a cancelled scan and reports exit `6`; scan output remains explicit with `cancelled: true`.
