@@ -1447,6 +1447,26 @@ mod tests {
     }
 
     #[test]
+    fn process_details_json_preserves_optional_identity_fields() {
+        let details = parse_process_details_json(serde_json::json!({
+            "ProcessId": 42,
+            "Name": "fixture.exe",
+            "ExecutablePath": r"C:\Fixture\fixture.exe",
+            "CommandLine": r"C:\Fixture\fixture.exe /quiet",
+            "ParentProcessId": 7,
+            "WorkingSetBytes": 4096,
+            "CreatedUtc": "2026-01-02T03:04:05.0000000Z",
+            "User": r"EXAMPLE\user"
+        }))
+        .unwrap();
+        assert_eq!(details.process_id, 42);
+        assert_eq!(details.parent_process_id, Some(7));
+        assert_eq!(details.working_set_bytes, Some(4096));
+        assert_eq!(details.user.as_deref(), Some(r"EXAMPLE\user"));
+        assert!(parse_process_details_json(serde_json::Value::Null).is_none());
+    }
+
+    #[test]
     fn shortcut_search_locations_cover_start_menu_and_desktop() {
         let profile = std::path::Path::new(r"C:\Users\Alice");
         let user_locations = user_profile_shortcut_locations(profile);
@@ -3930,6 +3950,46 @@ fn enrich_service_publishers(entries: &mut [ServiceEntry]) {
             scope.spawn(|| enrich_chunk(chunk));
         }
     });
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProcessDetails {
+    pub process_id: u32,
+    pub name: String,
+    pub executable_path: Option<String>,
+    pub command_line: Option<String>,
+    pub parent_process_id: Option<u32>,
+    pub working_set_bytes: Option<u64>,
+    pub created_utc: Option<String>,
+    pub user: Option<String>,
+}
+
+fn json_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(serde_json::Value::as_u64)
+}
+
+fn parse_process_details_json(value: serde_json::Value) -> Option<ProcessDetails> {
+    if value.is_null() {
+        return None;
+    }
+    Some(ProcessDetails {
+        process_id: json_u32(&value, "ProcessId")?,
+        name: json_string(&value, "Name")?,
+        executable_path: json_string(&value, "ExecutablePath"),
+        command_line: json_string(&value, "CommandLine"),
+        parent_process_id: json_u32(&value, "ParentProcessId"),
+        working_set_bytes: json_u64(&value, "WorkingSetBytes"),
+        created_utc: json_string(&value, "CreatedUtc"),
+        user: json_string(&value, "User"),
+    })
+}
+
+pub fn process_details(process_id: u32) -> Result<Option<ProcessDetails>, String> {
+    let command = format!(
+        r#"$process = Get-CimInstance Win32_Process -Filter 'ProcessId = {process_id}' -ErrorAction Stop | Select-Object -First 1; if ($null -eq $process) {{ 'null' }} else {{ $owner = $null; try {{ $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwner -ErrorAction Stop }} catch {{ }}; $ownerName = $null; if ($null -ne $owner -and $owner.ReturnValue -eq 0 -and $owner.User) {{ if ($owner.Domain) {{ $ownerName = ([string]$owner.Domain) + [char]92 + ([string]$owner.User) }} else {{ $ownerName = [string]$owner.User }} }}; [pscustomobject]@{{ ProcessId = [uint32]$process.ProcessId; Name = [string]$process.Name; ExecutablePath = [string]$process.ExecutablePath; CommandLine = [string]$process.CommandLine; ParentProcessId = [uint32]$process.ParentProcessId; WorkingSetBytes = [uint64]$process.WorkingSetSize; CreatedUtc = if ($process.CreationDate) {{ $process.CreationDate.ToUniversalTime().ToString('o') }} else {{ $null }}; User = $ownerName }} | ConvertTo-Json -Compress }}"#
+    );
+    let value = run_readonly_powershell_json(&command, "process details")?;
+    Ok(parse_process_details_json(value))
 }
 
 pub fn enumerate_services() -> Result<Vec<ServiceEntry>, String> {

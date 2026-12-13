@@ -776,6 +776,10 @@ enum UninstallCommand {
 #[derive(Subcommand)]
 enum HunterCommand {
     Windows,
+    ProcessDetails {
+        #[arg(long)]
+        pid: u32,
+    },
     Uninstall {
         #[arg(long)]
         pid: u32,
@@ -2275,6 +2279,14 @@ fn run() -> anyhow::Result<()> {
             let entries = wcleaner_windows::discover_desktop_installs()?;
             let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
             println!("{}", serde_json::to_string_pretty(&windows)?);
+        }
+        Command::Hunter {
+            command: HunterCommand::ProcessDetails { pid },
+        } => {
+            let details = wcleaner_windows::process_details(pid)
+                .map_err(anyhow::Error::msg)?
+                .ok_or_else(|| target_invalid(format!("process id {pid} was not found")))?;
+            println!("{}", serde_json::to_string_pretty(&details)?);
         }
         Command::Hunter {
             command:
