@@ -80,6 +80,7 @@ pub fn install_entry_cleanup_target(entry: &InstallEntry) -> CleanupTarget {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Module {
     DesktopUninstall,
+    HunterMode,
     ForcedRemoval,
     WindowsApps,
     BrowserExtensions,
@@ -157,6 +158,11 @@ pub enum CleanupTarget {
         passes: u8,
         allow_user_data: bool,
         expected_fingerprint: String,
+    },
+    ProcessTermination {
+        process_id: u32,
+        executable_path: String,
+        creation_filetime: u64,
     },
     InstallEntry {
         stable_id: StableInstallId,
@@ -328,6 +334,12 @@ pub enum PrivilegedOperation {
         allow_user_data: bool,
         expected_fingerprint: String,
     },
+    TerminateProcess {
+        operation_id: OperationId,
+        process_id: u32,
+        expected_executable_path: String,
+        expected_creation_filetime: u64,
+    },
     RunVendorUninstaller {
         operation_id: OperationId,
         stable_id: String,
@@ -365,6 +377,7 @@ impl PrivilegedOperation {
             | Self::RemoveStartupFolderEntry { operation_id, .. }
             | Self::CleanBrowserProfileCategory { operation_id, .. }
             | Self::SecurelyDeletePath { operation_id, .. }
+            | Self::TerminateProcess { operation_id, .. }
             | Self::RunVendorUninstaller { operation_id, .. }
             | Self::RunForcedMsiUninstaller { operation_id, .. }
             | Self::RemoveStoreAppPackage { operation_id, .. }
@@ -633,6 +646,29 @@ pub fn validate_privileged_request(
                             && approved_profile_root == profile_root
                             && approved_category == category
                             && approved_paths == expected_paths
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::TerminateProcess {
+            process_id,
+            expected_executable_path,
+            expected_creation_filetime,
+            ..
+        } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::ProcessTermination {
+                        process_id: approved_pid,
+                        executable_path: approved_path,
+                        creation_filetime: approved_creation
+                    }
+                        if approved_pid == process_id
+                            && approved_path == expected_executable_path
+                            && approved_creation == expected_creation_filetime
                 )
             });
             if !approved {
@@ -1427,6 +1463,48 @@ mod tests {
             validate_privileged_request(&mismatched),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
+    }
+
+    #[test]
+    fn privileged_request_binds_process_close_to_pid_path_and_creation_identity() {
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.module = Module::HunterMode;
+        plan.targets = vec![CleanupTarget::ProcessTermination {
+            process_id: 1234,
+            executable_path: r"C:\Tools\fixture.exe".into(),
+            creation_filetime: 99,
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::TerminateProcess {
+                operation_id: plan.id.clone(),
+                process_id: 1234,
+                expected_executable_path: r"C:\Tools\fixture.exe".into(),
+                expected_creation_filetime: 99,
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+        for operation in [
+            PrivilegedOperation::TerminateProcess {
+                operation_id: plan.id.clone(),
+                process_id: 1235,
+                expected_executable_path: r"C:\Tools\fixture.exe".into(),
+                expected_creation_filetime: 99,
+            },
+            PrivilegedOperation::TerminateProcess {
+                operation_id: plan.id.clone(),
+                process_id: 1234,
+                expected_executable_path: r"C:\Tools\fixture.exe".into(),
+                expected_creation_filetime: 100,
+            },
+        ] {
+            let request = request_for(&plan, operation, 100);
+            assert_eq!(
+                validate_privileged_request(&request),
+                Err(PrivilegedRequestError::TargetOutsidePlan)
+            );
+        }
     }
 
     #[test]

@@ -499,6 +499,16 @@ fn privileged_delete_operation_for_target(
             allow_user_data: *allow_user_data,
             expected_fingerprint: expected_fingerprint.clone(),
         }),
+        CleanupTarget::ProcessTermination {
+            process_id,
+            executable_path,
+            creation_filetime,
+        } => Ok(PrivilegedOperation::TerminateProcess {
+            operation_id: operation_id.into(),
+            process_id: *process_id,
+            expected_executable_path: executable_path.clone(),
+            expected_creation_filetime: *creation_filetime,
+        }),
         CleanupTarget::InstallEntry { .. } => {
             Err("install entries require typed vendor uninstall orchestration".into())
         }
@@ -1614,6 +1624,15 @@ mod tests {
         assert!(matches!(
             privileged_delete_operation_for_target("op", &store_app),
             Ok(PrivilegedOperation::RemoveStoreAppPackage { .. })
+        ));
+        let process_close = CleanupTarget::ProcessTermination {
+            process_id: 1234,
+            executable_path: r"C:\Tools\fixture.exe".into(),
+            creation_filetime: 99,
+        };
+        assert!(matches!(
+            privileged_delete_operation_for_target("op", &process_close),
+            Ok(PrivilegedOperation::TerminateProcess { .. })
         ));
         let install = CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),

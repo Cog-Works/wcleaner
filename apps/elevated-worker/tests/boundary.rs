@@ -127,13 +127,50 @@ fn worker_validates_typed_request_shape() {
 }
 
 #[test]
+fn worker_rejects_process_close_when_pid_identity_differs() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = OperationPlan {
+        id: "op-process-close".into(),
+        module: Module::HunterMode,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::ProcessTermination {
+            process_id: 1234,
+            executable_path: "fixture.exe".into(),
+            creation_filetime: 99,
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::TerminateProcess {
+            operation_id: plan.id.clone(),
+            process_id: 1235,
+            expected_executable_path: "fixture.exe".into(),
+            expected_creation_filetime: 99,
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"rejected""#), "{output}");
+}
+
+#[test]
 fn worker_treats_already_absent_batch_file_as_noop() {
     let temp = tempfile::tempdir().unwrap();
     let missing = temp.path().join("already-absent.txt");
     let vault = temp.path().join("vault");
-    let input = serde_json::to_string(&valid_request(&missing)).unwrap()
-        + "
-";
+    let input = serde_json::to_string(&valid_request(&missing)).unwrap() + "\n";
     let output = worker_output(&input, &vault);
     assert!(output.contains(r#""status":"completed""#), "{output}");
     assert!(output.contains("already_absent"), "{output}");
@@ -143,9 +180,7 @@ fn worker_treats_already_absent_batch_file_as_noop() {
 #[test]
 fn worker_treats_already_absent_registry_key_as_noop() {
     let temp = tempfile::tempdir().unwrap();
-    let input = serde_json::to_string(&missing_registry_request()).unwrap()
-        + "
-";
+    let input = serde_json::to_string(&missing_registry_request()).unwrap() + "\n";
     let output = worker_output(&input, &temp.path().join("vault"));
     assert!(output.contains(r#""status":"completed""#), "{output}");
     assert!(output.contains("already_absent"), "{output}");
@@ -160,9 +195,7 @@ fn worker_treats_already_absent_individual_registry_key_as_noop() {
         key_path: r"HKCU\Software\WCleanerMissingFixtureForIdempotence".into(),
         view: RegistryView::X64,
     };
-    let input = serde_json::to_string(&request).unwrap()
-        + "
-";
+    let input = serde_json::to_string(&request).unwrap() + "\n";
     let output = worker_output(&input, &temp.path().join("vault"));
     assert!(output.contains(r#""status":"completed""#), "{output}");
     assert!(output.contains("already_absent"), "{output}");

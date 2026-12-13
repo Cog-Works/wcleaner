@@ -800,6 +800,14 @@ enum HunterCommand {
         #[arg(long)]
         pid: u32,
     },
+    Close {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
     Uninstall {
         #[arg(long)]
         pid: u32,
@@ -2361,6 +2369,81 @@ fn run() -> anyhow::Result<()> {
             let entries = wcleaner_windows::discover_desktop_installs()?;
             let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
             println!("{}", serde_json::to_string_pretty(&windows)?);
+        }
+        Command::Hunter {
+            command:
+                HunterCommand::Close {
+                    pid,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "hunter close requires --approve after reviewing process details and the live window identity",
+                ));
+            }
+            let windows = wcleaner_windows::enumerate_hunter_window_identities(&[]);
+            let matching_windows = windows
+                .iter()
+                .filter(|window| window.process_id == pid)
+                .cloned()
+                .collect::<Vec<_>>();
+            if matching_windows.is_empty() {
+                return Err(target_invalid(format!(
+                    "hunter process id does not identify a live visible window: {pid}"
+                )));
+            }
+            let details = wcleaner_windows::process_details(pid)
+                .map_err(anyhow::Error::msg)?
+                .ok_or_else(|| target_invalid(format!("process id {pid} was not found")))?;
+            let identity = wcleaner_windows::process_identity(pid).ok_or_else(|| {
+                target_invalid(format!("process identity is unavailable for pid {pid}"))
+            })?;
+            if let Some(wmi_path) = details.executable_path.as_deref()
+                && wcleaner_core::normalize_path(wmi_path)
+                    != wcleaner_core::normalize_path(&identity.executable_path)
+            {
+                return Err(target_invalid(
+                    "process executable path differs between live identity sources",
+                ));
+            }
+            if wcleaner_windows::process_is_critical_system(&identity.executable_path) {
+                return Err(blocked_by_state(format!(
+                    "critical Windows process termination is protected: {}",
+                    identity.executable_path
+                )));
+            }
+            if details
+                .creation_filetime
+                .is_some_and(|creation| creation != identity.creation_filetime)
+            {
+                return Err(target_invalid(
+                    "process creation identity differs between live identity sources",
+                ));
+            }
+            let target = wcleaner_core::CleanupTarget::ProcessTermination {
+                process_id: pid,
+                executable_path: identity.executable_path.clone(),
+                creation_filetime: identity.creation_filetime,
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::HunterMode,
+                vec![target],
+                &database,
+                "hunter-close",
+                wcleaner_core::AccountScope::CurrentUser,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "process": details,
+                    "windows": matching_windows,
+                    "execution": report,
+                    "irreversible": true,
+                    "recoverable_backup_created": false,
+                }))?
+            );
         }
         Command::Hunter {
             command: HunterCommand::ProcessDetails { pid },
@@ -4575,11 +4658,7 @@ mod tests {
             hwnd: 1,
             title: "Fixture".into(),
             process_id: 42,
-            process_path: Some(
-                r"C:\Fixture
-ixture.exe"
-                    .into(),
-            ),
+            process_path: Some(r"C:\Fixture\fixture.exe".into()),
             install_matches: vec![install("one"), install("two")],
             ambiguous: true,
         };

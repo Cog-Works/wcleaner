@@ -1116,10 +1116,81 @@ unsafe extern "system" fn enum_hunter_windows(
     }
 }
 
-fn hunter_process_path(process_id: u32) -> Option<String> {
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ProcessIdentity {
+    pub executable_path: String,
+    pub creation_filetime: u64,
+}
+
+fn filetime_to_u64(value: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime)
+}
+
+fn process_identity_from_handle(
+    process: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<ProcessIdentity> {
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let mut creation = windows_sys::Win32::Foundation::FILETIME::default();
+    let mut exit = windows_sys::Win32::Foundation::FILETIME::default();
+    let mut kernel = windows_sys::Win32::Foundation::FILETIME::default();
+    let mut user = windows_sys::Win32::Foundation::FILETIME::default();
+    // SAFETY: `process` must be a live process handle with query access. All
+    // output buffers and FILETIME values are owned by this stack frame and
+    // outlive the synchronous Windows API calls.
+    unsafe {
+        let image_result = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
+            process,
+            0,
+            buffer.as_mut_ptr(),
+            &mut length,
+        );
+        if image_result == 0 || length == 0 {
+            return None;
+        }
+        let times_result = windows_sys::Win32::System::Threading::GetProcessTimes(
+            process,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        );
+        if times_result == 0 {
+            return None;
+        }
+    }
+    Some(ProcessIdentity {
+        executable_path: String::from_utf16_lossy(&buffer[..length as usize]),
+        creation_filetime: filetime_to_u64(creation),
+    })
+}
+
+pub fn process_is_critical_system(executable_path: &str) -> bool {
+    let file_name = std::path::Path::new(executable_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase());
+    matches!(
+        file_name.as_deref(),
+        Some(
+            "system"
+                | "smss.exe"
+                | "csrss.exe"
+                | "wininit.exe"
+                | "winlogon.exe"
+                | "services.exe"
+                | "lsass.exe"
+                | "svchost.exe"
+                | "dwm.exe"
+        )
+    )
+}
+
+pub fn process_identity(process_id: u32) -> Option<ProcessIdentity> {
     if process_id == 0 {
         return None;
     }
+    // SAFETY: OpenProcess returns an owned handle or null. The handle is
+    // closed exactly once before this function returns.
     unsafe {
         let process = windows_sys::Win32::System::Threading::OpenProcess(
             windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1129,21 +1200,78 @@ fn hunter_process_path(process_id: u32) -> Option<String> {
         if process.is_null() {
             return None;
         }
-        let mut buffer = vec![0u16; 32_768];
-        let mut length = buffer.len() as u32;
-        let result = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
-            process,
-            0,
-            buffer.as_mut_ptr(),
-            &mut length,
-        );
+        let identity = process_identity_from_handle(process);
         windows_sys::Win32::Foundation::CloseHandle(process);
-        if result == 0 || length == 0 {
-            None
-        } else {
-            Some(String::from_utf16_lossy(&buffer[..length as usize]))
-        }
+        identity
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub enum ProcessTerminationStatus {
+    Terminated,
+    AlreadyExited,
+}
+
+pub fn terminate_process_if_identity_matches(
+    process_id: u32,
+    expected_executable_path: &str,
+    expected_creation_filetime: u64,
+) -> Result<ProcessTerminationStatus, String> {
+    if process_id == 0 {
+        return Err("process id 0 is not a valid termination target".into());
+    }
+    if process_is_critical_system(expected_executable_path) {
+        return Err("critical Windows process termination is protected".into());
+    }
+    // SAFETY: OpenProcess returns an owned handle or null. The handle is
+    // closed exactly once on every return path after opening. Identity and
+    // termination use the same handle so a process identifier cannot be
+    // revalidated against one process and then reused to terminate another.
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::OpenProcess(
+            windows_sys::Win32::System::Threading::PROCESS_TERMINATE
+                | windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            process_id,
+        );
+        if process.is_null() {
+            let error = windows_sys::Win32::Foundation::GetLastError();
+            if error == windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER {
+                return Ok(ProcessTerminationStatus::AlreadyExited);
+            }
+            return Err(format!(
+                "open termination target failed: {}",
+                std::io::Error::from_raw_os_error(error as i32)
+            ));
+        }
+        let result = (|| {
+            let identity = process_identity_from_handle(process)
+                .ok_or_else(|| "termination target identity unavailable".to_string())?;
+            if normalized_location(&identity.executable_path)
+                != normalized_location(expected_executable_path)
+                || identity.creation_filetime != expected_creation_filetime
+            {
+                return Err(
+                    "termination target identity changed since approval; refusing to terminate"
+                        .to_string(),
+                );
+            }
+            if windows_sys::Win32::System::Threading::TerminateProcess(process, 1) == 0 {
+                let error = windows_sys::Win32::Foundation::GetLastError();
+                return Err(format!(
+                    "process termination failed: {}",
+                    std::io::Error::from_raw_os_error(error as i32)
+                ));
+            }
+            Ok(ProcessTerminationStatus::Terminated)
+        })();
+        windows_sys::Win32::Foundation::CloseHandle(process);
+        result
+    }
+}
+
+fn hunter_process_path(process_id: u32) -> Option<String> {
+    process_identity(process_id).map(|identity| identity.executable_path)
 }
 
 fn normalized_location(path: &str) -> String {
@@ -1488,6 +1616,89 @@ mod tests {
                 .count()
                 >= 4
         );
+    }
+
+    #[test]
+    fn critical_system_process_names_are_protected() {
+        assert!(process_is_critical_system(
+            r"C:\Windows\System32\svchost.exe"
+        ));
+        assert!(process_is_critical_system(r"C:\Windows\System32\lsass.exe"));
+        assert!(!process_is_critical_system(r"C:\Windows\explorer.exe"));
+        assert!(!process_is_critical_system(r"C:\Tools\notepad.exe"));
+    }
+
+    #[cfg(windows)]
+    fn spawn_synthetic_sleep_process() -> std::process::Child {
+        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn wait_for_process_identity(process_id: u32) -> ProcessIdentity {
+        for _ in 0..50 {
+            if let Some(identity) = process_identity(process_id) {
+                return identity;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("synthetic process identity unavailable");
+    }
+
+    #[test]
+    fn process_termination_rejects_critical_process_before_opening_target() {
+        let result = terminate_process_if_identity_matches(
+            4000000000,
+            r"C:\Windows\System32\svchost.exe",
+            1,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "critical Windows process termination is protected"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_termination_rejects_changed_identity_without_mutating_process() {
+        let mut child = spawn_synthetic_sleep_process();
+        let identity = wait_for_process_identity(child.id());
+        let result = terminate_process_if_identity_matches(
+            child.id(),
+            r"C:\Fixture\NotTheApprovedProcess.exe",
+            identity.creation_filetime,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .contains("identity changed since approval")
+        );
+        assert!(process_identity(child.id()).is_some());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "terminates a synthetic child process; run explicitly"]
+    fn process_termination_exact_identity_terminates_synthetic_process() {
+        let mut child = spawn_synthetic_sleep_process();
+        let identity = wait_for_process_identity(child.id());
+        let result = terminate_process_if_identity_matches(
+            child.id(),
+            &identity.executable_path,
+            identity.creation_filetime,
+        );
+        assert_eq!(result, Ok(ProcessTerminationStatus::Terminated));
+        let exited = child.wait().unwrap();
+        assert!(exited.code().is_some());
     }
 
     #[test]
@@ -4060,6 +4271,7 @@ pub struct ProcessDetails {
     pub parent_process_id: Option<u32>,
     pub working_set_bytes: Option<u64>,
     pub created_utc: Option<String>,
+    pub creation_filetime: Option<u64>,
     pub user: Option<String>,
 }
 
@@ -4079,6 +4291,7 @@ fn parse_process_details_json(value: serde_json::Value) -> Option<ProcessDetails
         parent_process_id: json_u32(&value, "ParentProcessId"),
         working_set_bytes: json_u64(&value, "WorkingSetBytes"),
         created_utc: json_string(&value, "CreatedUtc"),
+        creation_filetime: None,
         user: json_string(&value, "User"),
     })
 }
@@ -4088,7 +4301,11 @@ pub fn process_details(process_id: u32) -> Result<Option<ProcessDetails>, String
         r#"$process = Get-CimInstance Win32_Process -Filter 'ProcessId = {process_id}' -ErrorAction Stop | Select-Object -First 1; if ($null -eq $process) {{ 'null' }} else {{ $owner = $null; try {{ $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwner -ErrorAction Stop }} catch {{ }}; $ownerName = $null; if ($null -ne $owner -and $owner.ReturnValue -eq 0 -and $owner.User) {{ if ($owner.Domain) {{ $ownerName = ([string]$owner.Domain) + [char]92 + ([string]$owner.User) }} else {{ $ownerName = [string]$owner.User }} }}; [pscustomobject]@{{ ProcessId = [uint32]$process.ProcessId; Name = [string]$process.Name; ExecutablePath = [string]$process.ExecutablePath; CommandLine = [string]$process.CommandLine; ParentProcessId = [uint32]$process.ParentProcessId; WorkingSetBytes = [uint64]$process.WorkingSetSize; CreatedUtc = if ($process.CreationDate) {{ $process.CreationDate.ToUniversalTime().ToString('o') }} else {{ $null }}; User = $ownerName }} | ConvertTo-Json -Compress }}"#
     );
     let value = run_readonly_powershell_json(&command, "process details")?;
-    Ok(parse_process_details_json(value))
+    Ok(parse_process_details_json(value).map(|mut details| {
+        details.creation_filetime =
+            process_identity(process_id).map(|identity| identity.creation_filetime);
+        details
+    }))
 }
 
 pub fn enumerate_services() -> Result<Vec<ServiceEntry>, String> {

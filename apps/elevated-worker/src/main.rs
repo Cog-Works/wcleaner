@@ -591,6 +591,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::SecureErasure { .. } => {
                         Err("startup entries require typed startup state operations".into())
                     }
+                    CleanupTarget::ProcessTermination { .. } => {
+                        Err("process termination requires the typed termination operation".into())
+                    }
                     CleanupTarget::StoreAppPackage { .. } => {
                         Err("store app packages require the typed removal operation".into())
                     }
@@ -882,6 +885,31 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "physical_erasure_guaranteed": false,
             }))
         })(),
+        PrivilegedOperation::TerminateProcess {
+            process_id,
+            expected_executable_path,
+            expected_creation_filetime,
+            ..
+        } => {
+            if wcleaner_windows::process_is_critical_system(expected_executable_path) {
+                Err("critical Windows process termination is protected".to_string())
+            } else {
+                wcleaner_windows::terminate_process_if_identity_matches(
+                    *process_id,
+                    expected_executable_path,
+                    *expected_creation_filetime,
+                )
+                .map(|status| {
+                    serde_json::json!({
+                        "process_termination": status,
+                        "process_id": process_id,
+                        "irreversible": true,
+                        "recoverable_backup_created": false,
+                    })
+                })
+                .map_err(|error| error.to_string())
+            }
+        }
         PrivilegedOperation::CleanBrowserProfileCategory {
             operation_id,
             browser,
