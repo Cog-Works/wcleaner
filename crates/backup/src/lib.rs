@@ -399,6 +399,103 @@ pub fn restore_backup_with_security(
     )
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RestorePreview {
+    pub backup_id: String,
+    pub destination: String,
+    pub selected_entry_count: usize,
+    pub selected_file_count: usize,
+    pub selected_file_bytes: u64,
+    pub conflicts: Vec<String>,
+    pub root_conflict: bool,
+    pub read_only: bool,
+}
+
+pub fn preview_restore_backup(
+    vault: &Path,
+    backup_id: &str,
+    restore_destination: Option<&Path>,
+    selected_relative_paths: Option<&[String]>,
+    allow_existing_directory: bool,
+) -> Result<RestorePreview, BackupError> {
+    let selections = selected_relative_paths
+        .map(|paths| {
+            paths
+                .iter()
+                .map(|path| {
+                    validate_relative_path(path)?;
+                    Ok(path.replace(std::path::MAIN_SEPARATOR, "/"))
+                })
+                .collect::<Result<Vec<_>, BackupError>>()
+        })
+        .transpose()?;
+    let entry_selected = |relative_path: &str| {
+        selections.as_ref().is_none_or(|selected| {
+            selected.iter().any(|selection| {
+                relative_path == selection
+                    || relative_path.starts_with(&format!("{selection}/"))
+                    || selection.starts_with(&format!("{relative_path}/"))
+            })
+        })
+    };
+    let manifest = BackupManifest::load(vault, backup_id)?;
+    verify_backup_entries(&backup_root(vault, backup_id), &manifest.entries)?;
+    let destination = restore_destination
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(&manifest.original_path));
+    let mut conflicts = Vec::new();
+    let mut root_conflict = false;
+    if destination.exists() {
+        let acceptable_existing_directory = manifest.original_is_directory
+            && destination.is_dir()
+            && allow_existing_directory
+            && selections.is_some();
+        if !acceptable_existing_directory {
+            root_conflict = true;
+            conflicts.push(destination.display().to_string());
+        }
+    }
+    let mut selected_entry_count = 0usize;
+    let mut selected_file_count = 0usize;
+    let mut selected_file_bytes = 0u64;
+    for entry in manifest
+        .entries
+        .iter()
+        .filter(|entry| entry_selected(&entry.relative_path))
+    {
+        selected_entry_count += 1;
+        if entry.is_directory {
+            continue;
+        }
+        selected_file_count += 1;
+        selected_file_bytes = selected_file_bytes.saturating_add(entry.size_bytes);
+        let target = if manifest.original_is_directory {
+            destination.join(Path::new(&entry.relative_path))
+        } else {
+            destination.clone()
+        };
+        if fs::symlink_metadata(&target).is_ok()
+            && !conflicts
+                .iter()
+                .any(|path| path == &target.display().to_string())
+        {
+            conflicts.push(target.display().to_string());
+        }
+    }
+    conflicts.sort();
+    conflicts.dedup();
+    Ok(RestorePreview {
+        backup_id: backup_id.into(),
+        destination: destination.display().to_string(),
+        selected_entry_count,
+        selected_file_count,
+        selected_file_bytes,
+        conflicts,
+        root_conflict,
+        read_only: true,
+    })
+}
+
 pub fn restore_backup_selective_with_security(
     vault: &Path,
     backup_id: &str,
@@ -1535,6 +1632,43 @@ mod tests {
             fs::read_to_string(source.join("two.txt")).unwrap(),
             "newer-two"
         );
+    }
+
+    #[test]
+    fn restore_preview_reports_conflicts_without_copying() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Fixture Dir");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("one.txt"), "one").unwrap();
+        fs::write(source.join("two.txt"), "two!!").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-restore-preview",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("one.txt"), "newer").unwrap();
+        let preview = preview_restore_backup(
+            &vault,
+            &manifest.backup_id,
+            None,
+            Some(&["one.txt".into(), "two.txt".into()]),
+            true,
+        )
+        .unwrap();
+        assert!(preview.read_only);
+        assert!(!preview.root_conflict);
+        assert_eq!(preview.selected_file_count, 2);
+        assert_eq!(preview.selected_file_bytes, 8);
+        assert_eq!(preview.conflicts.len(), 1);
+        assert!(preview.conflicts[0].ends_with("one.txt"));
+        assert_eq!(fs::read_to_string(source.join("one.txt")).unwrap(), "newer");
+        assert!(!source.join("two.txt").exists());
     }
 
     #[test]

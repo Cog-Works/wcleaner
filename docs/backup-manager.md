@@ -3,7 +3,7 @@
 Implemented:
 
 - File and registry backup catalogs enumerate verified manifests separately from corrupt backup IDs. Catalog entries are sorted deterministically.
-- File backups support selective restore by vault-relative path. A subset can be restored first and disjoint remainder later; unknown selections fail before any restore output is created.
+- File backups support selective restore by vault-relative path. A subset can be restored first and disjoint remainder later; unknown selections fail before any restore output is created. `backup restore-file --preview` verifies the backup and reports destination, selected entry/file/byte counts, and all current conflicts without copying or changing either side.
 - Existing root directories are accepted only for explicit selective directory restores. Existing root files and nested target files/links conflict before any selected payload is copied, are never replaced, and all detected file conflicts are returned together through the CLI's structured target/error output rather than stopping at the first conflict.
 - Manual purge is typed by validated backup ID and requires explicit CLI confirmation.
 - CLI surface: `backup list-files`, `backup list-registry`, `backup storage-info`, `backup operation-details`, `backup recovery-help`, `backup verify-file`, `backup verify-registry`, `backup restore-file`, `backup restore-registry`, `backup purge-file`, `backup purge-registry`, and `backup purge-older-than`.
@@ -32,3 +32,5 @@ Purge commands now accept `--database` (default `%LOCALAPPDATA%\WCleaner\history
 `backup recovery-help` is read-only recovery guidance. It never creates or migrates the history database, lists unfinished operation IDs/states plus active recovery backup IDs when a valid database exists, and points operators to read-only `recover plan` before approved resume. Windows Server 2022 x64 evidence with a missing database path exited 0 with empty unfinished/active sets and did not create the file. Active-backup discovery now uses `ReadOnlyStore` for purge protection as well, so inspecting recovery state cannot accidentally create the database.
 
  Vault paths must be absolute non-root leaf paths without `..`, quotes, or control characters; CLI negative evidence for `--vault relative-vault` exited 4 with structured `target_invalid` before vault access.
+
+Restore preview evidence is adapter-level synthetic validation: selecting two restored files with one newer conflict reported exactly that conflict, preserved both current files, counted both selected files/bytes, and copied nothing.

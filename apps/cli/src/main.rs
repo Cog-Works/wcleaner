@@ -258,6 +258,8 @@ enum BackupCommand {
         backup_id: String,
         #[arg(long)]
         select: Vec<String>,
+        #[arg(long)]
+        preview: bool,
     },
     RestoreRegistry {
         #[arg(long)]
@@ -3364,10 +3366,22 @@ fn run() -> anyhow::Result<()> {
                     vault,
                     backup_id,
                     select,
+                    preview,
                 },
         } => {
             let vault = resolve_backup_vault(vault)?;
             let selection = (!select.is_empty()).then_some(select.as_slice());
+            if preview {
+                let preview = wcleaner_backup::preview_restore_backup(
+                    &vault,
+                    &backup_id,
+                    None,
+                    selection,
+                    selection.is_some(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&preview)?);
+                return Ok(());
+            }
             let manifest = wcleaner_backup::restore_backup_selective_with_security(
                 &vault,
                 &backup_id,
