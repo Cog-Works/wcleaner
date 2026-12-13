@@ -13,7 +13,7 @@ Explicit gaps:
 - Traced-program exports do not exist because the traced program library is not implemented yet.
 - Wildcard matching covers display names and product IDs, not every field.
 - Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package.
-- Paging, machine-readable operation exit codes, destructive CLI operations, and parity comparison against the reference manual remain incomplete.
+- Paging exists. Machine-readable exit codes are implemented for the categories below but do not yet cover every command-specific failure. Destructive CLI operations and parity comparison against the reference manual remain incomplete.
 
 ## Standard uninstall planning
 
@@ -28,3 +28,19 @@ Uninstall planning now embeds automatically selected leftover file/registry targ
 `inventory details --stable-id` now returns read-only entry metadata, identity hash, derived file/registry scan roots, and vendor-uninstall resolution when safe. Locally verified against Docker Desktop on Windows Server 2022. Entry editing and maintenance/repair actions remain absent.
 
 File/registry scan, uninstall planning, and staged uninstall execution now accept repeated `--exclude` rules and thread them into ownership/exclusion assessment. Commands were locally checked for argument wiring; exclusion semantics remain conservative and manual-review oriented rather than silent deletion guarantees.
+
+## Exit codes
+
+The CLI now uses stable process exit codes for broad machine-consumable failure classes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success, including an explicitly reported empty/no-op result |
+| 1 | Operational failure without a more specific stable class |
+| 2 | Command-line syntax/value parsing failure emitted by clap |
+| 3 | Required approval or confirmation was not supplied; no operation starts |
+| 4 | Requested target identity is missing, ambiguous, unknown, or unsupported |
+| 5 | Execution is blocked by current machine/operation state, such as an active browser/Office process, failed restore-point preflight, or a backup still referenced by unfinished recovery |
+
+Local Windows Server 2022 x64 evidence: omitting `--approve` for vendor uninstall exited 3, a missing stable install ID exited 4, an unknown Windows tool ID exited 4, invalid `--limit` input exited 2, and successful inventory listing exited 0. Coverage is not yet uniform across all legacy errors; uncategorized operational failures remain exit 1 rather than being guessed.
+

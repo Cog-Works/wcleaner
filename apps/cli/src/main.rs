@@ -928,7 +928,60 @@ fn escape_text(value: &str) -> String {
     escaped
 }
 
-fn main() -> anyhow::Result<()> {
+const EXIT_OPERATIONAL_FAILURE: u8 = 1;
+const EXIT_APPROVAL_REQUIRED: u8 = 3;
+const EXIT_TARGET_INVALID: u8 = 4;
+const EXIT_BLOCKED_BY_STATE: u8 = 5;
+
+#[derive(Debug)]
+struct CliExitError {
+    code: u8,
+    message: String,
+}
+
+impl std::fmt::Display for CliExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliExitError {}
+
+fn cli_exit_error(code: u8, message: impl Into<String>) -> anyhow::Error {
+    CliExitError {
+        code,
+        message: message.into(),
+    }
+    .into()
+}
+
+fn approval_required(message: impl Into<String>) -> anyhow::Error {
+    cli_exit_error(EXIT_APPROVAL_REQUIRED, message)
+}
+
+fn target_invalid(message: impl Into<String>) -> anyhow::Error {
+    cli_exit_error(EXIT_TARGET_INVALID, message)
+}
+
+fn blocked_by_state(message: impl Into<String>) -> anyhow::Error {
+    cli_exit_error(EXIT_BLOCKED_BY_STATE, message)
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            let code = error
+                .downcast_ref::<CliExitError>()
+                .map(|cli_error| cli_error.code)
+                .unwrap_or(EXIT_OPERATIONAL_FAILURE);
+            eprintln!("Error: {error:?}");
+            std::process::ExitCode::from(code)
+        }
+    }
+}
+
+fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -949,14 +1002,14 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !approve {
-                anyhow::bail!(
-                    "uninstall execution requires --approve after reviewing the exact target"
-                );
+                return Err(approval_required(
+                    "uninstall execution requires --approve after reviewing the exact target",
+                ));
             }
             if !approve_automatic_cleanup {
-                anyhow::bail!(
-                    "full uninstall execution requires --approve-automatic-cleanup; use execute-vendor for vendor-only"
-                );
+                return Err(approval_required(
+                    "full uninstall execution requires --approve-automatic-cleanup; use execute-vendor for vendor-only",
+                ));
             }
             let entries = wcleaner_windows::discover_desktop_installs()?;
             let matches = entries
@@ -964,10 +1017,10 @@ fn main() -> anyhow::Result<()> {
                 .filter(|entry| entry.stable_id == stable_id)
                 .collect::<Vec<_>>();
             if matches.len() != 1 {
-                anyhow::bail!(
+                return Err(target_invalid(format!(
                     "stable install ID must resolve to exactly one entry, found {}",
                     matches.len()
-                );
+                )));
             }
             let entry = matches[0];
             wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id)
@@ -1009,9 +1062,9 @@ fn main() -> anyhow::Result<()> {
                     "protection_created": false,
                 }),
                 Err(error) => {
-                    return Err(anyhow::anyhow!(
+                    return Err(blocked_by_state(format!(
                         "restore point preflight failed; uninstall was not started: {error}"
-                    ));
+                    )));
                 }
             };
             let mut store = wcleaner_storage::Store::open(&database)?;
@@ -1132,9 +1185,9 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !approve {
-                anyhow::bail!(
-                    "vendor uninstall execution requires --approve after reviewing the exact target"
-                );
+                return Err(approval_required(
+                    "vendor uninstall execution requires --approve after reviewing the exact target",
+                ));
             }
             let entries = wcleaner_windows::discover_desktop_installs()?;
             let matches = entries
@@ -1142,10 +1195,10 @@ fn main() -> anyhow::Result<()> {
                 .filter(|entry| entry.stable_id == stable_id)
                 .collect::<Vec<_>>();
             if matches.len() != 1 {
-                anyhow::bail!(
+                return Err(target_invalid(format!(
                     "stable install ID must resolve to exactly one entry, found {}",
                     matches.len()
-                );
+                )));
             }
             let entry = matches[0];
             wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id)
@@ -1187,9 +1240,9 @@ fn main() -> anyhow::Result<()> {
                     "protection_created": false,
                 }),
                 Err(error) => {
-                    return Err(anyhow::anyhow!(
+                    return Err(blocked_by_state(format!(
                         "restore point preflight failed; uninstall was not started: {error}"
-                    ));
+                    )));
                 }
             };
             let mut store = wcleaner_storage::Store::open(&database)?;
@@ -1225,10 +1278,10 @@ fn main() -> anyhow::Result<()> {
                 .filter(|entry| entry.stable_id == stable_id)
                 .collect::<Vec<_>>();
             if matches.len() != 1 {
-                anyhow::bail!(
+                return Err(target_invalid(format!(
                     "stable install ID must resolve to exactly one entry, found {}",
                     matches.len()
-                );
+                )));
             }
             let entry = matches[0];
             let invocation =
@@ -1336,10 +1389,10 @@ fn main() -> anyhow::Result<()> {
                 .filter(|entry| entry.stable_id == stable_id)
                 .collect::<Vec<_>>();
             if matches.len() != 1 {
-                anyhow::bail!(
+                return Err(target_invalid(format!(
                     "stable install ID must resolve to exactly one entry, found {}",
                     matches.len()
-                );
+                )));
             }
             let entry = matches[0];
             println!(
@@ -1501,9 +1554,9 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !approve {
-                anyhow::bail!(
-                    "browser privacy cleanup requires --approve after reviewing the exact category"
-                );
+                return Err(approval_required(
+                    "browser privacy cleanup requires --approve after reviewing the exact category",
+                ));
             }
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
             let matches = roots
@@ -1514,21 +1567,21 @@ fn main() -> anyhow::Result<()> {
                 })
                 .collect::<Vec<_>>();
             if matches.len() != 1 {
-                anyhow::bail!(
+                return Err(target_invalid(format!(
                     "browser/profile must resolve to exactly one profile, found {}",
                     matches.len()
-                );
+                )));
             }
             let root = matches[0];
             let running = wcleaner_windows::browser_processes_running(&root.browser);
             if !running.is_empty() {
-                anyhow::bail!(
+                return Err(blocked_by_state(format!(
                     "browser cleanup is blocked while browser processes are running: {:?}",
                     running
                         .iter()
                         .map(|process| process.process_id)
                         .collect::<Vec<_>>()
-                );
+                )));
             }
             let relative = match root.browser {
                 wcleaner_browser::BrowserKind::Chrome
@@ -1605,7 +1658,9 @@ fn main() -> anyhow::Result<()> {
                     .map_err(anyhow::Error::msg)?;
             let running = wcleaner_windows::browser_processes_running(&root.browser);
             if !running.is_empty() {
-                anyhow::bail!("browser started before cleanup; operation was not executed");
+                return Err(blocked_by_state(
+                    "browser started before cleanup; operation was not executed",
+                ));
             }
             let mut store = wcleaner_storage::Store::open(&database)?;
             let report = wcleaner_engine::execute_plan(
@@ -1698,7 +1753,9 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !confirm {
-                anyhow::bail!("purging backups by age requires --confirm");
+                return Err(approval_required(
+                    "purging backups by age requires --confirm",
+                ));
             }
             let vault = vault.unwrap_or_else(default_backup_vault);
             let now = std::time::SystemTime::now()
@@ -1762,10 +1819,12 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !confirm {
-                anyhow::bail!("purging a backup requires --confirm");
+                return Err(approval_required("purging a backup requires --confirm"));
             }
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
-                anyhow::bail!("backup is referenced by an unfinished operation; purge refused");
+                return Err(blocked_by_state(
+                    "backup is referenced by an unfinished operation; purge refused",
+                ));
             }
             let vault = vault.unwrap_or_else(default_backup_vault);
             let purged = wcleaner_backup::purge_file_backup(&vault, &backup_id)?;
@@ -1781,10 +1840,12 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !confirm {
-                anyhow::bail!("purging a backup requires --confirm");
+                return Err(approval_required("purging a backup requires --confirm"));
             }
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
-                anyhow::bail!("backup is referenced by an unfinished operation; purge refused");
+                return Err(blocked_by_state(
+                    "backup is referenced by an unfinished operation; purge refused",
+                ));
             }
             let vault = vault.unwrap_or_else(default_backup_vault);
             let purged = wcleaner_backup::registry::purge_registry_backup(&vault, &backup_id)?;
@@ -1846,7 +1907,7 @@ fn main() -> anyhow::Result<()> {
                 .into_iter()
                 .find(|entry| entry.id == id)
                 .ok_or_else(|| {
-                    anyhow::anyhow!("startup entry id was not found or was not unique")
+                    target_invalid("startup entry id was not found or was not unique")
                 })?;
             let registry_view = entry.registry_view.clone().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1896,9 +1957,9 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !approve {
-                anyhow::bail!(
-                    "startup addition requires --approve after reviewing the exact name, command, account scope, and registry view"
-                );
+                return Err(approval_required(
+                    "startup addition requires --approve after reviewing the exact name, command, account scope, and registry view",
+                ));
             }
             let root = if machine { "HKLM" } else { "HKCU" };
             let leaf = if run_once { "RunOnce" } else { "Run" };
@@ -1947,15 +2008,15 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !approve {
-                anyhow::bail!(
-                    "startup removal requires --approve after reviewing the exact startup entry"
-                );
+                return Err(approval_required(
+                    "startup removal requires --approve after reviewing the exact startup entry",
+                ));
             }
             let entry = wcleaner_windows::enumerate_startup_entries()
                 .into_iter()
                 .find(|entry| entry.id == id)
                 .ok_or_else(|| {
-                    anyhow::anyhow!("startup entry id was not found or was not unique")
+                    target_invalid("startup entry id was not found or was not unique")
                 })?;
             let registry_view = entry.registry_view.clone().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -2016,13 +2077,12 @@ fn main() -> anyhow::Result<()> {
             let status = wcleaner_windows::windows_tools_status()
                 .into_iter()
                 .find(|tool| tool.spec.id == id)
-                .ok_or_else(|| anyhow::anyhow!("unknown Windows tool id"))?;
+                .ok_or_else(|| target_invalid("unknown Windows tool id"))?;
             if status.spec.changes_system_state && !confirm_state_change {
-                anyhow::bail!(
+                return Err(approval_required(format!(
                     "{} can change system state; pass --confirm-state-change. {}",
-                    status.spec.name,
-                    status.spec.side_effect
-                );
+                    status.spec.name, status.spec.side_effect
+                )));
             }
             let launched = wcleaner_windows::launch_windows_tool(&id)
                 .map_err(|error| anyhow::anyhow!(error))?;
@@ -2051,9 +2111,9 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !approve || !approve_automatic_cleanup {
-                anyhow::bail!(
-                    "junk cleanup requires --approve and --approve-automatic-cleanup after reviewing scan output"
-                );
+                return Err(approval_required(
+                    "junk cleanup requires --approve and --approve-automatic-cleanup after reviewing scan output",
+                ));
             }
             let roots = if root.is_empty() {
                 let mut roots = Vec::new();
@@ -2379,9 +2439,9 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !approve {
-                anyhow::bail!(
-                    "Windows history cleanup requires --approve after reviewing the exact category"
-                );
+                return Err(approval_required(
+                    "Windows history cleanup requires --approve after reviewing the exact category",
+                ));
             }
             let definitions = windows_privacy_category_definitions();
             let Some((_, variable, relative)) =
@@ -2434,19 +2494,19 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !approve {
-                anyhow::bail!(
-                    "Office history cleanup requires --approve after reviewing the exact category"
-                );
+                return Err(approval_required(
+                    "Office history cleanup requires --approve after reviewing the exact category",
+                ));
             }
             let running = wcleaner_windows::office_processes_running();
             if !running.is_empty() {
-                anyhow::bail!(
+                return Err(blocked_by_state(format!(
                     "Office cleanup is blocked while Office processes are running: {:?}",
                     running
                         .iter()
                         .map(|process| process.process_id)
                         .collect::<Vec<_>>()
-                );
+                )));
             }
             let targets = match category.as_str() {
                 "office-recent" => {
@@ -2489,7 +2549,9 @@ fn main() -> anyhow::Result<()> {
             }
             let target_count = targets.len();
             if !wcleaner_windows::office_processes_running().is_empty() {
-                anyhow::bail!("Office started before cleanup; operation was not executed");
+                return Err(blocked_by_state(
+                    "Office started before cleanup; operation was not executed",
+                ));
             }
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::OfficeHistory,
@@ -2590,9 +2652,9 @@ fn main() -> anyhow::Result<()> {
                 },
         } => {
             if !approve {
-                anyhow::bail!(
-                    "resuming an interrupted cleanup requires --approve after reviewing the plan"
-                );
+                return Err(approval_required(
+                    "resuming an interrupted cleanup requires --approve after reviewing the plan",
+                ));
             }
             let mut store = wcleaner_storage::Store::open(&database)?;
             let now = std::time::SystemTime::now()
@@ -2601,7 +2663,7 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or(0);
             let plan = store
                 .operation_plan(&operation_id)?
-                .ok_or_else(|| anyhow::anyhow!("operation is missing: {operation_id}"))?;
+                .ok_or_else(|| target_invalid(format!("operation is missing: {operation_id}")))?;
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID is unavailable"))?;
             let approval = wcleaner_core::Approval {
