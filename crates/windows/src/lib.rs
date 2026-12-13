@@ -1098,6 +1098,206 @@ fn merge_install_record(existing: &mut InstallEntry, incoming: InstallEntry) {
     }
 }
 
+pub const SHELL_INTEGRATION_VERB: &str = "WCleaner.ForcedScan";
+pub const SHELL_INTEGRATION_CLASSES: [&str; 2] = ["*", "Directory"];
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ShellVerbState {
+    pub target_class: String,
+    pub verb_key_path: String,
+    pub present: bool,
+    pub mui_verb: Option<String>,
+    pub command: Option<String>,
+    pub owned_by_wcleaner: bool,
+    pub matches_current_exe: bool,
+}
+
+fn shell_verb_key_path(target_class: &str) -> String {
+    format!(
+        r"HKCU\Software\Classes\{}\shell\{}",
+        target_class, SHELL_INTEGRATION_VERB
+    )
+}
+
+fn open_hkcu_key_read(relative: &str) -> Result<Option<Key>, String> {
+    let mut options = CURRENT_USER.options();
+    options.read();
+    match options.open(relative) {
+        Ok(key) => Ok(Some(key)),
+        Err(error) => {
+            if registry_error_is_not_found(&error) {
+                Ok(None)
+            } else {
+                Err(error.to_string())
+            }
+        }
+    }
+}
+
+fn shell_verb_state(
+    target_class: &str,
+    cli_exe: &std::path::Path,
+) -> Result<ShellVerbState, String> {
+    let key_path = shell_verb_key_path(target_class);
+    let relative = key_path
+        .strip_prefix(r"HKCU\")
+        .ok_or_else(|| "internal verb path error".to_string())?
+        .replace('/', "\\");
+    let verb_key = open_hkcu_key_read(&relative)?;
+    let Some(verb_key) = verb_key else {
+        return Ok(ShellVerbState {
+            target_class: target_class.to_string(),
+            verb_key_path: key_path,
+            present: false,
+            mui_verb: None,
+            command: None,
+            owned_by_wcleaner: false,
+            matches_current_exe: false,
+        });
+    };
+    let mui_verb = verb_key.get_string("MUIVerb").ok();
+    let command_relative = format!(r"{}\command", relative);
+    let command = open_hkcu_key_read(&command_relative)?
+        .and_then(|command_key| command_key.get_string("").ok());
+    let owned_by_wcleaner = command
+        .as_deref()
+        .map(|command| command.to_ascii_lowercase().contains("wcleaner-cli"))
+        .unwrap_or(false);
+    let expected_prefix = format!("\"{}\"", cli_exe.display()).to_ascii_lowercase();
+    let matches_current_exe = command
+        .as_deref()
+        .map(|command| command.to_ascii_lowercase().starts_with(&expected_prefix))
+        .unwrap_or(false);
+    Ok(ShellVerbState {
+        target_class: target_class.to_string(),
+        verb_key_path: key_path,
+        present: true,
+        mui_verb,
+        command,
+        owned_by_wcleaner,
+        matches_current_exe,
+    })
+}
+
+pub fn shell_integration_status(cli_exe: &std::path::Path) -> Result<Vec<ShellVerbState>, String> {
+    SHELL_INTEGRATION_CLASSES
+        .iter()
+        .map(|class| shell_verb_state(class, cli_exe))
+        .collect()
+}
+
+pub fn validate_shell_integration_exe(cli_exe: &std::path::Path) -> Result<(), String> {
+    if !cli_exe.is_absolute() {
+        return Err("wcleaner-cli path must be absolute for shell verbs".into());
+    }
+    let text = cli_exe.display().to_string();
+    if text.len() > 512 || text.chars().any(|character| character.is_control()) {
+        return Err("wcleaner-cli path is not a plausible executable path".into());
+    }
+    if !text.to_ascii_lowercase().ends_with("wcleaner-cli.exe") {
+        return Err("shell verbs must point at wcleaner-cli.exe".into());
+    }
+    if !cli_exe.is_file() {
+        return Err("wcleaner-cli.exe does not exist at the requested path".into());
+    }
+    Ok(())
+}
+
+pub fn shell_verb_command_line(cli_exe: &std::path::Path) -> String {
+    format!(
+        "\"{}\" uninstall forced-scan --path \"%1\"",
+        cli_exe.display()
+    )
+}
+
+fn create_hkcu_key(relative: &str) -> Result<Key, String> {
+    let mut options = CURRENT_USER.options();
+    options.read().write().create();
+    options.open(relative).map_err(|error| error.to_string())
+}
+
+pub fn register_shell_integration(
+    cli_exe: &std::path::Path,
+) -> Result<Vec<ShellVerbState>, String> {
+    validate_shell_integration_exe(cli_exe)?;
+    let command_line = shell_verb_command_line(cli_exe);
+    let prior = shell_integration_status(cli_exe)?;
+    for state in &prior {
+        if state.present && !state.owned_by_wcleaner {
+            return Err(format!(
+                "{} already exists and is not owned by WCleaner; registration refused",
+                state.verb_key_path
+            ));
+        }
+    }
+    for class in SHELL_INTEGRATION_CLASSES {
+        let key_path = shell_verb_key_path(class);
+        let relative = key_path
+            .strip_prefix(r"HKCU\")
+            .ok_or_else(|| "internal verb path error".to_string())?
+            .replace('/', "\\");
+        let verb_key = create_hkcu_key(&relative)?;
+        verb_key
+            .set_bytes(
+                "MUIVerb",
+                windows_registry::Type::String,
+                &registry_string_bytes("Analyze with WCleaner"),
+            )
+            .map_err(|error| error.to_string())?;
+        verb_key
+            .set_bytes(
+                "Icon",
+                windows_registry::Type::String,
+                &registry_string_bytes(&format!("\"{}\",0", cli_exe.display())),
+            )
+            .map_err(|error| error.to_string())?;
+        let command_key = create_hkcu_key(&format!(r"{}\command", relative))?;
+        command_key
+            .set_bytes(
+                "",
+                windows_registry::Type::String,
+                &registry_string_bytes(&command_line),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    let after = shell_integration_status(cli_exe)?;
+    for state in &after {
+        if !state.present || !state.owned_by_wcleaner || !state.matches_current_exe {
+            return Err(format!(
+                "post-registration verification failed for {}",
+                state.verb_key_path
+            ));
+        }
+    }
+    Ok(after)
+}
+
+pub fn remove_shell_integration(cli_exe: &std::path::Path) -> Result<Vec<ShellVerbState>, String> {
+    let prior = shell_integration_status(cli_exe)?;
+    for state in &prior {
+        if state.present && !state.owned_by_wcleaner {
+            return Err(format!(
+                "{} is not owned by WCleaner; removal refused",
+                state.verb_key_path
+            ));
+        }
+    }
+    for class in SHELL_INTEGRATION_CLASSES {
+        let key_path = shell_verb_key_path(class);
+        delete_registry_key(&RegistryView::X64, &key_path).map_err(|error| error.to_string())?;
+    }
+    let after = shell_integration_status(cli_exe)?;
+    for state in &after {
+        if state.present {
+            return Err(format!(
+                "post-removal verification failed for {}",
+                state.verb_key_path
+            ));
+        }
+    }
+    Ok(after)
+}
+
 pub struct WindowsRegistryProvider;
 
 impl wcleaner_scanner::RegistryProvider for WindowsRegistryProvider {
@@ -1731,6 +1931,28 @@ mod tests {
             1,
             "the same registration across registry views still merges"
         );
+    }
+
+    #[test]
+    fn shell_integration_validation_rejects_non_wcleaner_and_relative_paths() {
+        let relative = std::path::Path::new("wcleaner-cli.exe");
+        assert!(validate_shell_integration_exe(relative).is_err());
+        let not_cli = std::path::Path::new(
+            r"C:\Windows
+otepad.exe",
+        );
+        assert!(validate_shell_integration_exe(not_cli).is_err());
+        let missing = std::path::Path::new(r"C:\definitely-missing\wcleaner-cli.exe");
+        assert!(validate_shell_integration_exe(missing).is_err());
+    }
+
+    #[test]
+    fn shell_verb_command_line_quotes_exe_and_target() {
+        let exe = std::path::Path::new(r"C:\Tools\wcleaner-cli.exe");
+        let command = shell_verb_command_line(exe);
+        assert!(command.contains("wcleaner-cli.exe"));
+        assert!(command.contains("uninstall forced-scan --path"));
+        assert!(command.contains("%1"));
     }
 
     #[test]

@@ -86,3 +86,18 @@ The same machine-readable failure classification now applies to secure erasure, 
 `autoruns service-add` creates a validated Win32 own-process service through the approval pipeline; creation never overwrites an existing service and reversal is exact deletion.
 `autoruns service-remove` and `autoruns task-remove` delete exact approved services/tasks after journaling their configuration or definition XML for recovery.
 `browser extension-remove` removes one exact approved Firefox extension with copy backup, atomic extensions.json replacement, post-mutation verification, and payload quarantine; Chromium removal is refused because Secure Preferences is tamper-signed.
+
+
+## Shell integration (Explorer context-menu verbs, WC-34 slice)
+
+`wcleaner-cli shell-integration status|register|unregister` manages per-user Explorer context-menu verbs. Registration writes `HKCU\Software\Classes\*\shell\WCleaner.ForcedScan` and the same key under `Directory`, with `MUIVerb` = "Analyze with WCleaner", an icon reference, and a `command` subkey whose default value launches `wcleaner-cli.exe uninstall forced-scan --path "%1"` — a read-only analysis entry point, never a destructive default action.
+
+Design decisions:
+
+- Current-user HKCU only, by design unelevated: these verbs are per-user shell preferences, and elevating would write the wrong user context. This is least-privilege-correct rather than worker-routed.
+- Registration refuses to overwrite foreign keys not owned by WCleaner (exit 4); unregistration likewise refuses foreign keys, so third-party verbs can never be deleted or replaced.
+- Both mutations verify post-state and are idempotent for WCleaner-owned keys (path updates re-write cleanly).
+
+Live evidence (Windows Server 2022 x64): status reported absent before; `register` without `--approve` exited 3; `register --approve` wrote both class verbs with post-write verification; reg.exe independently confirmed `MUIVerb`="Analyze with WCleaner" and the exact command line including the `%1` placeholder; invoking the registered command pattern against a fixture directory resolved `target_kind: exact-path` as a read-only scan; a planted foreign key (pointing at notepad) caused both register and unregister to refuse with exit 4 while the foreign key survived untouched; `unregister --approve` removed both verb keys verified absent afterwards — exact reversal with no residue.
+
+Still unverified: actual Explorer shell UX (right-click rendering, icon resolution) requires interactive desktop validation; verb placement for `.lnk` shortcuts and MSI-advertised shortcuts; GUI-first launch rather than CLI scan.

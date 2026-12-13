@@ -47,6 +47,10 @@ enum Command {
         #[command(subcommand)]
         command: WindowsAppsCommand,
     },
+    ShellIntegration {
+        #[command(subcommand)]
+        command: ShellIntegrationCommand,
+    },
     Fixture {
         #[command(subcommand)]
         command: FixtureCommand,
@@ -94,6 +98,19 @@ enum Command {
         approval_fingerprint: Option<String>,
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ShellIntegrationCommand {
+    Status,
+    Register {
+        #[arg(long)]
+        approve: bool,
+    },
+    Unregister {
+        #[arg(long)]
+        approve: bool,
     },
 }
 
@@ -4141,6 +4158,62 @@ fn run() -> anyhow::Result<()> {
             let vault = resolve_backup_vault(vault)?;
             let purged = wcleaner_backup::registry::purge_registry_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&purged)?);
+        }
+        Command::ShellIntegration { command } => {
+            let exe = std::env::current_exe()
+                .map_err(|error| anyhow::anyhow!("current executable path unavailable: {error}"))?;
+            match command {
+                ShellIntegrationCommand::Status => {
+                    let states =
+                        wcleaner_windows::shell_integration_status(&exe).map_err(target_invalid)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "read_only": true,
+                            "executable": exe.display().to_string(),
+                            "verbs": states,
+                            "note": "verbs are current-user HKCU registrations only; no elevation is required or used",
+                        }))?
+                    );
+                }
+                ShellIntegrationCommand::Register { approve } => {
+                    if !approve {
+                        return Err(approval_required(
+                            "shell integration registration requires --approve after reviewing that HKCU context-menu verbs will be written for the current user",
+                        ));
+                    }
+                    let states = wcleaner_windows::register_shell_integration(&exe)
+                        .map_err(target_invalid)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "registered": true,
+                            "verified": true,
+                            "executable": exe.display().to_string(),
+                            "verbs": states,
+                            "elevation": "not required: current-user HKCU only; elevation would write the wrong user context",
+                            "reversal": "wcleaner-cli shell-integration unregister --approve removes exactly these verb keys",
+                        }))?
+                    );
+                }
+                ShellIntegrationCommand::Unregister { approve } => {
+                    if !approve {
+                        return Err(approval_required(
+                            "shell integration removal requires --approve after reviewing that WCleaner HKCU verb keys will be deleted",
+                        ));
+                    }
+                    let states =
+                        wcleaner_windows::remove_shell_integration(&exe).map_err(target_invalid)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "registered": false,
+                            "verified_absent": states.iter().all(|state| !state.present),
+                            "verbs": states,
+                        }))?
+                    );
+                }
+            }
         }
         Command::WindowsApps {
             command: WindowsAppsCommand::List { match_patterns },
