@@ -12,3 +12,5 @@ Explicit gaps:
 - Inventory is current-user only; all-user package staging and per-user installation state are not separated.
 - No zgx Windows Apps page, reset/remove operations, protected-package execution policy, leftovers scan, batch flow, or history integration exists yet.
 - Removal must remain blocked for non-removable/system/framework packages until a typed operation with package identity revalidation and disposable-VM evidence exists.
+
+A read-only searchable zgx Windows apps page now shows name, package identity, version, and protected/framework metadata with results capped at 200. Removal/reset actions remain absent.

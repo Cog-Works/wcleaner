@@ -11,6 +11,7 @@ use zgx_desktop::{Application, WindowOptions};
 enum DesktopModule {
     Programs,
     Hunter,
+    WindowsApps,
     BrowserExtensions,
     Backups,
     Tools,
@@ -31,6 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hunter_windows = Rc::new(wcleaner_windows::enumerate_hunter_window_identities(
         &entries,
     ));
+    let windows_apps = Rc::new(wcleaner_windows::discover_store_apps().unwrap_or_default());
 
     Application::new()
         .window(WindowOptions {
@@ -49,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_autoruns = autoruns.clone();
             let content_browser_inventory = browser_inventory.clone();
             let content_hunter_windows = hunter_windows.clone();
+            let content_windows_apps = windows_apps.clone();
             let content_backup_rows = backup_rows.clone();
             let content_offset = offset.clone();
             let content_query = query.clone();
@@ -74,6 +77,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Hunter mode",
                                 query.clone(),
                                 hunter_windows_list(content_hunter_windows.clone(), &search),
+                            ),
+                            DesktopModule::WindowsApps => module_shell(
+                                "Windows apps",
+                                query.clone(),
+                                windows_apps_list(content_windows_apps.clone(), &search),
                             ),
                             DesktopModule::BrowserExtensions => module_shell(
                                 "Browser extensions",
@@ -217,6 +225,11 @@ fn module_navigation(selected: Signal<DesktopModule>) -> View {
             selected.clone(),
             DesktopModule::Hunter,
             "Hunter mode",
+        ))
+        .child(nav_button(
+            selected.clone(),
+            DesktopModule::WindowsApps,
+            "Windows apps",
         ))
         .child(nav_button(
             selected.clone(),
@@ -679,6 +692,59 @@ fn hunter_windows_list(
         .gap(6.)
         .child(text(format!(
             "{} windows shown; read-only identity resolution; results are capped at 200",
+            rows.len()
+        )))
+        .children_vec(rows)
+}
+
+fn windows_apps_list(entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>, search: &str) -> View {
+    let filtered = entries
+        .iter()
+        .filter(|entry| {
+            search.is_empty()
+                || entry.name.to_lowercase().contains(search)
+                || entry.publisher.to_lowercase().contains(search)
+                || entry.package_full_name.to_lowercase().contains(search)
+        })
+        .take(200)
+        .cloned()
+        .collect::<Vec<_>>();
+    let rows = filtered
+        .into_iter()
+        .map(|entry| {
+            row()
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .gap(12.)
+                .items_center()
+                .child(
+                    column()
+                        .w_full()
+                        .gap(2.)
+                        .child(text(entry.name).text_size(15.))
+                        .child(text(entry.package_full_name).text_size(12.)),
+                )
+                .child(text(entry.version).w(110.).text_size(12.))
+                .child(
+                    text(if entry.non_removable {
+                        "Protected"
+                    } else if entry.framework {
+                        "Framework"
+                    } else {
+                        "Removable metadata"
+                    })
+                    .w(130.)
+                    .text_size(12.),
+                )
+        })
+        .collect::<Vec<_>>();
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!(
+            "{} apps shown; read-only inventory; results are capped at 200",
             rows.len()
         )))
         .children_vec(rows)
