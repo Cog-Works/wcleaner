@@ -1620,6 +1620,106 @@ unsafe fn wide_pointer_to_string(value: windows_sys::core::PWSTR) -> String {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VendorUninstallInvocation {
+    pub stable_id: String,
+    pub display_name: String,
+    pub program: String,
+    pub arguments: Vec<String>,
+    pub windows_installer: bool,
+    pub quiet_command: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VendorUninstallPlanError {
+    #[error("install entry is missing or ambiguous in the current inventory")]
+    MissingOrAmbiguousInstall,
+    #[error("system components are not eligible for vendor uninstall automation")]
+    SystemComponent,
+    #[error("install entry has no uninstall command")]
+    MissingCommand,
+    #[error("uninstall command is unsafe or unsupported: {0}")]
+    UnsafeCommand(String),
+    #[error("uninstall command parse failed: {0}")]
+    Parse(#[from] VendorCommandError),
+}
+
+pub fn resolve_vendor_uninstall_invocation(
+    entries: &[InstallEntry],
+    stable_id: &str,
+) -> Result<VendorUninstallInvocation, VendorUninstallPlanError> {
+    let mut matches = entries.iter().filter(|entry| entry.stable_id == stable_id);
+    let entry = matches
+        .next()
+        .ok_or(VendorUninstallPlanError::MissingOrAmbiguousInstall)?;
+    if matches.next().is_some() {
+        return Err(VendorUninstallPlanError::MissingOrAmbiguousInstall);
+    }
+    if entry.system_component {
+        return Err(VendorUninstallPlanError::SystemComponent);
+    }
+    let (command, quiet_command) = match (&entry.uninstall_command, &entry.quiet_uninstall_command)
+    {
+        (Some(command), _) => (command.as_str(), false),
+        (None, Some(command)) => (command.as_str(), true),
+        (None, None) => return Err(VendorUninstallPlanError::MissingCommand),
+    };
+    let parsed = parse_vendor_uninstall_command(command)?;
+    if parsed.action != VendorUninstallAction::Uninstall {
+        return Err(VendorUninstallPlanError::UnsafeCommand(
+            "command is repair, modify, or ambiguous rather than uninstall".into(),
+        ));
+    }
+    let executable = std::path::Path::new(&parsed.program);
+    let file_name = executable
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let blocked_interpreters = [
+        "cmd.exe",
+        "cmd",
+        "powershell.exe",
+        "powershell",
+        "pwsh.exe",
+        "pwsh",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+    ];
+    if blocked_interpreters.contains(&file_name.as_str()) {
+        return Err(VendorUninstallPlanError::UnsafeCommand(
+            "command uses a scripting or DLL interpreter".into(),
+        ));
+    }
+    if !parsed.windows_installer {
+        if file_name != "msiexec.exe" && file_name != "msiexec" && !file_name.ends_with(".exe") {
+            return Err(VendorUninstallPlanError::UnsafeCommand(
+                "program is not an executable".into(),
+            ));
+        }
+        if !executable.is_absolute() {
+            return Err(VendorUninstallPlanError::UnsafeCommand(
+                "program path is not absolute".into(),
+            ));
+        }
+        if !executable.is_file() {
+            return Err(VendorUninstallPlanError::UnsafeCommand(
+                "program path does not exist in the current machine state".into(),
+            ));
+        }
+    }
+    Ok(VendorUninstallInvocation {
+        stable_id: entry.stable_id.clone(),
+        display_name: entry.display_name.clone(),
+        program: parsed.program,
+        arguments: parsed.arguments,
+        windows_installer: parsed.windows_installer,
+        quiet_command,
+    })
+}
+
 pub fn browser_profile_roots_for_current_user() -> Vec<wcleaner_browser::BrowserProfileRoot> {
     let mut roots = Vec::new();
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
@@ -2102,6 +2202,38 @@ mod registry_encoding_tests {
     fn bundled_worker_path_uses_fixed_sibling_executable_name() {
         let path = bundled_elevated_worker_path().unwrap();
         assert_eq!(path.file_name().unwrap(), "wcleaner-elevated-worker.exe");
+    }
+
+    #[test]
+    fn vendor_uninstall_resolution_rejects_interpreters_and_repair_commands() {
+        let mut entry = crate::InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Fixture".into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some("cmd.exe /c echo bad".into()),
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: crate::AccountScope::Machine,
+            kind: crate::InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        assert!(matches!(
+            resolve_vendor_uninstall_invocation(&[entry.clone()], "fixture"),
+            Err(VendorUninstallPlanError::UnsafeCommand(_))
+        ));
+        entry.uninstall_command =
+            Some("msiexec.exe /i {00000000-0000-0000-0000-000000000000}".into());
+        assert!(matches!(
+            resolve_vendor_uninstall_invocation(&[entry], "fixture"),
+            Err(VendorUninstallPlanError::UnsafeCommand(_))
+        ));
     }
 
     #[test]

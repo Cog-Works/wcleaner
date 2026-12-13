@@ -14,6 +14,8 @@ Vendor uninstall strings are parsed with the operating system's `CommandLineToAr
 - Commands without a recognizable MSI uninstall intent are `Ambiguous`.
 - Parsing does not execute the vendor command and does not use `cmd.exe`.
 
+The typed worker operation can resolve approved install-entry targets against a fresh inventory snapshot, reject system components, repair/modify/ambiguous MSI commands, script or DLL interpreters, missing executables, relative non-MSI paths, and missing commands, then run each vendor executable without a shell. Direct child exit status is captured and later uninstallers stop after a failing status. Execution is bounded by a 30-minute direct-process timeout.
+
 ## Explicit gaps before WC-20 can close
 
 - No vendor uninstaller is launched yet, including in tests.

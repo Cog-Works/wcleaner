@@ -261,11 +261,20 @@ pub fn validate_privileged_request(
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
         }
+        PrivilegedOperation::RunVendorUninstaller { .. } => {
+            let approved = request
+                .plan
+                .targets
+                .iter()
+                .any(|target| matches!(target, CleanupTarget::InstallEntry { .. }));
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
         PrivilegedOperation::CreateRestorePoint { .. }
         | PrivilegedOperation::RestoreRegistryKey { .. }
         | PrivilegedOperation::RestoreQuarantinedFile { .. }
-        | PrivilegedOperation::DeleteApprovedTargets { .. }
-        | PrivilegedOperation::RunVendorUninstaller { .. } => {}
+        | PrivilegedOperation::DeleteApprovedTargets { .. } => {}
     }
     Ok(())
 }
@@ -593,6 +602,35 @@ mod tests {
             validate_privileged_request(&changed),
             Err(PrivilegedRequestError::Approval(ApprovalError::ChangedPlan))
         );
+    }
+
+    #[test]
+    fn vendor_uninstall_requires_an_install_entry_target() {
+        let plan = plan(AccountScope::Machine);
+        let request = request_for(
+            &plan,
+            PrivilegedOperation::RunVendorUninstaller {
+                operation_id: plan.id.clone(),
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&request),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+
+        let mut install_plan = plan.clone();
+        install_plan.targets = vec![CleanupTarget::InstallEntry {
+            stable_id: "fixture".into(),
+        }];
+        let valid = request_for(
+            &install_plan,
+            PrivilegedOperation::RunVendorUninstaller {
+                operation_id: install_plan.id.clone(),
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
     }
 
     #[test]

@@ -34,6 +34,34 @@ fn file_target_for_path(path: &str) -> CleanupTarget {
     }
 }
 
+fn run_vendor_invocation(
+    invocation: &wcleaner_windows::VendorUninstallInvocation,
+) -> Result<serde_json::Value, String> {
+    let mut child = std::process::Command::new(&invocation.program)
+        .args(&invocation.arguments)
+        .spawn()
+        .map_err(|error| format!("failed to start vendor uninstaller: {error}"))?;
+    for _ in 0..3600 {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(serde_json::json!({
+                    "stable_id": invocation.stable_id,
+                    "display_name": invocation.display_name,
+                    "exit_code": status.code(),
+                    "success": status.success(),
+                    "windows_installer": invocation.windows_installer,
+                    "quiet_command": invocation.quiet_command
+                }));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(500)),
+            Err(error) => return Err(format!("failed while waiting for uninstaller: {error}")),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("vendor uninstaller timed out after 30 minutes".into())
+}
+
 fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
     let vault = backup_vault_path();
     let needs_vault = matches!(
@@ -141,6 +169,51 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 )
                 .map(|manifest| serde_json::json!({"restored_file_backup": manifest.backup_id}))
                 .map_err(|error| error.to_string())
+            })
+        }
+        PrivilegedOperation::RunVendorUninstaller { .. } => {
+            let stable_ids = request
+                .plan
+                .targets
+                .iter()
+                .filter_map(|target| match target {
+                    CleanupTarget::InstallEntry { stable_id } => Some(stable_id.clone()),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            let resolution = wcleaner_windows::discover_desktop_installs()
+                .map_err(|error| error.to_string())
+                .and_then(|entries| {
+                    stable_ids
+                        .iter()
+                        .map(|stable_id| {
+                            wcleaner_windows::resolve_vendor_uninstall_invocation(
+                                &entries, stable_id,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| error.to_string())
+                });
+            resolution.and_then(|invocations| {
+                let mut results = Vec::new();
+                for invocation in invocations {
+                    let result = run_vendor_invocation(&invocation)?;
+                    let failed = result
+                        .get("success")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(false);
+                    results.push(result);
+                    if failed {
+                        return Err(format!(
+                            "vendor uninstaller reported a failing exit status after {} completed item(s)",
+                            results.len()
+                        ));
+                    }
+                }
+                Ok(serde_json::json!({
+                    "vendor_uninstallers": results,
+                    "stopped_after_failure": false
+                }))
             })
         }
         _ => {

@@ -82,3 +82,6 @@ This transport authenticates possession of the per-user session secret; it is no
 
 
 Restore operations first verify backup integrity and require the backup manifest operation ID to equal the approved privileged operation ID. Backup-producing operations do not run unless the fixed vault can be protected with SYSTEM/Administrators-only inheritable full control. Vendor uninstall execution and deletion of approved targets remain unimplemented rather than loosely wired.
+
+
+Vendor uninstall execution is typed to approved install-entry stable IDs, re-resolved from fresh inventory inside the worker rather than accepting client-supplied command text. The current execution policy is intentionally conservative and fail-closed; it does not make vendor uninstall completion equivalent to cleanup completion.
