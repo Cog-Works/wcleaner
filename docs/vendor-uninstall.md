@@ -79,3 +79,10 @@ Pipeline evidence (`uninstall execute --approve --approve-automatic-cleanup --in
 Restore point preflight honestly reported `unavailable` because this Windows Server host lacks the System Restore module (os error 126); the run proceeded only because `--allow-restore-point-unavailable` was explicit. This is correct honest behavior, not a pass.
 
 Still unverified: real vendor uninstallers (MSI/InstallShield/Inno), restart-pending mid-batch resume on a real reboot, standard-user UAC prompt/denial paths, cancellation mid-vendor-run.
+
+
+## Batch and interactive-fallback evidence (synthetic)
+
+A two-item batch with mixed outcomes was executed live: fixture app B (uninstaller exits 0) completed while fixture app C (uninstaller exits 1602, user-cancel) failed — the batch continued past the failure, reported `completed_items: 1, failed_items: 1`, and the CLI exited 1 with a machine-readable `operational_failure` JSON error. Both synthetic uninstallers proved execution via marker files, and the failure payload carried the exact vendor exit code.
+
+Live testing exposed a real bug: the documented rule "cancellation-like exit codes 1602/1223 are never retried" was not implemented — interactive fallback retried the exit-1602 item. Fixed in `failed_install_stable_ids` (filters payload errors containing `exit code 1602`/`exit code 1223`) with regression-test coverage; post-fix live evidence shows `interactive_fallback: null` for the exit-1602 item and no second uninstaller execution.

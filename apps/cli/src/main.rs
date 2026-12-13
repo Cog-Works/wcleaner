@@ -2173,6 +2173,17 @@ fn failed_install_stable_ids(
         .all_operation_items(operation_id)?
         .iter()
         .filter(|item| item.state == "failed")
+        .filter(|item| {
+            // Exit 1602/1223 mean the user cancelled the vendor uninstaller UI;
+            // retrying them interactively would just re-prompt the same refusal.
+            let payload: serde_json::Value =
+                serde_json::from_str(&item.payload_json).unwrap_or_default();
+            let error = payload
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            !error.contains("exit code 1602") && !error.contains("exit code 1223")
+        })
         .filter_map(|item| serde_json::from_str::<serde_json::Value>(&item.target_json).ok())
         .filter_map(|target| {
             target
@@ -6420,12 +6431,16 @@ mod tests {
         let other = wcleaner_core::CleanupTarget::File {
             path: r"C:\Fixture\file.tmp".into(),
         };
+        let cancelled = wcleaner_core::CleanupTarget::InstallEntry {
+            stable_id: "cancelled-app".into(),
+            expected_identity_sha256: "hash".into(),
+        };
         let plan = wcleaner_core::OperationPlan {
             id: "op-fallback".into(),
             module: wcleaner_core::Module::DesktopUninstall,
             account_scope: wcleaner_core::AccountScope::Machine,
             scan_intensity: None,
-            targets: vec![target.clone(), other.clone()],
+            targets: vec![target.clone(), other.clone(), cancelled.clone()],
             requested_by_sid: "S-1-5-18".into(),
             created_epoch_seconds: 1,
         };
@@ -6450,9 +6465,19 @@ mod tests {
                 3,
             )
             .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &cancelled,
+                wcleaner_storage::OperationItemState::Failed,
+                &serde_json::json!({"error":"vendor uninstall failed: vendor uninstaller failed with exit code 1602 after 0 completed item(s)"}),
+                4,
+            )
+            .unwrap();
         assert_eq!(
             failed_install_stable_ids(&store, &plan.id).unwrap(),
-            vec!["failed-app"]
+            vec!["failed-app"],
+            "exit 1602/1223 user cancellations must be excluded from interactive fallback retries"
         );
     }
 
