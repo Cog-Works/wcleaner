@@ -182,6 +182,18 @@ fn default_backup_vault() -> PathBuf {
 #[derive(Subcommand)]
 enum BrowserCommand {
     Extensions,
+    Clean {
+        #[arg(long)]
+        browser: String,
+        #[arg(long)]
+        profile_id: String,
+        #[arg(long)]
+        category: String,
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        approve: bool,
+    },
     HistoryScan {
         #[arg(long, default_value_t = 6)]
         max_depth: usize,
@@ -1154,6 +1166,132 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             println!("{}", serde_json::to_string_pretty(&categories)?);
+        }
+        Command::Browser {
+            command:
+                BrowserCommand::Clean {
+                    browser,
+                    profile_id,
+                    category,
+                    database,
+                    approve,
+                },
+        } => {
+            if !approve {
+                anyhow::bail!(
+                    "browser privacy cleanup requires --approve after reviewing the exact category"
+                );
+            }
+            let roots = wcleaner_windows::browser_profile_roots_for_current_user();
+            let matches = roots
+                .iter()
+                .filter(|root| {
+                    format!("{:?}", root.browser).eq_ignore_ascii_case(&browser)
+                        && root.profile_id == profile_id
+                })
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                anyhow::bail!(
+                    "browser/profile must resolve to exactly one profile, found {}",
+                    matches.len()
+                );
+            }
+            let root = matches[0];
+            let running = wcleaner_windows::browser_processes_running(&root.browser);
+            if !running.is_empty() {
+                anyhow::bail!(
+                    "browser cleanup is blocked while browser processes are running: {:?}",
+                    running
+                        .iter()
+                        .map(|process| process.process_id)
+                        .collect::<Vec<_>>()
+                );
+            }
+            let relative = match root.browser {
+                wcleaner_browser::BrowserKind::Chrome
+                | wcleaner_browser::BrowserKind::Edge
+                | wcleaner_browser::BrowserKind::Opera => match category.as_str() {
+                    "history" => "History",
+                    "cookies" => "Network/Cookies",
+                    "cache" => "Cache",
+                    "code-cache" => "Code Cache",
+                    "local-storage" => "Local Storage",
+                    "session-storage" => "Session Storage",
+                    _ => anyhow::bail!("unsupported Chromium privacy category: {category}"),
+                },
+                wcleaner_browser::BrowserKind::Firefox => match category.as_str() {
+                    "history" => "places.sqlite",
+                    "cookies" => "cookies.sqlite",
+                    "cache" => "cache2",
+                    _ => anyhow::bail!("unsupported Firefox privacy category: {category}"),
+                },
+                wcleaner_browser::BrowserKind::InternetExplorer => {
+                    anyhow::bail!("Internet Explorer privacy cleanup is not implemented")
+                }
+            };
+            let path = root.root.join(relative);
+            if !path.exists() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "already_absent",
+                        "path": path,
+                    }))?
+                );
+                return Ok(());
+            }
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let target = if path.is_dir() {
+                wcleaner_core::CleanupTarget::Directory {
+                    path: path.display().to_string(),
+                }
+            } else {
+                wcleaner_core::CleanupTarget::File {
+                    path: path.display().to_string(),
+                }
+            };
+            let plan = wcleaner_core::OperationPlan {
+                id: format!(
+                    "cli-browser-clean-{}",
+                    wcleaner_core::stable_hex_digest(
+                        format!("{}|{}|{}|{now}", browser, profile_id, category).as_bytes()
+                    )
+                ),
+                module: wcleaner_core::Module::BrowserHistory,
+                account_scope: wcleaner_core::AccountScope::CurrentUser,
+                scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+                targets: vec![target],
+                requested_by_sid: user_sid.clone(),
+                created_epoch_seconds: now,
+            };
+            let approval = wcleaner_core::Approval {
+                operation_id: plan.id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 300,
+            };
+            let mut executor =
+                wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
+                    .map_err(anyhow::Error::msg)?;
+            let running = wcleaner_windows::browser_processes_running(&root.browser);
+            if !running.is_empty() {
+                anyhow::bail!("browser started before cleanup; operation was not executed");
+            }
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let report = wcleaner_engine::execute_plan(
+                &mut store,
+                &plan,
+                &approval,
+                &mut executor,
+                &mut || false,
+                now,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Browser {
             command: BrowserCommand::Extensions,
