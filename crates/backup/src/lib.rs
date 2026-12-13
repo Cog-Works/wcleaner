@@ -462,6 +462,27 @@ pub fn restore_backup_selective_with_security(
         }
     }
 
+    for entry in manifest
+        .entries
+        .iter()
+        .filter(|entry| !entry.is_directory && entry_selected(&entry.relative_path))
+    {
+        let target = if manifest.original_is_directory {
+            destination.join(Path::new(&entry.relative_path))
+        } else {
+            destination.clone()
+        };
+        match fs::symlink_metadata(&target) {
+            Ok(_) => {
+                return Err(BackupError::RestoreTargetExists(
+                    target.display().to_string(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
     if manifest.original_is_directory {
         fs::create_dir_all(&destination)?;
     } else if let Some(parent) = destination.parent() {
@@ -1446,6 +1467,41 @@ mod tests {
             Err(BackupError::EmptySelection)
         ));
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn selective_restore_refuses_nested_conflicts_before_copying() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Fixture Dir");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("one.txt"), "one").unwrap();
+        fs::write(source.join("two.txt"), "two").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-selective-conflict",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("one.txt"), "newer").unwrap();
+        assert!(matches!(
+            restore_backup_selective_with_security(
+                &vault,
+                &manifest.backup_id,
+                None,
+                None,
+                Some(&["one.txt".into(), "two.txt".into()]),
+                true,
+            ),
+            Err(BackupError::RestoreTargetExists(_))
+        ));
+        assert_eq!(fs::read_to_string(source.join("one.txt")).unwrap(), "newer");
+        assert!(!source.join("two.txt").exists());
     }
 
     #[test]
