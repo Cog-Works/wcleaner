@@ -74,6 +74,8 @@ enum Command {
         #[arg(long)]
         baseline: Option<PathBuf>,
         #[arg(long)]
+        fail_on_regression: bool,
+        #[arg(long)]
         now_epoch_seconds: Option<u64>,
     },
 }
@@ -176,6 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             trusted_key_store,
             output,
             baseline,
+            fail_on_regression,
             now_epoch_seconds,
         } => {
             let case_set: BenchmarkCaseSet = serde_json::from_slice(&std::fs::read(cases)?)?;
@@ -227,6 +230,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run.benchmark.total_cases,
                 run.regressions.len()
             );
+            if fail_on_regression && !run.regressions.is_empty() {
+                return Err(format!(
+                    "catalog benchmark regression gate failed: {} regressions",
+                    run.regressions.len()
+                )
+                .into());
+            }
         }
     }
     Ok(())

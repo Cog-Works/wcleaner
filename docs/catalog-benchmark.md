@@ -49,7 +49,7 @@ wcleaner-catalog-benchmark evaluate-matches `
   --baseline previous-report.json
 ```
 
-`evaluate-matches` loads the last usable signed catalog offline, evaluates the schema-versioned benchmark case set, writes a schema-versioned run report, and compares regressions against either a prior run file or a bare `MatchBenchmarkReport` baseline. `catalog/benchmark-cases.example.json` documents the input format only; it is not measured coverage.
+`evaluate-matches` loads the last usable signed catalog offline, evaluates the schema-versioned benchmark case set, writes a schema-versioned run report, and compares regressions against either a prior run file or a bare `MatchBenchmarkReport` baseline. With `--fail-on-regression`, the command still writes the complete report first and then exits nonzero when any previously correct case regressed; without that flag it remains a non-failing operator report. `catalog/benchmark-cases.example.json` documents the input format only; it is not measured coverage.
 
 Passing trusted keys on the command line is an operator/testing convenience. `evaluate-matches` instead accepts exactly one `--trusted-key-store <PATH>` using the schema-one pinning format documented in `docs/catalog-transport.md`; combining or omitting both trust forms fails closed. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
 
@@ -77,6 +77,6 @@ Use exactly one of `--success` or `--failure` with `record-refresh-result`. A su
 ## Remaining WC-58 gaps
 
 - No real comparison benchmark report exists yet because licensed reference installers, exact version pins, reproducible VM capture/replay evidence, and reviewed cleanup observations do not exist.
-- No persistent baseline store or CI regression gate exists yet.
+- No managed persistent baseline store or CI workflow gate exists yet. File-based baselines and explicit nonzero `--fail-on-regression` enforcement exist, but there is no real measured corpus for CI to gate on.
 - No automated refresh scheduler or signed withdrawal publishing automation exists yet; the persistent refresh-failure store is written only by explicit operator commands, and the planner only prepares an operator-reviewed manifest handoff.
 - Long-tail coverage cannot be claimed until exact references are acquired lawfully and measured; the current corpus only ensures that long-tail misses are visible when measurement exists.
