@@ -3,6 +3,7 @@ members = [
     "crates/backup",
     "crates/browser",
     "crates/catalog",
+    "crates/catalog-matching",
     "crates/catalog-pipeline",
     "crates/engine",
     "crates/exporters",

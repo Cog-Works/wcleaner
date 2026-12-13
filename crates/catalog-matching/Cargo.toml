@@ -1,0 +1,15 @@
+[package]
+name = "wcleaner-catalog-matching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+wcleaner-catalog.workspace = true
+wcleaner-tracing.workspace = true
+
+[dev-dependencies]
+wcleaner-core.workspace = true

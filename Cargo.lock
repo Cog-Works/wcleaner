@@ -4038,6 +4038,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcleaner-catalog-matching"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "wcleaner-catalog",
+ "wcleaner-core",
+ "wcleaner-tracing",
+]
+
+[[package]]
 name = "wcleaner-catalog-pipeline"
 version = "0.1.0"
 dependencies = [

@@ -102,6 +102,8 @@ pub struct CachedCatalog {
     pub index_version: u64,
     pub freshness: CatalogFreshness,
     pub records: Vec<CatalogRecord>,
+    pub revoked_records: Vec<CatalogRecord>,
+    pub revoked_record_ids: BTreeSet<String>,
     pub issues: Vec<String>,
 }
 
@@ -443,22 +445,30 @@ impl CatalogCache {
         };
 
         let mut records = Vec::new();
+        let mut revoked_records = Vec::new();
         let mut issues = Vec::new();
         for descriptor in &index.payload.bundles {
             match self.load_validated_bundle(descriptor) {
                 Ok(bundle) => {
-                    records.extend(bundle.records.into_iter().filter(|record| {
-                        !index.payload.revoked_record_ids.contains(&record.record_id)
-                    }));
+                    for record in bundle.records {
+                        if index.payload.revoked_record_ids.contains(&record.record_id) {
+                            revoked_records.push(record);
+                        } else {
+                            records.push(record);
+                        }
+                    }
                 }
                 Err(error) => issues.push(format!("{}: {error}", descriptor.bundle_id)),
             }
         }
         records.sort_by(|left, right| left.record_id.cmp(&right.record_id));
+        revoked_records.sort_by(|left, right| left.record_id.cmp(&right.record_id));
         Ok(CachedCatalog {
             index_version: index.payload.index_version,
             freshness: index.freshness,
             records,
+            revoked_records,
+            revoked_record_ids: index.payload.revoked_record_ids.clone(),
             issues,
         })
     }
