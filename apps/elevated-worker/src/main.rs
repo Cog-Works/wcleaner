@@ -336,6 +336,20 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 if registry_backups.contains_key(&backup_key) {
                     continue;
                 }
+                match wcleaner_windows::registry_key_exists(view, key_path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        registry_backups.insert(backup_key, "already_absent".to_string());
+                        continue;
+                    }
+                    Err(error) => {
+                        return serde_json::json!({
+                            "status": "failed",
+                            "operation": request.operation,
+                            "detail": format!("registry target revalidation failed before mutation: {error}")
+                        });
+                    }
+                }
                 let backup = wcleaner_backup::registry::backup_registry_key(
                     &registry_io,
                     &vault,
@@ -429,9 +443,19 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     }
                 }
             }
+            let registry_backup_results = registry_backups
+                .into_iter()
+                .map(|((key_path, view), backup_id)| {
+                    serde_json::json!({
+                        "key_path": key_path,
+                        "view": view,
+                        "backup_id": backup_id,
+                    })
+                })
+                .collect::<Vec<_>>();
             Ok(serde_json::json!({
                 "completed_targets": results,
-                "registry_backups": registry_backups
+                "registry_backups": registry_backup_results
             }))
         }
         PrivilegedOperation::RunVendorUninstaller { .. } => {

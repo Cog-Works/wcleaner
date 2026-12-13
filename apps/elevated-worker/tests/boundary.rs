@@ -2,7 +2,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use wcleaner_core::{
     AccountScope, Approval, CleanupTarget, Module, OperationPlan, PrivilegedOperation,
-    PrivilegedRequest, ScanIntensity::Safe,
+    PrivilegedRequest, RegistryView, ScanIntensity::Safe,
 };
 
 fn valid_request(path: &std::path::Path) -> PrivilegedRequest {
@@ -13,6 +13,36 @@ fn valid_request(path: &std::path::Path) -> PrivilegedRequest {
         scan_intensity: Some(Safe),
         targets: vec![CleanupTarget::File {
             path: path.display().to_string(),
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::DeleteApprovedTargets {
+            operation_id: plan.id.clone(),
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    }
+}
+
+fn missing_registry_request() -> PrivilegedRequest {
+    let plan = OperationPlan {
+        id: "op-missing-registry".into(),
+        module: Module::DesktopUninstall,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::RegistryKey {
+            path: r"HKCU\Software\WCleanerMissingFixtureForIdempotence".into(),
+            view: RegistryView::X64,
         }],
         requested_by_sid: "S-1-5-user".into(),
         created_epoch_seconds: 10,
@@ -108,6 +138,17 @@ fn worker_treats_already_absent_batch_file_as_noop() {
     assert!(output.contains(r#""status":"completed""#), "{output}");
     assert!(output.contains("already_absent"), "{output}");
     assert!(!missing.exists(), "missing target must not be created");
+}
+
+#[test]
+fn worker_treats_already_absent_registry_key_as_noop() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = serde_json::to_string(&missing_registry_request()).unwrap()
+        + "
+";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"completed""#), "{output}");
+    assert!(output.contains("already_absent"), "{output}");
 }
 
 fn wait_for_port(secret_path: &std::path::Path) -> u16 {

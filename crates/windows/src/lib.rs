@@ -1332,6 +1332,15 @@ fn validate_registry_delete_path(key_path: &str) -> Result<(), RegistryDeleteErr
     Ok(())
 }
 
+pub fn registry_key_exists(view: &RegistryView, key_path: &str) -> Result<bool, String> {
+    validate_registry_delete_path(key_path).map_err(|error| error.to_string())?;
+    match open_registry_path_raw(view, key_path, false) {
+        Ok(_) => Ok(true),
+        Err(error) if registry_error_is_not_found(&error) => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn delete_registry_key(view: &RegistryView, key_path: &str) -> Result<(), RegistryDeleteError> {
     validate_registry_delete_path(key_path)?;
     match open_registry_path_raw(view, key_path, false) {
