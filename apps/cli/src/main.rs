@@ -103,6 +103,18 @@ enum WindowsAppsCommand {
         #[arg(long = "match")]
         match_patterns: Vec<String>,
     },
+    Export {
+        #[arg(long = "match")]
+        match_patterns: Vec<String>,
+        #[arg(long, value_enum, default_value_t = InventoryOutputFormat::Json)]
+        format: InventoryOutputFormat,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     PlanReset {
         #[arg(long, required = true)]
         package_full_name: Vec<String>,
@@ -1212,6 +1224,51 @@ fn office_history_targets(category: &str) -> anyhow::Result<Vec<wcleaner_core::C
         ))),
     }
 }
+
+fn store_app_matches(entry: &wcleaner_windows::StoreAppEntry, patterns: &[String]) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|pattern| {
+            wcleaner_exporters::wildcard_matches(pattern, &entry.name)
+                || wcleaner_exporters::wildcard_matches(pattern, &entry.package_full_name)
+                || wcleaner_exporters::wildcard_matches(pattern, &entry.publisher)
+                || entry
+                    .install_location
+                    .as_deref()
+                    .is_some_and(|path| wcleaner_exporters::wildcard_matches(pattern, path))
+        })
+}
+
+fn store_app_export_row(entry: &wcleaner_windows::StoreAppEntry) -> Vec<String> {
+    vec![
+        wcleaner_windows::store_app_identity_sha256(entry),
+        entry.name.clone(),
+        entry.package_full_name.clone(),
+        entry.version.clone(),
+        entry.publisher.clone(),
+        entry.install_location.clone().unwrap_or_default(),
+        entry.framework.to_string(),
+        entry.resource_package.to_string(),
+        entry.non_removable.to_string(),
+        entry.system_app.to_string(),
+        entry.signature_kind.to_string(),
+        entry.dependencies.join(";"),
+    ]
+}
+
+const STORE_APP_EXPORT_HEADERS: [&str; 12] = [
+    "Identity SHA256",
+    "Name",
+    "Package Full Name",
+    "Version",
+    "Publisher",
+    "Install Location",
+    "Framework",
+    "Resource Package",
+    "Non Removable",
+    "System App",
+    "Signature Kind",
+    "Dependencies",
+];
 
 fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
     if patterns.is_empty() {
@@ -3273,18 +3330,54 @@ fn run() -> anyhow::Result<()> {
             let entries = wcleaner_windows::discover_store_apps()
                 .map_err(|error| anyhow::anyhow!(error))?
                 .into_iter()
-                .filter(|entry| {
-                    match_patterns.is_empty()
-                        || match_patterns.iter().any(|pattern| {
-                            wcleaner_exporters::wildcard_matches(pattern, &entry.name)
-                                || wcleaner_exporters::wildcard_matches(
-                                    pattern,
-                                    &entry.package_full_name,
-                                )
-                        })
-                })
+                .filter(|entry| store_app_matches(entry, &match_patterns))
                 .collect::<Vec<_>>();
             println!("{}", serde_json::to_string_pretty(&entries)?);
+        }
+        Command::WindowsApps {
+            command:
+                WindowsAppsCommand::Export {
+                    match_patterns,
+                    format,
+                    output,
+                    offset,
+                    limit,
+                },
+        } => {
+            let entries = wcleaner_windows::discover_store_apps()
+                .map_err(|error| anyhow::anyhow!(error))?
+                .into_iter()
+                .filter(|entry| store_app_matches(entry, &match_patterns))
+                .skip(offset)
+                .take(limit.unwrap_or(usize::MAX))
+                .collect::<Vec<_>>();
+            let contents = match format {
+                InventoryOutputFormat::Json => serde_json::to_string_pretty(&entries)?,
+                InventoryOutputFormat::Txt
+                | InventoryOutputFormat::Html
+                | InventoryOutputFormat::Xls => {
+                    let rows = entries.iter().map(store_app_export_row).collect::<Vec<_>>();
+                    let export_format = match format {
+                        InventoryOutputFormat::Txt => {
+                            wcleaner_exporters::InventoryExportFormat::Txt
+                        }
+                        InventoryOutputFormat::Html => {
+                            wcleaner_exporters::InventoryExportFormat::Html
+                        }
+                        InventoryOutputFormat::Xls => {
+                            wcleaner_exporters::InventoryExportFormat::Xls
+                        }
+                        InventoryOutputFormat::Json => unreachable!(),
+                    };
+                    wcleaner_exporters::export_table(
+                        &STORE_APP_EXPORT_HEADERS,
+                        &rows,
+                        export_format,
+                    )
+                }
+            };
+            std::fs::write(&output, contents)
+                .with_context(|| format!("failed to write {}", output.display()))?;
         }
         Command::WindowsApps {
             command: WindowsAppsCommand::PlanReset { package_full_name },

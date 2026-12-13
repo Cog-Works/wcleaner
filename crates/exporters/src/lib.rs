@@ -105,10 +105,19 @@ pub fn inventory_rows(entries: &[InstallEntry]) -> Vec<InventoryExportRow> {
 }
 
 pub fn export_inventory(rows: &[InventoryExportRow], format: InventoryExportFormat) -> String {
+    let values = rows.iter().map(row_values).collect::<Vec<_>>();
+    export_table(&HEADERS, &values, format)
+}
+
+pub fn export_table(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    format: InventoryExportFormat,
+) -> String {
     match format {
-        InventoryExportFormat::Txt => inventory_txt(rows),
-        InventoryExportFormat::Html => inventory_html(rows),
-        InventoryExportFormat::Xls => inventory_xls(rows),
+        InventoryExportFormat::Txt => table_txt(headers, rows),
+        InventoryExportFormat::Html => table_html(headers, rows),
+        InventoryExportFormat::Xls => table_xls(headers, rows),
     }
 }
 
@@ -148,12 +157,11 @@ fn row_values(row: &InventoryExportRow) -> Vec<String> {
     ]
 }
 
-fn inventory_txt(rows: &[InventoryExportRow]) -> String {
-    let mut output = HEADERS.join("\t") + "\n";
+fn table_txt(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut output = headers.join("\t") + "\n";
     for row in rows {
         output.push_str(
-            &row_values(row)
-                .iter()
+            &row.iter()
                 .map(|value| sanitize_text_cell(value))
                 .collect::<Vec<_>>()
                 .join("\t"),
@@ -163,18 +171,18 @@ fn inventory_txt(rows: &[InventoryExportRow]) -> String {
     output
 }
 
-fn inventory_html(rows: &[InventoryExportRow]) -> String {
+fn table_html(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut output = String::from(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>WCleaner inventory</title></head><body><table><thead><tr>",
     );
-    for header in HEADERS {
+    for header in headers {
         output.push_str(&format!("<th>{}</th>", escape_html(header)));
     }
     output.push_str("</tr></thead><tbody>");
     for row in rows {
         output.push_str("<tr>");
-        for value in row_values(row) {
-            output.push_str(&format!("<td>{}</td>", escape_html(&value)));
+        for value in row {
+            output.push_str(&format!("<td>{}</td>", escape_html(value)));
         }
         output.push_str("</tr>");
     }
@@ -182,19 +190,19 @@ fn inventory_html(rows: &[InventoryExportRow]) -> String {
     output
 }
 
-fn inventory_xls(rows: &[InventoryExportRow]) -> String {
+fn table_xls(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut output = String::from(
-        r#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="Installed"><Table>"#,
+        r#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="Inventory"><Table>"#,
     );
     output.push_str("<Row>");
-    for header in HEADERS {
+    for header in headers {
         output.push_str(&spreadsheet_cell(header));
     }
     output.push_str("</Row>");
     for row in rows {
         output.push_str("<Row>");
-        for value in row_values(row) {
-            output.push_str(&spreadsheet_cell(&formula_safe(&value)));
+        for value in row {
+            output.push_str(&spreadsheet_cell(&formula_safe(value)));
         }
         output.push_str("</Row>");
     }
@@ -284,5 +292,20 @@ mod tests {
         let txt = export_inventory(&[row], InventoryExportFormat::Txt);
         assert!(!txt.contains("\n<unicode"));
         assert!(txt.contains("unicode-ー"));
+    }
+    #[test]
+    fn generic_table_export_uses_same_escaping_rules() {
+        let rows = vec![vec![
+            "=name
+unicode-ー"
+                .into(),
+            "A&B".into(),
+        ]];
+        let txt = export_table(&["Name", "Publisher"], &rows, InventoryExportFormat::Txt);
+        assert!(txt.contains("=name unicode-ー"));
+        let html = export_table(&["Name", "Publisher"], &rows, InventoryExportFormat::Html);
+        assert!(html.contains("A&amp;B"));
+        let xls = export_table(&["Name", "Publisher"], &rows, InventoryExportFormat::Xls);
+        assert!(xls.contains("&#39;=name"));
     }
 }
