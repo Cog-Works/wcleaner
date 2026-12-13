@@ -18,9 +18,9 @@ The typed worker operation can resolve approved install-entry targets against a 
 
 ## Explicit gaps before WC-20 can close
 
-- No vendor uninstaller is launched yet, including in tests.
-- Detached launcher tracking, child-process observation, exit/reboot mapping, cancellation mapping, preflight integration, and post-uninstall outcome evidence are not implemented.
-- Environment-variable expansion, relative executable resolution, missing executable validation, and signer/trust policy are not implemented.
+- No real vendor uninstaller has been launched in validation; destructive execution remains limited to disposable VM fixtures.
+- Detached launcher tracking, child-process observation, complete cancellation mapping, and post-uninstall outcome evidence are not implemented.
+- Environment-variable expansion, relative executable resolution, and signer/trust policy are not implemented.
 - Real quoted-path, absent-command, detached-launcher, cancellation, failure, and reboot fixtures require the disposable VM lab.
 
 The engine now has a journaled vendor-uninstall stage that accepts only install-entry targets, validates approval before mutation, records in-progress/completed/failed checkpoints, and rejects mixed leftover-cleanup targets. Unit tests cover successful journaling and mixed-target rejection without running a real uninstaller. `wcleaner-cli uninstall execute-vendor` exposes that stage behind explicit `--approve`; omitting approval was locally verified to fail before inventory, worker launch, database mutation, or uninstall execution. Post-uninstall leftover scanning/execution still requires separate guided review and is not implied by vendor completion.
@@ -38,4 +38,10 @@ A vendor reboot-required outcome now records approximate boot-time evidence in t
 `wcleaner-cli uninstall forced-scan` is a read-only scan-only foundation for WC-30. It requires exactly one target form: `--exact-name` for a registered install display name or `--path` for an exact executable/folder path, including paths that have no registered uninstaller. Exact-name resolution is case-insensitive and exits 4 when zero or multiple registered entries match. Exact-path scans use low-confidence ownership evidence, so files remain manual-review candidates rather than automatic cleanup selections. Output includes file/registry preview counts, exact automatic target count, truncation/cancellation state, `scan_only: true`, and `mutation_enabled: false`.
 
 Disposable-path evidence on Windows Server 2022 x64: a synthetic orphan folder containing an executable and temporary data scanned successfully with 4 candidates, 11 reclaimable bytes, zero automatic cleanup targets, manual-review dispositions, and exit 0; omitting both target forms exited 4 before scanning. Mutation, ambiguous orphan identity resolution beyond exact registered names, catalog log lookup, and unrelated similarly named negative-control validation remain unimplemented.
+
+## Forced MSI removal foundation
+
+`wcleaner-cli uninstall execute-vendor --forced-msi` is an explicit typed variant for Windows Installer entries whose registered default action may be repair/modify or whose normal uninstall command is unsuitable. Resolution requires exactly one non-system `InstallKind::Msi` entry with a valid product code, canonicalizes that product code, and generates the supported removal invocation `msiexec.exe /x{PRODUCT-GUID}` rather than reusing a repair/modify command. Fresh inventory revalidation still compares the approved install identity hash before the worker runs anything.
+
+Unit evidence covers repair-action input conversion to `/x`, exact revalidation, non-MSI rejection, missing/malformed product-code rejection, and worker fail-closed behavior for a missing product identity. CLI smoke evidence on Windows Server 2022 x64: a missing stable ID with `--forced-msi --approve` exited 4 before worker launch, and omitting `--approve` exited 3. No real MSI removal, cached-installer missing case, busy-installer case, reboot, or shared-component fixture has been run; those still require disposable VMs.
 

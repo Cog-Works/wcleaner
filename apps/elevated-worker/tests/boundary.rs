@@ -465,3 +465,42 @@ fn worker_rejects_startup_addition_outside_run_keys_before_mutation() {
     assert!(output.contains(r#""status":"failed""#), "{output}");
     assert!(output.contains("limited to HKLM/HKCU Run"), "{output}");
 }
+
+#[test]
+fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = OperationPlan {
+        id: "op-forced-msi-missing".into(),
+        module: Module::DesktopUninstall,
+        account_scope: AccountScope::Machine,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::InstallEntry {
+            stable_id: "definitely-missing-msi-product".into(),
+            expected_identity_sha256: "missing-identity".into(),
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::RunForcedMsiUninstaller {
+            operation_id: plan.id.clone(),
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("changed or disappeared") || output.contains("missing or ambiguous"),
+        "missing forced-MSI identity must fail before execution: {output}"
+    );
+}

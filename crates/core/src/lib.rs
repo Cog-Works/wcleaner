@@ -295,6 +295,9 @@ pub enum PrivilegedOperation {
     RunVendorUninstaller {
         operation_id: OperationId,
     },
+    RunForcedMsiUninstaller {
+        operation_id: OperationId,
+    },
 }
 
 impl PrivilegedOperation {
@@ -312,7 +315,8 @@ impl PrivilegedOperation {
             | Self::AddStartupEntry { operation_id, .. }
             | Self::RemoveStartupEntry { operation_id, .. }
             | Self::RemoveStartupFolderEntry { operation_id, .. }
-            | Self::RunVendorUninstaller { operation_id } => operation_id,
+            | Self::RunVendorUninstaller { operation_id }
+            | Self::RunForcedMsiUninstaller { operation_id } => operation_id,
         }
     }
 }
@@ -528,7 +532,8 @@ pub fn validate_privileged_request(
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
         }
-        PrivilegedOperation::RunVendorUninstaller { .. } => {
+        PrivilegedOperation::RunVendorUninstaller { .. }
+        | PrivilegedOperation::RunForcedMsiUninstaller { .. } => {
             let approved = request
                 .plan
                 .targets
@@ -1106,6 +1111,14 @@ mod tests {
             100,
         );
         validate_privileged_request(&valid).unwrap();
+        let forced_valid = request_for(
+            &install_plan,
+            PrivilegedOperation::RunForcedMsiUninstaller {
+                operation_id: install_plan.id.clone(),
+            },
+            100,
+        );
+        validate_privileged_request(&forced_valid).unwrap();
     }
 
     #[test]

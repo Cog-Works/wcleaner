@@ -2040,6 +2040,8 @@ pub enum VendorUninstallPlanError {
     UnsafeCommand(String),
     #[error("uninstall command parse failed: {0}")]
     Parse(#[from] VendorCommandError),
+    #[error("forced MSI removal requires a valid MSI product code")]
+    MissingOrInvalidProductCode,
     #[error("install entry changed or disappeared after approval: {0}")]
     TargetChanged(String),
 }
@@ -2120,6 +2122,62 @@ pub fn resolve_vendor_uninstall_invocation(
     })
 }
 
+fn canonical_msi_product_code(product_id: &str) -> Option<String> {
+    let trimmed = product_id.trim();
+    let inner = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        &trimmed[1..trimmed.len().saturating_sub(1)]
+    } else {
+        trimmed
+    };
+    if inner.len() != 36 {
+        return None;
+    }
+    for (index, character) in inner.chars().enumerate() {
+        let valid = match index {
+            8 | 13 | 18 | 23 => character == '-',
+            _ => character.is_ascii_hexdigit(),
+        };
+        if !valid {
+            return None;
+        }
+    }
+    Some(format!("{{{}}}", inner.to_ascii_uppercase()))
+}
+
+pub fn resolve_forced_msi_uninstall_invocation(
+    entries: &[InstallEntry],
+    stable_id: &str,
+) -> Result<VendorUninstallInvocation, VendorUninstallPlanError> {
+    let mut matches = entries.iter().filter(|entry| entry.stable_id == stable_id);
+    let entry = matches
+        .next()
+        .ok_or(VendorUninstallPlanError::MissingOrAmbiguousInstall)?;
+    if matches.next().is_some() {
+        return Err(VendorUninstallPlanError::MissingOrAmbiguousInstall);
+    }
+    if entry.system_component {
+        return Err(VendorUninstallPlanError::SystemComponent);
+    }
+    if entry.kind != InstallKind::Msi {
+        return Err(VendorUninstallPlanError::UnsafeCommand(
+            "forced MSI removal applies only to Windows Installer entries".into(),
+        ));
+    }
+    let product_code = entry
+        .product_id
+        .as_deref()
+        .and_then(canonical_msi_product_code)
+        .ok_or(VendorUninstallPlanError::MissingOrInvalidProductCode)?;
+    Ok(VendorUninstallInvocation {
+        stable_id: entry.stable_id.clone(),
+        display_name: entry.display_name.clone(),
+        program: "msiexec.exe".into(),
+        arguments: vec![format!("/x{product_code}")],
+        windows_installer: true,
+        quiet_command: false,
+    })
+}
+
 pub fn resolve_revalidated_vendor_uninstall_invocations(
     entries: &[InstallEntry],
     targets: &[(String, String)],
@@ -2135,6 +2193,25 @@ pub fn resolve_revalidated_vendor_uninstall_invocations(
                 return Err(VendorUninstallPlanError::TargetChanged(stable_id.clone()));
             }
             resolve_vendor_uninstall_invocation(entries, stable_id)
+        })
+        .collect()
+}
+
+pub fn resolve_revalidated_forced_msi_uninstall_invocations(
+    entries: &[InstallEntry],
+    targets: &[(String, String)],
+) -> Result<Vec<VendorUninstallInvocation>, VendorUninstallPlanError> {
+    targets
+        .iter()
+        .map(|(stable_id, expected_identity_sha256)| {
+            let current = entries
+                .iter()
+                .find(|entry| &entry.stable_id == stable_id)
+                .ok_or_else(|| VendorUninstallPlanError::TargetChanged(stable_id.clone()))?;
+            if wcleaner_core::install_entry_identity_hash(current) != *expected_identity_sha256 {
+                return Err(VendorUninstallPlanError::TargetChanged(stable_id.clone()));
+            }
+            resolve_forced_msi_uninstall_invocation(entries, stable_id)
         })
         .collect()
 }
@@ -3943,6 +4020,82 @@ mod registry_encoding_tests {
             system_component: false,
             hidden: false,
         }
+    }
+
+    #[test]
+    fn forced_msi_resolution_uses_product_code_removal_path() {
+        let entry = crate::InstallEntry {
+            stable_id: "fixture-msi".into(),
+            display_name: "Fixture MSI".into(),
+            version: Some("1.0".into()),
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some("msiexec.exe /i{12345678-1234-1234-1234-123456789ABC}".into()),
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: Some("{12345678-1234-1234-1234-123456789abc}".into()),
+            owner_sid: None,
+            registry_view: None,
+            account_scope: crate::AccountScope::Machine,
+            kind: crate::InstallKind::Msi,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let resolved =
+            resolve_forced_msi_uninstall_invocation(std::slice::from_ref(&entry), "fixture-msi")
+                .unwrap();
+        assert_eq!(resolved.program, "msiexec.exe");
+        assert_eq!(
+            resolved.arguments,
+            vec!["/x{12345678-1234-1234-1234-123456789ABC}"]
+        );
+        assert!(resolved.windows_installer);
+
+        let hash = wcleaner_core::install_entry_identity_hash(&entry);
+        let revalidated = resolve_revalidated_forced_msi_uninstall_invocations(
+            std::slice::from_ref(&entry),
+            &[("fixture-msi".into(), hash)],
+        )
+        .unwrap();
+        assert_eq!(revalidated.len(), 1);
+    }
+
+    #[test]
+    fn forced_msi_resolution_rejects_non_msi_and_invalid_product_codes() {
+        let mut entry = crate::InstallEntry {
+            stable_id: "fixture-msi".into(),
+            display_name: "Fixture MSI".into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some("msiexec.exe /i{12345678-1234-1234-1234-123456789ABC}".into()),
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: crate::AccountScope::Machine,
+            kind: crate::InstallKind::Msi,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        assert!(matches!(
+            resolve_forced_msi_uninstall_invocation(std::slice::from_ref(&entry), "fixture-msi"),
+            Err(VendorUninstallPlanError::MissingOrInvalidProductCode)
+        ));
+        entry.product_id = Some("not-a-guid".into());
+        assert!(matches!(
+            resolve_forced_msi_uninstall_invocation(std::slice::from_ref(&entry), "fixture-msi"),
+            Err(VendorUninstallPlanError::MissingOrInvalidProductCode)
+        ));
+        entry.product_id = Some("{12345678-1234-1234-1234-123456789ABC}".into());
+        entry.kind = crate::InstallKind::Exe;
+        assert!(matches!(
+            resolve_forced_msi_uninstall_invocation(std::slice::from_ref(&entry), "fixture-msi"),
+            Err(VendorUninstallPlanError::UnsafeCommand(_))
+        ));
     }
 
     #[test]

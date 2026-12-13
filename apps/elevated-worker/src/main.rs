@@ -779,7 +779,8 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "startup_approved_backup_id": startup_approved_backup_id,
             }))
         })(),
-        PrivilegedOperation::RunVendorUninstaller { .. } => {
+        PrivilegedOperation::RunVendorUninstaller { .. }
+        | PrivilegedOperation::RunForcedMsiUninstaller { .. } => {
             let install_targets = request
                 .plan
                 .targets
@@ -792,13 +793,23 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     _ => None,
                 })
                 .collect::<std::collections::BTreeSet<_>>();
+            let forced_msi = matches!(
+                request.operation,
+                PrivilegedOperation::RunForcedMsiUninstaller { .. }
+            );
             let resolution = wcleaner_windows::discover_desktop_installs()
                 .map_err(|error| error.to_string())
                 .and_then(|entries| {
-                    wcleaner_windows::resolve_revalidated_vendor_uninstall_invocations(
-                        &entries,
-                        &install_targets.into_iter().collect::<Vec<_>>(),
-                    )
+                    let targets = install_targets.into_iter().collect::<Vec<_>>();
+                    if forced_msi {
+                        wcleaner_windows::resolve_revalidated_forced_msi_uninstall_invocations(
+                            &entries, &targets,
+                        )
+                    } else {
+                        wcleaner_windows::resolve_revalidated_vendor_uninstall_invocations(
+                            &entries, &targets,
+                        )
+                    }
                     .map_err(|error| error.to_string())
                 });
             resolution.and_then(|invocations| {

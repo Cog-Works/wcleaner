@@ -117,6 +117,17 @@ impl ElevatedItemExecutor {
     }
 
     pub fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String> {
+        self.run_install_entry_operation(false)
+    }
+
+    pub fn run_forced_msi_uninstaller(&mut self) -> Result<serde_json::Value, String> {
+        self.run_install_entry_operation(true)
+    }
+
+    fn run_install_entry_operation(
+        &mut self,
+        forced_msi: bool,
+    ) -> Result<serde_json::Value, String> {
         if !self
             .plan
             .targets
@@ -125,12 +136,19 @@ impl ElevatedItemExecutor {
         {
             return Err("vendor uninstall plan contains no install entry target".into());
         }
+        let operation = if forced_msi {
+            PrivilegedOperation::RunForcedMsiUninstaller {
+                operation_id: self.plan.id.clone(),
+            }
+        } else {
+            PrivilegedOperation::RunVendorUninstaller {
+                operation_id: self.plan.id.clone(),
+            }
+        };
         let request = PrivilegedRequest {
             plan: self.plan.clone(),
             approval: self.approval.clone(),
-            operation: PrivilegedOperation::RunVendorUninstaller {
-                operation_id: self.plan.id.clone(),
-            },
+            operation,
             executing_user_sid: self.plan.requested_by_sid.clone(),
             now_epoch_seconds: self.now_epoch_seconds,
         };
@@ -159,11 +177,19 @@ fn json_contains_reboot_required(value: &serde_json::Value) -> bool {
 
 pub trait VendorUninstallExecutor {
     fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String>;
+
+    fn run_forced_msi_uninstaller(&mut self) -> Result<serde_json::Value, String> {
+        Err("forced MSI uninstall execution is not implemented".into())
+    }
 }
 
 impl VendorUninstallExecutor for ElevatedItemExecutor {
     fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String> {
         ElevatedItemExecutor::run_vendor_uninstaller(self)
+    }
+
+    fn run_forced_msi_uninstaller(&mut self) -> Result<serde_json::Value, String> {
+        ElevatedItemExecutor::run_forced_msi_uninstaller(self)
     }
 }
 
@@ -174,6 +200,45 @@ pub fn execute_vendor_uninstall_stage(
     executor: &mut dyn VendorUninstallExecutor,
     should_cancel: &mut dyn FnMut() -> bool,
     now_epoch_seconds: u64,
+) -> Result<ExecutionReport, EngineError> {
+    execute_vendor_uninstall_stage_with_mode(
+        store,
+        plan,
+        approval,
+        executor,
+        should_cancel,
+        now_epoch_seconds,
+        false,
+    )
+}
+
+pub fn execute_forced_msi_uninstall_stage(
+    store: &mut Store,
+    plan: &OperationPlan,
+    approval: &Approval,
+    executor: &mut dyn VendorUninstallExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+) -> Result<ExecutionReport, EngineError> {
+    execute_vendor_uninstall_stage_with_mode(
+        store,
+        plan,
+        approval,
+        executor,
+        should_cancel,
+        now_epoch_seconds,
+        true,
+    )
+}
+
+fn execute_vendor_uninstall_stage_with_mode(
+    store: &mut Store,
+    plan: &OperationPlan,
+    approval: &Approval,
+    executor: &mut dyn VendorUninstallExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+    forced_msi: bool,
 ) -> Result<ExecutionReport, EngineError> {
     approval
         .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
@@ -214,7 +279,12 @@ pub fn execute_vendor_uninstall_stage(
             &serde_json::json!({"stage":"vendor_uninstall"}),
             now_epoch_seconds + 1,
         )?;
-        match executor.run_vendor_uninstaller() {
+        let execution = if forced_msi {
+            executor.run_forced_msi_uninstaller()
+        } else {
+            executor.run_vendor_uninstaller()
+        };
+        match execution {
             Ok(result) => {
                 let mut result = result;
                 let reboot_required = json_contains_reboot_required(&result);

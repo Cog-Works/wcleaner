@@ -551,6 +551,8 @@ enum UninstallCommand {
         #[arg(long)]
         approve: bool,
         #[arg(long)]
+        forced_msi: bool,
+        #[arg(long)]
         allow_restore_point_unavailable: bool,
     },
     Plan {
@@ -1195,6 +1197,7 @@ fn run() -> anyhow::Result<()> {
                     stable_id,
                     database,
                     approve,
+                    forced_msi,
                     allow_restore_point_unavailable,
                 },
         } => {
@@ -1215,8 +1218,16 @@ fn run() -> anyhow::Result<()> {
                 )));
             }
             let entry = matches[0];
-            wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id)
+            if forced_msi {
+                wcleaner_windows::resolve_forced_msi_uninstall_invocation(
+                    &entries,
+                    &entry.stable_id,
+                )
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            } else {
+                wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            }
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
             let now = std::time::SystemTime::now()
@@ -1260,18 +1271,30 @@ fn run() -> anyhow::Result<()> {
                 }
             };
             let mut store = wcleaner_storage::Store::open(&database)?;
-            let report = wcleaner_engine::execute_vendor_uninstall_stage(
-                &mut store,
-                &plan,
-                &approval,
-                &mut executor,
-                &mut || false,
-                now,
-            )?;
+            let report = if forced_msi {
+                wcleaner_engine::execute_forced_msi_uninstall_stage(
+                    &mut store,
+                    &plan,
+                    &approval,
+                    &mut executor,
+                    &mut || false,
+                    now,
+                )?
+            } else {
+                wcleaner_engine::execute_vendor_uninstall_stage(
+                    &mut store,
+                    &plan,
+                    &approval,
+                    &mut executor,
+                    &mut || false,
+                    now,
+                )?
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "restore_point": restore_point,
+                    "forced_msi": forced_msi,
                     "vendor": report,
                 }))?
             );
