@@ -4436,6 +4436,7 @@ dependencies = [
  "tempfile",
  "tracing-subscriber",
  "wcleaner-backup",
+ "wcleaner-browser",
  "wcleaner-core",
  "wcleaner-windows",
  "windows",

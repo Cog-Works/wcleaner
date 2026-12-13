@@ -490,8 +490,189 @@ pub fn discover_firefox_profile_roots(profiles_root: &Path) -> Vec<BrowserProfil
     profiles
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct FirefoxExtensionRemovalPlan {
+    pub extension_id: String,
+    pub removed_entry: serde_json::Value,
+    pub updated_extensions_json: String,
+    pub remaining_extension_ids: Vec<String>,
+    pub addon_count_before: usize,
+}
+
+pub fn removable_firefox_location(location: Option<&str>) -> bool {
+    matches!(location, Some("app-profile"))
+}
+
+pub fn plan_firefox_extension_removal(
+    extensions_json_text: &str,
+    extension_id: &str,
+) -> Result<FirefoxExtensionRemovalPlan, String> {
+    if extension_id.is_empty()
+        || extension_id.len() > 256
+        || extension_id
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+    {
+        return Err(
+            "extension id is empty, too long, or contains control/separator characters".into(),
+        );
+    }
+    let mut json: serde_json::Value = serde_json::from_str(extensions_json_text)
+        .map_err(|error| format!("extensions.json is malformed: {error}"))?;
+    let addons = json
+        .get_mut("addons")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| "extensions.json has no addons array".to_string())?;
+    let addon_count_before = addons.len();
+    let matches = addons
+        .iter()
+        .filter(|addon| addon.get("id").and_then(serde_json::Value::as_str) == Some(extension_id))
+        .count();
+    if matches != 1 {
+        return Err(format!(
+            "extension id must resolve to exactly one extensions.json entry, found {matches}"
+        ));
+    }
+    let index = addons
+        .iter()
+        .position(|addon| addon.get("id").and_then(serde_json::Value::as_str) == Some(extension_id))
+        .expect("count checked above");
+    let entry = addons[index].clone();
+    let location = entry.get("location").and_then(serde_json::Value::as_str);
+    if !removable_firefox_location(location) {
+        return Err(format!(
+            "extension {extension_id} location {:?} is not a profile-owned install; removal refused",
+            location
+        ));
+    }
+    if entry.get("type").and_then(serde_json::Value::as_str) != Some("extension") {
+        return Err(format!(
+            "extensions.json entry {extension_id} is not a regular extension type; removal refused"
+        ));
+    }
+    let removed_entry = addons.remove(index);
+    let remaining_extension_ids = addons
+        .iter()
+        .filter_map(|addon| {
+            addon
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let updated_extensions_json = serde_json::to_string_pretty(&json)
+        .map_err(|error| format!("failed to serialize updated extensions.json: {error}"))?;
+    Ok(FirefoxExtensionRemovalPlan {
+        extension_id: extension_id.to_string(),
+        removed_entry,
+        updated_extensions_json,
+        remaining_extension_ids,
+        addon_count_before,
+    })
+}
+
+pub fn verify_firefox_extension_removal(
+    updated_extensions_json_text: &str,
+    extension_id: &str,
+    expected_remaining_ids: &[String],
+) -> Result<(), String> {
+    let json: serde_json::Value = serde_json::from_str(updated_extensions_json_text)
+        .map_err(|error| format!("updated extensions.json is malformed: {error}"))?;
+    let ids = json
+        .get("addons")
+        .and_then(serde_json::Value::as_array)
+        .map(|addons| {
+            addons
+                .iter()
+                .filter_map(|addon| {
+                    addon
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect::<Vec<_>>()
+        })
+        .ok_or_else(|| "updated extensions.json has no addons array".to_string())?;
+    if ids.iter().any(|id| id == extension_id) {
+        return Err(format!(
+            "extension {extension_id} is still present after removal"
+        ));
+    }
+    let mut actual = ids.clone();
+    let mut expected = expected_remaining_ids.to_vec();
+    actual.sort();
+    expected.sort();
+    if actual != expected {
+        return Err(
+            "other extensions changed during removal verification; refusing to claim success"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn firefox_extension_payload_candidates(
+    profile_root: &Path,
+    extension_id: &str,
+) -> Vec<PathBuf> {
+    let extensions_dir = profile_root.join("extensions");
+    vec![
+        extensions_dir.join(format!("{extension_id}.xpi")),
+        extensions_dir.join(extension_id),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn firefox_removal_planning_removes_exactly_one_profile_extension() {
+        let fixture = serde_json::json!({
+            "schemaVersion": 35,
+            "addons": [
+                {"id":"keep@example.com","type":"extension","location":"app-profile","active":true},
+                {"id":"remove@example.com","type":"extension","location":"app-profile","active":true},
+                {"id":"system@example.com","type":"extension","location":"app-system-defaults","active":true}
+            ]
+        })
+        .to_string();
+        let plan = plan_firefox_extension_removal(&fixture, "remove@example.com").unwrap();
+        assert_eq!(plan.addon_count_before, 3);
+        assert!(!plan.updated_extensions_json.contains("remove@example.com"));
+        assert!(plan.updated_extensions_json.contains("keep@example.com"));
+        verify_firefox_extension_removal(
+            &plan.updated_extensions_json,
+            "remove@example.com",
+            &plan.remaining_extension_ids,
+        )
+        .unwrap();
+        assert!(plan_firefox_extension_removal(&fixture, "missing@example.com").is_err());
+        let system_only = serde_json::json!({"addons":[{"id":"system@example.com","type":"extension","location":"app-system-defaults"}]}).to_string();
+        let refused = plan_firefox_extension_removal(&system_only, "system@example.com");
+        assert!(refused.unwrap_err().contains("not a profile-owned install"));
+        assert!(plan_firefox_extension_removal("not json", "x@example.com").is_err());
+        assert!(plan_firefox_extension_removal(&fixture, "bad/../id").is_err());
+        let tampered = plan
+            .updated_extensions_json
+            .replace("keep@example.com", "swapped@example.com");
+        assert!(
+            verify_firefox_extension_removal(
+                &tampered,
+                "remove@example.com",
+                &plan.remaining_extension_ids
+            )
+            .is_err()
+        );
+        let still_present = fixture.clone();
+        assert!(
+            verify_firefox_extension_removal(
+                &still_present,
+                "remove@example.com",
+                &plan.remaining_extension_ids
+            )
+            .is_err()
+        );
+    }
+
     use super::*;
 
     fn chromium_root(root: &Path, profile_id: &str) -> BrowserProfileRoot {

@@ -671,6 +671,14 @@ enum BrowserCommand {
         #[arg(long)]
         stable_id: String,
     },
+    ExtensionRemove {
+        #[arg(long)]
+        stable_id: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
     Clean {
         #[arg(long)]
         browser: String,
@@ -3592,6 +3600,95 @@ fn run() -> anyhow::Result<()> {
                 now,
             )?;
             print_operation_output(&report)?;
+        }
+        Command::Browser {
+            command:
+                BrowserCommand::ExtensionRemove {
+                    stable_id,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "extension removal requires --approve after reviewing the exact extension, profile, and isolation guarantees",
+                ));
+            }
+            let roots = wcleaner_windows::browser_profile_roots_for_current_user();
+            let report = wcleaner_browser::inventory_browser_profiles(&roots);
+            let matches = report
+                .extensions
+                .iter()
+                .filter(|extension| extension.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(target_invalid(format!(
+                    "stable extension ID must resolve to exactly one extension, found {}",
+                    matches.len()
+                )));
+            }
+            let extension = matches[0];
+            if extension.browser != wcleaner_browser::BrowserKind::Firefox {
+                return Err(target_invalid(
+                    "only Firefox extension removal is currently supported; Chromium Secure Preferences is tamper-signed and direct editing is unsafe",
+                ));
+            }
+            if extension.managed_or_policy {
+                return Err(target_invalid(
+                    "extension is managed or policy-controlled; removal is refused",
+                ));
+            }
+            let running = wcleaner_windows::browser_processes_running(
+                &wcleaner_browser::BrowserKind::Firefox,
+            );
+            if !running.is_empty() {
+                return Err(blocked_by_state(format!(
+                    "firefox is running in {} process(es); close it before extension removal",
+                    running.len()
+                )));
+            }
+            let root = roots
+                .iter()
+                .find(|root| {
+                    root.browser == wcleaner_browser::BrowserKind::Firefox
+                        && root.profile_id == extension.profile_id
+                })
+                .ok_or_else(|| {
+                    target_invalid("firefox profile root for the extension is unavailable")
+                })?;
+            let extensions_json_path = root.root.join("extensions.json");
+            let current_text = std::fs::read_to_string(&extensions_json_path).map_err(|error| {
+                target_invalid(format!(
+                    "extensions.json unreadable before approval: {error}"
+                ))
+            })?;
+            wcleaner_browser::plan_firefox_extension_removal(
+                &current_text,
+                &extension.extension_id,
+            )
+            .map_err(target_invalid)?;
+            let expected_hash = wcleaner_core::stable_hex_digest(current_text.as_bytes());
+            let target = wcleaner_core::CleanupTarget::FirefoxExtensionRemoval {
+                browser: "firefox".into(),
+                profile_id: extension.profile_id.clone(),
+                profile_root: root.root.display().to_string(),
+                extension_id: extension.extension_id.clone(),
+                expected_extensions_json_sha256: expected_hash,
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::BrowserExtensions,
+                vec![target],
+                &database,
+                "firefox-extension-removal",
+                wcleaner_core::AccountScope::CurrentUser,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "stable_id": stable_id,
+                "extension_id": extension.extension_id,
+                "profile_id": extension.profile_id,
+                "profile_isolation": "only the exact approved profile record and payload paths are in scope; other profiles and extensions are unchanged",
+                "execution": report,
+            }))?;
         }
         Command::Browser {
             command: BrowserCommand::ExtensionPlan { stable_id },

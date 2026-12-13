@@ -175,6 +175,13 @@ pub enum CleanupTarget {
     ServiceRemoval {
         service_name: String,
     },
+    FirefoxExtensionRemoval {
+        browser: String,
+        profile_id: String,
+        profile_root: String,
+        extension_id: String,
+        expected_extensions_json_sha256: String,
+    },
     ScheduledTaskState {
         task_path: String,
         task_name: String,
@@ -401,6 +408,12 @@ pub enum PrivilegedOperation {
         operation_id: OperationId,
         service_name: String,
     },
+    RemoveFirefoxExtension {
+        operation_id: OperationId,
+        profile_root: String,
+        extension_id: String,
+        expected_extensions_json_sha256: String,
+    },
     SetScheduledTaskEnabled {
         operation_id: OperationId,
         task_path: String,
@@ -485,6 +498,7 @@ impl PrivilegedOperation {
             | Self::CreateService { operation_id, .. }
             | Self::RemoveScheduledTask { operation_id, .. }
             | Self::RemoveService { operation_id, .. }
+            | Self::RemoveFirefoxExtension { operation_id, .. }
             | Self::SetScheduledTaskEnabled { operation_id, .. }
             | Self::RemoveInstallListing { operation_id, .. }
             | Self::RenameInstallListing { operation_id, .. }
@@ -872,6 +886,45 @@ pub fn validate_privileged_request(
                     CleanupTarget::ServiceRemoval {
                         service_name: approved_name
                     } if approved_name.eq_ignore_ascii_case(service_name)
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::RemoveFirefoxExtension {
+            profile_root,
+            extension_id,
+            expected_extensions_json_sha256,
+            ..
+        } => {
+            let valid = !profile_root.is_empty()
+                && profile_root.len() <= 1024
+                && !profile_root.chars().any(|c| c.is_control())
+                && !extension_id.is_empty()
+                && extension_id.len() <= 256
+                && !extension_id
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+                && expected_extensions_json_sha256.len() == 64
+                && expected_extensions_json_sha256
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit());
+            if !valid {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::FirefoxExtensionRemoval {
+                        profile_id: _,
+                        browser: _,
+                        profile_root: approved_root,
+                        extension_id: approved_id,
+                        expected_extensions_json_sha256: approved_hash
+                    } if approved_root.eq_ignore_ascii_case(profile_root)
+                        && approved_id == extension_id
+                        && approved_hash == expected_extensions_json_sha256
                 )
             });
             if !approved {

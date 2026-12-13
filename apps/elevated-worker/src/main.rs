@@ -600,6 +600,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::ServiceAddition { .. }
                     | CleanupTarget::ScheduledTaskRemoval { .. }
                     | CleanupTarget::ServiceRemoval { .. }
+                    | CleanupTarget::FirefoxExtensionRemoval { .. }
                     | CleanupTarget::ScheduledTaskState { .. }
                     | CleanupTarget::InstallListingRemoval { .. }
                     | CleanupTarget::InstallListingRename { .. }
@@ -1297,6 +1298,107 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             wcleaner_windows::remove_service(service_name)
                 .map(|result| serde_json::json!({"service_removal": result}))
         }
+        PrivilegedOperation::RemoveFirefoxExtension {
+            operation_id,
+            profile_root,
+            extension_id,
+            expected_extensions_json_sha256,
+        } => (|| -> Result<serde_json::Value, String> {
+            let running = wcleaner_windows::browser_processes_running(
+                &wcleaner_browser::BrowserKind::Firefox,
+            );
+            if !running.is_empty() {
+                return Err(format!(
+                    "firefox is running in {} process(es); close it before extension removal",
+                    running.len()
+                ));
+            }
+            let root = std::path::Path::new(profile_root);
+            let extensions_json_path = root.join("extensions.json");
+            let current_text = std::fs::read_to_string(&extensions_json_path)
+                .map_err(|error| format!("extensions.json unreadable before mutation: {error}"))?;
+            let current_hash = wcleaner_core::stable_hex_digest(current_text.as_bytes());
+            if current_hash != *expected_extensions_json_sha256 {
+                return Err(
+                    "extensions.json changed since approval; removal refused without new review"
+                        .into(),
+                );
+            }
+            let plan = wcleaner_browser::plan_firefox_extension_removal(&current_text, extension_id)?;
+            let backup_target = wcleaner_core::CleanupTarget::FirefoxExtensionRemoval {
+                browser: "firefox".into(),
+                profile_id: String::new(),
+                profile_root: profile_root.clone(),
+                extension_id: extension_id.clone(),
+                expected_extensions_json_sha256: expected_extensions_json_sha256.clone(),
+            };
+            let json_backup = wcleaner_backup::backup_file_copy(
+                &extensions_json_path,
+                &vault,
+                operation_id,
+                &backup_target,
+                request.now_epoch_seconds,
+            )
+            .map_err(|error| format!("extensions.json backup failed before mutation: {error}"))?;
+            let staging = root.join(".wcleaner-extensions.json.tmp");
+            std::fs::write(&staging, &plan.updated_extensions_json)
+                .map_err(|error| format!("failed to stage updated extensions.json: {error}"))?;
+            std::fs::rename(&staging, &extensions_json_path)
+                .map_err(|error| format!("failed to replace extensions.json: {error}"))?;
+            let verify_text = std::fs::read_to_string(&extensions_json_path)
+                .map_err(|error| format!("extensions.json unreadable after mutation: {error}"))?;
+            wcleaner_browser::verify_firefox_extension_removal(
+                &verify_text,
+                extension_id,
+                &plan.remaining_extension_ids,
+            )?;
+            let mut quarantined = Vec::new();
+            let mut payload_warnings = Vec::new();
+            for candidate in
+                wcleaner_browser::firefox_extension_payload_candidates(root, extension_id)
+            {
+                if !candidate.exists() {
+                    continue;
+                }
+                if candidate.parent() != Some(root.join("extensions").as_path()) {
+                    payload_warnings.push(format!(
+                        "refusing payload outside the profile extensions directory: {}",
+                        candidate.display()
+                    ));
+                    continue;
+                }
+                match wcleaner_backup::quarantine_path(
+                    &candidate,
+                    &vault,
+                    operation_id,
+                    &backup_target,
+                    request.now_epoch_seconds,
+                    &WorkerDiskSpaceProbe,
+                ) {
+                    Ok(manifest) => quarantined.push(serde_json::json!({
+                        "path": candidate.display().to_string(),
+                        "backup_id": manifest.backup_id,
+                    })),
+                    Err(error) => payload_warnings.push(format!(
+                        "payload {} was not quarantined: {error}",
+                        candidate.display()
+                    )),
+                }
+            }
+            Ok(serde_json::json!({
+                "firefox_extension_removal": {
+                    "extension_id": extension_id,
+                    "profile_root": profile_root,
+                    "removed_from_extensions_json": true,
+                    "other_extensions_unchanged": true,
+                    "extensions_json_copy_backup_id": json_backup.backup_id,
+                    "payload_quarantine": quarantined,
+                    "payload_warnings": payload_warnings,
+                    "sync_note": "Firefox Sync or policy-controlled reinstalls are outside the removal guarantee; review sync state separately",
+                    "reversal": "restore extensions.json from the copy backup and restore quarantined payload files through the backup manager"
+                }
+            }))
+        })(),
         PrivilegedOperation::RunVendorUninstaller { stable_id, .. }
         | PrivilegedOperation::RunForcedMsiUninstaller { stable_id, .. } => {
             let prefer_quiet = match &request.operation {

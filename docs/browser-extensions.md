@@ -35,3 +35,15 @@ cargo run -p wcleaner-cli -- browser extensions
 
 Local Windows Server 2022 x64 evidence: a current Edge extension plan resolved one stable ID without mutation, reported policy control and missing safe path as blockers, and a missing stable ID exited 4. Actual removal, browser-native uninstall brokering, sync reinstall handling, residue review, and before/after fixture validation remain unimplemented.
 CLI `browser profiles` now emits read-only machine-readable browser/profile identity, profile root existence, per-profile extension counts, inventory issues, and currently running browser process IDs. Local evidence on Windows Server 2022 found the Edge default profile with 10 extensions and no running browser processes; no profile data was mutated or uploaded.
+
+
+## Firefox extension removal (WC-44 slice)
+
+`browser extension-remove --stable-id <id> --approve` removes exactly one Firefox extension through the approval/journal pipeline. Scope and guarantees:
+
+- Only Firefox is supported: Chromium Secure Preferences is tamper-signed (HMAC), so direct preference editing is unsafe and Chromium removal remains refused with an explicit error.
+- Preconditions enforced before mutation: exactly one inventoried extension, not managed/policy-controlled, Firefox not running, the entry is a profile-owned regular extension (`location: app-profile`, `type: extension`), and extensions.json still matches the SHA-256 captured at approval time.
+- Mutation order is backup-first: extensions.json is copy-backed-up into the vault (hash-verified `file-copies` backup), the updated extensions.json is staged and atomically renamed, the removal is verified by re-parsing (target absent, all other extension IDs unchanged), and only then payload candidates (`extensions/<id>.xpi` / `extensions/<id>` inside the exact profile) are quarantined through the standard vault pipeline. Payload paths outside the profile extensions directory are never touched; failures are honestly reported as `payload_warnings` rather than hidden.
+- Profile isolation: only the exact approved profile record and its payload paths are in scope. Other profiles, other extensions, and other browsers are verification-checked or out of scope.
+- Reversal: restore extensions.json from the copy backup and restore quarantined payload files through the backup manager. Firefox Sync or policy reinstalls are explicitly outside the guarantee.
+- Adapter evidence covers exact-removal planning, refusal of system/missing/traversal entries, tamper detection in verification, copy-backup round-trip with idempotency, and tamper detection in stored copies. Real end-to-end removal requires a disposable VM with a Firefox fixture.

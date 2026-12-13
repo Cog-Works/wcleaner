@@ -663,6 +663,104 @@ pub struct BackupCatalog {
     pub corrupt_backup_ids: Vec<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FileCopyBackup {
+    pub backup_id: String,
+    pub source_path: String,
+    pub file_name: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub created_epoch_seconds: u64,
+}
+
+fn file_copy_root(vault: &Path, backup_id: &str) -> std::path::PathBuf {
+    vault.join("file-copies").join(backup_id)
+}
+
+pub fn backup_file_copy(
+    source: &Path,
+    vault: &Path,
+    operation_id: &str,
+    item_key_seed: &wcleaner_core::CleanupTarget,
+    now_epoch_seconds: u64,
+) -> Result<FileCopyBackup, BackupError> {
+    if !source.is_file() {
+        return Err(BackupError::MissingBackup);
+    }
+    reject_overlapping_paths(source, vault)?;
+    let file_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| BackupError::InvalidVaultPath("source file name is unavailable".into()))?
+        .to_string();
+    let item_key = operation_item_key(item_key_seed)?;
+    let backup_id = stable_hex_digest(format!("copy:{operation_id}:{item_key}").as_bytes());
+    let root = file_copy_root(vault, &backup_id);
+    let bytes = fs::read(source)?;
+    let sha256 = stable_hex_digest(&bytes);
+    let record = FileCopyBackup {
+        backup_id: backup_id.clone(),
+        source_path: source.display().to_string(),
+        file_name: file_name.clone(),
+        sha256,
+        bytes: bytes.len() as u64,
+        created_epoch_seconds: now_epoch_seconds,
+    };
+    let manifest_path = root.join("copy-manifest.json");
+    if manifest_path.exists() {
+        let existing: FileCopyBackup = serde_json::from_str(&fs::read_to_string(&manifest_path)?)
+            .map_err(|_| BackupError::InvalidManifest)?;
+        let stored = fs::read(root.join(&existing.file_name))?;
+        if stable_hex_digest(&stored) != existing.sha256 {
+            return Err(BackupError::InvalidManifest);
+        }
+        return Ok(existing);
+    }
+    let staging = vault.join(format!(".copy-staging-{backup_id}"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
+    fs::write(staging.join(&file_name), &bytes)?;
+    fs::write(
+        staging.join("copy-manifest.json"),
+        serde_json::to_string_pretty(&record).map_err(|_| BackupError::InvalidManifest)?,
+    )?;
+    if root.exists() {
+        fs::remove_dir_all(&root)?;
+    }
+    if let Some(parent) = root.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&staging, &root)?;
+    let verified = fs::read(root.join(&file_name))?;
+    if stable_hex_digest(&verified) != record.sha256 {
+        return Err(BackupError::InvalidManifest);
+    }
+    Ok(record)
+}
+
+pub fn restore_file_copy_backup(
+    vault: &Path,
+    backup_id: &str,
+) -> Result<std::path::PathBuf, BackupError> {
+    validate_backup_id(backup_id)?;
+    let root = file_copy_root(vault, backup_id);
+    let manifest_path = root.join("copy-manifest.json");
+    if !manifest_path.exists() {
+        return Err(BackupError::MissingBackup);
+    }
+    let record: FileCopyBackup = serde_json::from_str(&fs::read_to_string(&manifest_path)?)
+        .map_err(|_| BackupError::InvalidManifest)?;
+    let stored = fs::read(root.join(&record.file_name))?;
+    if stable_hex_digest(&stored) != record.sha256 {
+        return Err(BackupError::InvalidManifest);
+    }
+    let destination = std::path::PathBuf::from(&record.source_path);
+    fs::write(&destination, &stored)?;
+    Ok(destination)
+}
+
 pub fn list_file_backups(vault: &Path) -> Result<BackupCatalog, BackupError> {
     let root = vault.join("backups");
     if !root.exists() {
@@ -1306,6 +1404,32 @@ pub fn securely_delete_file(path: &Path, passes: u8) -> Result<(), BackupError> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_copy_backup_roundtrips_and_verify_detects_tampering() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("vault");
+        let source = temp.path().join("extensions.json");
+        std::fs::write(&source, b"{\"addons\":[]}").unwrap();
+        let target = wcleaner_core::CleanupTarget::File {
+            path: source.display().to_string(),
+        };
+        let record = backup_file_copy(&source, &vault, "op-1", &target, 100).unwrap();
+        assert!(record.bytes > 0);
+        std::fs::write(&source, b"corrupted").unwrap();
+        let restored = restore_file_copy_backup(&vault, &record.backup_id).unwrap();
+        assert_eq!(std::fs::read(&restored).unwrap(), b"{\"addons\":[]}");
+        // idempotent: second backup returns same id
+        let again = backup_file_copy(&source, &vault, "op-1", &target, 200).unwrap();
+        assert_eq!(again.backup_id, record.backup_id);
+        // tamper detection: overwrite stored copy
+        let stored = vault
+            .join("file-copies")
+            .join(&record.backup_id)
+            .join(&record.file_name);
+        std::fs::write(&stored, b"tampered").unwrap();
+        assert!(restore_file_copy_backup(&vault, &record.backup_id).is_err());
+    }
+
     use super::*;
     use wcleaner_core::CleanupTarget;
 
