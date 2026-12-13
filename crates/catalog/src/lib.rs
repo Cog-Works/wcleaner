@@ -1,0 +1,910 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
+use thiserror::Error;
+use wcleaner_tracing::{
+    NormalizedTrace, ReplayDisposition, TRACE_SCHEMA_VERSION, TraceArchitecture,
+};
+
+pub const CATALOG_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogRecord {
+    pub record_id: String,
+    pub product_id: String,
+    pub display_name: String,
+    pub version: String,
+    pub locale: String,
+    pub architecture: TraceArchitecture,
+    pub normalized_trace: NormalizedTrace,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogBundle {
+    pub schema_version: u32,
+    pub bundle_id: String,
+    pub created_epoch_seconds: u64,
+    pub records: Vec<CatalogRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BundleDescriptor {
+    pub bundle_id: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub record_count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogIndexPayload {
+    pub schema_version: u32,
+    pub index_version: u64,
+    pub generated_epoch_seconds: u64,
+    pub expires_epoch_seconds: u64,
+    pub minimum_reader_schema_version: u32,
+    pub bundles: Vec<BundleDescriptor>,
+    pub revoked_record_ids: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SignedCatalogIndex {
+    pub payload: CatalogIndexPayload,
+    pub key_id: String,
+    pub signature_hex: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CatalogFreshness {
+    Fresh,
+    Stale,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StalePolicy {
+    Reject,
+    AllowMarked,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedIndex {
+    pub payload: CatalogIndexPayload,
+    pub freshness: CatalogFreshness,
+}
+
+pub struct CatalogSigningKey {
+    key_pair: Ed25519KeyPair,
+}
+
+impl CatalogSigningKey {
+    pub fn verifying_key_bytes(&self) -> Vec<u8> {
+        self.key_pair.public_key().as_ref().to_vec()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TrustedKey {
+    pub key_id: String,
+    pub verifying_key: Vec<u8>,
+    pub valid_from_epoch_seconds: u64,
+    pub valid_until_epoch_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrustedKeys {
+    keys: Vec<TrustedKey>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedCatalog {
+    pub index_version: u64,
+    pub freshness: CatalogFreshness,
+    pub records: Vec<CatalogRecord>,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum CatalogError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("invalid hex in {field}")]
+    InvalidHex { field: &'static str },
+    #[error("invalid {field} length: expected {expected}, got {actual}")]
+    InvalidLength {
+        field: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("unsupported catalog schema version {0}")]
+    UnsupportedSchemaVersion(u32),
+    #[error("catalog requires reader schema {required}, current schema is {current}")]
+    UnsupportedReaderVersion { required: u32, current: u32 },
+    #[error("unknown or untrusted catalog key {0}")]
+    UnknownKeyId(String),
+    #[error("catalog key {key_id} was not valid at generation time {generated_at}")]
+    KeyNotValidAtGeneration { key_id: String, generated_at: u64 },
+    #[error("catalog index signature verification failed")]
+    InvalidSignature,
+    #[error("catalog index expired at {expired_at}; now is {now}")]
+    StaleIndex { expired_at: u64, now: u64 },
+    #[error("catalog index rollback: cached version {cached}, candidate version {candidate}")]
+    IndexRollback { cached: u64, candidate: u64 },
+    #[error("bundle digest mismatch for {bundle_id}")]
+    BundleDigestMismatch { bundle_id: String },
+    #[error("bundle size mismatch for {bundle_id}")]
+    BundleSizeMismatch { bundle_id: String },
+    #[error("bundle descriptor does not match payload for {bundle_id}")]
+    BundleDescriptorMismatch { bundle_id: String },
+    #[error("invalid catalog record {record_id}: {detail}")]
+    InvalidCatalogRecord { record_id: String, detail: String },
+    #[error("immutable cache object already exists with different content: {0}")]
+    ImmutableConflict(String),
+    #[error("no usable signed catalog index is cached")]
+    NoUsableIndex,
+}
+
+impl TrustedKeys {
+    pub fn new(keys: Vec<TrustedKey>) -> Self {
+        Self { keys }
+    }
+
+    fn for_index(&self, key_id: &str, generated_at: u64) -> Result<&TrustedKey, CatalogError> {
+        let key = self
+            .keys
+            .iter()
+            .find(|key| key.key_id == key_id)
+            .ok_or_else(|| CatalogError::UnknownKeyId(key_id.to_string()))?;
+        if generated_at < key.valid_from_epoch_seconds
+            || key
+                .valid_until_epoch_seconds
+                .is_some_and(|until| generated_at > until)
+        {
+            return Err(CatalogError::KeyNotValidAtGeneration {
+                key_id: key_id.to_string(),
+                generated_at,
+            });
+        }
+        Ok(key)
+    }
+}
+
+pub fn trusted_key_from_hex(
+    key_id: impl Into<String>,
+    verifying_key_hex: &str,
+    valid_from_epoch_seconds: u64,
+    valid_until_epoch_seconds: Option<u64>,
+) -> Result<TrustedKey, CatalogError> {
+    let bytes = decode_hex(verifying_key_hex, "verifying key")?;
+    let bytes: [u8; 32] =
+        bytes
+            .try_into()
+            .map_err(|bytes: Vec<u8>| CatalogError::InvalidLength {
+                field: "verifying key",
+                expected: 32,
+                actual: bytes.len(),
+            })?;
+    let verifying_key = bytes.to_vec();
+    Ok(TrustedKey {
+        key_id: key_id.into(),
+        verifying_key,
+        valid_from_epoch_seconds,
+        valid_until_epoch_seconds,
+    })
+}
+
+pub fn signing_key_from_seed_hex(seed_hex: &str) -> Result<CatalogSigningKey, CatalogError> {
+    let bytes = decode_hex(seed_hex, "signing seed")?;
+    let bytes: [u8; 32] =
+        bytes
+            .try_into()
+            .map_err(|bytes: Vec<u8>| CatalogError::InvalidLength {
+                field: "signing seed",
+                expected: 32,
+                actual: bytes.len(),
+            })?;
+    let key_pair =
+        Ed25519KeyPair::from_seed_unchecked(&bytes).map_err(|_| CatalogError::InvalidHex {
+            field: "signing seed",
+        })?;
+    Ok(CatalogSigningKey { key_pair })
+}
+
+pub fn canonical_index_payload(payload: &CatalogIndexPayload) -> Result<Vec<u8>, CatalogError> {
+    canonical_json_bytes(payload)
+}
+
+fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, CatalogError> {
+    let value = serde_json::to_value(value)?;
+    let mut output = Vec::new();
+    write_canonical_json_value(&value, &mut output)?;
+    Ok(output)
+}
+
+fn write_canonical_json_value(
+    value: &serde_json::Value,
+    output: &mut Vec<u8>,
+) -> Result<(), CatalogError> {
+    match value {
+        serde_json::Value::Null => output.extend_from_slice(b"null"),
+        serde_json::Value::Bool(value) => output.extend_from_slice(value.to_string().as_bytes()),
+        serde_json::Value::Number(value) => output.extend_from_slice(value.to_string().as_bytes()),
+        serde_json::Value::String(value) => {
+            output.extend_from_slice(serde_json::to_string(value)?.as_bytes());
+        }
+        serde_json::Value::Array(values) => {
+            output.push(b'[');
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    output.push(b',');
+                }
+                write_canonical_json_value(value, output)?;
+            }
+            output.push(b']');
+        }
+        serde_json::Value::Object(values) => {
+            output.push(b'{');
+            let mut entries = values.iter().collect::<Vec<_>>();
+            entries.sort_by_key(|(left, _)| *left);
+            for (index, (key, value)) in entries.into_iter().enumerate() {
+                if index != 0 {
+                    output.push(b',');
+                }
+                output.extend_from_slice(serde_json::to_string(key)?.as_bytes());
+                output.push(b':');
+                write_canonical_json_value(value, output)?;
+            }
+            output.push(b'}');
+        }
+    }
+    Ok(())
+}
+
+pub fn sign_index_payload(
+    payload: CatalogIndexPayload,
+    key_id: impl Into<String>,
+    signing_key: &CatalogSigningKey,
+) -> Result<SignedCatalogIndex, CatalogError> {
+    let signature = signing_key
+        .key_pair
+        .sign(&canonical_index_payload(&payload)?);
+    Ok(SignedCatalogIndex {
+        payload,
+        key_id: key_id.into(),
+        signature_hex: encode_hex(signature.as_ref()),
+    })
+}
+
+pub fn validate_index(
+    index: &SignedCatalogIndex,
+    keys: &TrustedKeys,
+    now_epoch_seconds: u64,
+    stale_policy: StalePolicy,
+) -> Result<ValidatedIndex, CatalogError> {
+    let payload = &index.payload;
+    if payload.schema_version != CATALOG_SCHEMA_VERSION {
+        return Err(CatalogError::UnsupportedSchemaVersion(
+            payload.schema_version,
+        ));
+    }
+    if payload.minimum_reader_schema_version > CATALOG_SCHEMA_VERSION {
+        return Err(CatalogError::UnsupportedReaderVersion {
+            required: payload.minimum_reader_schema_version,
+            current: CATALOG_SCHEMA_VERSION,
+        });
+    }
+    let key = keys.for_index(&index.key_id, payload.generated_epoch_seconds)?;
+    let signature_bytes = decode_hex(&index.signature_hex, "signature")?;
+    let signature_bytes: [u8; 64] =
+        signature_bytes
+            .try_into()
+            .map_err(|bytes: Vec<u8>| CatalogError::InvalidLength {
+                field: "signature",
+                expected: 64,
+                actual: bytes.len(),
+            })?;
+    UnparsedPublicKey::new(&ED25519, &key.verifying_key)
+        .verify(&canonical_index_payload(payload)?, &signature_bytes)
+        .map_err(|_| CatalogError::InvalidSignature)?;
+    let freshness = if now_epoch_seconds > payload.expires_epoch_seconds {
+        CatalogFreshness::Stale
+    } else {
+        CatalogFreshness::Fresh
+    };
+    if freshness == CatalogFreshness::Stale && stale_policy == StalePolicy::Reject {
+        return Err(CatalogError::StaleIndex {
+            expired_at: payload.expires_epoch_seconds,
+            now: now_epoch_seconds,
+        });
+    }
+    Ok(ValidatedIndex {
+        payload: payload.clone(),
+        freshness,
+    })
+}
+
+pub fn encode_bundle(bundle: &CatalogBundle) -> Result<Vec<u8>, CatalogError> {
+    if bundle.schema_version != CATALOG_SCHEMA_VERSION {
+        return Err(CatalogError::UnsupportedSchemaVersion(
+            bundle.schema_version,
+        ));
+    }
+    Ok(serde_json::to_vec(bundle)?)
+}
+
+pub fn descriptor_for_bundle_bytes(
+    bundle_id: &str,
+    bytes: &[u8],
+) -> Result<BundleDescriptor, CatalogError> {
+    let bundle: CatalogBundle = serde_json::from_slice(bytes)?;
+    validate_bundle_shape(&bundle, bundle_id, bytes.len())?;
+    Ok(BundleDescriptor {
+        bundle_id: bundle_id.to_string(),
+        sha256: sha256_hex(bytes),
+        bytes: bytes.len() as u64,
+        record_count: bundle.records.len(),
+    })
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = sha2::Sha256::default();
+    hasher.update(bytes);
+    encode_hex(&hasher.finalize())
+}
+
+pub struct CatalogCache {
+    root: PathBuf,
+}
+
+impl CatalogCache {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn install_bundle(&self, bundle: &CatalogBundle) -> Result<BundleDescriptor, CatalogError> {
+        let bytes = encode_bundle(bundle)?;
+        let descriptor = descriptor_for_bundle_bytes(&bundle.bundle_id, &bytes)?;
+        self.install_bundle_download(&descriptor, &bytes)?;
+        Ok(descriptor)
+    }
+
+    pub fn install_bundle_download(
+        &self,
+        descriptor: &BundleDescriptor,
+        bytes: &[u8],
+    ) -> Result<PathBuf, CatalogError> {
+        validate_downloaded_bundle(descriptor, bytes)?;
+        let path = self.bundle_path(&descriptor.sha256);
+        write_immutable(&path, bytes)?;
+        Ok(path)
+    }
+
+    pub fn install_signed_index(
+        &self,
+        index: &SignedCatalogIndex,
+        keys: &TrustedKeys,
+        now_epoch_seconds: u64,
+    ) -> Result<PathBuf, CatalogError> {
+        validate_index(index, keys, now_epoch_seconds, StalePolicy::Reject)?;
+        if let Some(cached) = self.highest_cached_index_version()?
+            && index.payload.index_version <= cached
+        {
+            return Err(CatalogError::IndexRollback {
+                cached,
+                candidate: index.payload.index_version,
+            });
+        }
+        let bytes = serde_json::to_vec(index)?;
+        let digest = sha256_hex(&bytes);
+        let path = self.index_path(index.payload.index_version, &digest);
+        write_immutable(&path, &bytes)?;
+        Ok(path)
+    }
+
+    pub fn load_last_known_good(
+        &self,
+        keys: &TrustedKeys,
+        now_epoch_seconds: u64,
+    ) -> Result<CachedCatalog, CatalogError> {
+        let mut candidates = Vec::new();
+        let index_dir = self.root.join("indexes");
+        if index_dir.is_dir() {
+            for entry in std::fs::read_dir(index_dir)? {
+                let path = entry?.path();
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+                {
+                    candidates.push(path);
+                }
+            }
+        }
+        candidates.sort();
+        let mut usable = Vec::new();
+        for path in candidates {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(index) = serde_json::from_slice::<SignedCatalogIndex>(&bytes) else {
+                continue;
+            };
+            if let Ok(validated) =
+                validate_index(&index, keys, now_epoch_seconds, StalePolicy::AllowMarked)
+            {
+                usable.push(validated);
+            }
+        }
+        usable.sort_by_key(|validated| validated.payload.index_version);
+        let Some(index) = usable.pop() else {
+            return Err(CatalogError::NoUsableIndex);
+        };
+
+        let mut records = Vec::new();
+        let mut issues = Vec::new();
+        for descriptor in &index.payload.bundles {
+            match self.load_validated_bundle(descriptor) {
+                Ok(bundle) => {
+                    records.extend(bundle.records.into_iter().filter(|record| {
+                        !index.payload.revoked_record_ids.contains(&record.record_id)
+                    }));
+                }
+                Err(error) => issues.push(format!("{}: {error}", descriptor.bundle_id)),
+            }
+        }
+        records.sort_by(|left, right| left.record_id.cmp(&right.record_id));
+        Ok(CachedCatalog {
+            index_version: index.payload.index_version,
+            freshness: index.freshness,
+            records,
+            issues,
+        })
+    }
+
+    fn load_validated_bundle(
+        &self,
+        descriptor: &BundleDescriptor,
+    ) -> Result<CatalogBundle, CatalogError> {
+        let bytes = std::fs::read(self.bundle_path(&descriptor.sha256))?;
+        validate_downloaded_bundle(descriptor, &bytes)?;
+        let bundle: CatalogBundle = serde_json::from_slice(&bytes)?;
+        validate_bundle_shape(&bundle, &descriptor.bundle_id, bytes.len())?;
+        Ok(bundle)
+    }
+
+    fn highest_cached_index_version(&self) -> Result<Option<u64>, CatalogError> {
+        let index_dir = self.root.join("indexes");
+        if !index_dir.is_dir() {
+            return Ok(None);
+        }
+        let mut highest = None;
+        for entry in std::fs::read_dir(index_dir)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && let Ok(bytes) = std::fs::read(&path)
+                && let Ok(index) = serde_json::from_slice::<SignedCatalogIndex>(&bytes)
+            {
+                highest = highest.max(Some(index.payload.index_version));
+            }
+        }
+        Ok(highest)
+    }
+
+    fn bundle_path(&self, sha256: &str) -> PathBuf {
+        self.root.join("bundles").join(format!("{sha256}.bundle"))
+    }
+
+    fn index_path(&self, version: u64, digest: &str) -> PathBuf {
+        self.root
+            .join("indexes")
+            .join(format!("catalog-v{version}-{digest}.json"))
+    }
+}
+
+fn validate_downloaded_bundle(
+    descriptor: &BundleDescriptor,
+    bytes: &[u8],
+) -> Result<(), CatalogError> {
+    if bytes.len() as u64 != descriptor.bytes {
+        return Err(CatalogError::BundleSizeMismatch {
+            bundle_id: descriptor.bundle_id.clone(),
+        });
+    }
+    if sha256_hex(bytes) != descriptor.sha256 {
+        return Err(CatalogError::BundleDigestMismatch {
+            bundle_id: descriptor.bundle_id.clone(),
+        });
+    }
+    let bundle: CatalogBundle = serde_json::from_slice(bytes)?;
+    validate_bundle_shape(&bundle, &descriptor.bundle_id, bytes.len())?;
+    if bundle.records.len() != descriptor.record_count {
+        return Err(CatalogError::BundleDescriptorMismatch {
+            bundle_id: descriptor.bundle_id.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_bundle_shape(
+    bundle: &CatalogBundle,
+    expected_bundle_id: &str,
+    byte_len: usize,
+) -> Result<(), CatalogError> {
+    if bundle.schema_version != CATALOG_SCHEMA_VERSION {
+        return Err(CatalogError::UnsupportedSchemaVersion(
+            bundle.schema_version,
+        ));
+    }
+    if bundle.bundle_id != expected_bundle_id || byte_len == 0 {
+        return Err(CatalogError::BundleDescriptorMismatch {
+            bundle_id: expected_bundle_id.to_string(),
+        });
+    }
+    let mut ids = BTreeSet::new();
+    for record in &bundle.records {
+        if record.record_id.trim().is_empty() || !ids.insert(record.record_id.clone()) {
+            return Err(CatalogError::BundleDescriptorMismatch {
+                bundle_id: expected_bundle_id.to_string(),
+            });
+        }
+        validate_catalog_record(record)?;
+    }
+    Ok(())
+}
+
+fn validate_catalog_record(record: &CatalogRecord) -> Result<(), CatalogError> {
+    let invalid = |detail: &str| CatalogError::InvalidCatalogRecord {
+        record_id: record.record_id.clone(),
+        detail: detail.to_string(),
+    };
+    if record.product_id.trim().is_empty()
+        || record.display_name.trim().is_empty()
+        || record.version.trim().is_empty()
+        || record.locale.trim().is_empty()
+    {
+        return Err(invalid("product identity fields must be non-empty"));
+    }
+    let trace = &record.normalized_trace;
+    if trace.schema_version != TRACE_SCHEMA_VERSION {
+        return Err(invalid("normalized trace schema is unsupported"));
+    }
+    if trace.trace_id.trim().is_empty() || trace.records.is_empty() {
+        return Err(invalid("normalized trace is empty"));
+    }
+    if trace
+        .records
+        .iter()
+        .any(|record| record.disposition == ReplayDisposition::Blocked)
+    {
+        return Err(invalid(
+            "blocked or incomplete trace records cannot be published",
+        ));
+    }
+    Ok(())
+}
+
+fn write_immutable(path: &Path, bytes: &[u8]) -> Result<(), CatalogError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if path.exists() {
+        if std::fs::read(path)? == bytes {
+            return Ok(());
+        }
+        return Err(CatalogError::ImmutableConflict(path.display().to_string()));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("catalog-object");
+    let temporary = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    std::fs::write(&temporary, bytes)?;
+    match std::fs::rename(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            if path.exists() && std::fs::read(path)? == bytes {
+                Ok(())
+            } else {
+                Err(error.into())
+            }
+        }
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn decode_hex(value: &str, field: &'static str) -> Result<Vec<u8>, CatalogError> {
+    if !value.len().is_multiple_of(2) {
+        return Err(CatalogError::InvalidHex { field });
+    }
+    value
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).map_err(|_| CatalogError::InvalidHex { field })?;
+            u8::from_str_radix(pair, 16).map_err(|_| CatalogError::InvalidHex { field })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use wcleaner_core::Confidence;
+    use wcleaner_tracing::{
+        NormalizedOperation, NormalizedTarget, NormalizedTraceRecord, ReplaySummary, ScopedPath,
+        TraceArchitecture, TraceBeforeState, TraceOs, TracePathScope,
+    };
+
+    fn signing_key() -> CatalogSigningKey {
+        signing_key_from_seed_hex(&encode_hex(&[7u8; 32])).unwrap()
+    }
+
+    fn trusted_keys() -> TrustedKeys {
+        let verifying = signing_key().verifying_key_bytes();
+        TrustedKeys::new(vec![
+            trusted_key_from_hex("catalog-2026", &encode_hex(&verifying), 0, None).unwrap(),
+        ])
+    }
+
+    fn record(record_id: &str) -> CatalogRecord {
+        CatalogRecord {
+            record_id: record_id.into(),
+            product_id: "{FIXTURE}".into(),
+            display_name: "Fixture App".into(),
+            version: "1.0.0".into(),
+            locale: "en-US".into(),
+            architecture: TraceArchitecture::X64,
+            normalized_trace: NormalizedTrace {
+                schema_version: 1,
+                trace_id: format!("trace-{record_id}"),
+                architecture: TraceArchitecture::X64,
+                os: TraceOs {
+                    product: "Windows Server 2022".into(),
+                    version: "10.0".into(),
+                    build: 20348,
+                },
+                records: vec![NormalizedTraceRecord {
+                    sequence: 1,
+                    operation: NormalizedOperation::Create,
+                    target: NormalizedTarget::File {
+                        path: ScopedPath {
+                            scope: TracePathScope::ProgramFiles,
+                            placeholder: "<ProgramFiles>".into(),
+                            relative_path: r"Fixture\app.exe".into(),
+                        },
+                        is_dir: false,
+                    },
+                    before_state: Some(TraceBeforeState::Absent),
+                    ownership_confidence: Confidence::High,
+                    shared_resource: false,
+                    metadata: BTreeMap::new(),
+                    disposition: ReplayDisposition::Automatic,
+                    review_reasons: vec![],
+                }],
+                replay: ReplaySummary {
+                    automatic: 1,
+                    requires_review: 0,
+                    blocked: 0,
+                    can_auto_apply: true,
+                },
+            },
+        }
+    }
+
+    fn bundle(records: Vec<CatalogRecord>) -> CatalogBundle {
+        CatalogBundle {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            bundle_id: "bundle-fixture".into(),
+            created_epoch_seconds: 100,
+            records,
+        }
+    }
+
+    fn signed_index(
+        version: u64,
+        expires: u64,
+        descriptors: Vec<BundleDescriptor>,
+        revoked: BTreeSet<String>,
+    ) -> SignedCatalogIndex {
+        sign_index_payload(
+            CatalogIndexPayload {
+                schema_version: CATALOG_SCHEMA_VERSION,
+                index_version: version,
+                generated_epoch_seconds: 100,
+                expires_epoch_seconds: expires,
+                minimum_reader_schema_version: CATALOG_SCHEMA_VERSION,
+                bundles: descriptors,
+                revoked_record_ids: revoked,
+            },
+            "catalog-2026",
+            &signing_key(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn signed_index_validates_and_tampering_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let descriptor = cache
+            .install_bundle(&bundle(vec![record("record-a")]))
+            .unwrap();
+        let index = signed_index(1, 200, vec![descriptor], BTreeSet::new());
+        cache
+            .install_signed_index(&index, &trusted_keys(), 150)
+            .unwrap();
+        let cached = cache.load_last_known_good(&trusted_keys(), 150).unwrap();
+        assert_eq!(cached.index_version, 1);
+        assert_eq!(cached.freshness, CatalogFreshness::Fresh);
+        assert_eq!(cached.records.len(), 1);
+
+        let mut tampered = index;
+        tampered.payload.expires_epoch_seconds = 999;
+        assert!(matches!(
+            validate_index(&tampered, &trusted_keys(), 150, StalePolicy::Reject),
+            Err(CatalogError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn damaged_download_and_corrupt_cache_do_not_enter_planner_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let bytes = encode_bundle(&bundle(vec![record("record-a")])).unwrap();
+        let descriptor = descriptor_for_bundle_bytes("bundle-fixture", &bytes).unwrap();
+        assert!(matches!(
+            cache.install_bundle_download(&descriptor, &bytes[..bytes.len() - 1]),
+            Err(CatalogError::BundleSizeMismatch { .. })
+        ));
+        let mut damaged = bytes.clone();
+        damaged[0] ^= 1;
+        assert!(matches!(
+            cache.install_bundle_download(&descriptor, &damaged),
+            Err(CatalogError::BundleSizeMismatch { .. })
+                | Err(CatalogError::BundleDigestMismatch { .. })
+        ));
+
+        cache.install_bundle_download(&descriptor, &bytes).unwrap();
+        let index = signed_index(1, 200, vec![descriptor.clone()], BTreeSet::new());
+        cache
+            .install_signed_index(&index, &trusted_keys(), 150)
+            .unwrap();
+        let path = temp
+            .path()
+            .join("bundles")
+            .join(format!("{}.bundle", descriptor.sha256));
+        std::fs::write(&path, b"corrupt").unwrap();
+        let cached = cache.load_last_known_good(&trusted_keys(), 150).unwrap();
+        assert!(cached.records.is_empty());
+        assert_eq!(cached.issues.len(), 1);
+    }
+
+    #[test]
+    fn revoked_records_are_filtered_and_stale_cache_is_marked_for_disconnected_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let descriptor = cache
+            .install_bundle(&bundle(vec![record("record-a"), record("record-b")]))
+            .unwrap();
+        let index = signed_index(
+            1,
+            200,
+            vec![descriptor],
+            BTreeSet::from(["record-b".to_string()]),
+        );
+        cache
+            .install_signed_index(&index, &trusted_keys(), 150)
+            .unwrap();
+        let cached = cache.load_last_known_good(&trusted_keys(), 250).unwrap();
+        assert_eq!(cached.freshness, CatalogFreshness::Stale);
+        assert_eq!(cached.records.len(), 1);
+        assert_eq!(cached.records[0].record_id, "record-a");
+    }
+
+    #[test]
+    fn stale_index_is_rejected_for_download_and_rollback_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let descriptor = cache
+            .install_bundle(&bundle(vec![record("record-a")]))
+            .unwrap();
+        let stale = signed_index(1, 100, vec![descriptor.clone()], BTreeSet::new());
+        assert!(matches!(
+            cache.install_signed_index(&stale, &trusted_keys(), 150),
+            Err(CatalogError::StaleIndex { .. })
+        ));
+        cache
+            .install_signed_index(
+                &signed_index(2, 300, vec![descriptor.clone()], BTreeSet::new()),
+                &trusted_keys(),
+                150,
+            )
+            .unwrap();
+        assert!(matches!(
+            cache.install_signed_index(
+                &signed_index(1, 300, vec![descriptor], BTreeSet::new()),
+                &trusted_keys(),
+                150
+            ),
+            Err(CatalogError::IndexRollback { .. })
+        ));
+    }
+
+    #[test]
+    fn incomplete_or_empty_trace_records_are_not_publishable() {
+        let mut invalid = record("record-incomplete");
+        invalid.normalized_trace.records[0].disposition = ReplayDisposition::Blocked;
+        let bytes = encode_bundle(&bundle(vec![invalid])).unwrap();
+        assert!(matches!(
+            descriptor_for_bundle_bytes("bundle-fixture", &bytes),
+            Err(CatalogError::InvalidCatalogRecord { .. })
+        ));
+
+        let mut empty = record("record-empty");
+        empty.normalized_trace.records.clear();
+        let bytes = encode_bundle(&bundle(vec![empty])).unwrap();
+        assert!(matches!(
+            descriptor_for_bundle_bytes("bundle-fixture", &bytes),
+            Err(CatalogError::InvalidCatalogRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn key_rotation_uses_generation_time_validity() {
+        let first = signing_key();
+        let second = signing_key_from_seed_hex(&encode_hex(&[8u8; 32])).unwrap();
+        let keys = TrustedKeys::new(vec![
+            trusted_key_from_hex(
+                "old-key",
+                &encode_hex(&first.verifying_key_bytes()),
+                0,
+                Some(150),
+            )
+            .unwrap(),
+            trusted_key_from_hex(
+                "new-key",
+                &encode_hex(&second.verifying_key_bytes()),
+                151,
+                None,
+            )
+            .unwrap(),
+        ]);
+        let payload = CatalogIndexPayload {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            index_version: 1,
+            generated_epoch_seconds: 160,
+            expires_epoch_seconds: 500,
+            minimum_reader_schema_version: CATALOG_SCHEMA_VERSION,
+            bundles: vec![],
+            revoked_record_ids: BTreeSet::new(),
+        };
+        let rotated = sign_index_payload(payload, "new-key", &second).unwrap();
+        assert!(
+            validate_index(&rotated, &keys, 200, StalePolicy::Reject)
+                .unwrap()
+                .freshness
+                == CatalogFreshness::Fresh
+        );
+        assert!(matches!(
+            validate_index(
+                &sign_index_payload(rotated.payload.clone(), "old-key", &first).unwrap(),
+                &keys,
+                200,
+                StalePolicy::Reject
+            ),
+            Err(CatalogError::KeyNotValidAtGeneration { .. })
+        ));
+    }
+}

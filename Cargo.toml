@@ -2,6 +2,7 @@
 members = [
     "crates/backup",
     "crates/browser",
+    "crates/catalog",
     "crates/engine",
     "crates/exporters",
     "apps/cli",
@@ -32,6 +33,7 @@ wcleaner-exporters = { path = "crates/exporters" }
 wcleaner-fixtures = { path = "crates/fixtures" }
 wcleaner-scanner = { path = "crates/scanner" }
 wcleaner-storage = { path = "crates/storage" }
+wcleaner-tracing = { path = "crates/tracing" }
 wcleaner-windows = { path = "crates/windows" }
 
 anyhow = "1.0.100"

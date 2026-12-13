@@ -1,0 +1,31 @@
+# Signed static catalogs and offline cache
+
+WC-55 adds the `wcleaner-catalog` data-contract and cache library. It is transport-independent: callers may download immutable bytes over any static file transport, but catalog data enters planner-facing cache only after validation.
+
+## Implemented
+
+- Schema-one catalog bundles containing normalized WC-51 trace records with product identity, version, locale, and architecture metadata.
+- Ed25519-signed catalog indexes. Signing is an offline operation over the canonical serialized index payload; no signing key or network service is required by the desktop client.
+- Key rotation through trusted key identifiers and generation-time validity windows. Unknown keys, generation outside a key's validity window, malformed signatures, and tampered payloads are rejected.
+- Schema and reader-version checks plus monotonically increasing index versions to reject rollback installs.
+- Immutable content-addressed bundles. Downloads are byte-count and SHA-256 checked, parsed, shape-validated, written to a temporary sibling file, and then renamed into place so a partially written object never receives the final immutable name.
+- Record validation before publication/cache use: product identity must be present, normalized traces must use the supported schema, traces must be non-empty, and blocked or incomplete trace records cannot be published.
+- Signed record revocation lists. Revoked records are filtered before planner-facing `CachedCatalog` data is returned.
+- Last-known-good offline startup. Cached indexes are revalidated on every load; expired indexes are marked `Stale` rather than silently fresh, while damaged or missing bundles are excluded and reported in `issues`.
+
+## Trust and privacy boundaries
+
+- The client only needs verifying keys. Signing keys are intended for an offline publishing machine and are represented in tests only as deterministic local seeds.
+- Catalog records use normalized WC-51 traces, so scoped placeholders and metadata redaction are prerequisites before bundle publication.
+- The cache validates signatures and hashes but does not protect against a local attacker who can delete or deny writes to the cache directory; such damage fails closed or degrades to no catalog data rather than executing attacker input.
+- Bundle bytes are data. Imported catalog traces are never interpreted as executable instructions.
+
+## Verification coverage
+
+Unit tests cover valid signed installation, tampered signatures, damaged/truncated downloads, corrupted cached bundles, revoked records, stale-index rejection for new downloads, stale last-known-good use during disconnected startup, index rollback rejection, generation-time key rotation, and rejection of empty or blocked trace records.
+
+## Explicit gaps
+
+- No HTTP/CDN transport, update scheduler, publishing pipeline UI, production signing-key ceremony, or planner integration exists yet.
+- Catalog provenance, reviewer identity, clean-room VM evidence, and per-application coverage metrics remain WC-54/WC-58 work.
+- Atomicity relies on same-directory temporary-file plus rename semantics for immutable content-addressed objects; replacement of mutable index pointers is avoided entirely.
