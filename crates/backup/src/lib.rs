@@ -629,6 +629,101 @@ fn reject_overlapping_paths(source: &Path, vault: &Path) -> Result<(), BackupErr
     Ok(())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SecureErasureReport {
+    pub path: String,
+    pub passes: u8,
+    pub files_removed: usize,
+    pub directories_removed: usize,
+    pub bytes_overwritten: u64,
+}
+
+fn validate_erasure_passes(passes: u8) -> Result<(), BackupError> {
+    if !(1..=7).contains(&passes) {
+        return Err(BackupError::InvalidErasureTarget(
+            "pass count must be between 1 and 7".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_type().is_symlink()
+        || std::os::windows::fs::MetadataExt::file_attributes(metadata)
+            & FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+}
+
+pub fn securely_delete_path(path: &Path, passes: u8) -> Result<SecureErasureReport, BackupError> {
+    validate_erasure_passes(passes)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if is_reparse_point(&metadata) {
+        return Err(BackupError::InvalidErasureTarget(format!(
+            "link or reparse point: {}",
+            path.display()
+        )));
+    }
+    if metadata.is_file() {
+        let bytes = metadata.len();
+        securely_delete_file(path, passes)?;
+        return Ok(SecureErasureReport {
+            path: path.display().to_string(),
+            passes,
+            files_removed: 1,
+            directories_removed: 0,
+            bytes_overwritten: bytes.saturating_mul(u64::from(passes)),
+        });
+    }
+    if !metadata.is_dir() {
+        return Err(BackupError::InvalidErasureTarget(
+            path.display().to_string(),
+        ));
+    }
+
+    let mut entries = Vec::new();
+    for entry in WalkDir::new(path).min_depth(1).follow_links(false) {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if is_reparse_point(&metadata) {
+            return Err(BackupError::InvalidErasureTarget(format!(
+                "link or reparse point: {}",
+                entry.path().display()
+            )));
+        }
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(BackupError::InvalidErasureTarget(
+                entry.path().display().to_string(),
+            ));
+        }
+        entries.push((entry.depth(), entry.path().to_path_buf(), metadata));
+    }
+    entries.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+
+    let mut report = SecureErasureReport {
+        path: path.display().to_string(),
+        passes,
+        files_removed: 0,
+        directories_removed: 0,
+        bytes_overwritten: 0,
+    };
+    for (_, entry_path, metadata) in entries {
+        if metadata.is_file() {
+            securely_delete_file(&entry_path, passes)?;
+            report.files_removed += 1;
+            report.bytes_overwritten = report
+                .bytes_overwritten
+                .saturating_add(metadata.len().saturating_mul(u64::from(passes)));
+        } else {
+            fs::remove_dir(&entry_path)?;
+            report.directories_removed += 1;
+        }
+    }
+    fs::remove_dir(path)?;
+    report.directories_removed += 1;
+    Ok(report)
+}
+
 pub fn securely_delete_file(path: &Path, passes: u8) -> Result<(), BackupError> {
     if !(1..=7).contains(&passes) {
         return Err(BackupError::InvalidErasureTarget(
@@ -702,6 +797,26 @@ mod tests {
         CleanupTarget::File {
             path: path.display().to_string(),
         }
+    }
+
+    #[test]
+    fn secure_erasure_removes_directory_contents_and_preserves_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("selected");
+        let nested = selected.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("erase.txt"), b"erase").unwrap();
+        std::fs::write(temp.path().join("sibling.txt"), b"survives").unwrap();
+        assert!(securely_delete_path(&selected, 0).is_err());
+        assert!(selected.exists());
+        let report = securely_delete_path(&selected, 1).unwrap();
+        assert_eq!(report.files_removed, 1);
+        assert_eq!(report.directories_removed, 2);
+        assert!(!selected.exists());
+        assert_eq!(
+            std::fs::read(temp.path().join("sibling.txt")).unwrap(),
+            b"survives"
+        );
     }
 
     #[test]

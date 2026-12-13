@@ -44,3 +44,8 @@ The CLI now uses stable process exit codes for broad machine-consumable failure 
 
 Local Windows Server 2022 x64 evidence: omitting `--approve` for vendor uninstall or startup state changes exited 3, a missing stable install ID exited 4, an unsupported Chromium privacy category exited 4, an unknown Windows tool ID exited 4, invalid `--limit` input exited 2, omitting both startup `--enable`/`--disable` exited 2 through clap, and successful inventory listing exited 0. Coverage is not yet uniform across all legacy errors; uncategorized operational failures remain exit 1 rather than being guessed.
 
+
+
+## Secure deletion
+
+`secure-delete` is an irreversible permanent-erasure command, separate from recoverable cleanup. It requires `--confirm-irreversible`; user-data locations additionally require `--allow-user-data`. Windows system and redirected/network paths are rejected. `--passes` accepts 1 through 7. Output states that no recoverable backup exists and that overwriting does not guarantee physical erasure on SSD, flash, copy-on-write, or wear-leveled media. No real destructive erasure was run on this development machine.

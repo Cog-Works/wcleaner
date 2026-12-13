@@ -443,6 +443,16 @@ fn privileged_delete_operation_for_target(
             category: category.clone(),
             expected_paths: expected_paths.clone(),
         }),
+        CleanupTarget::SecureErasure {
+            path,
+            passes,
+            allow_user_data,
+        } => Ok(PrivilegedOperation::SecurelyDeletePath {
+            operation_id: operation_id.into(),
+            path: path.clone(),
+            passes: *passes,
+            allow_user_data: *allow_user_data,
+        }),
         CleanupTarget::InstallEntry { .. } => {
             Err("install entries require typed vendor uninstall orchestration".into())
         }
@@ -1210,6 +1220,15 @@ mod tests {
         assert!(matches!(
             privileged_delete_operation_for_target("op", &browser_cleanup),
             Ok(PrivilegedOperation::CleanBrowserProfileCategory { .. })
+        ));
+        let secure_erasure = CleanupTarget::SecureErasure {
+            path: "fixture.bin".into(),
+            passes: 1,
+            allow_user_data: false,
+        };
+        assert!(matches!(
+            privileged_delete_operation_for_target("op", &secure_erasure),
+            Ok(PrivilegedOperation::SecurelyDeletePath { .. })
         ));
         let install = CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),

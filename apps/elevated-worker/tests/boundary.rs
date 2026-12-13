@@ -551,3 +551,46 @@ fn worker_rejects_browser_cleanup_for_missing_profile_before_mutation() {
         "missing browser profile identity must fail before mutation: {output}"
     );
 }
+
+#[test]
+fn worker_rejects_secure_erasure_of_windows_paths_before_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = OperationPlan {
+        id: "op-secure-erase-windows".into(),
+        module: Module::PermanentErasure,
+        account_scope: AccountScope::Machine,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::SecureErasure {
+            path: r"C:\Windows\wcleaner-fixture-must-not-delete".into(),
+            passes: 1,
+            allow_user_data: false,
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::SecurelyDeletePath {
+            operation_id: plan.id.clone(),
+            path: r"C:\Windows\wcleaner-fixture-must-not-delete".into(),
+            passes: 1,
+            allow_user_data: false,
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("Windows system paths is forbidden"),
+        "Windows-path erasure must fail before mutation: {output}"
+    );
+}

@@ -79,6 +79,18 @@ enum Command {
         #[command(subcommand)]
         command: PrivacyHistoryCommand,
     },
+    SecureDelete {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        passes: u8,
+        #[arg(long)]
+        confirm_irreversible: bool,
+        #[arg(long)]
+        allow_user_data: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2958,6 +2970,94 @@ fn run() -> anyhow::Result<()> {
                 now,
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::SecureDelete {
+            path,
+            passes,
+            confirm_irreversible,
+            allow_user_data,
+            database,
+        } => {
+            if !confirm_irreversible {
+                return Err(approval_required(
+                    "secure deletion is irreversible and requires --confirm-irreversible",
+                ));
+            }
+            if !(1..=7).contains(&passes) {
+                return Err(target_invalid(
+                    "secure deletion pass count must be between 1 and 7",
+                ));
+            }
+            let path_string = path.display().to_string();
+            match wcleaner_core::evaluate_path(&path_string, &[]) {
+                wcleaner_core::PathDisposition::ReviewOnly(
+                    wcleaner_core::ProtectionReason::WindowsRoot,
+                ) => {
+                    return Err(target_invalid(
+                        "secure deletion of Windows system paths is forbidden",
+                    ));
+                }
+                wcleaner_core::PathDisposition::ReviewOnly(
+                    wcleaner_core::ProtectionReason::RedirectedPath,
+                ) => {
+                    return Err(target_invalid(
+                        "secure deletion of redirected/network paths is forbidden",
+                    ));
+                }
+                wcleaner_core::PathDisposition::ReviewOnly(
+                    wcleaner_core::ProtectionReason::UserDocuments,
+                ) if !allow_user_data => {
+                    return Err(approval_required(
+                        "secure deletion inside user data also requires --allow-user-data",
+                    ));
+                }
+                _ => {}
+            }
+            if !path.exists() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "already_absent",
+                        "path": path,
+                        "irreversible": true,
+                    }))?
+                );
+                return Ok(());
+            }
+            let user_profile = std::env::var("USERPROFILE")
+                .map(|value| wcleaner_core::normalize_path(&value))
+                .unwrap_or_default();
+            let normalized_path = wcleaner_core::normalize_path(&path_string);
+            let account_scope = if !user_profile.is_empty()
+                && (normalized_path == user_profile
+                    || normalized_path.starts_with(&format!("{user_profile}\\")))
+            {
+                wcleaner_core::AccountScope::CurrentUser
+            } else {
+                wcleaner_core::AccountScope::Machine
+            };
+            let target = wcleaner_core::CleanupTarget::SecureErasure {
+                path: path_string,
+                passes,
+                allow_user_data,
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::PermanentErasure,
+                vec![target],
+                &database,
+                "cli-secure-delete",
+                account_scope,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "execution": report,
+                    "irreversible": true,
+                    "recoverable_backup_created": false,
+                    "physical_erasure_guaranteed": false,
+                    "media_note": "overwriting is not a physical erasure guarantee on SSD, flash, copy-on-write, or wear-leveled media"
+                }))?
+            );
         }
         Command::Fixture {
             command: FixtureCommand::Create { root },

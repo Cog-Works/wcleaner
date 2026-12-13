@@ -152,6 +152,11 @@ pub enum CleanupTarget {
         category: String,
         expected_paths: Vec<String>,
     },
+    SecureErasure {
+        path: String,
+        passes: u8,
+        allow_user_data: bool,
+    },
     InstallEntry {
         stable_id: StableInstallId,
         expected_identity_sha256: String,
@@ -307,6 +312,12 @@ pub enum PrivilegedOperation {
         category: String,
         expected_paths: Vec<String>,
     },
+    SecurelyDeletePath {
+        operation_id: OperationId,
+        path: String,
+        passes: u8,
+        allow_user_data: bool,
+    },
     RunVendorUninstaller {
         operation_id: OperationId,
     },
@@ -331,6 +342,7 @@ impl PrivilegedOperation {
             | Self::RemoveStartupEntry { operation_id, .. }
             | Self::RemoveStartupFolderEntry { operation_id, .. }
             | Self::CleanBrowserProfileCategory { operation_id, .. }
+            | Self::SecurelyDeletePath { operation_id, .. }
             | Self::RunVendorUninstaller { operation_id }
             | Self::RunForcedMsiUninstaller { operation_id } => operation_id,
         }
@@ -542,6 +554,29 @@ pub fn validate_privileged_request(
                             && approved_command == command
                             && approved_source == source
                             && approved_enabled == expected_enabled
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::SecurelyDeletePath {
+            path,
+            passes,
+            allow_user_data,
+            ..
+        } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::SecureErasure {
+                        path: approved_path,
+                        passes: approved_passes,
+                        allow_user_data: approved_user_data
+                    }
+                        if approved_path == path
+                            && approved_passes == passes
+                            && approved_user_data == allow_user_data
                 )
             });
             if !approved {
@@ -1119,6 +1154,41 @@ mod tests {
                 command: r"C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Other.lnk".into(),
                 source: r"startup-folder:C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup".into(),
                 expected_enabled: true,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn secure_erasure_requires_exact_approved_irreversible_target() {
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.targets = vec![CleanupTarget::SecureErasure {
+            path: "fixture.bin".into(),
+            passes: 1,
+            allow_user_data: false,
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::SecurelyDeletePath {
+                operation_id: plan.id.clone(),
+                path: "fixture.bin".into(),
+                passes: 1,
+                allow_user_data: false,
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+        let invalid = request_for(
+            &plan,
+            PrivilegedOperation::SecurelyDeletePath {
+                operation_id: plan.id.clone(),
+                path: "fixture.bin".into(),
+                passes: 3,
+                allow_user_data: false,
             },
             100,
         );
