@@ -498,6 +498,39 @@ enum InventoryOutputFormat {
     Xls,
 }
 
+fn cleanup_targets_for_path(
+    path: &std::path::Path,
+) -> Result<Vec<wcleaner_core::CleanupTarget>, anyhow::Error> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_file() || metadata.file_type().is_symlink() {
+        return Ok(vec![wcleaner_core::CleanupTarget::File {
+            path: path.display().to_string(),
+        }]);
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!(
+            "cleanup target is neither a file nor directory: {}",
+            path.display()
+        );
+    }
+    let mut targets = Vec::new();
+    for child in std::fs::read_dir(path)? {
+        let child = child?;
+        let child_path = child.path();
+        let metadata = std::fs::symlink_metadata(&child_path)?;
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            targets.push(wcleaner_core::CleanupTarget::Directory {
+                path: child_path.display().to_string(),
+            });
+        } else {
+            targets.push(wcleaner_core::CleanupTarget::File {
+                path: child_path.display().to_string(),
+            });
+        }
+    }
+    Ok(targets)
+}
+
 fn execute_privileged_file_targets(
     module: wcleaner_core::Module,
     targets: Vec<wcleaner_core::CleanupTarget>,
@@ -1357,15 +1390,17 @@ fn main() -> anyhow::Result<()> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            let target = if path.is_dir() {
-                wcleaner_core::CleanupTarget::Directory {
-                    path: path.display().to_string(),
-                }
-            } else {
-                wcleaner_core::CleanupTarget::File {
-                    path: path.display().to_string(),
-                }
-            };
+            let targets = cleanup_targets_for_path(&path)?;
+            if targets.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "already_clear",
+                        "path": path,
+                    }))?
+                );
+                return Ok(());
+            }
             let plan = wcleaner_core::OperationPlan {
                 id: format!(
                     "cli-browser-clean-{}",
@@ -1376,7 +1411,7 @@ fn main() -> anyhow::Result<()> {
                 module: wcleaner_core::Module::BrowserHistory,
                 account_scope: wcleaner_core::AccountScope::CurrentUser,
                 scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
-                targets: vec![target],
+                targets,
                 requested_by_sid: user_sid.clone(),
                 created_epoch_seconds: now,
             };
@@ -1978,18 +2013,21 @@ fn main() -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            let target = if path.is_dir() {
-                wcleaner_core::CleanupTarget::Directory {
-                    path: path.display().to_string(),
-                }
-            } else {
-                wcleaner_core::CleanupTarget::File {
-                    path: path.display().to_string(),
-                }
-            };
+            let targets = cleanup_targets_for_path(&path)?;
+            if targets.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "already_clear",
+                        "category": category,
+                        "path": path,
+                    }))?
+                );
+                return Ok(());
+            }
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::WindowsHistory,
-                vec![target],
+                targets,
                 &database,
                 "cli-windows-history-clean",
                 wcleaner_core::AccountScope::CurrentUser,
@@ -2128,6 +2166,22 @@ mod tests {
         let expected = format!("a{}nb{}{}c{}td", bs, bs, bs, bs);
         assert_eq!(escape_text(&input), expected);
     }
+    #[test]
+    fn cleanup_targets_clear_directory_contents_without_targeting_container() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("file.tmp"), "fixture").unwrap();
+        std::fs::create_dir(temp.path().join("child-cache")).unwrap();
+        let targets = cleanup_targets_for_path(temp.path()).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().all(|target| match target {
+            wcleaner_core::CleanupTarget::File { path }
+            | wcleaner_core::CleanupTarget::Directory { path } => {
+                path != &temp.path().display().to_string()
+            }
+            _ => false,
+        }));
+    }
+
     #[test]
     fn history_export_omits_target_details_by_default() {
         let history = vec![wcleaner_storage::OperationHistoryRecord {
