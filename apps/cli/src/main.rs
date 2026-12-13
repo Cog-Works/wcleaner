@@ -103,6 +103,10 @@ enum WindowsAppsCommand {
         #[arg(long = "match")]
         match_patterns: Vec<String>,
     },
+    PlanRemove {
+        #[arg(long, required = true)]
+        package_full_name: Vec<String>,
+    },
     Remove {
         #[arg(long, required = true)]
         package_full_name: Vec<String>,
@@ -262,6 +266,38 @@ fn require_reviewed_target_set(
         )));
     }
     Ok(())
+}
+
+fn resolve_removable_store_apps(
+    entries: &[wcleaner_windows::StoreAppEntry],
+    package_full_names: &[String],
+) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut selected = Vec::new();
+    for package in package_full_names {
+        if !seen.insert(package.clone()) {
+            return Err(target_invalid(format!(
+                "duplicate package identity in removal batch: {package}"
+            )));
+        }
+        let matches = entries
+            .iter()
+            .filter(|entry| entry.package_full_name == *package)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(target_invalid(format!(
+                "package identity must resolve to exactly one current-user package, found {}: {package}",
+                matches.len()
+            )));
+        }
+        wcleaner_windows::validate_store_app_removable(matches[0])
+            .map_err(|error| target_invalid(format!("{package}: {error}")))?;
+        selected.push((*matches[0]).clone());
+    }
+    if selected.is_empty() {
+        return Err(target_invalid("at least one package identity is required"));
+    }
+    Ok(selected)
 }
 
 fn automatic_junk_targets(
@@ -2824,6 +2860,31 @@ fn run() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&entries)?);
         }
         Command::WindowsApps {
+            command: WindowsAppsCommand::PlanRemove { package_full_name },
+        } => {
+            let entries =
+                wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
+            let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "scan_only": true,
+                    "mutation_enabled": false,
+                    "batch_size": selected.len(),
+                    "packages": selected.iter().map(|entry| serde_json::json!({
+                        "name": entry.name,
+                        "package_full_name": entry.package_full_name,
+                        "publisher": entry.publisher,
+                        "version": entry.version,
+                        "install_location": entry.install_location,
+                        "identity_sha256": wcleaner_windows::store_app_identity_sha256(entry),
+                        "current_user_registration": true,
+                        "provisioning_unchanged": true,
+                    })).collect::<Vec<_>>(),
+                }))?
+            );
+        }
+        Command::WindowsApps {
             command:
                 WindowsAppsCommand::Remove {
                     package_full_name,
@@ -2839,28 +2900,7 @@ fn run() -> anyhow::Result<()> {
             }
             let entries =
                 wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
-            let mut seen = std::collections::BTreeSet::new();
-            let mut selected = Vec::new();
-            for package in &package_full_name {
-                if !seen.insert(package.clone()) {
-                    return Err(target_invalid(format!(
-                        "duplicate package identity in removal batch: {package}"
-                    )));
-                }
-                let matches = entries
-                    .iter()
-                    .filter(|entry| entry.package_full_name == *package)
-                    .collect::<Vec<_>>();
-                if matches.len() != 1 {
-                    return Err(target_invalid(format!(
-                        "package identity must resolve to exactly one current-user package, found {}: {package}",
-                        matches.len()
-                    )));
-                }
-                wcleaner_windows::validate_store_app_removable(matches[0])
-                    .map_err(|error| target_invalid(format!("{package}: {error}")))?;
-                selected.push((*matches[0]).clone());
-            }
+            let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
             let now = std::time::SystemTime::now()
@@ -3950,6 +3990,34 @@ mod tests {
         let specific = temp.path().join("FixtureApp");
         std::fs::create_dir(&specific).unwrap();
         validate_forced_scan_path(&specific).unwrap();
+    }
+
+    #[test]
+    fn store_app_batch_resolution_rejects_duplicates() {
+        let entry = wcleaner_windows::StoreAppEntry {
+            name: "Fixture".into(),
+            package_full_name: "Fixture_1.0_x64__abc".into(),
+            publisher: String::new(),
+            version: String::new(),
+            install_location: None,
+            framework: false,
+            resource_package: false,
+            non_removable: false,
+            system_app: false,
+            signature_kind: 0,
+        };
+        let error = resolve_removable_store_apps(
+            std::slice::from_ref(&entry),
+            &[
+                entry.package_full_name.clone(),
+                entry.package_full_name.clone(),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CliExitError>().unwrap().code,
+            EXIT_TARGET_INVALID
+        );
     }
 
     #[test]
