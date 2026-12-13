@@ -7,6 +7,7 @@ members = [
     "crates/catalog-benchmark",
     "crates/catalog-pipeline",
     "crates/catalog-transport",
+    "crates/capture-benchmark",
     "crates/diagnostics",
     "crates/engine",
     "crates/exporters",
@@ -50,6 +51,7 @@ anyhow = "1.0.100"
 base64 = "0.23.1"
 clap = { version = "4.5.53", features = ["derive"] }
 regex = "1.12.2"
+roxmltree = "0.21.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 same-file = "1.0.6"

@@ -1,0 +1,161 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
+
+use clap::{Parser, Subcommand};
+use wcleaner_capture_benchmark::{
+    CaptureBenchmarkError, CaptureComparisonInput, ProcessRole, TraceCompleteness,
+    capture_kernel_file_events, compare_snapshot_with_events, measure_wall_clock,
+    synthetic_ground_truth, synthetic_paths,
+};
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    RunSynthetic {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    #[command(hide = true)]
+    HelperWrite {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        contents: String,
+    },
+}
+
+fn main() -> Result<(), CaptureBenchmarkError> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::RunSynthetic { root, output } => run_synthetic(&root, &output),
+        Command::HelperWrite { path, contents } => helper_write(&path, &contents),
+    }
+}
+
+fn run_synthetic(root: &Path, output: &Path) -> Result<(), CaptureBenchmarkError> {
+    if root.exists() && std::fs::read_dir(root)?.next().is_some() {
+        return Err(CaptureBenchmarkError::InvalidInput(
+            "synthetic capture root must be absent or empty".into(),
+        ));
+    }
+    let baseline_target = root.join("baseline-target");
+    let captured_target = root.join("captured-target");
+    let trace_dir = root.join("trace");
+    std::fs::create_dir_all(&baseline_target)?;
+    std::fs::create_dir_all(&captured_target)?;
+    std::fs::create_dir_all(&trace_dir)?;
+
+    let (baseline_ms, baseline_result) =
+        measure_wall_clock(|| perform_synthetic_operations(&baseline_target).map(|_| ()));
+    baseline_result?;
+
+    let (etl_path, xml_path) = synthetic_paths(&trace_dir);
+    let session_name = format!("wc-capture-{}", std::process::id());
+    let mut captured_ms = 0u128;
+    let (roles, trace) = capture_kernel_file_events(&session_name, &etl_path, &xml_path, || {
+        let (elapsed, result) =
+            measure_wall_clock(|| perform_synthetic_operations(&captured_target));
+        captured_ms = elapsed;
+        result
+    })?;
+    let trace_bytes = std::fs::metadata(&etl_path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let dropped_events = trace.events_lost.saturating_add(trace.buffers_lost);
+    let completeness = if dropped_events == 0 {
+        TraceCompleteness::Complete
+    } else {
+        TraceCompleteness::EventsDropped { dropped_events }
+    };
+    let ground_truth = synthetic_ground_truth();
+    let report = compare_snapshot_with_events(CaptureComparisonInput {
+        root: &captured_target,
+        ground_truth: &ground_truth,
+        events: &trace.events,
+        process_roles: &roles,
+        baseline_wall_clock_millis: baseline_ms,
+        captured_wall_clock_millis: captured_ms,
+        trace_bytes,
+        completeness,
+    });
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(output, serde_json::to_vec_pretty(&report)?)?;
+    println!(
+        "capture benchmark: snapshot recall={}/{} etw recall={}/{} first-launch attributed={}/{} child attributed={}/{}",
+        report.snapshot.evaluation.matched_operations,
+        report.snapshot.evaluation.expected_operations,
+        report.event_tracing.evaluation.matched_operations,
+        report.event_tracing.evaluation.expected_operations,
+        report.event_tracing.evaluation.first_launch_attributed,
+        report.event_tracing.evaluation.first_launch_expected,
+        report.event_tracing.evaluation.child_process_attributed,
+        report.event_tracing.evaluation.child_process_expected,
+    );
+    Ok(())
+}
+
+fn perform_synthetic_operations(
+    root: &Path,
+) -> Result<BTreeMap<u32, ProcessRole>, CaptureBenchmarkError> {
+    std::fs::create_dir_all(root.join("app"))?;
+    std::fs::write(root.join("app").join("app.exe"), b"synthetic-app")?;
+    std::fs::write(root.join("app").join("config.ini"), b"synthetic-config")?;
+
+    let child = spawn_helper(&root.join("app").join("child-state.dat"), "child-state")?;
+    let first = spawn_helper(&root.join("user").join("first-run.dat"), "first-run")?;
+    let noise = spawn_helper(
+        &root.join("noise").join("background.tmp"),
+        "background-noise",
+    )?;
+    let roles = BTreeMap::from([
+        (std::process::id(), ProcessRole::Installer),
+        (child.id(), ProcessRole::ChildProcess),
+        (first.id(), ProcessRole::FirstLaunch),
+        (noise.id(), ProcessRole::Unrelated),
+    ]);
+    wait_helper(child, "child")?;
+    wait_helper(first, "first launch")?;
+    wait_helper(noise, "unrelated noise")?;
+    Ok(roles)
+}
+
+fn spawn_helper(path: &Path, contents: &str) -> Result<std::process::Child, CaptureBenchmarkError> {
+    Ok(ProcessCommand::new(std::env::current_exe()?)
+        .arg("helper-write")
+        .arg("--path")
+        .arg(path)
+        .arg("--contents")
+        .arg(contents)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?)
+}
+
+fn wait_helper(child: std::process::Child, label: &str) -> Result<(), CaptureBenchmarkError> {
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(CaptureBenchmarkError::InvalidInput(format!(
+        "{label} helper failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    )))
+}
+
+fn helper_write(path: &Path, contents: &str) -> Result<(), CaptureBenchmarkError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, contents.as_bytes())?;
+    Ok(())
+}

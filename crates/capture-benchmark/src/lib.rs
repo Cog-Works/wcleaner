@@ -1,0 +1,744 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use wcleaner_scanner::{FileSystemSnapshotDiff, diff_file_snapshots, snapshot_file_tree};
+
+pub const CAPTURE_BENCHMARK_SCHEMA_VERSION: u32 = 1;
+pub const KERNEL_FILE_PROVIDER: &str = "Microsoft-Windows-Kernel-File";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureMethod {
+    SnapshotDiff,
+    WindowsEventTracing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureTargetKind {
+    File,
+    RegistryKey,
+    RegistryValue,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureOperation {
+    Create,
+    Modify,
+    Rename,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProcessRole {
+    Installer,
+    ChildProcess,
+    FirstLaunch,
+    Unrelated,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KnownInstallOperation {
+    pub operation_id: String,
+    pub target_kind: CaptureTargetKind,
+    pub relative_path: String,
+    pub operation: CaptureOperation,
+    pub process_role: ProcessRole,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureObservation {
+    pub method: CaptureMethod,
+    pub target_kind: CaptureTargetKind,
+    pub observed_path: String,
+    pub operation: CaptureOperation,
+    pub process_id: Option<u32>,
+    pub process_role: ProcessRole,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TraceCompleteness {
+    Complete,
+    EventsDropped { dropped_events: u64 },
+    RestartBoundaryMissing,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IncompleteTraceFallback {
+    NormalizedTraceCandidate,
+    RequireSnapshotReconciliation,
+    BlockAutomaticReplay,
+    DiscardCapture,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureEvaluation {
+    pub expected_operations: usize,
+    pub matched_operations: usize,
+    pub missed_operations: usize,
+    pub unrelated_observations: usize,
+    pub duplicate_observations: usize,
+    pub unattributed_observations: usize,
+    pub installer_expected: usize,
+    pub installer_attributed: usize,
+    pub child_process_expected: usize,
+    pub child_process_attributed: usize,
+    pub first_launch_expected: usize,
+    pub first_launch_attributed: usize,
+    pub recall_milli: u64,
+    pub precision_milli: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureMethodReport {
+    pub method: CaptureMethod,
+    pub observations: usize,
+    pub evaluation: CaptureEvaluation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureOverhead {
+    pub baseline_wall_clock_millis: u128,
+    pub captured_wall_clock_millis: u128,
+    pub added_wall_clock_millis: u128,
+    pub trace_bytes: u64,
+    pub parsed_events: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureBenchmarkReport {
+    pub schema_version: u32,
+    pub snapshot: CaptureMethodReport,
+    pub event_tracing: CaptureMethodReport,
+    pub overhead: CaptureOverhead,
+    pub completeness: TraceCompleteness,
+    pub fallback: IncompleteTraceFallback,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KernelFileEvent {
+    pub event_id: u32,
+    pub process_id: Option<u32>,
+    pub thread_id: Option<u32>,
+    pub task: String,
+    pub file_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ParsedKernelTrace {
+    pub events: Vec<KernelFileEvent>,
+    pub events_lost: u64,
+    pub buffers_lost: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum CaptureBenchmarkError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("invalid capture benchmark input: {0}")]
+    InvalidInput(String),
+    #[error("capture command `{command}` failed: {stderr}")]
+    Command { command: String, stderr: String },
+    #[error("tracerpt XML could not be parsed: {0}")]
+    Xml(String),
+}
+
+pub fn incomplete_trace_fallback(completeness: TraceCompleteness) -> IncompleteTraceFallback {
+    match completeness {
+        TraceCompleteness::Complete => IncompleteTraceFallback::NormalizedTraceCandidate,
+        TraceCompleteness::EventsDropped { .. } | TraceCompleteness::RestartBoundaryMissing => {
+            IncompleteTraceFallback::RequireSnapshotReconciliation
+        }
+        TraceCompleteness::Cancelled => IncompleteTraceFallback::DiscardCapture,
+    }
+}
+
+pub fn evaluate_capture(
+    ground_truth: &[KnownInstallOperation],
+    observations: &[CaptureObservation],
+) -> CaptureEvaluation {
+    let mut used = vec![false; observations.len()];
+    let mut evaluation = CaptureEvaluation {
+        expected_operations: ground_truth.len(),
+        unattributed_observations: observations
+            .iter()
+            .filter(|observation| observation.process_role == ProcessRole::Unknown)
+            .count(),
+        ..CaptureEvaluation::default()
+    };
+
+    for expected in ground_truth {
+        match expected.process_role {
+            ProcessRole::Installer => evaluation.installer_expected += 1,
+            ProcessRole::ChildProcess => evaluation.child_process_expected += 1,
+            ProcessRole::FirstLaunch => evaluation.first_launch_expected += 1,
+            _ => {}
+        }
+        let matched_index = observations
+            .iter()
+            .enumerate()
+            .find(|(index, observation)| {
+                !used[*index]
+                    && observation.target_kind == expected.target_kind
+                    && observation.operation == expected.operation
+                    && paths_match(&expected.relative_path, &observation.observed_path)
+            });
+        if let Some((index, observation)) = matched_index {
+            used[index] = true;
+            evaluation.matched_operations += 1;
+            if observation.process_role == expected.process_role {
+                match expected.process_role {
+                    ProcessRole::Installer => evaluation.installer_attributed += 1,
+                    ProcessRole::ChildProcess => evaluation.child_process_attributed += 1,
+                    ProcessRole::FirstLaunch => evaluation.first_launch_attributed += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    evaluation.missed_operations = evaluation.expected_operations - evaluation.matched_operations;
+    let duplicate_keys = observations
+        .iter()
+        .map(|observation| {
+            (
+                normalize_path_identity(&observation.observed_path),
+                observation.operation,
+                observation.process_role,
+            )
+        })
+        .fold(BTreeMap::new(), |mut counts, key| {
+            *counts.entry(key).or_insert(0usize) += 1;
+            counts
+        });
+    evaluation.duplicate_observations = duplicate_keys
+        .values()
+        .map(|count| count.saturating_sub(1))
+        .sum();
+    evaluation.unrelated_observations = used
+        .iter()
+        .enumerate()
+        .filter(|(index, was_used)| !*was_used && !is_duplicate_of_prior(observations, *index))
+        .count();
+    if evaluation.expected_operations > 0 {
+        evaluation.recall_milli =
+            (evaluation.matched_operations as u64 * 1000) / evaluation.expected_operations as u64;
+    }
+    let positive_observations = evaluation.matched_operations + evaluation.unrelated_observations;
+    if positive_observations > 0 {
+        evaluation.precision_milli =
+            (evaluation.matched_operations as u64 * 1000) / positive_observations as u64;
+    }
+    evaluation
+}
+
+pub fn snapshot_observations(diff: &FileSystemSnapshotDiff) -> Vec<CaptureObservation> {
+    let mut observations = Vec::new();
+    for path in &diff.added {
+        observations.push(snapshot_observation(path, CaptureOperation::Create));
+    }
+    for path in &diff.modified {
+        observations.push(snapshot_observation(path, CaptureOperation::Modify));
+    }
+    for path in &diff.removed {
+        observations.push(snapshot_observation(path, CaptureOperation::Delete));
+    }
+    observations
+}
+
+pub fn kernel_file_observations(
+    events: &[KernelFileEvent],
+    process_roles: &BTreeMap<u32, ProcessRole>,
+    root: &Path,
+) -> Vec<CaptureObservation> {
+    let root_identity = normalize_path_identity(&root.display().to_string());
+    let mut seen = BTreeSet::new();
+    let mut observations = Vec::new();
+    for event in events {
+        let Some(operation) = kernel_file_operation(event) else {
+            continue;
+        };
+        let Some(file_name) = &event.file_name else {
+            continue;
+        };
+        let Some(relative_path) = relative_event_path(file_name, &root_identity) else {
+            continue;
+        };
+        if relative_path.is_empty() {
+            continue;
+        }
+        let role = event
+            .process_id
+            .and_then(|pid| process_roles.get(&pid).copied())
+            .unwrap_or(ProcessRole::Unknown);
+        let key = (relative_path.clone(), role);
+        if !seen.insert(key) {
+            continue;
+        }
+        observations.push(CaptureObservation {
+            method: CaptureMethod::WindowsEventTracing,
+            target_kind: CaptureTargetKind::File,
+            observed_path: relative_path,
+            operation,
+            process_id: event.process_id,
+            process_role: role,
+        });
+    }
+    observations
+}
+
+pub fn parse_tracerpt_xml(xml: &str) -> Result<Vec<KernelFileEvent>, CaptureBenchmarkError> {
+    Ok(parse_tracerpt_xml_detailed(xml)?.events)
+}
+
+pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, CaptureBenchmarkError> {
+    let document = roxmltree::Document::parse(xml)
+        .map_err(|error| CaptureBenchmarkError::Xml(error.to_string()))?;
+    let mut parsed = ParsedKernelTrace::default();
+    for event_node in document
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "Event")
+    {
+        let Some(system) = child_element(event_node, "System") else {
+            continue;
+        };
+        let event_id = child_text(system, "EventID")
+            .and_then(|text| text.parse::<u32>().ok())
+            .unwrap_or(0);
+        if event_id == 0 {
+            if let Some(events_lost) = event_data_u64(event_node, "EventsLost") {
+                parsed.events_lost = parsed.events_lost.max(events_lost);
+            }
+            if let Some(buffers_lost) = event_data_u64(event_node, "BuffersLost") {
+                parsed.buffers_lost = parsed.buffers_lost.max(buffers_lost);
+            }
+        }
+        let execution = child_element(system, "Execution");
+        let process_id = execution
+            .and_then(|node| node.attribute("ProcessID"))
+            .and_then(|text| text.parse::<u32>().ok());
+        let thread_id = execution
+            .and_then(|node| node.attribute("ThreadID"))
+            .and_then(|text| text.parse::<u32>().ok());
+        let task = event_node
+            .descendants()
+            .find(|node| node.is_element() && node.tag_name().name() == "Task")
+            .and_then(|node| node.text())
+            .unwrap_or("0")
+            .trim()
+            .to_string();
+        let file_name = event_data_text(event_node, "FileName");
+        parsed.events.push(KernelFileEvent {
+            event_id,
+            process_id,
+            thread_id,
+            task,
+            file_name,
+        });
+    }
+    Ok(parsed)
+}
+
+pub fn capture_kernel_file_events<T, F>(
+    session_name: &str,
+    etl_path: &Path,
+    xml_path: &Path,
+    operation: F,
+) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
+where
+    F: FnOnce() -> Result<T, CaptureBenchmarkError>,
+{
+    validate_session_name(session_name)?;
+    if let Some(parent) = etl_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = xml_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    run_command(
+        "logman",
+        &[
+            "create",
+            "trace",
+            session_name,
+            "-p",
+            KERNEL_FILE_PROVIDER,
+            "-o",
+            &etl_path.display().to_string(),
+            "-ets",
+        ],
+    )?;
+    let operation_result = operation();
+    let stop_result = run_command("logman", &["stop", session_name, "-ets"]);
+    let _ = run_command("logman", &["delete", session_name]);
+    let operation_output = operation_result?;
+    stop_result?;
+    run_command(
+        "tracerpt",
+        &[
+            &etl_path.display().to_string(),
+            "-o",
+            &xml_path.display().to_string(),
+            "-of",
+            "XML",
+            "-lr",
+            "-y",
+        ],
+    )?;
+    let xml = std::fs::read_to_string(xml_path)?;
+    Ok((operation_output, parse_tracerpt_xml_detailed(&xml)?))
+}
+
+pub fn synthetic_ground_truth() -> Vec<KnownInstallOperation> {
+    [
+        (
+            "installer-create-app-dir",
+            r"app",
+            CaptureOperation::Create,
+            ProcessRole::Installer,
+        ),
+        (
+            "installer-create-app",
+            r"app\app.exe",
+            CaptureOperation::Create,
+            ProcessRole::Installer,
+        ),
+        (
+            "installer-write-config",
+            r"app\config.ini",
+            CaptureOperation::Create,
+            ProcessRole::Installer,
+        ),
+        (
+            "child-write-state",
+            r"app\child-state.dat",
+            CaptureOperation::Create,
+            ProcessRole::ChildProcess,
+        ),
+        (
+            "first-create-user-dir",
+            r"user",
+            CaptureOperation::Create,
+            ProcessRole::FirstLaunch,
+        ),
+        (
+            "first-write-user-data",
+            r"user\first-run.dat",
+            CaptureOperation::Create,
+            ProcessRole::FirstLaunch,
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(operation_id, relative_path, operation, process_role)| KnownInstallOperation {
+            operation_id: operation_id.into(),
+            target_kind: CaptureTargetKind::File,
+            relative_path: relative_path.into(),
+            operation,
+            process_role,
+        },
+    )
+    .collect()
+}
+
+pub struct CaptureComparisonInput<'a> {
+    pub root: &'a Path,
+    pub ground_truth: &'a [KnownInstallOperation],
+    pub events: &'a [KernelFileEvent],
+    pub process_roles: &'a BTreeMap<u32, ProcessRole>,
+    pub baseline_wall_clock_millis: u128,
+    pub captured_wall_clock_millis: u128,
+    pub trace_bytes: u64,
+    pub completeness: TraceCompleteness,
+}
+
+pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> CaptureBenchmarkReport {
+    let after = snapshot_file_tree(input.root, 100_000);
+    let empty = wcleaner_scanner::FileSystemSnapshot::default();
+    let diff = diff_file_snapshots(&empty, &after);
+    let snapshot_observations = snapshot_observations(&diff);
+    let event_observations =
+        kernel_file_observations(input.events, input.process_roles, input.root);
+    let snapshot_evaluation = evaluate_capture(input.ground_truth, &snapshot_observations);
+    let event_evaluation = evaluate_capture(input.ground_truth, &event_observations);
+    CaptureBenchmarkReport {
+        schema_version: CAPTURE_BENCHMARK_SCHEMA_VERSION,
+        snapshot: CaptureMethodReport {
+            method: CaptureMethod::SnapshotDiff,
+            observations: snapshot_observations.len(),
+            evaluation: snapshot_evaluation,
+        },
+        event_tracing: CaptureMethodReport {
+            method: CaptureMethod::WindowsEventTracing,
+            observations: event_observations.len(),
+            evaluation: event_evaluation,
+        },
+        overhead: CaptureOverhead {
+            baseline_wall_clock_millis: input.baseline_wall_clock_millis,
+            captured_wall_clock_millis: input.captured_wall_clock_millis,
+            added_wall_clock_millis: input
+                .captured_wall_clock_millis
+                .saturating_sub(input.baseline_wall_clock_millis),
+            trace_bytes: input.trace_bytes,
+            parsed_events: input.events.len(),
+        },
+        completeness: input.completeness,
+        fallback: incomplete_trace_fallback(input.completeness),
+    }
+}
+
+pub fn measure_wall_clock<T, F>(operation: F) -> (u128, Result<T, CaptureBenchmarkError>)
+where
+    F: FnOnce() -> Result<T, CaptureBenchmarkError>,
+{
+    let started = Instant::now();
+    let result = operation();
+    (started.elapsed().as_millis(), result)
+}
+
+fn snapshot_observation(path: &str, operation: CaptureOperation) -> CaptureObservation {
+    CaptureObservation {
+        method: CaptureMethod::SnapshotDiff,
+        target_kind: CaptureTargetKind::File,
+        observed_path: path.into(),
+        operation,
+        process_id: None,
+        process_role: ProcessRole::Unknown,
+    }
+}
+
+fn kernel_file_operation(event: &KernelFileEvent) -> Option<CaptureOperation> {
+    match (event.event_id, event.task.as_str()) {
+        (30, _) => Some(CaptureOperation::Create),
+        (16, _) | (17, _) => Some(CaptureOperation::Modify),
+        (_, "Rename") => Some(CaptureOperation::Rename),
+        (_, "Delete") | (_, "DeleteFile") => Some(CaptureOperation::Delete),
+        _ => None,
+    }
+}
+
+fn is_duplicate_of_prior(observations: &[CaptureObservation], index: usize) -> bool {
+    let current = &observations[index];
+    observations[..index].iter().any(|prior| {
+        prior.operation == current.operation
+            && prior.process_role == current.process_role
+            && paths_match(&prior.observed_path, &current.observed_path)
+    })
+}
+
+fn paths_match(expected: &str, observed: &str) -> bool {
+    let expected = normalize_path_identity(expected);
+    let observed = normalize_path_identity(observed);
+    expected == observed || (!expected.is_empty() && observed.ends_with(&format!("\\{expected}")))
+}
+
+fn relative_event_path(path: &str, root_identity: &str) -> Option<String> {
+    let normalized = normalize_path_identity(path);
+    normalized
+        .strip_prefix(root_identity)
+        .map(|relative| relative.trim_start_matches('\\').to_string())
+}
+
+fn normalize_path_identity(path: &str) -> String {
+    let mut normalized = path.replace('/', "\\").to_ascii_lowercase();
+    while normalized.starts_with("\\\\?\\") {
+        normalized = normalized.trim_start_matches('\\').into();
+    }
+    if normalized.starts_with("\\device\\harddiskvolume") {
+        let components = normalized
+            .split('\\')
+            .filter(|component| !component.is_empty())
+            .collect::<Vec<_>>();
+        if components.len() > 2 {
+            normalized = components[2..].join("\\");
+        }
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() > 2 && bytes[1] == b':' && bytes[0].is_ascii_lowercase() {
+        normalized = normalized[2..].trim_start_matches('\\').to_string();
+    }
+    normalized.trim_matches('\\').to_string()
+}
+
+fn event_data_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
+    node.descendants()
+        .find(|child| {
+            child.is_element()
+                && child.tag_name().name() == "Data"
+                && child.attribute("Name") == Some(name)
+        })
+        .and_then(|child| child.text())
+        .map(str::to_string)
+}
+
+fn event_data_u64(node: roxmltree::Node<'_, '_>, name: &str) -> Option<u64> {
+    event_data_text(node, name).and_then(|text| text.trim().parse::<u64>().ok())
+}
+
+fn child_element<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<roxmltree::Node<'a, 'a>> {
+    node.children()
+        .find(|child| child.is_element() && child.tag_name().name() == name)
+}
+
+fn child_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
+    child_element(node, name)
+        .and_then(|child| child.text())
+        .map(str::to_string)
+}
+
+fn validate_session_name(session_name: &str) -> Result<(), CaptureBenchmarkError> {
+    if session_name.len() > 64
+        || session_name.is_empty()
+        || !session_name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(CaptureBenchmarkError::InvalidInput(
+            "ETW session name must be 1-64 ASCII alphanumeric, dash, or underscore characters"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn run_command(program: &str, args: &[&str]) -> Result<(), CaptureBenchmarkError> {
+    let output = Command::new(program).args(args).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(CaptureBenchmarkError::Command {
+        command: format!("{program} {}", args.join(" ")),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().into(),
+    })
+}
+
+pub fn synthetic_paths(root: &Path) -> (PathBuf, PathBuf) {
+    (root.join("capture.etl"), root.join("capture-events.xml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn truth() -> Vec<KnownInstallOperation> {
+        vec![
+            KnownInstallOperation {
+                operation_id: "install".into(),
+                target_kind: CaptureTargetKind::File,
+                relative_path: r"app\app.exe".into(),
+                operation: CaptureOperation::Create,
+                process_role: ProcessRole::Installer,
+            },
+            KnownInstallOperation {
+                operation_id: "first".into(),
+                target_kind: CaptureTargetKind::File,
+                relative_path: r"user\first.dat".into(),
+                operation: CaptureOperation::Create,
+                process_role: ProcessRole::FirstLaunch,
+            },
+        ]
+    }
+
+    #[test]
+    fn evaluation_counts_missed_unrelated_duplicates_and_role_attribution() {
+        let observations = vec![
+            CaptureObservation {
+                method: CaptureMethod::WindowsEventTracing,
+                target_kind: CaptureTargetKind::File,
+                observed_path: r"\Device\HarddiskVolume3\Fixture\app\app.exe".into(),
+                operation: CaptureOperation::Create,
+                process_id: Some(1),
+                process_role: ProcessRole::Installer,
+            },
+            CaptureObservation {
+                method: CaptureMethod::WindowsEventTracing,
+                target_kind: CaptureTargetKind::File,
+                observed_path: r"noise\background.tmp".into(),
+                operation: CaptureOperation::Create,
+                process_id: Some(2),
+                process_role: ProcessRole::Unrelated,
+            },
+        ];
+        let evaluation = evaluate_capture(&truth(), &observations);
+        assert_eq!(evaluation.matched_operations, 1);
+        assert_eq!(evaluation.missed_operations, 1);
+        assert_eq!(evaluation.unrelated_observations, 1);
+        assert_eq!(evaluation.first_launch_expected, 1);
+        assert_eq!(evaluation.first_launch_attributed, 0);
+        assert_eq!(evaluation.recall_milli, 500);
+    }
+
+    #[test]
+    fn incomplete_traces_have_conservative_fallbacks() {
+        assert_eq!(
+            incomplete_trace_fallback(TraceCompleteness::Complete),
+            IncompleteTraceFallback::NormalizedTraceCandidate
+        );
+        assert_eq!(
+            incomplete_trace_fallback(TraceCompleteness::EventsDropped { dropped_events: 3 }),
+            IncompleteTraceFallback::RequireSnapshotReconciliation
+        );
+        assert_eq!(
+            incomplete_trace_fallback(TraceCompleteness::RestartBoundaryMissing),
+            IncompleteTraceFallback::RequireSnapshotReconciliation
+        );
+        assert_eq!(
+            incomplete_trace_fallback(TraceCompleteness::Cancelled),
+            IncompleteTraceFallback::DiscardCapture
+        );
+    }
+
+    #[test]
+    fn tracerpt_xml_extracts_kernel_file_events() {
+        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>12</EventID><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FileName">\Device\HarddiskVolume3\Fixture\app.exe</Data></EventData><RenderingInfo><Task>Create</Task></RenderingInfo></Event></Events>"##;
+        let events = parse_tracerpt_xml(xml).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_id, 12);
+        assert_eq!(events[0].process_id, Some(42));
+        assert_eq!(events[0].task, "Create");
+        assert!(events[0].file_name.as_deref().unwrap().ends_with("app.exe"));
+    }
+
+    #[test]
+    fn kernel_events_are_mapped_deduplicated_and_role_attributed() {
+        let events = vec![
+            KernelFileEvent {
+                event_id: 30,
+                process_id: Some(42),
+                thread_id: Some(1),
+                task: "Create".into(),
+                file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
+            },
+            KernelFileEvent {
+                event_id: 30,
+                process_id: Some(42),
+                thread_id: Some(1),
+                task: "Create".into(),
+                file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
+            },
+            KernelFileEvent {
+                event_id: 22,
+                process_id: Some(42),
+                thread_id: Some(1),
+                task: "QueryInformation".into(),
+                file_name: Some(r"\Device\HarddiskVolume3\Fixture\app.exe".into()),
+            },
+        ];
+        let roles = BTreeMap::from([(42, ProcessRole::Installer)]);
+        let observations = kernel_file_observations(&events, &roles, Path::new("C:/Fixture"));
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].operation, CaptureOperation::Create);
+        assert_eq!(observations[0].process_role, ProcessRole::Installer);
+    }
+}

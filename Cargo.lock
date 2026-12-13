@@ -4240,6 +4240,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcleaner-capture-benchmark"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "wcleaner-scanner",
+]
+
+[[package]]
 name = "wcleaner-catalog"
 version = "0.1.0"
 dependencies = [

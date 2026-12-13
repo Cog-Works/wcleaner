@@ -14,6 +14,6 @@ Verified locally with a synthetic temporary tree and a read-only `HKCU\Environme
 
 Explicit gaps:
 
-- Service/task/driver state, process attribution, installer child-process correlation, snapshot compression, trace import validation commands, trace export formats, and traced-program inventory are not yet implemented.
+- Service/task/driver state, production process attribution, installer child-process correlation, snapshot compression, trace import validation commands, trace export formats, and traced-program inventory are not yet implemented. WC-06 prototype measurement and capture-direction evidence are in `docs/install-capture-benchmark.md`.
 - Snapshots currently cover one caller-selected tree at a time and do not coordinate system-wide rollback or filter unrelated concurrent changes.
 - No installer monitoring workflow, production capture adapter emitting schema-one records, or zgx tracing UI exists. The WC-51 normalizer is a data-contract library; real-time capture qualification remains WC-50.
