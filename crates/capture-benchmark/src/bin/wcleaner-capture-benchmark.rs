@@ -11,8 +11,8 @@ use wcleaner_capture_benchmark::{
     capture_kernel_file_events_with_buffering, capture_session_state_path,
     compare_snapshot_with_events, format_capture_system_time, inspect_capture_session_state,
     kernel_file_observations, kernel_registry_observations, measure_wall_clock,
-    parse_tracerpt_xml_detailed, synthetic_ground_truth_with_bulk_mode, synthetic_paths,
-    validate_kernel_capture_buffering,
+    parse_tracerpt_xml_detailed, synthetic_ground_truth_with_bulk_mode_and_lifecycle,
+    synthetic_paths, validate_kernel_capture_buffering,
 };
 
 #[derive(Parser)]
@@ -34,6 +34,8 @@ enum Command {
         paused_noise_files: usize,
         #[arg(long, default_value_t = 0)]
         excluded_noise_files: usize,
+        #[arg(long, default_value_t = 0)]
+        lifecycle_files: usize,
         #[arg(long)]
         include_registry: bool,
         #[arg(long)]
@@ -87,6 +89,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             bulk_files,
             paused_noise_files,
             excluded_noise_files,
+            lifecycle_files,
             include_registry,
             etw_buffer_size_kb,
             etw_minimum_buffers,
@@ -100,6 +103,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                 bulk_files,
                 paused_noise_files,
                 excluded_noise_files,
+                lifecycle_files,
                 include_registry,
                 script_first_launch,
                 shell_first_launch,
@@ -194,10 +198,21 @@ struct SyntheticBenchmarkOptions {
     bulk_files: usize,
     paused_noise_files: usize,
     excluded_noise_files: usize,
+    lifecycle_files: usize,
     include_registry: bool,
     script_first_launch: bool,
     shell_first_launch: bool,
     buffering: KernelCaptureBuffering,
+}
+
+#[derive(Clone, Copy)]
+struct SyntheticOperationOptions {
+    bulk_files: usize,
+    script_first_launch: bool,
+    shell_first_launch: bool,
+    paused_noise_files: usize,
+    excluded_noise_files: usize,
+    lifecycle_files: usize,
 }
 
 fn run_synthetic(
@@ -209,11 +224,20 @@ fn run_synthetic(
         bulk_files,
         paused_noise_files,
         excluded_noise_files,
+        lifecycle_files,
         include_registry,
         script_first_launch,
         shell_first_launch,
         buffering,
     } = options;
+    let operation_options = SyntheticOperationOptions {
+        bulk_files,
+        script_first_launch,
+        shell_first_launch,
+        paused_noise_files,
+        excluded_noise_files,
+        lifecycle_files,
+    };
     if root.exists() && std::fs::read_dir(root)?.next().is_some() {
         return Err(CaptureBenchmarkError::InvalidInput(
             "synthetic capture root must be absent or empty".into(),
@@ -231,19 +255,20 @@ fn run_synthetic(
     std::fs::create_dir_all(&baseline_target)?;
     std::fs::create_dir_all(&captured_target)?;
     std::fs::create_dir_all(&trace_dir)?;
+    prepare_lifecycle_fixture(&baseline_target, lifecycle_files)?;
+    prepare_lifecycle_fixture(&captured_target, lifecycle_files)?;
 
+    let baseline_operation_options = SyntheticOperationOptions {
+        paused_noise_files: 0,
+        excluded_noise_files: 0,
+        ..operation_options
+    };
     let (baseline_ms, baseline_result) = measure_wall_clock(|| {
-        perform_synthetic_operations(
-            &baseline_target,
-            bulk_files,
-            script_first_launch,
-            shell_first_launch,
-            0,
-            0,
-        )
-        .map(|_| ())
+        perform_synthetic_operations(&baseline_target, &baseline_operation_options).map(|_| ())
     });
     baseline_result?;
+    let before_capture_snapshot = (lifecycle_files > 0)
+        .then(|| wcleaner_scanner::snapshot_file_tree(&captured_target, 100_000));
 
     let (etl_path, xml_path) = synthetic_paths(&trace_dir);
     let session_name = format!("wc-capture-{}", std::process::id());
@@ -254,17 +279,7 @@ fn run_synthetic(
             &etl_path,
             &xml_path,
             buffering,
-            || {
-                timed_synthetic_operations(
-                    &captured_target,
-                    bulk_files,
-                    script_first_launch,
-                    shell_first_launch,
-                    paused_noise_files,
-                    excluded_noise_files,
-                    &mut captured_ms,
-                )
-            },
+            || timed_synthetic_operations(&captured_target, &operation_options, &mut captured_ms),
         )?
     } else {
         capture_kernel_file_events_with_buffering(
@@ -272,17 +287,7 @@ fn run_synthetic(
             &etl_path,
             &xml_path,
             buffering,
-            || {
-                timed_synthetic_operations(
-                    &captured_target,
-                    bulk_files,
-                    script_first_launch,
-                    shell_first_launch,
-                    paused_noise_files,
-                    excluded_noise_files,
-                    &mut captured_ms,
-                )
-            },
+            || timed_synthetic_operations(&captured_target, &operation_options, &mut captured_ms),
         )?
     };
     let roles = operation_outcome.roles;
@@ -309,7 +314,11 @@ fn run_synthetic(
             }
         }
     };
-    let ground_truth = synthetic_ground_truth_with_bulk_mode(bulk_files, script_first_launch);
+    let ground_truth = synthetic_ground_truth_with_bulk_mode_and_lifecycle(
+        bulk_files,
+        script_first_launch,
+        lifecycle_files,
+    );
     let report = compare_snapshot_with_events(CaptureComparisonInput {
         pause_ranges: &pause_ranges,
         excluded_paths: &excluded_paths,
@@ -321,6 +330,8 @@ fn run_synthetic(
         captured_wall_clock_millis: captured_ms,
         trace_bytes,
         completeness,
+        before_snapshot: before_capture_snapshot.as_ref(),
+        lifecycle_file_sets: lifecycle_files,
     });
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
@@ -348,35 +359,52 @@ struct SyntheticOperationsOutcome {
 
 fn timed_synthetic_operations(
     root: &Path,
-    bulk_files: usize,
-    script_first_launch: bool,
-    shell_first_launch: bool,
-    paused_noise_files: usize,
-    excluded_noise_files: usize,
+    options: &SyntheticOperationOptions,
     captured_ms: &mut u128,
 ) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
-    let (elapsed, result) = measure_wall_clock(|| {
-        perform_synthetic_operations(
-            root,
-            bulk_files,
-            script_first_launch,
-            shell_first_launch,
-            paused_noise_files,
-            excluded_noise_files,
-        )
-    });
+    let (elapsed, result) = measure_wall_clock(|| perform_synthetic_operations(root, options));
     *captured_ms = elapsed;
     result
 }
 
+fn prepare_lifecycle_fixture(
+    root: &Path,
+    lifecycle_files: usize,
+) -> Result<(), CaptureBenchmarkError> {
+    if lifecycle_files == 0 {
+        return Ok(());
+    }
+    let seed_dir = root.join("seed");
+    std::fs::create_dir_all(&seed_dir)?;
+    for index in 0..lifecycle_files {
+        std::fs::write(
+            seed_dir.join(format!("modified-{index:03}.dat")),
+            b"before-modify",
+        )?;
+        std::fs::write(
+            seed_dir.join(format!("deleted-{index:03}.dat")),
+            b"before-delete",
+        )?;
+        std::fs::write(
+            seed_dir.join(format!("rename-before-{index:03}.dat")),
+            b"before-rename",
+        )?;
+    }
+    Ok(())
+}
+
 fn perform_synthetic_operations(
     root: &Path,
-    bulk_files: usize,
-    script_first_launch: bool,
-    shell_first_launch: bool,
-    paused_noise_files: usize,
-    excluded_noise_files: usize,
+    options: &SyntheticOperationOptions,
 ) -> Result<SyntheticOperationsOutcome, CaptureBenchmarkError> {
+    let SyntheticOperationOptions {
+        bulk_files,
+        script_first_launch,
+        shell_first_launch,
+        paused_noise_files,
+        excluded_noise_files,
+        lifecycle_files,
+    } = *options;
     std::fs::create_dir_all(root.join("app"))?;
     std::fs::write(root.join("app").join("app.exe"), b"synthetic-app")?;
     std::fs::write(root.join("app").join("config.ini"), b"synthetic-config")?;
@@ -389,6 +417,18 @@ fn perform_synthetic_operations(
                 format!("bulk-payload-{index}"),
             )?;
         }
+    }
+    for index in 0..lifecycle_files {
+        let seed_dir = root.join("seed");
+        std::fs::write(
+            seed_dir.join(format!("modified-{index:03}.dat")),
+            b"after-modify-payload",
+        )?;
+        std::fs::remove_file(seed_dir.join(format!("deleted-{index:03}.dat")))?;
+        std::fs::rename(
+            seed_dir.join(format!("rename-before-{index:03}.dat")),
+            seed_dir.join(format!("rename-after-{index:03}.dat")),
+        )?;
     }
 
     let child = spawn_helper(

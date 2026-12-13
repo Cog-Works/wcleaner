@@ -6,7 +6,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use wcleaner_scanner::{FileSystemSnapshotDiff, diff_file_snapshots, snapshot_file_tree};
+use wcleaner_scanner::{
+    FileSystemSnapshot, FileSystemSnapshotDiff, diff_file_snapshots, snapshot_file_tree,
+};
 
 pub const CAPTURE_BENCHMARK_SCHEMA_VERSION: u32 = 1;
 pub const KERNEL_FILE_PROVIDER: &str = "Microsoft-Windows-Kernel-File";
@@ -135,6 +137,16 @@ pub struct CaptureBenchmarkReport {
     pub pause_measurement: Option<CapturePauseMeasurement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusion_measurement: Option<CaptureExclusionMeasurement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_measurement: Option<CaptureLifecycleMeasurement>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureLifecycleMeasurement {
+    pub lifecycle_file_sets: usize,
+    pub final_state_operations: usize,
+    pub event_rename_observations: usize,
+    pub event_renames_with_sources: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -341,6 +353,30 @@ pub fn snapshot_observations(diff: &FileSystemSnapshotDiff) -> Vec<CaptureObserv
         observations.push(snapshot_observation(path, CaptureOperation::Delete));
     }
     observations
+}
+
+pub fn final_state_observations(observations: &[CaptureObservation]) -> Vec<CaptureObservation> {
+    let mut expanded = Vec::with_capacity(observations.len());
+    for observation in observations {
+        if observation.target_kind != CaptureTargetKind::File
+            || observation.operation != CaptureOperation::Rename
+        {
+            expanded.push(observation.clone());
+            continue;
+        }
+        let mut destination_create = observation.clone();
+        destination_create.operation = CaptureOperation::Create;
+        destination_create.source_path = None;
+        expanded.push(destination_create);
+        if let Some(source_path) = &observation.source_path {
+            let mut source_delete = observation.clone();
+            source_delete.operation = CaptureOperation::Delete;
+            source_delete.observed_path = source_path.clone();
+            source_delete.source_path = None;
+            expanded.push(source_delete);
+        }
+    }
+    expanded
 }
 
 fn correlated_kernel_file_name(
@@ -1172,6 +1208,14 @@ pub fn synthetic_ground_truth_with_bulk_mode(
     bulk_files: usize,
     script_first_launch: bool,
 ) -> Vec<KnownInstallOperation> {
+    synthetic_ground_truth_with_bulk_mode_and_lifecycle(bulk_files, script_first_launch, 0)
+}
+
+pub fn synthetic_ground_truth_with_bulk_mode_and_lifecycle(
+    bulk_files: usize,
+    script_first_launch: bool,
+    lifecycle_file_sets: usize,
+) -> Vec<KnownInstallOperation> {
     let mut operations = synthetic_ground_truth();
     if script_first_launch {
         for operation in &mut operations {
@@ -1197,6 +1241,39 @@ pub fn synthetic_ground_truth_with_bulk_mode(
             process_role: ProcessRole::Installer,
         }));
     }
+    for index in 0..lifecycle_file_sets {
+        // A rename is a final-state source deletion plus destination creation.
+        for (operation_id, relative_path, operation) in [
+            (
+                format!("installer-modify-seed-{index:03}"),
+                format!(r"seed\modified-{index:03}.dat"),
+                CaptureOperation::Modify,
+            ),
+            (
+                format!("installer-delete-seed-{index:03}"),
+                format!(r"seed\deleted-{index:03}.dat"),
+                CaptureOperation::Delete,
+            ),
+            (
+                format!("installer-delete-rename-source-{index:03}"),
+                format!(r"seed\rename-before-{index:03}.dat"),
+                CaptureOperation::Delete,
+            ),
+            (
+                format!("installer-create-rename-destination-{index:03}"),
+                format!(r"seed\rename-after-{index:03}.dat"),
+                CaptureOperation::Create,
+            ),
+        ] {
+            operations.push(KnownInstallOperation {
+                operation_id,
+                target_kind: CaptureTargetKind::File,
+                relative_path,
+                operation,
+                process_role: ProcessRole::Installer,
+            });
+        }
+    }
     operations
 }
 
@@ -1211,12 +1288,15 @@ pub struct CaptureComparisonInput<'a> {
     pub captured_wall_clock_millis: u128,
     pub trace_bytes: u64,
     pub completeness: TraceCompleteness,
+    pub before_snapshot: Option<&'a FileSystemSnapshot>,
+    pub lifecycle_file_sets: usize,
 }
 
 pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> CaptureBenchmarkReport {
     let after = snapshot_file_tree(input.root, 100_000);
-    let empty = wcleaner_scanner::FileSystemSnapshot::default();
-    let diff = diff_file_snapshots(&empty, &after);
+    let empty = FileSystemSnapshot::default();
+    let before = input.before_snapshot.unwrap_or(&empty);
+    let diff = diff_file_snapshots(before, &after);
     let unfiltered_snapshot_observations = snapshot_observations(&diff);
     let snapshot_excluded_count = unfiltered_snapshot_observations
         .iter()
@@ -1290,8 +1370,25 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
     });
     let inferred_roles = infer_process_roles(events, input.process_roles, input.root);
     let event_observations = kernel_file_observations(events, &inferred_roles, input.root);
+    let event_final_state_observations = final_state_observations(&event_observations);
+    let lifecycle_measurement =
+        (input.lifecycle_file_sets > 0).then_some(CaptureLifecycleMeasurement {
+            lifecycle_file_sets: input.lifecycle_file_sets,
+            final_state_operations: input.lifecycle_file_sets.saturating_mul(4),
+            event_rename_observations: event_observations
+                .iter()
+                .filter(|observation| observation.operation == CaptureOperation::Rename)
+                .count(),
+            event_renames_with_sources: event_observations
+                .iter()
+                .filter(|observation| {
+                    observation.operation == CaptureOperation::Rename
+                        && observation.source_path.is_some()
+                })
+                .count(),
+        });
     let snapshot_evaluation = evaluate_capture(input.ground_truth, &snapshot_observations);
-    let event_evaluation = evaluate_capture(input.ground_truth, &event_observations);
+    let event_evaluation = evaluate_capture(input.ground_truth, &event_final_state_observations);
     CaptureBenchmarkReport {
         schema_version: CAPTURE_BENCHMARK_SCHEMA_VERSION,
         snapshot: CaptureMethodReport {
@@ -1301,7 +1398,7 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
         },
         event_tracing: CaptureMethodReport {
             method: CaptureMethod::WindowsEventTracing,
-            observations: event_observations.len(),
+            observations: event_final_state_observations.len(),
             evaluation: event_evaluation,
         },
         overhead: CaptureOverhead {
@@ -1322,6 +1419,7 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
         fallback: incomplete_trace_fallback(input.completeness),
         pause_measurement,
         exclusion_measurement,
+        lifecycle_measurement,
     }
 }
 
@@ -1668,6 +1766,129 @@ mod tests {
         assert_eq!(evaluation.first_launch_expected, 1);
         assert_eq!(evaluation.first_launch_attributed, 0);
         assert_eq!(evaluation.recall_milli, 500);
+    }
+
+    #[test]
+    fn lifecycle_ground_truth_uses_final_state_rename_effects() {
+        let truth = synthetic_ground_truth_with_bulk_mode_and_lifecycle(0, false, 1);
+        for (relative_path, operation) in [
+            (r"seed\modified-000.dat", CaptureOperation::Modify),
+            (r"seed\deleted-000.dat", CaptureOperation::Delete),
+            (r"seed\rename-before-000.dat", CaptureOperation::Delete),
+            (r"seed\rename-after-000.dat", CaptureOperation::Create),
+        ] {
+            assert!(truth.iter().any(|expected| {
+                expected.relative_path == relative_path
+                    && expected.operation == operation
+                    && expected.process_role == ProcessRole::Installer
+            }));
+        }
+        assert_eq!(
+            truth
+                .iter()
+                .filter(|operation| operation.relative_path.starts_with(r"seed\"))
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn final_state_expansion_uses_rename_source_when_unambiguous() {
+        let truth = vec![
+            KnownInstallOperation {
+                operation_id: "delete-source".into(),
+                target_kind: CaptureTargetKind::File,
+                relative_path: r"seed\before.txt".into(),
+                operation: CaptureOperation::Delete,
+                process_role: ProcessRole::Installer,
+            },
+            KnownInstallOperation {
+                operation_id: "create-destination".into(),
+                target_kind: CaptureTargetKind::File,
+                relative_path: r"seed\after.txt".into(),
+                operation: CaptureOperation::Create,
+                process_role: ProcessRole::Installer,
+            },
+        ];
+        let rename = CaptureObservation {
+            method: CaptureMethod::WindowsEventTracing,
+            target_kind: CaptureTargetKind::File,
+            observed_path: r"seed\after.txt".into(),
+            operation: CaptureOperation::Rename,
+            process_id: Some(1),
+            process_role: ProcessRole::Installer,
+            source_path: Some(r"seed\before.txt".into()),
+        };
+        let evaluation = evaluate_capture(&truth, &final_state_observations(&[rename]));
+        assert_eq!(evaluation.matched_operations, 2);
+        assert_eq!(evaluation.missed_operations, 0);
+        assert_eq!(evaluation.installer_attributed, 2);
+    }
+
+    #[test]
+    fn final_state_expansion_without_rename_source_matches_only_destination() {
+        let truth = vec![
+            KnownInstallOperation {
+                operation_id: "delete-source".into(),
+                target_kind: CaptureTargetKind::File,
+                relative_path: r"seed\before.txt".into(),
+                operation: CaptureOperation::Delete,
+                process_role: ProcessRole::Installer,
+            },
+            KnownInstallOperation {
+                operation_id: "create-destination".into(),
+                target_kind: CaptureTargetKind::File,
+                relative_path: r"seed\after.txt".into(),
+                operation: CaptureOperation::Create,
+                process_role: ProcessRole::Installer,
+            },
+        ];
+        let rename = CaptureObservation {
+            method: CaptureMethod::WindowsEventTracing,
+            target_kind: CaptureTargetKind::File,
+            observed_path: r"seed\after.txt".into(),
+            operation: CaptureOperation::Rename,
+            process_id: Some(1),
+            process_role: ProcessRole::Installer,
+            source_path: None,
+        };
+        let evaluation = evaluate_capture(&truth, &final_state_observations(&[rename]));
+        assert_eq!(evaluation.matched_operations, 1);
+        assert_eq!(evaluation.missed_operations, 1);
+    }
+
+    #[test]
+    fn before_snapshot_suppresses_preexisting_files_and_reports_modifications() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("unchanged.txt"), b"same").unwrap();
+        std::fs::write(directory.path().join("modified.txt"), b"before").unwrap();
+        let before = snapshot_file_tree(directory.path(), 100);
+        std::fs::write(directory.path().join("modified.txt"), b"afterwards").unwrap();
+        let truth = vec![KnownInstallOperation {
+            operation_id: "modify".into(),
+            target_kind: CaptureTargetKind::File,
+            relative_path: "modified.txt".into(),
+            operation: CaptureOperation::Modify,
+            process_role: ProcessRole::Installer,
+        }];
+        let roles = BTreeMap::new();
+        let report = compare_snapshot_with_events(CaptureComparisonInput {
+            pause_ranges: &[],
+            excluded_paths: &[],
+            root: directory.path(),
+            ground_truth: &truth,
+            events: &[],
+            process_roles: &roles,
+            baseline_wall_clock_millis: 0,
+            captured_wall_clock_millis: 0,
+            trace_bytes: 0,
+            completeness: TraceCompleteness::Complete,
+            before_snapshot: Some(&before),
+            lifecycle_file_sets: 0,
+        });
+        assert_eq!(report.snapshot.observations, 1);
+        assert_eq!(report.snapshot.evaluation.matched_operations, 1);
+        assert_eq!(report.snapshot.evaluation.missed_operations, 0);
     }
 
     #[test]
@@ -2411,6 +2632,8 @@ mod tests {
             captured_wall_clock_millis: 0,
             trace_bytes: 0,
             completeness: TraceCompleteness::Complete,
+            before_snapshot: None,
+            lifecycle_file_sets: 0,
         });
         let measurement = report.exclusion_measurement.unwrap();
         assert_eq!(measurement.kernel_events_in_excluded_paths, 1);
@@ -2448,6 +2671,8 @@ mod tests {
             captured_wall_clock_millis: 0,
             trace_bytes: 0,
             completeness: TraceCompleteness::Complete,
+            before_snapshot: None,
+            lifecycle_file_sets: 0,
         });
         let measurement = report.pause_measurement.unwrap();
         assert_eq!(measurement.kernel_events_in_paused_ranges, 1);
