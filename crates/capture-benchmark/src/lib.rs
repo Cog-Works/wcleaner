@@ -199,6 +199,8 @@ pub struct KernelFileEvent {
     pub parent_process_id: Option<u32>,
     pub process_sequence_number: Option<u64>,
     pub parent_process_sequence_number: Option<u64>,
+    pub process_create_time: Option<String>,
+    pub process_exit_time: Option<String>,
     pub process_token_elevation_type: Option<u32>,
     pub process_token_is_elevated: Option<bool>,
     pub image_name: Option<String>,
@@ -435,13 +437,26 @@ fn process_instance_lifetimes(
         if event.provider != KERNEL_PROCESS_PROVIDER || !matches!(event.event_id, 1 | 2) {
             continue;
         }
-        let (Some(process_id), Some(system_time)) = (
-            event.subject_process_id,
+        let Some(process_id) = event.subject_process_id else {
+            continue;
+        };
+        let exact_process_time = match event.event_id {
+            1 => event
+                .process_create_time
+                .as_deref()
+                .and_then(normalized_capture_system_time),
+            2 => event
+                .process_exit_time
+                .as_deref()
+                .and_then(normalized_capture_system_time),
+            _ => None,
+        };
+        let Some(system_time) = exact_process_time.or_else(|| {
             event
                 .system_time
                 .as_deref()
-                .and_then(normalized_capture_system_time),
-        ) else {
+                .and_then(normalized_capture_system_time)
+        }) else {
             continue;
         };
         if event.event_id == 1 {
@@ -643,7 +658,20 @@ pub fn kernel_registry_observations(
     process_roles: &BTreeMap<u32, ProcessRole>,
     root_key: &str,
 ) -> Vec<CaptureObservation> {
+    let role_evidence = ProcessRoleEvidence {
+        process_roles: process_roles.clone(),
+        instance_roles: BTreeMap::new(),
+    };
+    kernel_registry_observations_with_evidence(events, &role_evidence, root_key)
+}
+
+pub fn kernel_registry_observations_with_evidence(
+    events: &[KernelFileEvent],
+    role_evidence: &ProcessRoleEvidence,
+    root_key: &str,
+) -> Vec<CaptureObservation> {
     let root_identity = registry_path_identity(root_key);
+    let lifetimes = process_instance_lifetimes(events, &role_evidence.instance_roles);
     let mut seen = BTreeSet::new();
     let mut observations = Vec::new();
     for event in events {
@@ -660,10 +688,7 @@ pub fn kernel_registry_observations(
         if relative_path.is_empty() {
             continue;
         }
-        let role = event
-            .process_id
-            .and_then(|pid| process_roles.get(&pid).copied())
-            .unwrap_or(ProcessRole::Unknown);
+        let role = kernel_event_process_role(event, role_evidence, &lifetimes);
         let key = (target_kind, relative_path.clone(), operation, role);
         if !seen.insert(key) {
             continue;
@@ -1036,6 +1061,8 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             .or_else(|| event_data_u64(event_node, "SequenceNumber"));
         let parent_process_sequence_number =
             event_data_u64(event_node, "ParentProcessSequenceNumber");
+        let process_create_time = event_data_text(event_node, "CreateTime");
+        let process_exit_time = event_data_text(event_node, "ExitTime");
         let process_token_elevation_type = event_data_u64(event_node, "ProcessTokenElevationType")
             .and_then(|value| u32::try_from(value).ok());
         let process_token_is_elevated =
@@ -1058,6 +1085,8 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             parent_process_id,
             process_sequence_number,
             parent_process_sequence_number,
+            process_create_time,
+            process_exit_time,
             process_token_elevation_type,
             process_token_is_elevated,
             image_name,
@@ -2709,13 +2738,21 @@ mod tests {
 
     #[test]
     fn tracerpt_xml_extracts_process_sequence_numbers() {
-        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Kernel-Process" /><EventID>1</EventID><Execution ProcessID="1" ThreadID="84" /></System><EventData><Data Name="ProcessID">       42</Data><Data Name="ParentProcessID">       1</Data><Data Name="ProcessSequenceNumber">       700</Data><Data Name="ParentProcessSequenceNumber">       100</Data><Data Name="ProcessTokenElevationType">       2</Data><Data Name="ProcessTokenIsElevated">       1</Data><Data Name="ImageName">\Device\HarddiskVolume3\Fixture\app.exe</Data></EventData></Event></Events>"##;
+        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Kernel-Process" /><EventID>1</EventID><Execution ProcessID="1" ThreadID="84" /></System><EventData><Data Name="ProcessID">       42</Data><Data Name="ParentProcessID">       1</Data><Data Name="ProcessSequenceNumber">       700</Data><Data Name="ParentProcessSequenceNumber">       100</Data><Data Name="CreateTime">2026-01-01T00:00:01.500000000Z</Data><Data Name="ProcessTokenElevationType">       2</Data><Data Name="ProcessTokenIsElevated">       1</Data><Data Name="ImageName">\Device\HarddiskVolume3\Fixture\app.exe</Data></EventData></Event><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Kernel-Process" /><EventID>2</EventID><Execution ProcessID="1" ThreadID="84" /></System><EventData><Data Name="ProcessID">       42</Data><Data Name="ProcessSequenceNumber">       700</Data><Data Name="CreateTime">2026-01-01T00:00:01.500000000Z</Data><Data Name="ExitTime">2026-01-01T00:00:02.500000000Z</Data></EventData></Event></Events>"##;
         let events = parse_tracerpt_xml(xml).unwrap();
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         assert_eq!(events[0].subject_process_id, Some(42));
         assert_eq!(events[0].parent_process_id, Some(1));
         assert_eq!(events[0].process_sequence_number, Some(700));
         assert_eq!(events[0].parent_process_sequence_number, Some(100));
+        assert_eq!(
+            events[0].process_create_time.as_deref(),
+            Some("2026-01-01T00:00:01.500000000Z")
+        );
+        assert_eq!(
+            events[1].process_exit_time.as_deref(),
+            Some("2026-01-01T00:00:02.500000000Z")
+        );
         assert_eq!(events[0].process_token_elevation_type, Some(2));
         assert_eq!(events[0].process_token_is_elevated, Some(true));
     }
@@ -2864,6 +2901,160 @@ mod tests {
         );
         assert_eq!(role_for(r"app\after-reuse.dat"), Some(ProcessRole::Unknown));
         assert_eq!(role_for(r"app\after-stop.dat"), Some(ProcessRole::Unknown));
+    }
+
+    #[test]
+    fn exact_process_times_bound_instance_lifetimes() {
+        let process_start = KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            system_time: Some("2026-01-01T00:00:01.000000000+00:00".into()),
+            subject_process_id: Some(42),
+            parent_process_id: Some(1),
+            process_sequence_number: Some(700),
+            parent_process_sequence_number: Some(100),
+            process_create_time: Some("2026-01-01T00:00:01.500000000Z".into()),
+            image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+            ..KernelFileEvent::default()
+        };
+        let process_stop = KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 2,
+            system_time: Some("2026-01-01T00:00:03.000000000+00:00".into()),
+            subject_process_id: Some(42),
+            process_sequence_number: Some(700),
+            process_exit_time: Some("2026-01-01T00:00:02.500000000Z".into()),
+            ..KernelFileEvent::default()
+        };
+        let file_create = |path: &str, time: &str| KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            system_time: Some(time.into()),
+            process_id: Some(42),
+            task: "CreateNewFile".into(),
+            file_name: Some(path.into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            process_start,
+            process_stop,
+            file_create(
+                r"\Device\HarddiskVolume3\Fixture\app\before-exact-start.dat",
+                "2026-01-01T00:00:01.250000000+00:00",
+            ),
+            file_create(
+                r"\Device\HarddiskVolume3\Fixture\app\inside-lifetime.dat",
+                "2026-01-01T00:00:02.000000000+00:00",
+            ),
+            file_create(
+                r"\Device\HarddiskVolume3\Fixture\app\after-exact-stop.dat",
+                "2026-01-01T00:00:02.750000000+00:00",
+            ),
+        ];
+        let role_evidence = infer_process_role_evidence(
+            &events,
+            &BTreeMap::from([(1, ProcessRole::Installer)]),
+            Path::new("C:/Fixture"),
+        );
+        let observations = kernel_file_observations_with_evidence(
+            &events,
+            &role_evidence,
+            Path::new("C:/Fixture"),
+        );
+        let role_for = |path: &str| {
+            observations
+                .iter()
+                .find(|observation| observation.observed_path == path)
+                .map(|observation| observation.process_role)
+        };
+        assert_eq!(
+            role_for(r"app\before-exact-start.dat"),
+            Some(ProcessRole::Unknown)
+        );
+        assert_eq!(
+            role_for(r"app\inside-lifetime.dat"),
+            Some(ProcessRole::ChildProcess)
+        );
+        assert_eq!(
+            role_for(r"app\after-exact-stop.dat"),
+            Some(ProcessRole::Unknown)
+        );
+    }
+
+    #[test]
+    fn registry_events_use_process_instance_lifetimes_for_reused_pids() {
+        let process_start =
+            |subject, parent, sequence, parent_sequence, time: &str| KernelFileEvent {
+                provider: KERNEL_PROCESS_PROVIDER.into(),
+                event_id: 1,
+                system_time: Some(time.into()),
+                subject_process_id: Some(subject),
+                parent_process_id: Some(parent),
+                process_sequence_number: sequence,
+                parent_process_sequence_number: parent_sequence,
+                image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+                ..KernelFileEvent::default()
+            };
+        let process_stop = |subject, sequence, time: &str| KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 2,
+            system_time: Some(time.into()),
+            subject_process_id: Some(subject),
+            process_sequence_number: sequence,
+            ..KernelFileEvent::default()
+        };
+        let registry_write = |value_name: &str, time: &str| KernelFileEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 5,
+            system_time: Some(time.into()),
+            process_id: Some(42),
+            status: Some(0),
+            key_name: Some(r"\Registry\Machine\Software\WCleanerBench\NewKey".into()),
+            value_name: Some(value_name.into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            process_start(
+                42,
+                1,
+                Some(700),
+                Some(100),
+                "2026-01-01T00:00:01.000000000+00:00",
+            ),
+            process_stop(42, Some(700), "2026-01-01T00:00:03.000000000+00:00"),
+            process_start(
+                42,
+                99,
+                Some(701),
+                Some(900),
+                "2026-01-01T00:00:04.000000000+00:00",
+            ),
+            registry_write("InsideLifetime", "2026-01-01T00:00:02.000000000+00:00"),
+            registry_write("AfterStop", "2026-01-01T00:00:03.500000000+00:00"),
+            registry_write("AfterReuse", "2026-01-01T00:00:05.000000000+00:00"),
+        ];
+        let role_evidence = infer_process_role_evidence(
+            &events,
+            &BTreeMap::from([(1, ProcessRole::Installer)]),
+            Path::new("C:/Fixture"),
+        );
+        let observations = kernel_registry_observations_with_evidence(
+            &events,
+            &role_evidence,
+            r"HKLM\Software\WCleanerBench",
+        );
+        let role_for = |path: &str| {
+            observations
+                .iter()
+                .find(|observation| observation.observed_path == path)
+                .map(|observation| observation.process_role)
+        };
+        assert_eq!(
+            role_for(r"newkey\insidelifetime"),
+            Some(ProcessRole::ChildProcess)
+        );
+        assert_eq!(role_for(r"newkey\afterstop"), Some(ProcessRole::Unknown));
+        assert_eq!(role_for(r"newkey\afterreuse"), Some(ProcessRole::Unknown));
     }
 
     #[test]

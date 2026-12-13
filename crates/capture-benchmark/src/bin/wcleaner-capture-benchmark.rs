@@ -161,6 +161,16 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                 .iter()
                 .filter(|event| event.task == "Write")
                 .count();
+            let process_create_time_events = parsed
+                .events
+                .iter()
+                .filter(|event| event.process_create_time.is_some())
+                .count();
+            let process_exit_time_events = parsed
+                .events
+                .iter()
+                .filter(|event| event.process_exit_time.is_some())
+                .count();
             let registry_mutations = registry_root.as_deref().map(|root| {
                 kernel_registry_observations(&parsed.events, &BTreeMap::new(), root).len()
             });
@@ -191,7 +201,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                 })
                 .unwrap_or_else(|| ("not-scoped".into(), "not-scoped".into()));
             println!(
-                "events={} registry-events={} registry-mutations={} rename-path-events={} delete-path-events={} write-path-events={} rename-observations/with-sources={} modify-observations={} events-lost={} buffers-lost={}",
+                "events={} registry-events={} registry-mutations={} rename-path-events={} delete-path-events={} write-path-events={} process-create-times={} process-exit-times={} rename-observations/with-sources={} modify-observations={} events-lost={} buffers-lost={}",
                 parsed.events.len(),
                 registry_events,
                 registry_mutations
@@ -200,6 +210,8 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                 rename_path_events,
                 delete_path_events,
                 write_path_events,
+                process_create_time_events,
+                process_exit_time_events,
                 rename_observation_counts,
                 modification_count,
                 parsed.events_lost,
