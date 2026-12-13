@@ -13,12 +13,12 @@
   - non-empty bounded display names;
   - strictly increasing unique record sequences;
   - replay summaries that exactly match record dispositions;
-  - scoped portable file paths with no unmapped scope, absolute path, drive component, backslash, empty component, or parent traversal;
+  - scoped portable file paths with no unmapped scope, absolute path, drive component, backslash, empty component, or parent traversal; nested relative paths use forward slashes, an exact `.` represents the scoped root itself, embedded `.` components remain rejected, and placeholders must be symbolic angle-bracketed labels rather than path-like text;
   - portable registry roots limited to `HKCU`, `HKLM`, or user-SID-redacted `HKU` forms;
   - conservative rejection of unredacted user-profile paths, user SIDs, and credential-like assignments.
 - Optional embedded PNG or ICO metadata, base64-encoded inside the JSON archive, limited to 256 KiB and validated by image magic bytes.
 - Zip-compatible multi-file archives with a schema-versioned `manifest.json`, canonical `trace.json`, and optional separate `icon.png` or `icon.ico`. Exported zip entries are deflate-compressed, and stored or deflate-compressed input can be decoded. Zip import rejects missing/mismatched manifest data, duplicate or unexpected entries, path-like entry names, oversized compressed or uncompressed content, embedded duplicate icons, and invalid icon bytes before applying the same trace-log validation as JSON import.
-- Local library operations: import, install, list, search, rename, set/clear icon, delete, and export.
+- Local library operations: import, install, list, search, rename, set/clear icon, delete, and export. Updates write a same-directory temporary file and replace the prior log with Windows replace-existing/write-through move semantics rather than deleting the old log first.
 - Immutable import behavior: an existing log id cannot be replaced by different content; reimporting identical content is idempotent.
 - Text export and escaped HTML export.
 - Portable round-trip between separate library roots using scoped placeholders rather than machine-specific profile roots.

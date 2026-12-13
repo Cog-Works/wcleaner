@@ -407,7 +407,7 @@ fn scoped_file_path(path: &str, mappings: &[PathScopeMapping]) -> (ScopedPath, b
                 ScopedPath {
                     scope: mapping.scope.clone(),
                     placeholder: mapping.placeholder.clone(),
-                    relative_path: normalized_path[prefix.len()..].to_string(),
+                    relative_path: normalized_path[prefix.len()..].replace('\\', "/"),
                 },
                 false,
             );
@@ -693,7 +693,7 @@ mod tests {
             panic!("expected file target");
         };
         assert_eq!(path.placeholder, "<ProgramFiles>");
-        assert_eq!(path.relative_path, r"Fixture\new.exe");
+        assert_eq!(path.relative_path, "Fixture/new.exe");
         let NormalizedTarget::RegistryValue { key_path, .. } = &normalized.records[1].target else {
             panic!("expected registry value");
         };

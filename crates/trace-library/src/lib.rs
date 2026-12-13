@@ -583,20 +583,37 @@ fn validate_target(target: &NormalizedTarget) -> Result<(), TraceLibraryError> {
     }
 }
 
+fn valid_path_placeholder(placeholder: &str) -> bool {
+    let Some(inner) = placeholder
+        .strip_prefix('<')
+        .and_then(|value| value.strip_suffix('>'))
+    else {
+        return false;
+    };
+    placeholder.len() <= 128
+        && !inner.is_empty()
+        && inner.chars().all(|character| {
+            !character.is_control() && !matches!(character, '/' | '\\' | '<' | '>' | ':')
+        })
+}
+
 fn validate_scoped_path(path: &ScopedPath) -> Result<(), TraceLibraryError> {
     let invalid = || {
         TraceLibraryError::InvalidArchive(
             "file trace target is unmapped or outside the scoped portable path format".into(),
         )
     };
-    if matches!(path.scope, TracePathScope::Unmapped)
+    let is_root = path.relative_path == ".";
+    if !valid_path_placeholder(&path.placeholder)
+        || matches!(path.scope, TracePathScope::Unmapped)
         || path.relative_path.trim().is_empty()
         || path.relative_path.starts_with('/')
         || path.relative_path.contains('\\')
-        || path
-            .relative_path
-            .split('/')
-            .any(|component| component.is_empty() || component == "." || component == "..")
+        || (!is_root
+            && path
+                .relative_path
+                .split('/')
+                .any(|component| component.is_empty() || component == "." || component == ".."))
         || path.relative_path.as_bytes().get(1) == Some(&b':')
     {
         return Err(invalid());
@@ -652,11 +669,46 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), TraceLibraryError> {
         .unwrap_or("trace-log");
     let temporary = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
     std::fs::write(&temporary, bytes)?;
+    replace_temporary_file(&temporary, path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let source = wide(temporary);
+    let destination = wide(path);
+    // SAFETY: both pointers reference null-terminated UTF-16 buffers that live for the call.
+    // Same-directory replacement uses the documented replace-existing and write-through flags.
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
     if path.exists() {
         std::fs::remove_file(path)?;
     }
-    std::fs::rename(&temporary, path)?;
-    Ok(())
+    std::fs::rename(temporary, path)
 }
 
 fn summary(log: &TraceLog) -> TraceLogSummary {
@@ -695,8 +747,9 @@ mod tests {
     use tempfile::tempdir;
     use wcleaner_core::{Confidence, RegistryView};
     use wcleaner_tracing::{
-        NormalizedOperation, NormalizedTarget, NormalizedTraceRecord, ReplaySummary,
-        TraceArchitecture, TraceBeforeState, TraceOs,
+        CaptureCompleteness, NormalizedOperation, NormalizedTarget, NormalizedTraceRecord,
+        PathScopeMapping, ReplaySummary, TraceArchitecture, TraceBeforeState, TraceCapture,
+        TraceOperation, TraceOs, TraceRecord, TraceTarget,
     };
 
     use super::*;
@@ -740,6 +793,84 @@ mod tests {
                     can_auto_apply: true,
                 },
             },
+        }
+    }
+
+    #[test]
+    fn normalized_nested_and_root_file_paths_are_valid_archive_data() {
+        let record = |sequence, path: &str, is_dir| TraceRecord {
+            sequence,
+            operation: TraceOperation::Create,
+            target: TraceTarget::File {
+                path: path.into(),
+                is_dir,
+            },
+            before_state: Some(TraceBeforeState::Absent),
+            ownership_confidence: Confidence::High,
+            shared_resource: false,
+            complete: true,
+            metadata: Default::default(),
+        };
+        let capture = TraceCapture {
+            schema_version: TRACE_SCHEMA_VERSION,
+            trace_id: "trace-nested-paths".into(),
+            architecture: TraceArchitecture::X64,
+            os: TraceOs {
+                product: "Windows".into(),
+                version: "10.0".into(),
+                build: 20348,
+            },
+            completeness: CaptureCompleteness::Complete,
+            path_scopes: vec![PathScopeMapping {
+                placeholder: "<InstallRoot>".into(),
+                root: r"C:\Program Files\Fixture".into(),
+                scope: TracePathScope::ProgramFiles,
+            }],
+            user_sid: None,
+            records: vec![
+                record(1, r"C:\Program Files\Fixture", true),
+                record(2, r"C:\Program Files\Fixture\bin\app.exe", false),
+            ],
+        };
+        let normalized = wcleaner_tracing::normalize_trace(&capture).unwrap();
+        let paths = normalized
+            .records
+            .iter()
+            .map(|record| {
+                let NormalizedTarget::File { path, .. } = &record.target else {
+                    panic!("expected file target");
+                };
+                path.relative_path.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(paths, [".", "bin/app.exe"]);
+
+        let mut archive_log = log();
+        archive_log.normalized_trace = normalized;
+        let encoded = encode_trace_log(&archive_log).unwrap();
+        assert_eq!(
+            decode_trace_log(&encoded)
+                .unwrap()
+                .normalized_trace
+                .records
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn path_like_or_empty_placeholders_are_rejected() {
+        for placeholder in ["", "InstallRoot", r"<C:\Program Files>", "<nested/path>"] {
+            let mut invalid = log();
+            invalid.normalized_trace.records[0].target = NormalizedTarget::File {
+                path: ScopedPath {
+                    scope: TracePathScope::ProgramFiles,
+                    placeholder: placeholder.into(),
+                    relative_path: "file.txt".into(),
+                },
+                is_dir: false,
+            };
+            assert!(encode_trace_log(&invalid).is_err());
         }
     }
 
