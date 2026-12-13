@@ -95,6 +95,16 @@ enum AutorunsCommand {
         #[arg(long = "match")]
         match_patterns: Vec<String>,
     },
+    SetEnabled {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+        #[arg(long)]
+        approve: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1620,6 +1630,64 @@ fn main() -> anyhow::Result<()> {
                 })
                 .collect::<Vec<_>>();
             println!("{}", serde_json::to_string_pretty(&entries)?);
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::SetEnabled {
+                    id,
+                    enable,
+                    disable,
+                    approve,
+                },
+        } => {
+            if enable == disable {
+                anyhow::bail!("pass exactly one of --enable or --disable");
+            }
+            if !approve {
+                anyhow::bail!(
+                    "startup state changes require --approve after reviewing the exact startup entry"
+                );
+            }
+            let entry = wcleaner_windows::enumerate_startup_entries()
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("startup entry id was not found or was not unique")
+                })?;
+            let registry_view = entry.registry_view.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "only registry Run/RunOnce startup entries support reversible state changes"
+                )
+            })?;
+            let desired_enabled = enable;
+            let target = wcleaner_core::CleanupTarget::StartupEntry {
+                startup_id: entry.id.clone(),
+                name: entry.name.clone(),
+                command: entry.command.clone(),
+                source: entry.source.clone(),
+                registry_view,
+                enabled: desired_enabled,
+            };
+            let account_scope = if entry.source.to_ascii_uppercase().starts_with("HKLM\\") {
+                wcleaner_core::AccountScope::Machine
+            } else {
+                wcleaner_core::AccountScope::CurrentUser
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![target],
+                &std::path::PathBuf::from("wcleaner-history.db"),
+                "startup-state",
+                account_scope,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "startup_id": entry.id,
+                    "desired_enabled": desired_enabled,
+                    "execution": report,
+                }))?
+            );
         }
         Command::Tools {
             command: ToolsCommand::List { match_patterns },

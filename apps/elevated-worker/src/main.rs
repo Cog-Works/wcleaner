@@ -157,6 +157,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::DeleteRegistryKey { .. }
             | PrivilegedOperation::DeleteRegistryValue { .. }
             | PrivilegedOperation::DeleteApprovedTargets { .. }
+            | PrivilegedOperation::SetStartupEntryEnabled { .. }
     );
     if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
         return serde_json::json!({
@@ -452,6 +453,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                             })
                             .map_err(|error| error.to_string())
                     }
+                    CleanupTarget::StartupEntry { .. } => {
+                        Err("startup entries require the typed startup state operation".into())
+                    }
                     CleanupTarget::InstallEntry { .. } => unreachable!(),
                 };
                 match item {
@@ -481,6 +485,58 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "registry_backups": registry_backup_results
             }))
         }
+        PrivilegedOperation::SetStartupEntryEnabled {
+            operation_id,
+            startup_id,
+            name,
+            command,
+            source,
+            registry_view,
+            enabled,
+        } => (|| -> Result<serde_json::Value, String> {
+            let target = wcleaner_windows::resolve_startup_state_target(
+                startup_id,
+                name,
+                command,
+                source,
+                registry_view,
+            )?;
+            let registry_backup_id = match wcleaner_windows::registry_key_exists(
+                registry_view,
+                &target.approved_key_path,
+            ) {
+                Ok(true) => {
+                    let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+                    Some(
+                        wcleaner_backup::registry::backup_registry_key(
+                            &registry_io,
+                            &vault,
+                            operation_id,
+                            registry_view,
+                            &target.approved_key_path,
+                            request.now_epoch_seconds,
+                        )
+                        .map_err(|error| error.to_string())?
+                        .backup_id,
+                    )
+                }
+                Ok(false) => None,
+                Err(error) => {
+                    return Err(format!(
+                        "StartupApproved revalidation failed before mutation: {error}"
+                    ));
+                }
+            };
+            let mut result = wcleaner_windows::apply_startup_state_target(&target, *enabled)?;
+            if let Some(object) = result.as_object_mut() {
+                object.insert(
+                    "registry_backup_id".into(),
+                    serde_json::json!(registry_backup_id),
+                );
+                object.insert("startup_id".into(), serde_json::json!(target.startup_id));
+            }
+            Ok(result)
+        })(),
         PrivilegedOperation::RunVendorUninstaller { .. } => {
             let install_targets = request
                 .plan

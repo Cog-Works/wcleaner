@@ -116,6 +116,14 @@ pub enum CleanupTarget {
     Directory {
         path: String,
     },
+    StartupEntry {
+        startup_id: String,
+        name: String,
+        command: String,
+        source: String,
+        registry_view: RegistryView,
+        enabled: bool,
+    },
     InstallEntry {
         stable_id: StableInstallId,
         expected_identity_sha256: String,
@@ -230,6 +238,15 @@ pub enum PrivilegedOperation {
     DeleteApprovedTargets {
         operation_id: OperationId,
     },
+    SetStartupEntryEnabled {
+        operation_id: OperationId,
+        startup_id: String,
+        name: String,
+        command: String,
+        source: String,
+        registry_view: RegistryView,
+        enabled: bool,
+    },
     RunVendorUninstaller {
         operation_id: OperationId,
     },
@@ -246,6 +263,7 @@ impl PrivilegedOperation {
             | Self::DeleteRegistryKey { operation_id, .. }
             | Self::DeleteRegistryValue { operation_id, .. }
             | Self::DeleteApprovedTargets { operation_id }
+            | Self::SetStartupEntryEnabled { operation_id, .. }
             | Self::RunVendorUninstaller { operation_id } => operation_id,
         }
     }
@@ -337,6 +355,38 @@ pub fn validate_privileged_request(
                         if approved_key.eq_ignore_ascii_case(key_path)
                             && approved_value == value_name
                             && approved_view == view
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::SetStartupEntryEnabled {
+            startup_id,
+            name,
+            command,
+            source,
+            registry_view,
+            enabled,
+            ..
+        } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::StartupEntry {
+                        startup_id: approved_id,
+                        name: approved_name,
+                        command: approved_command,
+                        source: approved_source,
+                        registry_view: approved_view,
+                        enabled: approved_enabled
+                    }
+                        if approved_id == startup_id
+                            && approved_name == name
+                            && approved_command == command
+                            && approved_source == source
+                            && approved_view == registry_view
+                            && approved_enabled == enabled
                 )
             });
             if !approved {
@@ -712,6 +762,52 @@ mod tests {
                 operation_id: plan.id.clone(),
                 key_path: r"HKCU\Software\Vendor".into(),
                 view: RegistryView::X64,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn startup_state_operation_requires_exact_approved_entry() {
+        let mut plan = plan(AccountScope::Machine);
+        plan.module = Module::Autoruns;
+        plan.targets = vec![CleanupTarget::StartupEntry {
+            startup_id: "startup-1".into(),
+            name: "Fixture".into(),
+            command: r"C:\Fixture\fixture.exe".into(),
+            source: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            registry_view: RegistryView::X64,
+            enabled: false,
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::SetStartupEntryEnabled {
+                operation_id: plan.id.clone(),
+                startup_id: "startup-1".into(),
+                name: "Fixture".into(),
+                command: r"C:\Fixture\fixture.exe".into(),
+                source: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+                registry_view: RegistryView::X64,
+                enabled: false,
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+
+        let invalid = request_for(
+            &plan,
+            PrivilegedOperation::SetStartupEntryEnabled {
+                operation_id: plan.id.clone(),
+                startup_id: "startup-1".into(),
+                name: "Fixture".into(),
+                command: r"C:\Fixture\fixture.exe".into(),
+                source: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+                registry_view: RegistryView::X64,
+                enabled: true,
             },
             100,
         );

@@ -277,3 +277,52 @@ fn ipc_authenticates_and_binds_one_operation() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn worker_wires_typed_startup_state_operation_without_mutating_missing_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = OperationPlan {
+        id: "op-startup-missing".into(),
+        module: Module::Autoruns,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::StartupEntry {
+            startup_id: "definitely-missing-startup".into(),
+            name: "MissingFixture".into(),
+            command: r"C:\Fixture\missing.exe".into(),
+            source: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            registry_view: RegistryView::X64,
+            enabled: false,
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::SetStartupEntryEnabled {
+            operation_id: plan.id.clone(),
+            startup_id: "definitely-missing-startup".into(),
+            name: "MissingFixture".into(),
+            command: r"C:\Fixture\missing.exe".into(),
+            source: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            registry_view: RegistryView::X64,
+            enabled: false,
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("exactly one registry entry"),
+        "missing startup identity must fail before mutation: {output}"
+    );
+}

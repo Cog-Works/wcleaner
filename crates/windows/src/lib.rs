@@ -2410,6 +2410,146 @@ pub fn enumerate_startup_entries() -> Vec<StartupEntry> {
     entries
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct StartupStateTarget {
+    pub startup_id: String,
+    pub name: String,
+    pub command: String,
+    pub source: String,
+    pub registry_view: RegistryView,
+    pub approved_key_path: String,
+    pub prior_state_bytes: Option<Vec<u8>>,
+    pub currently_enabled: bool,
+}
+
+pub fn resolve_startup_state_target(
+    startup_id: &str,
+    expected_name: &str,
+    expected_command: &str,
+    expected_source: &str,
+    expected_view: &RegistryView,
+) -> Result<StartupStateTarget, String> {
+    let matches = enumerate_startup_entries()
+        .into_iter()
+        .filter(|entry| entry.id == startup_id)
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err(format!(
+            "startup entry ID must resolve to exactly one registry entry, found {}",
+            matches.len()
+        ));
+    }
+    let entry = &matches[0];
+    if entry.name != expected_name
+        || entry.command != expected_command
+        || entry.source != expected_source
+        || entry.registry_view.as_ref() != Some(expected_view)
+    {
+        return Err("startup entry changed since approval; mutation refused".into());
+    }
+    let Some(suffix) = entry
+        .source
+        .split_once('\\')
+        .map(|(_, suffix)| suffix.to_string())
+    else {
+        return Err("startup entry source is not a registry Run/RunOnce key".into());
+    };
+    let normalized_suffix = suffix.replace('/', "\\");
+    if !matches!(
+        normalized_suffix.to_ascii_lowercase().as_str(),
+        r"software\microsoft\windows\currentversion\run"
+            | r"software\microsoft\windows\currentversion\runonce"
+    ) {
+        return Err("only registry Run/RunOnce startup entries are supported".into());
+    }
+    let root = entry
+        .source
+        .split('\\')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let leaf = normalized_suffix.rsplit('\\').next().unwrap_or("Run");
+    let approved_key_path = format!(
+        r"{root}\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{leaf}"
+    );
+    let prior_state_bytes = match open_registry_path(expected_view, &approved_key_path) {
+        Ok(key) => key.values().ok().and_then(|mut values| {
+            values
+                .find(|(name, _)| name.eq_ignore_ascii_case(&entry.name))
+                .map(|(_, value)| value.as_ref().to_vec())
+        }),
+        Err(_) => None,
+    };
+    Ok(StartupStateTarget {
+        startup_id: entry.id.clone(),
+        name: entry.name.clone(),
+        command: entry.command.clone(),
+        source: entry.source.clone(),
+        registry_view: expected_view.clone(),
+        approved_key_path,
+        prior_state_bytes,
+        currently_enabled: entry.enabled,
+    })
+}
+
+pub fn apply_startup_state_target(
+    target: &StartupStateTarget,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let current = resolve_startup_state_target(
+        &target.startup_id,
+        &target.name,
+        &target.command,
+        &target.source,
+        &target.registry_view,
+    )?;
+    if current.prior_state_bytes != target.prior_state_bytes {
+        return Err("StartupApproved state changed after validation; mutation refused".into());
+    }
+    if current.currently_enabled == enabled {
+        return Ok(serde_json::json!({
+            "changed": false,
+            "reason": "already in desired state",
+            "approved_key_path": target.approved_key_path,
+        }));
+    }
+    let normalized = target
+        .approved_key_path
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let (root, relative) = if let Some(relative) = normalized.strip_prefix("hklm\\") {
+        (LOCAL_MACHINE, relative)
+    } else if let Some(relative) = normalized.strip_prefix("hkcu\\") {
+        (CURRENT_USER, relative)
+    } else {
+        return Err("StartupApproved path must start with HKLM or HKCU".into());
+    };
+    let mut options = root.options();
+    options.write().create();
+    match target.registry_view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    let key = options.open(relative).map_err(|error| error.to_string())?;
+    let mut bytes = current
+        .prior_state_bytes
+        .clone()
+        .unwrap_or_else(|| vec![0u8; 12]);
+    if bytes.is_empty() {
+        bytes.resize(12, 0);
+    }
+    bytes[0] = if enabled { 2 } else { 3 };
+    key.set_bytes(&target.name, windows_registry::Type::Bytes, &bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({
+        "changed": true,
+        "enabled": enabled,
+        "approved_key_path": target.approved_key_path,
+        "prior_state_present": target.prior_state_bytes.is_some(),
+        "state_bytes_written": bytes.len(),
+    }))
+}
+
 fn startup_approved_state(
     view: &RegistryView,
     root: &str,

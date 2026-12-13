@@ -301,6 +301,22 @@ fn privileged_delete_operation_for_target(
             value_name: value_name.clone(),
             view: view.clone(),
         }),
+        CleanupTarget::StartupEntry {
+            startup_id,
+            name,
+            command,
+            source,
+            registry_view,
+            enabled,
+        } => Ok(PrivilegedOperation::SetStartupEntryEnabled {
+            operation_id: operation_id.into(),
+            startup_id: startup_id.clone(),
+            name: name.clone(),
+            command: command.clone(),
+            source: source.clone(),
+            registry_view: registry_view.clone(),
+            enabled: *enabled,
+        }),
         CleanupTarget::InstallEntry { .. } => {
             Err("install entries require typed vendor uninstall orchestration".into())
         }
