@@ -22,3 +22,5 @@ A read-only zgx Backup Manager catalog page now lists file and registry backups,
 CLI verification commands now expose the same hash/manifest validation used before restore: `backup verify-file` and `backup verify-registry`. They are read-only and fail closed for missing/corrupt/invalid backups.
 
 `backup purge-older-than --days N --confirm` now implements explicit age-based retention for file and registry backup catalogs. Corrupt backup IDs are retained and reported rather than guessed or silently discarded. Omitting `--confirm` was locally verified to fail before vault access or mutation. GUI retention controls remain absent.
+
+Registry backup manifests now distinguish full-key format records from selective value records. Selective rollback restores only approved values and preserves sibling values/subkeys; full-key rollback remains intentionally broad and operation-scoped. Retry creation no longer overwrites an existing verified registry or file backup with partial post-crash state.
