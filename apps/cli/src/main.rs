@@ -629,6 +629,12 @@ enum UninstallCommand {
         #[arg(long)]
         allow_restore_point_unavailable: bool,
     },
+    PlanVendorBatch {
+        #[arg(long, required = true)]
+        stable_id: Vec<String>,
+        #[arg(long)]
+        forced_msi: bool,
+    },
     Plan {
         #[arg(long)]
         stable_id: String,
@@ -1484,22 +1490,14 @@ fn resolve_hunter_stable_id(
     Ok((matched_ids[0].clone(), matching_windows))
 }
 
-fn execute_vendor_uninstall_batch(
+fn resolve_vendor_batch_entries(
     entries: &[wcleaner_core::InstallEntry],
-    stable_id: &[String],
-    database: &std::path::Path,
-    approve: bool,
+    stable_ids: &[String],
     forced_msi: bool,
-    allow_restore_point_unavailable: bool,
-) -> anyhow::Result<serde_json::Value> {
-    if !approve {
-        return Err(approval_required(
-            "vendor uninstall execution requires --approve after reviewing the exact target",
-        ));
-    }
+) -> anyhow::Result<Vec<wcleaner_core::InstallEntry>> {
     let mut seen_stable_ids = std::collections::BTreeSet::new();
     let mut selected_entries = Vec::new();
-    for stable_id in stable_id {
+    for stable_id in stable_ids {
         if !seen_stable_ids.insert(stable_id.clone()) {
             return Err(target_invalid(format!(
                 "duplicate stable install ID in batch: {stable_id}"
@@ -1534,6 +1532,26 @@ fn execute_vendor_uninstall_batch(
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
     }
+    if selected_entries.is_empty() {
+        return Err(target_invalid("at least one stable install ID is required"));
+    }
+    Ok(selected_entries)
+}
+
+fn execute_vendor_uninstall_batch(
+    entries: &[wcleaner_core::InstallEntry],
+    stable_id: &[String],
+    database: &std::path::Path,
+    approve: bool,
+    forced_msi: bool,
+    allow_restore_point_unavailable: bool,
+) -> anyhow::Result<serde_json::Value> {
+    if !approve {
+        return Err(approval_required(
+            "vendor uninstall execution requires --approve after reviewing the exact target",
+        ));
+    }
+    let selected_entries = resolve_vendor_batch_entries(entries, stable_id, forced_msi)?;
     let Some(first_entry) = selected_entries.first() else {
         return Err(target_invalid("at least one stable install ID is required"));
     };
@@ -1984,6 +2002,52 @@ fn run() -> anyhow::Result<()> {
                         "targets": outcome.automatic_cleanup_targets,
                         "approval_fingerprint": cleanup_target_set_fingerprint(&outcome.automatic_cleanup_targets),
                     }
+                }))?
+            );
+        }
+        Command::Uninstall {
+            command:
+                UninstallCommand::PlanVendorBatch {
+                    stable_id,
+                    forced_msi,
+                },
+        } => {
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let selected = resolve_vendor_batch_entries(&entries, &stable_id, forced_msi)?;
+            let items = selected
+                .iter()
+                .map(|entry| {
+                    let invocation = if forced_msi {
+                        wcleaner_windows::resolve_forced_msi_uninstall_invocation(
+                            &entries,
+                            &entry.stable_id,
+                        )
+                    } else {
+                        wcleaner_windows::resolve_vendor_uninstall_invocation(
+                            &entries,
+                            &entry.stable_id,
+                        )
+                    };
+                    serde_json::json!({
+                        "stable_id": entry.stable_id,
+                        "display_name": entry.display_name,
+                        "version": entry.version,
+                        "publisher": entry.publisher,
+                        "account_scope": entry.account_scope,
+                        "registry_view": entry.registry_view,
+                        "identity_sha256": wcleaner_core::install_entry_identity_hash(entry),
+                        "invocation": invocation.ok(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "scan_only": true,
+                    "mutation_enabled": false,
+                    "forced_msi": forced_msi,
+                    "batch_size": items.len(),
+                    "items": items,
                 }))?
             );
         }
@@ -3897,6 +3961,38 @@ mod tests {
         let specific = temp.path().join("FixtureApp");
         std::fs::create_dir(&specific).unwrap();
         validate_forced_scan_path(&specific).unwrap();
+    }
+
+    #[test]
+    fn vendor_batch_resolution_rejects_duplicates_before_invocation() {
+        let entry = wcleaner_core::InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Fixture".into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some("fixture-uninstall.exe".into()),
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: wcleaner_core::AccountScope::Machine,
+            kind: wcleaner_core::InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let error = resolve_vendor_batch_entries(
+            &[entry],
+            &["fixture".to_string(), "fixture".to_string()],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CliExitError>().unwrap().code,
+            EXIT_TARGET_INVALID
+        );
     }
 
     #[test]
