@@ -771,12 +771,13 @@ fn execute_privileged_file_targets(
     };
     let mut executor = connect_elevated_executor(&plan, &approval, now)?;
     let mut store = wcleaner_storage::Store::open(database)?;
+    let cancellation = cli_cancellation_token()?;
     Ok(wcleaner_engine::execute_plan(
         &mut store,
         &plan,
         &approval,
         &mut executor,
-        &mut || false,
+        &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
         now,
     )?)
 }
@@ -1436,13 +1437,14 @@ fn run() -> anyhow::Result<()> {
                 }
             };
             let mut store = wcleaner_storage::Store::open(&database)?;
+            let cancellation = cli_cancellation_token()?;
             let report = if forced_msi {
                 wcleaner_engine::execute_forced_msi_uninstall_stage(
                     &mut store,
                     &plan,
                     &approval,
                     &mut executor,
-                    &mut || false,
+                    &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                     now,
                 )?
             } else {
@@ -1451,7 +1453,7 @@ fn run() -> anyhow::Result<()> {
                     &plan,
                     &approval,
                     &mut executor,
-                    &mut || false,
+                    &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                     now,
                 )?
             };
