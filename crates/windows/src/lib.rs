@@ -251,7 +251,22 @@ pub fn registry_scan_roots_for_install(entry: &InstallEntry) -> Vec<RegistryScan
             });
         }
     }
-    roots.sort_by_key(|root| root.key_path.to_lowercase());
+    let original_roots = roots.clone();
+    for root in original_roots {
+        if !root.key_path.to_ascii_lowercase().starts_with("hklm\\") {
+            continue;
+        }
+        let alternate_view = match root.view {
+            RegistryView::X64 => RegistryView::X86,
+            RegistryView::X86 => RegistryView::X64,
+        };
+        if alternate_view != root.view {
+            let mut alternate = root;
+            alternate.view = alternate_view;
+            roots.push(alternate);
+        }
+    }
+    roots.sort_by_key(|root| (root.key_path.to_lowercase(), format!("{:?}", root.view)));
     roots.dedup_by(|left, right| {
         left.key_path.eq_ignore_ascii_case(&right.key_path) && left.view == right.view
     });
@@ -1192,6 +1207,44 @@ mod tests {
                 .iter()
                 .filter(|root| root.shared_key)
                 .all(|root| root.match_terms.contains(&"{PRODUCT}".to_string()))
+        );
+    }
+
+    #[test]
+    fn machine_registry_scan_roots_cover_both_registry_views() {
+        let entry = InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Alpha".into(),
+            version: None,
+            publisher: Some("Publisher".into()),
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: Some(r"HKLM\Software\Vendor\Alpha".into()),
+            product_id: None,
+            owner_sid: None,
+            registry_view: Some(RegistryView::X64),
+            account_scope: AccountScope::Machine,
+            kind: InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let roots = registry_scan_roots_for_install(&entry);
+        let owned_views = roots
+            .iter()
+            .filter(|root| root.key_path == r"HKLM\Software\Vendor\Alpha")
+            .map(|root| root.view.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(owned_views.len(), 2);
+        assert!(owned_views.contains(&RegistryView::X64));
+        assert!(owned_views.contains(&RegistryView::X86));
+        assert!(
+            roots
+                .iter()
+                .filter(|root| root.shared_key && root.key_path.starts_with("HKLM"))
+                .count()
+                >= 4
         );
     }
 

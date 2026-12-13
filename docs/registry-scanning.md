@@ -12,7 +12,7 @@ Registry scanning is read-only. It enumerates explicitly supplied roots in a sel
 - Custom exclusion branches are skipped before traversal.
 - Missing, unreadable, or out-of-scope keys are reported as issues without guessing.
 - Cancellation and entry truncation are explicit report states, never success states.
-- Both registry views use the same scanning logic through the narrow Windows registry adapter.
+- Both registry views use the same scanning logic through the narrow Windows registry adapter. Machine-scope uninstall/shared roots are now enumerated in both `x64` and `x86` views rather than only the view recorded at install registration; candidates retain their exact view identity so same-looking paths in different views are not deduplicated away. Current-user-only roots are not duplicated because the 32/64-bit redirection distinction is machine-hive-specific.
 
 ## Root derivation
 
@@ -20,4 +20,4 @@ Registered uninstall keys become high-confidence owned roots. Startup `Run`/`Run
 
 ## Current coverage
 
-In-memory tests cover the shared-key owned-value case, unreadable keys, exclusions, cancellation, deterministic behavior, and traversal bounds. A read-only smoke scan of the machine uninstall key succeeds. Per-account opt-in, redirected hive fixtures, and destructive registry round-trips remain disposable-VM validation work and do not run on the development machine.
+In-memory tests cover the shared-key owned-value case, unreadable keys, exclusions, cancellation, deterministic behavior, traversal bounds, dual machine-view root generation, and preserving same-path candidates across views. Read-only local evidence after the change: `uninstall plan --stable-id 41e15b26239f2173` for Git completed without cancellation/truncation, found one x64 uninstall-key candidate, and reported the absent alternate x86 view as an issue rather than guessing. Per-account opt-in, redirected hive fixtures, and destructive registry round-trips remain disposable-VM validation work and do not run on the development machine.

@@ -331,8 +331,12 @@ pub fn scan_registry_roots(
                     if matches_any_term(&name, &root.match_terms)
                         || matches_any_term(&data, &root.match_terms)
                     {
-                        let identity =
-                            format!("{}|{}|value", normalized, name.to_ascii_lowercase());
+                        let identity = format!(
+                            "{:?}|{}|{}|value",
+                            root.view,
+                            normalized,
+                            name.to_ascii_lowercase()
+                        );
                         if seen.insert(identity) {
                             let evidence = evidence_with_detail(
                                 &root.evidence,
@@ -357,7 +361,7 @@ pub fn scan_registry_roots(
                     }
                 }
             } else {
-                let identity = format!("{}|key", normalized);
+                let identity = format!("{:?}|{}|key", root.view, normalized);
                 if seen.insert(identity) {
                     report.candidates.push(RegistryCandidate {
                         key_path: normalized.clone(),
@@ -1100,6 +1104,44 @@ mod tests {
         assert_eq!(candidate.kind, RegistryCandidateKind::Value);
         assert_eq!(candidate.value_name.as_deref(), Some("FixtureInstallDir"));
         assert!(candidate.shared_parent);
+    }
+
+    #[test]
+    fn registry_scan_preserves_same_key_from_both_views() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            normalize_registry_path(r"HKLM\Software\Fixture"),
+            (vec![], vec![]),
+        );
+        let provider = MemoryRegistry { keys };
+        let mut options = registry_options(RegistryScanRoot {
+            key_path: r"HKLM\Software\Fixture".into(),
+            view: RegistryView::X64,
+            evidence: strong_evidence(),
+            shared_key: false,
+            match_terms: vec![],
+        });
+        options.roots.push(RegistryScanRoot {
+            key_path: r"HKLM\Software\Fixture".into(),
+            view: RegistryView::X86,
+            evidence: strong_evidence(),
+            shared_key: false,
+            match_terms: vec![],
+        });
+        let report = scan_registry_roots(&provider, &options);
+        assert_eq!(report.candidates.len(), 2);
+        assert!(
+            report
+                .candidates
+                .iter()
+                .any(|candidate| candidate.view == RegistryView::X64)
+        );
+        assert!(
+            report
+                .candidates
+                .iter()
+                .any(|candidate| candidate.view == RegistryView::X86)
+        );
     }
 
     #[test]
