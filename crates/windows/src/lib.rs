@@ -2463,6 +2463,76 @@ pub struct StartupStateTarget {
     pub currently_enabled: bool,
 }
 
+pub fn validate_registry_startup_addition(
+    key_path: &str,
+    name: &str,
+    command: &str,
+) -> Result<(), String> {
+    let normalized = key_path.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let valid = matches!(
+        lower.as_str(),
+        "hklm\\software\\microsoft\\windows\\currentversion\\run"
+            | "hklm\\software\\microsoft\\windows\\currentversion\\runonce"
+            | "hkcu\\software\\microsoft\\windows\\currentversion\\run"
+            | "hkcu\\software\\microsoft\\windows\\currentversion\\runonce"
+    );
+    if !valid {
+        return Err("startup additions are limited to HKLM/HKCU Run and RunOnce keys".into());
+    }
+    if name.is_empty()
+        || command.is_empty()
+        || name.chars().any(char::is_control)
+        || command.chars().any(char::is_control)
+    {
+        return Err(
+            "startup name and command must be non-empty and contain no control characters".into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn write_registry_startup_entry(
+    view: &RegistryView,
+    key_path: &str,
+    name: &str,
+    command: &str,
+) -> Result<(), String> {
+    validate_registry_startup_addition(key_path, name, command)?;
+    let normalized = key_path.replace('/', "\\");
+    if registry_value_exists(view, key_path, name)? {
+        return Err("startup value already exists; addition refused".into());
+    }
+    let normalized_lower = normalized.to_ascii_lowercase();
+    let (root, relative) = if let Some(relative) = normalized_lower.strip_prefix("hklm\\") {
+        (LOCAL_MACHINE, relative)
+    } else if let Some(relative) = normalized_lower.strip_prefix("hkcu\\") {
+        (CURRENT_USER, relative)
+    } else {
+        return Err("startup key must start with HKLM or HKCU".into());
+    };
+    let mut options = root.options();
+    options.write().create();
+    match view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    let key = options.open(relative).map_err(|error| error.to_string())?;
+    if key
+        .values()
+        .map_err(|error| error.to_string())?
+        .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+    {
+        return Err("startup value appeared before addition; mutation refused".into());
+    }
+    key.set_bytes(
+        name,
+        windows_registry::Type::String,
+        &registry_string_bytes(command),
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub fn resolve_startup_state_target(
     startup_id: &str,
     expected_name: &str,

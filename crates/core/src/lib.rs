@@ -124,6 +124,12 @@ pub enum CleanupTarget {
         registry_view: RegistryView,
         enabled: bool,
     },
+    StartupEntryAddition {
+        name: String,
+        command: String,
+        source: String,
+        registry_view: RegistryView,
+    },
     StartupEntryRemoval {
         startup_id: String,
         name: String,
@@ -255,6 +261,13 @@ pub enum PrivilegedOperation {
         registry_view: RegistryView,
         enabled: bool,
     },
+    AddStartupEntry {
+        operation_id: OperationId,
+        name: String,
+        command: String,
+        source: String,
+        registry_view: RegistryView,
+    },
     RemoveStartupEntry {
         operation_id: OperationId,
         startup_id: String,
@@ -281,6 +294,7 @@ impl PrivilegedOperation {
             | Self::DeleteRegistryValue { operation_id, .. }
             | Self::DeleteApprovedTargets { operation_id }
             | Self::SetStartupEntryEnabled { operation_id, .. }
+            | Self::AddStartupEntry { operation_id, .. }
             | Self::RemoveStartupEntry { operation_id, .. }
             | Self::RunVendorUninstaller { operation_id } => operation_id,
         }
@@ -405,6 +419,32 @@ pub fn validate_privileged_request(
                             && approved_source == source
                             && approved_view == registry_view
                             && approved_enabled == enabled
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::AddStartupEntry {
+            name,
+            command,
+            source,
+            registry_view,
+            ..
+        } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::StartupEntryAddition {
+                        name: approved_name,
+                        command: approved_command,
+                        source: approved_source,
+                        registry_view: approved_view
+                    }
+                        if approved_name == name
+                            && approved_command == command
+                            && approved_source == source
+                            && approved_view == registry_view
                 )
             });
             if !approved {
@@ -858,6 +898,45 @@ mod tests {
                 source: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".into(),
                 registry_view: RegistryView::X64,
                 enabled: true,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn startup_addition_requires_exact_approved_target() {
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.module = Module::Autoruns;
+        plan.targets = vec![CleanupTarget::StartupEntryAddition {
+            name: "Fixture".into(),
+            command: r"C:\Fixture\fixture.exe".into(),
+            source: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            registry_view: RegistryView::X64,
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::AddStartupEntry {
+                operation_id: plan.id.clone(),
+                name: "Fixture".into(),
+                command: r"C:\Fixture\fixture.exe".into(),
+                source: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+                registry_view: RegistryView::X64,
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+        let invalid = request_for(
+            &plan,
+            PrivilegedOperation::AddStartupEntry {
+                operation_id: plan.id.clone(),
+                name: "Fixture".into(),
+                command: r"C:\Fixture\other.exe".into(),
+                source: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+                registry_view: RegistryView::X64,
             },
             100,
         );

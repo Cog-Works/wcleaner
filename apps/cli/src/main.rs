@@ -107,6 +107,22 @@ enum AutorunsCommand {
         #[arg(long, default_value = "wcleaner-history.db")]
         database: PathBuf,
     },
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        command: String,
+        #[arg(long)]
+        machine: bool,
+        #[arg(long)]
+        x86: bool,
+        #[arg(long)]
+        run_once: bool,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value = "wcleaner-history.db")]
+        database: PathBuf,
+    },
     Remove {
         #[arg(long)]
         id: String,
@@ -1772,6 +1788,61 @@ fn main() -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "startup_id": entry.id,
                     "desired_enabled": desired_enabled,
+                    "execution": report,
+                }))?
+            );
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::Add {
+                    name,
+                    command,
+                    machine,
+                    x86,
+                    run_once,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                anyhow::bail!(
+                    "startup addition requires --approve after reviewing the exact name, command, account scope, and registry view"
+                );
+            }
+            let root = if machine { "HKLM" } else { "HKCU" };
+            let leaf = if run_once { "RunOnce" } else { "Run" };
+            let source = format!(r"{root}\Software\Microsoft\Windows\CurrentVersion\{leaf}");
+            let registry_view = if x86 {
+                wcleaner_core::RegistryView::X86
+            } else {
+                wcleaner_core::RegistryView::X64
+            };
+            let target = wcleaner_core::CleanupTarget::StartupEntryAddition {
+                name: name.clone(),
+                command: command.clone(),
+                source: source.clone(),
+                registry_view: registry_view.clone(),
+            };
+            let startup_id = wcleaner_core::stable_hex_digest(
+                format!("startup|{source}|{registry_view:?}|{name}").as_bytes(),
+            );
+            let account_scope = if machine {
+                wcleaner_core::AccountScope::Machine
+            } else {
+                wcleaner_core::AccountScope::CurrentUser
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![target],
+                &database,
+                "startup-add",
+                account_scope,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "startup_id": startup_id,
+                    "added": true,
                     "execution": report,
                 }))?
             );

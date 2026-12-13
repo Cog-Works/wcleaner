@@ -317,6 +317,18 @@ fn privileged_delete_operation_for_target(
             registry_view: registry_view.clone(),
             enabled: *enabled,
         }),
+        CleanupTarget::StartupEntryAddition {
+            name,
+            command,
+            source,
+            registry_view,
+        } => Ok(PrivilegedOperation::AddStartupEntry {
+            operation_id: operation_id.into(),
+            name: name.clone(),
+            command: command.clone(),
+            source: source.clone(),
+            registry_view: registry_view.clone(),
+        }),
         CleanupTarget::StartupEntryRemoval {
             startup_id,
             name,

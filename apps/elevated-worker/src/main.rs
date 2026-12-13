@@ -158,6 +158,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::DeleteRegistryValue { .. }
             | PrivilegedOperation::DeleteApprovedTargets { .. }
             | PrivilegedOperation::SetStartupEntryEnabled { .. }
+            | PrivilegedOperation::AddStartupEntry { .. }
             | PrivilegedOperation::RemoveStartupEntry { .. }
     );
     if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
@@ -547,6 +548,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                             .map_err(|error| error.to_string())
                     }
                     CleanupTarget::StartupEntry { .. }
+                    | CleanupTarget::StartupEntryAddition { .. }
                     | CleanupTarget::StartupEntryRemoval { .. } => {
                         Err("startup entries require typed startup state operations".into())
                     }
@@ -631,6 +633,47 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 object.insert("startup_id".into(), serde_json::json!(target.startup_id));
             }
             Ok(result)
+        })(),
+        PrivilegedOperation::AddStartupEntry {
+            operation_id,
+            name,
+            command,
+            source,
+            registry_view,
+        } => (|| -> Result<serde_json::Value, String> {
+            wcleaner_windows::validate_registry_startup_addition(source, name, command)?;
+            let registry_backup_id =
+                match wcleaner_windows::registry_key_exists(registry_view, source) {
+                    Ok(true) => {
+                        let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+                        Some(
+                            wcleaner_backup::registry::backup_registry_values(
+                                &registry_io,
+                                &vault,
+                                operation_id,
+                                registry_view,
+                                source,
+                                std::slice::from_ref(name),
+                                request.now_epoch_seconds,
+                            )
+                            .map_err(|error| error.to_string())?
+                            .backup_id,
+                        )
+                    }
+                    Ok(false) => None,
+                    Err(error) => {
+                        return Err(format!(
+                            "startup registry revalidation failed before addition: {error}"
+                        ));
+                    }
+                };
+            wcleaner_windows::write_registry_startup_entry(registry_view, source, name, command)?;
+            Ok(serde_json::json!({
+                "added": true,
+                "name": name,
+                "source": source,
+                "registry_backup_id": registry_backup_id,
+            }))
         })(),
         PrivilegedOperation::RemoveStartupEntry {
             operation_id,
