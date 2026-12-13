@@ -16,14 +16,14 @@
 - A review representation containing the exact redacted JSON and redaction counts.
 - A private `ReviewApproval` token derived from the reviewed bytes. `write_approved_export` rejects an approval for different content, so callers cannot silently mutate the export after preparing the review.
 - Local temporary-file export writing. The crate has no network or upload functionality.
-- Read-only operation-history adaptation from existing `OperationHistoryRecord` values. The adapter summarizes operation identity/status/module/scope/timestamps and item-state counts, plus bounded item-state failure references using truncated opaque item keys. It intentionally does not copy target JSON, payload JSON, raw paths, or item payload details into diagnostics.
+- Read-only operation-history adaptation from existing `OperationHistoryRecord` values. The adapter summarizes operation identity/status/module/scope/timestamps and item-state counts, plus bounded item-state failure references using truncated opaque item keys. For failed, interrupted, or pending-restart items it extracts only top-level string `error`, `reason`, and `message` details from item payload JSON, normalizes control whitespace, and caps each detail at 180 characters. It intentionally does not copy target JSON, arbitrary payload JSON, raw paths, or unbounded item payload details into diagnostics.
 - `operation_history_section_from_store(path, limit)` collects those records through `wcleaner_storage::ReadOnlyStore`, adds an unfinished-operation count, propagates fail-closed storage errors, and never creates a missing database.
 
 ## Trust and privacy boundary
 
 The approval token proves the same reviewed bytes were passed back to the writer; it does not prove a human read them. Desktop/CLI integration must display the complete review text, require explicit confirmation, and only then pass the approval to the writer.
 
-Redaction is conservative but not a formal guarantee that every possible secret or identifier is removed. Integrations should avoid collecting raw trace contents, inventory payloads, credentials, or personal files in diagnostics. Users must be able to inspect and decline the export before sharing it.
+Redaction is conservative but not a formal guarantee that every possible secret or identifier is removed. Failure detail strings can contain application-specific information that generic redaction does not recognize. Integrations should avoid collecting raw trace contents, inventory payloads, credentials, or personal files in diagnostics. Users must be able to inspect and decline the export before sharing it.
 
 Exports are local files only. There is no automatic upload, telemetry endpoint, account linkage, or hidden transmission path.
 

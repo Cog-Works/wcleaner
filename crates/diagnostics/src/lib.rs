@@ -220,13 +220,17 @@ pub fn operation_history_section(records: &[OperationHistoryRecord]) -> Diagnost
                 continue;
             }
             item_errors += 1;
+            let detail = item_payload_detail(&item.payload_json)
+                .map(|detail| format!("; {detail}"))
+                .unwrap_or_default();
             entries.push(DiagnosticEntry::Error {
                 operation_id: Some(record.operation_id.clone()),
                 code: format!("operation-item-{}", item.state),
                 message: format!(
-                    "operation item {} ended in state {}",
+                    "operation item {} ended in state {}{}",
                     item_key_reference(&item.item_key),
-                    item.state
+                    item.state,
+                    detail
                 ),
             });
         }
@@ -242,6 +246,45 @@ pub fn operation_history_section(records: &[OperationHistoryRecord]) -> Diagnost
         title: "Operation history".into(),
         entries,
     }
+}
+
+fn item_payload_detail(payload_json: &str) -> Option<String> {
+    let Ok(Value::Object(payload)) = serde_json::from_str::<Value>(payload_json) else {
+        return None;
+    };
+    let details = ["error", "reason", "message"]
+        .iter()
+        .filter_map(|key| {
+            payload
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("{key}={}", bounded_detail_text(value)))
+        })
+        .collect::<Vec<_>>();
+    (!details.is_empty()).then(|| details.join("; "))
+}
+
+fn bounded_detail_text(value: &str) -> String {
+    let mut normalized = String::new();
+    let mut pending_space = false;
+    for character in value.chars() {
+        if character.is_control() || character.is_whitespace() {
+            pending_space = !normalized.is_empty();
+        } else {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            normalized.push(character);
+        }
+        if normalized.chars().count() >= 180 {
+            normalized.push_str("...");
+            break;
+        }
+    }
+    normalized
 }
 
 fn count_item_state(record: &OperationHistoryRecord, state: &str) -> usize {
@@ -538,15 +581,26 @@ mod tests {
                     item_key: "fedcba98765432109999".into(),
                     state: "failed".into(),
                     target_json: r#"{"path":"C:\\Users\\alice\\secret2.txt"}"#.into(),
-                    payload_json: r#"{"password":"secret456"}"#.into(),
+                    payload_json:
+                        r#"{"password":"secret456","error":"delete failed because file is locked"}"#
+                            .into(),
                     updated_epoch_seconds: 18,
+                },
+                OperationItemRecord {
+                    item_key: "aaaaaaaabbbbccccdddd".into(),
+                    state: "interrupted".into(),
+                    target_json: r#"{"path":"C:\\Users\\alice\\secret3.txt"}"#.into(),
+                    payload_json: r#"{"reason":"cancelled before next target"}"#.into(),
+                    updated_epoch_seconds: 19,
                 },
             ],
         }];
         let section = operation_history_section(&records);
         assert_eq!(section.section_id, OPERATION_HISTORY_SECTION_ID);
         let json = serde_json::to_string(&section).unwrap();
-        assert!(json.contains("items=2 completed=1 failed=1 interrupted=0"));
+        assert!(json.contains("items=3 completed=1 failed=1 interrupted=1"));
+        assert!(json.contains("delete failed because file is locked"));
+        assert!(json.contains("cancelled before next target"));
         assert!(json.contains("fedcba987654"));
         assert!(!json.contains("fedcba9876543210"));
         assert!(!json.contains("secret.txt"));
@@ -554,6 +608,19 @@ mod tests {
         assert!(!json.contains("secret123"));
         assert!(!json.contains("secret456"));
         assert!(!json.contains("alice"));
+    }
+
+    #[test]
+    fn payload_details_are_bounded_and_ignore_malformed_payloads() {
+        assert_eq!(item_payload_detail("not-json"), None);
+        assert_eq!(item_payload_detail(r#"{"token":"secret"}"#), None);
+        let detail =
+            item_payload_detail(r#"{"error":"line1\nline2\tend","reason":"cancelled"}"#).unwrap();
+        assert!(detail.contains("error=line1 line2 end"));
+        assert!(detail.contains("reason=cancelled"));
+        let long = item_payload_detail(&format!("{{\"error\":\"{}\"}}", "x".repeat(300))).unwrap();
+        assert!(long.contains("..."));
+        assert!(long.len() < 200);
     }
 
     #[test]
