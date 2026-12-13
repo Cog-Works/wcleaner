@@ -906,6 +906,7 @@ fn file_scan_roots_with_custom_locations(
     Vec<wcleaner_scanner::FileScanRoot>,
     Option<wcleaner_windows::ProfileSearchLocationReport>,
     Vec<PathBuf>,
+    Vec<String>,
 ) {
     let (base_locations, report) = if all_user_profiles {
         let report = wcleaner_windows::all_user_profile_search_locations();
@@ -923,10 +924,12 @@ fn file_scan_roots_with_custom_locations(
             locations.push(location);
         }
     }
+    let derivation = wcleaner_windows::file_scan_roots_for_install_in_locations(entry, &locations);
     (
-        wcleaner_windows::file_scan_roots_for_install_in_locations(entry, &locations),
+        derivation.roots,
         report,
         locations,
+        derivation.skipped_locations,
     )
 }
 
@@ -1911,7 +1914,7 @@ fn run() -> anyhow::Result<()> {
             }
 
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
-            let (file_roots, _, search_locations_used) =
+            let (file_roots, _, search_locations_used, skipped_search_locations) =
                 file_scan_roots_with_custom_locations(entry, all_user_profiles, &search_locations);
             let file_report =
                 wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
@@ -1997,6 +2000,7 @@ fn run() -> anyhow::Result<()> {
                 "cleanup_skipped": false,
                 "post_uninstall_scan": {
                     "search_locations": search_locations_used,
+                    "skipped_search_locations": skipped_search_locations,
                     "file_candidates": file_report.candidates.len(),
                     "registry_candidates": registry_report.candidates.len(),
                     "automatic_target_count": cleanup_target_count,
@@ -2275,8 +2279,12 @@ fn run() -> anyhow::Result<()> {
                 created_epoch_seconds: now,
             };
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
-            let (file_roots, profile_location_report, search_locations_used) =
-                file_scan_roots_with_custom_locations(entry, all_user_profiles, &search_locations);
+            let (
+                file_roots,
+                profile_location_report,
+                search_locations_used,
+                skipped_search_locations,
+            ) = file_scan_roots_with_custom_locations(entry, all_user_profiles, &search_locations);
             let file_report =
                 wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                     roots: file_roots,
@@ -2325,6 +2333,7 @@ fn run() -> anyhow::Result<()> {
                         "all_user_profiles": all_user_profiles,
                         "custom_search_locations": search_locations,
                         "search_locations": search_locations_used,
+                        "skipped_search_locations": skipped_search_locations,
                         "profile_locations": profile_location_report,
                     },
                     "registry_scan": {
@@ -4375,7 +4384,7 @@ mod tests {
             system_component: false,
             hidden: false,
         };
-        let (roots, _, locations) =
+        let (roots, _, locations, _) =
             file_scan_roots_with_custom_locations(&entry, false, &[custom.clone(), custom.clone()]);
         assert_eq!(
             locations

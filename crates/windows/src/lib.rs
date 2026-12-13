@@ -301,7 +301,7 @@ pub fn all_user_profile_search_locations() -> ProfileSearchLocationReport {
 }
 
 pub fn file_scan_roots_for_install(entry: &InstallEntry) -> Vec<FileScanRoot> {
-    file_scan_roots_for_install_in_locations(entry, &default_profile_search_locations())
+    file_scan_roots_for_install_in_locations(entry, &default_profile_search_locations()).roots
 }
 
 pub fn file_scan_roots_for_install_all_profiles(
@@ -309,7 +309,7 @@ pub fn file_scan_roots_for_install_all_profiles(
 ) -> (Vec<FileScanRoot>, ProfileSearchLocationReport) {
     let report = all_user_profile_search_locations();
     (
-        file_scan_roots_for_install_in_locations(entry, &report.locations),
+        file_scan_roots_for_install_in_locations(entry, &report.locations).roots,
         report,
     )
 }
@@ -328,17 +328,18 @@ fn search_location_is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     false
 }
 
-fn plain_search_directory(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.is_dir() && !search_location_is_reparse_point(&metadata))
-        .unwrap_or(false)
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct FileScanRootDerivation {
+    pub roots: Vec<FileScanRoot>,
+    pub skipped_locations: Vec<String>,
 }
 
 pub fn file_scan_roots_for_install_in_locations(
     entry: &InstallEntry,
     search_locations: &[std::path::PathBuf],
-) -> Vec<FileScanRoot> {
+) -> FileScanRootDerivation {
     let mut roots = Vec::new();
+    let mut skipped_locations = Vec::new();
     if let Some(location) = entry
         .install_location
         .as_deref()
@@ -365,11 +366,26 @@ pub fn file_scan_roots_for_install_in_locations(
     exact_names.dedup();
 
     for location in search_locations {
-        if !plain_search_directory(location) {
+        let metadata = match std::fs::symlink_metadata(location) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                skipped_locations.push(format!("{} unavailable: {error}", location.display()));
+                continue;
+            }
+        };
+        if !metadata.is_dir() || search_location_is_reparse_point(&metadata) {
+            skipped_locations.push(format!(
+                "{} skipped: not a plain directory or redirected link",
+                location.display()
+            ));
             continue;
         }
-        let Ok(children) = std::fs::read_dir(location) else {
-            continue;
+        let children = match std::fs::read_dir(location) {
+            Ok(children) => children,
+            Err(error) => {
+                skipped_locations.push(format!("{} unreadable: {error}", location.display()));
+                continue;
+            }
         };
         for child in children.flatten() {
             let child_name = normalized_match_term(&child.file_name().to_string_lossy());
@@ -403,7 +419,12 @@ pub fn file_scan_roots_for_install_in_locations(
     }
     roots.sort_by_key(|root| root.path.clone());
     roots.dedup_by(|left, right| left.path == right.path);
-    roots
+    skipped_locations.sort();
+    skipped_locations.dedup();
+    FileScanRootDerivation {
+        roots,
+        skipped_locations,
+    }
 }
 
 fn normalized_match_term(value: &str) -> String {
@@ -1549,21 +1570,55 @@ mod tests {
     }
 
     #[test]
-    fn file_scan_locations_reject_files_missing_paths_and_symlinks() {
+    fn file_scan_locations_report_files_missing_paths_and_symlinks() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("not-a-directory");
         std::fs::write(&file, b"fixture").unwrap();
         let directory = temp.path().join("directory");
-        std::fs::create_dir(&directory).unwrap();
-        for path in [file.as_path(), temp.path().join("missing").as_path()] {
-            assert!(!plain_search_directory(path));
-        }
-        assert!(plain_search_directory(&directory));
+        std::fs::create_dir_all(directory.join("Alpha")).unwrap();
+        let entry = InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Alpha".into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: AccountScope::CurrentUser,
+            kind: InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let missing = temp.path().join("missing");
+        let derivation =
+            file_scan_roots_for_install_in_locations(&entry, &[file.clone(), missing.clone()]);
+        assert!(derivation.roots.is_empty());
+        assert_eq!(derivation.skipped_locations.len(), 2);
+        assert!(
+            derivation
+                .skipped_locations
+                .iter()
+                .any(|detail| detail.contains("not a plain directory"))
+        );
+        assert!(
+            derivation
+                .skipped_locations
+                .iter()
+                .any(|detail| detail.contains("unavailable"))
+        );
         #[cfg(windows)]
         {
             let link = temp.path().join("linked-directory");
             if std::os::windows::fs::symlink_dir(&directory, &link).is_ok() {
-                assert!(!plain_search_directory(&link));
+                let derivation = file_scan_roots_for_install_in_locations(&entry, &[link]);
+                assert!(derivation.roots.is_empty());
+                assert_eq!(derivation.skipped_locations.len(), 1);
+                assert!(derivation.skipped_locations[0].contains("redirected link"));
             }
         }
     }
@@ -1593,7 +1648,8 @@ mod tests {
             system_component: false,
             hidden: false,
         };
-        let roots = file_scan_roots_for_install_in_locations(&entry, &[temp.path().to_path_buf()]);
+        let roots =
+            file_scan_roots_for_install_in_locations(&entry, &[temp.path().to_path_buf()]).roots;
         assert_eq!(roots.len(), 3);
         assert!(roots.iter().any(|root| root.path.ends_with("Alpha")));
         assert!(
