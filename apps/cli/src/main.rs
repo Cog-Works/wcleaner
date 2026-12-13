@@ -1807,6 +1807,14 @@ fn run() -> anyhow::Result<()> {
                         profile_id: root.profile_id.clone(),
                         profile_root: root.root.display().to_string(),
                         category: category.clone(),
+                        expected_paths: preview_targets
+                            .iter()
+                            .map(|target| match target {
+                                wcleaner_core::CleanupTarget::File { path }
+                                | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
+                                _ => String::new(),
+                            })
+                            .collect(),
                     },
                 ],
                 requested_by_sid: user_sid.clone(),

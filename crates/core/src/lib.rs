@@ -150,6 +150,7 @@ pub enum CleanupTarget {
         profile_id: String,
         profile_root: String,
         category: String,
+        expected_paths: Vec<String>,
     },
     InstallEntry {
         stable_id: StableInstallId,
@@ -304,6 +305,7 @@ pub enum PrivilegedOperation {
         profile_id: String,
         profile_root: String,
         category: String,
+        expected_paths: Vec<String>,
     },
     RunVendorUninstaller {
         operation_id: OperationId,
@@ -551,6 +553,7 @@ pub fn validate_privileged_request(
             profile_id,
             profile_root,
             category,
+            expected_paths,
             ..
         } => {
             let approved = request.plan.targets.iter().any(|target| {
@@ -560,12 +563,14 @@ pub fn validate_privileged_request(
                         browser: approved_browser,
                         profile_id: approved_profile_id,
                         profile_root: approved_profile_root,
-                        category: approved_category
+                        category: approved_category,
+                        expected_paths: approved_paths
                     }
                         if approved_browser == browser
                             && approved_profile_id == profile_id
                             && approved_profile_root == profile_root
                             && approved_category == category
+                            && approved_paths == expected_paths
                 )
             });
             if !approved {
@@ -1132,6 +1137,7 @@ mod tests {
             profile_id: "Default".into(),
             profile_root: r"C:\Users\Fixture\Edge".into(),
             category: "cache".into(),
+            expected_paths: vec![r"C:\Users\Fixture\Edge\Cache\item".into()],
         }];
         let valid = request_for(
             &plan,
@@ -1141,6 +1147,7 @@ mod tests {
                 profile_id: "Default".into(),
                 profile_root: r"C:\Users\Fixture\Edge".into(),
                 category: "cache".into(),
+                expected_paths: vec![r"C:\Users\Fixture\Edge\Cache\item".into()],
             },
             100,
         );
@@ -1153,6 +1160,7 @@ mod tests {
                 profile_id: "Default".into(),
                 profile_root: r"C:\Users\Fixture\Edge".into(),
                 category: "cookies".into(),
+                expected_paths: vec![r"C:\Users\Fixture\Edge\Cache\item".into()],
             },
             100,
         );

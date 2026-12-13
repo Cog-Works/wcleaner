@@ -787,6 +787,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             profile_id,
             profile_root,
             category,
+            expected_paths,
         } => (|| -> Result<serde_json::Value, String> {
             let resolved = wcleaner_windows::resolve_browser_privacy_target(
                 browser,
@@ -812,6 +813,26 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             }
             let cleanup_targets =
                 wcleaner_windows::cleanup_targets_for_path(&resolved.category_path)?;
+            let mut actual_paths = cleanup_targets
+                .iter()
+                .map(|target| match target {
+                    CleanupTarget::File { path } | CleanupTarget::Directory { path } => {
+                        wcleaner_core::normalize_path(path)
+                    }
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>();
+            actual_paths.sort();
+            let mut approved_paths = expected_paths
+                .iter()
+                .map(|path| wcleaner_core::normalize_path(path))
+                .collect::<Vec<_>>();
+            approved_paths.sort();
+            if actual_paths != approved_paths {
+                return Err(
+                    "browser cleanup file set changed since approval; mutation refused".into(),
+                );
+            }
             if cleanup_targets.is_empty() {
                 return Ok(serde_json::json!({
                     "status_detail": "already_clear",

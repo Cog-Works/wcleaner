@@ -434,12 +434,14 @@ fn privileged_delete_operation_for_target(
             profile_id,
             profile_root,
             category,
+            expected_paths,
         } => Ok(PrivilegedOperation::CleanBrowserProfileCategory {
             operation_id: operation_id.into(),
             browser: browser.clone(),
             profile_id: profile_id.clone(),
             profile_root: profile_root.clone(),
             category: category.clone(),
+            expected_paths: expected_paths.clone(),
         }),
         CleanupTarget::InstallEntry { .. } => {
             Err("install entries require typed vendor uninstall orchestration".into())
@@ -1203,6 +1205,7 @@ mod tests {
             profile_id: "Default".into(),
             profile_root: r"C:\Users\Fixture\Edge".into(),
             category: "cache".into(),
+            expected_paths: vec![r"C:\Users\Fixture\Edge\Cache\item".into()],
         };
         assert!(matches!(
             privileged_delete_operation_for_target("op", &browser_cleanup),
