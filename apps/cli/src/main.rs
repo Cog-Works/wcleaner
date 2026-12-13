@@ -219,6 +219,24 @@ enum AutorunsCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
+    TaskRemove {
+        #[arg(long, default_value = "\\")]
+        path: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
+    ServiceRemove {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
     ServiceAdd {
         #[arg(long)]
         name: String,
@@ -4529,6 +4547,93 @@ fn run() -> anyhow::Result<()> {
                 "task_path": path,
                 "task_name": name,
                 "desired_enabled": desired_enabled,
+                "execution": report,
+            }))?;
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::TaskRemove {
+                    path,
+                    name,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "scheduled task removal requires --approve after reviewing the exact task identity; the definition XML is journaled for recovery",
+                ));
+            }
+            if !wcleaner_windows::valid_scheduled_task_identity(&path, &name) {
+                return Err(target_invalid("scheduled task path/name is invalid"));
+            }
+            let task_file = std::path::Path::new(r"C:\Windows\System32\Tasks")
+                .join(path.trim_matches('\\'))
+                .join(&name);
+            if !task_file.exists() {
+                return Err(target_invalid(format!(
+                    "scheduled task {path}{name} was not found"
+                )));
+            }
+            let target = wcleaner_core::CleanupTarget::ScheduledTaskRemoval {
+                task_path: path.clone(),
+                task_name: name.clone(),
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![target],
+                &database,
+                "scheduled-task-remove",
+                wcleaner_core::AccountScope::Machine,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "task_path": path,
+                "task_name": name,
+                "execution": report,
+            }))?;
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::ServiceRemove {
+                    name,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "service removal requires --approve after reviewing the exact service; its configuration is journaled for recovery",
+                ));
+            }
+            if let Some(reason) = wcleaner_windows::service_protection_reason(&name) {
+                return Err(target_invalid(format!(
+                    "service {name} is protected as {reason}; removal is refused"
+                )));
+            }
+            if !wcleaner_windows::enumerate_startup_entries()
+                .into_iter()
+                .any(|entry| {
+                    entry
+                        .source
+                        .eq_ignore_ascii_case(&format!("service:{name}"))
+                })
+            {
+                return Err(target_invalid(format!(
+                    "service {name} was not found in the service inventory"
+                )));
+            }
+            let target = wcleaner_core::CleanupTarget::ServiceRemoval {
+                service_name: name.clone(),
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![target],
+                &database,
+                "service-remove",
+                wcleaner_core::AccountScope::Machine,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "service_name": name,
                 "execution": report,
             }))?;
         }

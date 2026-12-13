@@ -84,3 +84,4 @@ The same machine-readable failure classification now applies to secure erasure, 
 `autoruns startup-folder-add` creates a validated per-user startup shortcut through the approval/journal pipeline; creation never overwrites an existing shortcut and reversal is deletion of the created `.lnk`.
 `autoruns task-add` registers a validated at-logon scheduled task through the approval pipeline; creation never overwrites an existing task and reversal is exact unregistering.
 `autoruns service-add` creates a validated Win32 own-process service through the approval pipeline; creation never overwrites an existing service and reversal is exact deletion.
+`autoruns service-remove` and `autoruns task-remove` delete exact approved services/tasks after journaling their configuration or definition XML for recovery.

@@ -4455,6 +4455,109 @@ pub fn create_service(
     }))
 }
 
+pub fn remove_service(service_name: &str) -> Result<serde_json::Value, String> {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, DeleteService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS,
+    };
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    use windows::core::PCWSTR;
+
+    if !valid_service_name(service_name) {
+        return Err("service name is invalid".into());
+    }
+    if let Some(reason) = service_protection_reason(service_name) {
+        return Err(format!(
+            "service {service_name} is protected as {reason}; removal is refused"
+        ));
+    }
+    let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map_err(|error| format!("service control manager unavailable: {error}"))?;
+    let Some((binary_command, start_type)) = service_config(manager, service_name) else {
+        return Err(format!(
+            "service {service_name} does not exist or cannot be queried"
+        ));
+    };
+    let name_wide: Vec<u16> = service_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `name_wide` is a valid null-terminated UTF-16 buffer that outlives the call;
+    // the returned service handle is closed before returning.
+    let service = unsafe {
+        OpenServiceW(
+            manager,
+            PCWSTR(name_wide.as_ptr()),
+            DELETE_ACCESS | SERVICE_QUERY_STATUS,
+        )
+    }
+    .map_err(|error| format!("service {service_name} open for deletion failed: {error}"))?;
+    // SAFETY: `service` is a valid handle with DELETE access; DeleteService either marks
+    // the service for deletion or fails atomically.
+    unsafe { DeleteService(service) }
+        .map_err(|error| format!("service {service_name} deletion failed: {error}"))?;
+    unsafe {
+        let _ = CloseServiceHandle(service);
+    }
+    let still_there = service_config(manager, service_name);
+    let marked_pending = still_there.is_some();
+    Ok(serde_json::json!({
+        "service_name": service_name,
+        "deleted": !marked_pending,
+        "marked_for_deletion": marked_pending,
+        "captured_configuration": {
+            "binary_path_command": binary_command,
+            "start_type": start_type,
+        },
+        "reversal": if marked_pending {
+            "service is still stopping; recreation with the captured configuration is only safe after deletion completes"
+        } else {
+            "recreate the service with the captured configuration (binary path and start type) using autoruns service-add or sc.exe create"
+        }
+    }))
+}
+
+pub fn remove_scheduled_task(
+    task_path: &str,
+    task_name: &str,
+) -> Result<serde_json::Value, String> {
+    if !valid_scheduled_task_identity(task_path, task_name) {
+        return Err("scheduled task identity is invalid".into());
+    }
+    let query = run_scheduled_task_powershell(
+        "$task = Get-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -ErrorAction Stop; if (@($task).Count -ne 1) { Write-Error 'task identity is not unique'; exit 3 }; Export-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH",
+        task_path,
+        task_name,
+        "scheduled task xml export",
+    )?;
+    let xml = String::from_utf8_lossy(&query.stdout).trim().to_string();
+    if xml.len() < 32 || !xml.contains("<Task") {
+        return Err("scheduled task XML export did not produce a backup definition; removal stopped before mutation".into());
+    }
+    run_scheduled_task_powershell(
+        "Unregister-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -Confirm:$false -ErrorAction Stop",
+        task_path,
+        task_name,
+        "scheduled task removal",
+    )?;
+    let verify = std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "if (Get-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -ErrorAction SilentlyContinue) { exit 1 }"])
+        .env("WCLEANER_TASK_PATH", task_path)
+        .env("WCLEANER_TASK_NAME", task_name)
+        .output()
+        .map_err(|error| format!("failed to verify scheduled task removal: {error}"))?;
+    if !verify.status.success() {
+        return Err("scheduled task still exists after removal".into());
+    }
+    Ok(serde_json::json!({
+        "task_path": task_path,
+        "task_name": task_name,
+        "deleted": true,
+        "definition_xml_backup": xml,
+        "reversal": "re-register the task from the journaled definition XML backup with Register-ScheduledTask or schtasks /create /xml"
+    }))
+}
+
 impl ServiceConfigIo for WindowsServiceConfigIo {
     fn query_start_type(&mut self, service_name: &str) -> Result<u32, String> {
         use windows::Win32::System::Services::{OpenSCManagerW, SC_MANAGER_CONNECT};

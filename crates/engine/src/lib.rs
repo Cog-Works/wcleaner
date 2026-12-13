@@ -582,6 +582,18 @@ fn privileged_delete_operation_for_target(
             binary_path: binary_path.clone(),
             desired_start_type: *desired_start_type,
         }),
+        CleanupTarget::ScheduledTaskRemoval {
+            task_path,
+            task_name,
+        } => Ok(PrivilegedOperation::RemoveScheduledTask {
+            operation_id: operation_id.into(),
+            task_path: task_path.clone(),
+            task_name: task_name.clone(),
+        }),
+        CleanupTarget::ServiceRemoval { service_name } => Ok(PrivilegedOperation::RemoveService {
+            operation_id: operation_id.into(),
+            service_name: service_name.clone(),
+        }),
         CleanupTarget::StartupFolderEntryRemoval {
             startup_id,
             name,

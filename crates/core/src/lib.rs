@@ -168,6 +168,13 @@ pub enum CleanupTarget {
         binary_path: String,
         desired_start_type: u32,
     },
+    ScheduledTaskRemoval {
+        task_path: String,
+        task_name: String,
+    },
+    ServiceRemoval {
+        service_name: String,
+    },
     ScheduledTaskState {
         task_path: String,
         task_name: String,
@@ -385,6 +392,15 @@ pub enum PrivilegedOperation {
         binary_path: String,
         desired_start_type: u32,
     },
+    RemoveScheduledTask {
+        operation_id: OperationId,
+        task_path: String,
+        task_name: String,
+    },
+    RemoveService {
+        operation_id: OperationId,
+        service_name: String,
+    },
     SetScheduledTaskEnabled {
         operation_id: OperationId,
         task_path: String,
@@ -467,6 +483,8 @@ impl PrivilegedOperation {
             | Self::CreateStartupFolderShortcut { operation_id, .. }
             | Self::CreateScheduledTask { operation_id, .. }
             | Self::CreateService { operation_id, .. }
+            | Self::RemoveScheduledTask { operation_id, .. }
+            | Self::RemoveService { operation_id, .. }
             | Self::SetScheduledTaskEnabled { operation_id, .. }
             | Self::RemoveInstallListing { operation_id, .. }
             | Self::RenameInstallListing { operation_id, .. }
@@ -815,6 +833,45 @@ pub fn validate_privileged_request(
                         && approved_display == display_name
                         && approved_binary.eq_ignore_ascii_case(binary_path)
                         && approved_type == desired_start_type
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::RemoveScheduledTask {
+            task_path,
+            task_name,
+            ..
+        } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::ScheduledTaskRemoval {
+                        task_path: approved_path,
+                        task_name: approved_name
+                    } if approved_path == task_path && approved_name == task_name
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::RemoveService { service_name, .. } => {
+            if service_name.is_empty()
+                || service_name.len() > 256
+                || service_name
+                    .chars()
+                    .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+            {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::ServiceRemoval {
+                        service_name: approved_name
+                    } if approved_name.eq_ignore_ascii_case(service_name)
                 )
             });
             if !approved {
