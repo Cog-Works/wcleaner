@@ -1,0 +1,300 @@
+use serde::Serialize;
+use thiserror::Error;
+use wcleaner_core::{Approval, ApprovalError, CleanupTarget, OperationPlan};
+use wcleaner_storage::{OperationItemState, OperationState, StorageError, Store};
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("approval rejected: {0:?}")]
+    Approval(ApprovalError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ExecutionReport {
+    pub operation_id: String,
+    pub completed_items: usize,
+    pub failed_items: usize,
+    pub cancelled: bool,
+}
+
+pub trait ItemExecutor {
+    fn execute(&mut self, target: &CleanupTarget) -> Result<serde_json::Value, String>;
+}
+
+pub fn execute_plan(
+    store: &mut Store,
+    plan: &OperationPlan,
+    approval: &Approval,
+    executor: &mut dyn ItemExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+) -> Result<ExecutionReport, EngineError> {
+    approval
+        .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
+        .map_err(EngineError::Approval)?;
+    store.record_operation(plan, OperationState::Running, now_epoch_seconds)?;
+
+    let mut report = ExecutionReport {
+        operation_id: plan.id.clone(),
+        completed_items: 0,
+        failed_items: 0,
+        cancelled: false,
+    };
+
+    for target in &plan.targets {
+        if should_cancel() {
+            store.update_operation_state(
+                &plan.id,
+                OperationState::Cancelled,
+                &serde_json::json!({"reason":"cancelled before next target"}),
+                now_epoch_seconds + 1,
+            )?;
+            report.cancelled = true;
+            return Ok(report);
+        }
+
+        store.record_item_checkpoint(
+            &plan.id,
+            target,
+            OperationItemState::InProgress,
+            &serde_json::json!({}),
+            now_epoch_seconds + 1,
+        )?;
+        match executor.execute(target) {
+            Ok(result) => {
+                store.record_item_checkpoint(
+                    &plan.id,
+                    target,
+                    OperationItemState::Completed,
+                    &result,
+                    now_epoch_seconds + 2,
+                )?;
+                report.completed_items += 1;
+            }
+            Err(error) => {
+                store.record_item_checkpoint(
+                    &plan.id,
+                    target,
+                    OperationItemState::Failed,
+                    &serde_json::json!({"error": error}),
+                    now_epoch_seconds + 2,
+                )?;
+                store.update_operation_state(
+                    &plan.id,
+                    OperationState::Failed,
+                    &serde_json::json!({"reason":"target execution failed"}),
+                    now_epoch_seconds + 3,
+                )?;
+                report.failed_items += 1;
+                return Ok(report);
+            }
+        }
+    }
+
+    store.update_operation_state(
+        &plan.id,
+        OperationState::Completed,
+        &serde_json::json!({"completed_items": report.completed_items}),
+        now_epoch_seconds + 3,
+    )?;
+    Ok(report)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct StartupRecovery {
+    pub operation_id: String,
+    pub operation_state: String,
+    pub interrupted_items: usize,
+}
+
+pub fn reconcile_startup(
+    store: &mut Store,
+    now_epoch_seconds: u64,
+) -> Result<Vec<StartupRecovery>, StorageError> {
+    let mut recovered = Vec::new();
+    for (operation_id, operation_state) in store.unfinished_operations()? {
+        let mut interrupted_items = 0usize;
+        for item in store.resumable_items(&operation_id)? {
+            if item.state != "in_progress" {
+                continue;
+            }
+            let target: CleanupTarget = serde_json::from_str(&item.target_json)?;
+            store.record_item_checkpoint(
+                &operation_id,
+                &target,
+                OperationItemState::Interrupted,
+                &serde_json::json!({"reason":"process restarted while item was in progress"}),
+                now_epoch_seconds,
+            )?;
+            interrupted_items += 1;
+        }
+        if operation_state == "running" {
+            store.update_operation_state(
+                &operation_id,
+                OperationState::Interrupted,
+                &serde_json::json!({"reason":"process restart reconciliation"}),
+                now_epoch_seconds,
+            )?;
+        }
+        recovered.push(StartupRecovery {
+            operation_id,
+            operation_state,
+            interrupted_items,
+        });
+    }
+    Ok(recovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wcleaner_core::{AccountScope, Module, ScanIntensity};
+
+    struct RecordingExecutor {
+        executed: Vec<String>,
+        fail_on: Option<String>,
+    }
+
+    impl ItemExecutor for RecordingExecutor {
+        fn execute(&mut self, target: &CleanupTarget) -> Result<serde_json::Value, String> {
+            let key = wcleaner_storage::operation_item_key(target).unwrap();
+            self.executed.push(key.clone());
+            if self.fail_on.as_deref() == Some(key.as_str()) {
+                return Err("executor failure".into());
+            }
+            Ok(serde_json::json!({"executed": true}))
+        }
+    }
+
+    fn plan(id: &str) -> OperationPlan {
+        OperationPlan {
+            id: id.into(),
+            module: Module::DesktopUninstall,
+            account_scope: AccountScope::CurrentUser,
+            scan_intensity: Some(ScanIntensity::Safe),
+            targets: vec![
+                CleanupTarget::File {
+                    path: r"C:\Fixture\one.dll".into(),
+                },
+                CleanupTarget::File {
+                    path: r"C:\Fixture\two.dll".into(),
+                },
+            ],
+            requested_by_sid: "S-1-5-user".into(),
+            created_epoch_seconds: 1,
+        }
+    }
+
+    fn approval(plan: &OperationPlan) -> Approval {
+        Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        }
+    }
+
+    #[test]
+    fn approved_plan_executes_each_item_once_and_completes() {
+        let mut store = Store::in_memory().unwrap();
+        let plan = plan("op-execute");
+        let mut executor = RecordingExecutor {
+            executed: vec![],
+            fail_on: None,
+        };
+        let report = execute_plan(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert_eq!(report.completed_items, 2);
+        assert_eq!(executor.executed.len(), 2);
+        assert!(store.unfinished_operations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancellation_before_next_item_is_not_success() {
+        let mut store = Store::in_memory().unwrap();
+        let plan = plan("op-cancel");
+        let mut executor = RecordingExecutor {
+            executed: vec![],
+            fail_on: None,
+        };
+        let mut checks = 0;
+        let report = execute_plan(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || {
+                checks += 1;
+                checks > 1
+            },
+            2,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.completed_items, 1);
+        assert_eq!(
+            store.operation_state("op-cancel").unwrap().as_deref(),
+            Some("cancelled")
+        );
+    }
+
+    #[test]
+    fn failed_item_requires_review_and_is_not_auto_resumed() {
+        let mut store = Store::in_memory().unwrap();
+        let plan = plan("op-failure");
+        let fail_key = wcleaner_storage::operation_item_key(&plan.targets[1]).unwrap();
+        let mut executor = RecordingExecutor {
+            executed: vec![],
+            fail_on: Some(fail_key),
+        };
+        let report = execute_plan(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert_eq!(report.failed_items, 1);
+        assert!(store.resumable_items("op-failure").unwrap().is_empty());
+    }
+
+    #[test]
+    fn startup_reconciliation_interrupts_in_progress_items_once() {
+        let mut store = Store::in_memory().unwrap();
+        let plan = plan("op-reconcile");
+        store
+            .record_operation(&plan, OperationState::Running, 2)
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                "op-reconcile",
+                &plan.targets[0],
+                OperationItemState::InProgress,
+                &serde_json::json!({}),
+                3,
+            )
+            .unwrap();
+        let first = reconcile_startup(&mut store, 4).unwrap();
+        assert_eq!(first[0].interrupted_items, 1);
+        let second = reconcile_startup(&mut store, 5).unwrap();
+        assert_eq!(second[0].interrupted_items, 0);
+        assert!(
+            store
+                .unfinished_operations()
+                .unwrap()
+                .contains(&("op-reconcile".into(), "interrupted".into()))
+        );
+    }
+}

@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wcleaner_core::{CleanupTarget, OperationPlan, stable_hex_digest};
@@ -411,6 +411,17 @@ impl Store {
             |row| row.get::<_, i64>(0),
         )?;
         Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    pub fn operation_state(&self, operation_id: &str) -> Result<Option<String>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT state FROM operations WHERE id = ?1",
+                params![operation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StorageError::from)
     }
 
     pub fn unfinished_operations(&self) -> Result<Vec<(String, String)>, StorageError> {

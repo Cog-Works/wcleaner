@@ -3902,8 +3902,10 @@ dependencies = [
  "serde_json",
  "tracing-subscriber",
  "wcleaner-core",
+ "wcleaner-engine",
  "wcleaner-fixtures",
  "wcleaner-scanner",
+ "wcleaner-storage",
  "wcleaner-windows",
 ]
 
@@ -3934,6 +3936,17 @@ dependencies = [
  "serde_json",
  "tracing-subscriber",
  "wcleaner-core",
+]
+
+[[package]]
+name = "wcleaner-engine"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wcleaner-core",
+ "wcleaner-storage",
 ]
 
 [[package]]

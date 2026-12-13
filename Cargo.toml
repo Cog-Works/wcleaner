@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/engine",
     "apps/cli",
     "apps/desktop",
     "apps/elevated-worker",
@@ -20,8 +21,10 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 wcleaner-core = { path = "crates/core" }
+wcleaner-engine = { path = "crates/engine" }
 wcleaner-fixtures = { path = "crates/fixtures" }
 wcleaner-scanner = { path = "crates/scanner" }
+wcleaner-storage = { path = "crates/storage" }
 wcleaner-windows = { path = "crates/windows" }
 
 anyhow = "1.0.100"

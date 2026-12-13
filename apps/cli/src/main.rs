@@ -27,6 +27,10 @@ enum Command {
         #[command(subcommand)]
         command: ScanCommand,
     },
+    Recover {
+        #[command(subcommand)]
+        command: RecoverCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -87,6 +91,14 @@ impl From<ScanLevel> for wcleaner_core::ScanIntensity {
             ScanLevel::Advanced => Self::Advanced,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum RecoverCommand {
+    Reconcile {
+        #[arg(long)]
+        database: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -216,6 +228,18 @@ fn main() -> anyhow::Result<()> {
                 },
             );
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+
+        Command::Recover {
+            command: RecoverCommand::Reconcile { database },
+        } => {
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let recovered = wcleaner_engine::reconcile_startup(&mut store, now)?;
+            println!("{}", serde_json::to_string_pretty(&recovered)?);
         }
         Command::Fixture {
             command: FixtureCommand::Create { root },

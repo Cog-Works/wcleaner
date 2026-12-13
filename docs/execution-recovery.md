@@ -1,0 +1,19 @@
+# Execution and interruption recovery
+
+Implementation anchors: `wcleaner-engine` and `wcleaner-storage`
+
+The execution engine is the shared planning/checkpoint/recovery layer intended for both CLI and GUI callers. Destructive target executors are deliberately not implemented yet; current tests use in-memory executors only.
+
+## Current rules
+
+- An operation starts only after the typed approval validates against the exact plan fingerprint, account scope, requesting user, operation ID, and expiry.
+- The approved plan and all planned target rows are committed before execution starts.
+- Each target transitions pending → in-progress → completed/failed through journaled SQLite checkpoints.
+- Cancellation is checked before the next target; a cancelled operation is never reported as successful.
+- Failed targets require review and are not automatically resumed.
+- Startup reconciliation marks durable in-progress items interrupted once and marks a running operation interrupted. Executors connected later must be idempotent and must revalidate target identity before retrying because storage cannot prove whether a process crashed immediately before or immediately after an external mutation.
+- `wcleaner-cli recover reconcile --database PATH` performs the startup reconciliation pass and prints the recovered operations as JSON.
+
+## Remaining safety gates
+
+The engine does not yet run vendor uninstallers, delete files, alter registry data, or change startup entries. Real executors must first enforce exact approved-target revalidation, backup verification, low-disk preflight, cancellation propagation, account scoping, and the typed elevated-worker boundary.
