@@ -12,6 +12,7 @@ The vault currently supports recoverable file and directory quarantine for appro
 - Root links and links inside directory trees are rejected rather than followed.
 - Vault/source overlap is rejected before copying.
 - Backup manifests validate relative paths so manifest data cannot traverse outside the backup root.
+- Backup free-space preflight uses the measured source bytes and stops before copying or source mutation when space is insufficient.
 - Repeating quarantine after the source was already removed returns the existing backup identity for the same operation/item key.
 - Unicode file names and nested directories round-trip in tests.
 - The engine exposes a `QuarantineExecutor` for approved file/directory targets, but no broad product workflow invokes it yet.
@@ -21,5 +22,4 @@ The vault currently supports recoverable file and directory quarantine for appro
 - Windows ACLs, ownership, timestamps, alternate streams, and shell Recycle Bin deletion are not yet preserved or used.
 - Locked-file and cross-volume behavior need disposable-volume fixture evidence.
 - Hard links are copied as independent content and do not yet preserve link identity.
-- Backup-space reservation must run before copying in the elevated execution path.
 - Restore currently leaves the backup in the vault for Backup Manager retention/manual purge; selective rollback semantics are WC-18 work.

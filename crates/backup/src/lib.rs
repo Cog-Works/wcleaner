@@ -35,6 +35,8 @@ pub enum BackupError {
     UnsafeBackupPath,
     #[error("backup is missing or incomplete")]
     MissingBackup,
+    #[error("insufficient backup space: {0}")]
+    InsufficientSpace(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -73,12 +75,44 @@ impl BackupManifest {
     }
 }
 
+pub trait DiskSpaceProbe {
+    fn ensure_free_space(&self, vault: &Path, required_bytes: u64) -> Result<(), String>;
+}
+
+pub struct WindowsDiskSpaceProbe;
+
+impl DiskSpaceProbe for WindowsDiskSpaceProbe {
+    fn ensure_free_space(&self, vault: &Path, required_bytes: u64) -> Result<(), String> {
+        wcleaner_windows::ensure_free_space(vault, required_bytes)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
 pub fn quarantine_path(
     source: &Path,
     vault: &Path,
     operation_id: &str,
     item_key_seed: &wcleaner_core::CleanupTarget,
     now_epoch_seconds: u64,
+) -> Result<BackupManifest, BackupError> {
+    quarantine_path_with_probe(
+        source,
+        vault,
+        operation_id,
+        item_key_seed,
+        now_epoch_seconds,
+        &WindowsDiskSpaceProbe,
+    )
+}
+
+pub fn quarantine_path_with_probe(
+    source: &Path,
+    vault: &Path,
+    operation_id: &str,
+    item_key_seed: &wcleaner_core::CleanupTarget,
+    now_epoch_seconds: u64,
+    disk_space_probe: &dyn DiskSpaceProbe,
 ) -> Result<BackupManifest, BackupError> {
     let item_key = operation_item_key(item_key_seed)?;
     let backup_id = stable_hex_digest(format!("{operation_id}:{item_key}").as_bytes());
@@ -95,6 +129,10 @@ pub fn quarantine_path(
         return Err(BackupError::LinkNotSupported(source.display().to_string()));
     }
     reject_overlapping_paths(source, vault)?;
+    let required_bytes = measured_source_bytes(source)?;
+    disk_space_probe
+        .ensure_free_space(vault, required_bytes)
+        .map_err(BackupError::InsufficientSpace)?;
 
     let staging = vault.join(format!(".staging-{backup_id}"));
     if staging.exists() {
@@ -211,6 +249,30 @@ pub fn verify_backup(vault: &Path, backup_id: &str) -> Result<BackupManifest, Ba
 
 fn backup_root(vault: &Path, backup_id: &str) -> PathBuf {
     vault.join("backups").join(backup_id)
+}
+
+fn measured_source_bytes(source: &Path) -> Result<u64, BackupError> {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        return Err(BackupError::LinkNotSupported(source.display().to_string()));
+    }
+    if metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    let mut total = 0u64;
+    for item in WalkDir::new(source).follow_links(false) {
+        let item = item?;
+        let metadata = fs::symlink_metadata(item.path())?;
+        if metadata.file_type().is_symlink() {
+            return Err(BackupError::LinkNotSupported(
+                item.path().display().to_string(),
+            ));
+        }
+        if metadata.is_file() {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
 }
 
 fn copy_directory_verified(
@@ -462,5 +524,34 @@ mod tests {
         let first = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
         let second = quarantine_path(&source, &vault, "op-1", &target(&source), 11).unwrap();
         assert_eq!(first.backup_id, second.backup_id);
+    }
+
+    struct DenySpaceProbe;
+
+    impl DiskSpaceProbe for DenySpaceProbe {
+        fn ensure_free_space(&self, _vault: &Path, _required_bytes: u64) -> Result<(), String> {
+            Err("test disk full".into())
+        }
+    }
+
+    #[test]
+    fn low_disk_space_stops_before_copy_or_source_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("file.txt");
+        fs::write(&source, "original").unwrap();
+        let vault = temp.path().join("vault");
+        assert!(matches!(
+            quarantine_path_with_probe(
+                &source,
+                &vault,
+                "op-1",
+                &target(&source),
+                10,
+                &DenySpaceProbe
+            ),
+            Err(BackupError::InsufficientSpace(_))
+        ));
+        assert_eq!(fs::read_to_string(&source).unwrap(), "original");
+        assert!(!vault.join("backups").exists());
     }
 }
