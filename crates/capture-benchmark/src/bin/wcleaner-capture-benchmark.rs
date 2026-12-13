@@ -10,8 +10,9 @@ use wcleaner_capture_benchmark::{
     capture_kernel_file_and_registry_events_with_buffering,
     capture_kernel_file_events_with_buffering, capture_session_state_path,
     compare_snapshot_with_events, format_capture_system_time, inspect_capture_session_state,
-    kernel_registry_observations, measure_wall_clock, parse_tracerpt_xml_detailed,
-    synthetic_ground_truth_with_bulk_mode, synthetic_paths, validate_kernel_capture_buffering,
+    kernel_file_observations, kernel_registry_observations, measure_wall_clock,
+    parse_tracerpt_xml_detailed, synthetic_ground_truth_with_bulk_mode, synthetic_paths,
+    validate_kernel_capture_buffering,
 };
 
 #[derive(Parser)]
@@ -52,6 +53,8 @@ enum Command {
         xml: PathBuf,
         #[arg(long)]
         registry_root: Option<String>,
+        #[arg(long)]
+        file_root: Option<PathBuf>,
     },
     #[command(hide = true)]
     HelperWrite {
@@ -107,7 +110,11 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                 },
             },
         ),
-        Command::InspectTraceXml { xml, registry_root } => {
+        Command::InspectTraceXml {
+            xml,
+            registry_root,
+            file_root,
+        } => {
             let parsed = parse_tracerpt_xml_detailed(&std::fs::read_to_string(xml)?)?;
             let registry_events = parsed
                 .events
@@ -127,8 +134,31 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             let registry_mutations = registry_root.as_deref().map(|root| {
                 kernel_registry_observations(&parsed.events, &BTreeMap::new(), root).len()
             });
+            let rename_observation_counts = file_root
+                .as_deref()
+                .map(|root| {
+                    let observations =
+                        kernel_file_observations(&parsed.events, &BTreeMap::new(), root);
+                    let renames = observations
+                        .iter()
+                        .filter(|observation| {
+                            observation.operation
+                                == wcleaner_capture_benchmark::CaptureOperation::Rename
+                        })
+                        .count();
+                    let with_sources = observations
+                        .iter()
+                        .filter(|observation| {
+                            observation.operation
+                                == wcleaner_capture_benchmark::CaptureOperation::Rename
+                                && observation.source_path.is_some()
+                        })
+                        .count();
+                    format!("{renames}/{with_sources}")
+                })
+                .unwrap_or_else(|| "not-scoped".into());
             println!(
-                "events={} registry-events={} registry-mutations={} rename-path-events={} delete-path-events={} events-lost={} buffers-lost={}",
+                "events={} registry-events={} registry-mutations={} rename-path-events={} delete-path-events={} rename-observations/with-sources={} events-lost={} buffers-lost={}",
                 parsed.events.len(),
                 registry_events,
                 registry_mutations
@@ -136,6 +166,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                     .unwrap_or_else(|| "not-scoped".into()),
                 rename_path_events,
                 delete_path_events,
+                rename_observation_counts,
                 parsed.events_lost,
                 parsed.buffers_lost
             );

@@ -65,6 +65,8 @@ pub struct CaptureObservation {
     pub operation: CaptureOperation,
     pub process_id: Option<u32>,
     pub process_role: ProcessRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -167,6 +169,8 @@ pub struct KernelFileEvent {
     pub thread_id: Option<u32>,
     pub task: String,
     pub file_name: Option<String>,
+    pub file_key: Option<String>,
+    pub file_object: Option<String>,
     pub subject_process_id: Option<u32>,
     pub parent_process_id: Option<u32>,
     pub process_sequence_number: Option<u64>,
@@ -347,7 +351,36 @@ pub fn kernel_file_observations(
     let root_identity = normalize_path_identity(&root.display().to_string());
     let mut seen = BTreeSet::new();
     let mut observations = Vec::new();
+    let mut names_by_file_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut names_by_file_object = BTreeMap::new();
     for event in events {
+        let rename_source = (event.task == "RenamePath")
+            .then(|| {
+                event
+                    .file_object
+                    .as_deref()
+                    .and_then(|file_object| names_by_file_object.get(file_object))
+                    .or_else(|| {
+                        event
+                            .file_key
+                            .as_deref()
+                            .and_then(|file_key| names_by_file_key.get(file_key))
+                            .filter(|names| names.len() == 1)
+                            .and_then(|names| names.iter().next())
+                    })
+                    .cloned()
+            })
+            .flatten();
+        if let (Some(file_object), Some(file_name)) = (&event.file_object, &event.file_name) {
+            names_by_file_object.insert(file_object.clone(), file_name.clone());
+        }
+        if let (Some(file_key), Some(file_name)) = (&event.file_key, &event.file_name) {
+            names_by_file_key
+                .entry(file_key.clone())
+                .or_default()
+                .insert(file_name.clone());
+        }
+
         let Some(operation) = kernel_file_operation(event) else {
             continue;
         };
@@ -368,6 +401,11 @@ pub fn kernel_file_observations(
         if !seen.insert(key) {
             continue;
         }
+        let source_path = rename_source.map(|source| {
+            relative_event_path(&source, &root_identity)
+                .filter(|relative| !relative.is_empty())
+                .unwrap_or(source)
+        });
         observations.push(CaptureObservation {
             method: CaptureMethod::WindowsEventTracing,
             target_kind: CaptureTargetKind::File,
@@ -375,6 +413,7 @@ pub fn kernel_file_observations(
             operation,
             process_id: event.process_id,
             process_role: role,
+            source_path,
         });
     }
     observations
@@ -443,6 +482,7 @@ pub fn kernel_registry_observations(
             operation,
             process_id: event.process_id,
             process_role: role,
+            source_path: None,
         });
     }
     observations
@@ -708,6 +748,8 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             .to_string();
         let file_name = event_data_text(event_node, "FileName")
             .or_else(|| event_data_text(event_node, "FilePath"));
+        let file_key = event_data_text(event_node, "FileKey");
+        let file_object = event_data_text(event_node, "FileObject");
         let subject_process_id =
             event_data_u64(event_node, "ProcessID").and_then(|value| u32::try_from(value).ok());
         let parent_process_id = event_data_u64(event_node, "ParentProcessID")
@@ -732,6 +774,8 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             thread_id,
             task,
             file_name,
+            file_key,
+            file_object,
             subject_process_id,
             parent_process_id,
             process_sequence_number,
@@ -1396,6 +1440,7 @@ fn snapshot_observation(path: &str, operation: CaptureOperation) -> CaptureObser
         operation,
         process_id: None,
         process_role: ProcessRole::Unknown,
+        source_path: None,
     }
 }
 
@@ -1592,6 +1637,7 @@ mod tests {
                 operation: CaptureOperation::Create,
                 process_id: Some(1),
                 process_role: ProcessRole::Installer,
+                source_path: None,
             },
             CaptureObservation {
                 method: CaptureMethod::WindowsEventTracing,
@@ -1600,6 +1646,7 @@ mod tests {
                 operation: CaptureOperation::Create,
                 process_id: Some(2),
                 process_role: ProcessRole::Unrelated,
+                source_path: None,
             },
         ];
         let evaluation = evaluate_capture(&truth(), &observations);
@@ -1697,22 +1744,26 @@ mod tests {
     #[test]
     fn tracerpt_xml_extracts_real_rename_and_delete_path_events() {
         let xml = r##"<Events>
-        <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>27</EventID><Task>27</Task><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FilePath">\Device\HarddiskVolume3\Fixture\renamed.txt</Data></EventData><RenderingInfo><Task>RenamePath</Task></RenderingInfo></Event>
+        <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>12</EventID><Task>12</Task><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FileObject">0xABC</Data><Data Name="FileName">\Device\HarddiskVolume3\Fixture\before.txt</Data></EventData><RenderingInfo><Task>Create</Task></RenderingInfo></Event>
+        <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>10</EventID><Task>10</Task><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FileKey">0xKEY</Data><Data Name="FileName">\Device\HarddiskVolume3\Fixture\before.txt</Data></EventData><RenderingInfo><Task>NameCreate</Task></RenderingInfo></Event>
+        <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>27</EventID><Task>27</Task><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FileObject">0xABC</Data><Data Name="FileKey">0xKEY</Data><Data Name="FilePath">\Device\HarddiskVolume3\Fixture\renamed.txt</Data></EventData><RenderingInfo><Task>RenamePath</Task></RenderingInfo></Event>
         <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>26</EventID><Task>26</Task><Execution ProcessID="42" ThreadID="84" /></System><EventData><Data Name="FilePath">\Device\HarddiskVolume3\Fixture\deleted.txt</Data></EventData><RenderingInfo><Task>DeletePath</Task></RenderingInfo></Event>
         </Events>"##;
         let events = parse_tracerpt_xml(xml).unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].task, "RenamePath");
-        assert_eq!(events[1].task, "DeletePath");
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[2].task, "RenamePath");
+        assert_eq!(events[3].task, "DeletePath");
+        assert_eq!(events[2].file_key.as_deref(), Some("0xKEY"));
+        assert_eq!(events[2].file_object.as_deref(), Some("0xABC"));
         assert!(
-            events[0]
+            events[2]
                 .file_name
                 .as_deref()
                 .unwrap()
                 .ends_with("renamed.txt")
         );
         assert!(
-            events[1]
+            events[3]
                 .file_name
                 .as_deref()
                 .unwrap()
@@ -1729,6 +1780,7 @@ mod tests {
         assert!(observations.iter().any(|observation| {
             observation.operation == CaptureOperation::Rename
                 && observation.observed_path == "renamed.txt"
+                && observation.source_path.as_deref() == Some("before.txt")
                 && observation.process_role == ProcessRole::Installer
         }));
         assert!(observations.iter().any(|observation| {
@@ -1736,6 +1788,40 @@ mod tests {
                 && observation.observed_path == "deleted.txt"
                 && observation.process_role == ProcessRole::Installer
         }));
+    }
+
+    #[test]
+    fn ambiguous_file_key_names_do_not_guess_rename_sources() {
+        let name_event = |file_name: &str| KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 10,
+            process_id: Some(42),
+            task: "NameCreate".into(),
+            file_name: Some(file_name.into()),
+            file_key: Some("0xKEY".into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            name_event(r"\Device\HarddiskVolume3\Fixture\before-one.txt"),
+            name_event(r"\Device\HarddiskVolume3\Fixture\before-two.txt"),
+            KernelFileEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 27,
+                process_id: Some(42),
+                task: "RenamePath".into(),
+                file_name: Some(r"\Device\HarddiskVolume3\Fixture\renamed.txt".into()),
+                file_key: Some("0xKEY".into()),
+                ..KernelFileEvent::default()
+            },
+        ];
+        let observations = kernel_file_observations(
+            &events,
+            &BTreeMap::from([(42, ProcessRole::Installer)]),
+            Path::new(r"\Device\HarddiskVolume3\Fixture"),
+        );
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].operation, CaptureOperation::Rename);
+        assert_eq!(observations[0].source_path, None);
     }
 
     #[test]
