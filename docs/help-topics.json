@@ -6,15 +6,16 @@
       "module": "programs",
       "title": "Programs inventory",
       "summary": "Find installed desktop applications and inspect identity, versions, publishers, sizes, and visibility flags.",
-      "document": "docs/inventory-discovery.md",
+      "document": "docs/help/programs-inventory.md",
       "keywords": [
         "programs",
         "inventory",
-        "installed apps"
+        "installed apps",
+        "export inventory"
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli inventory list"
     },
     {
       "topic_id": "uninstall-wizard",
@@ -38,31 +39,33 @@
       "module": "leftovers",
       "title": "File and folder leftovers",
       "summary": "Review bounded file leftover evidence across install and profile locations before cleanup.",
-      "document": "docs/file-scanning.md",
+      "document": "docs/help/leftover-review.md",
       "keywords": [
         "leftovers",
         "files",
         "folders",
-        "scan"
+        "scan",
+        "ownership"
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli scan files --root <PATH>"
     },
     {
       "topic_id": "registry-leftovers",
       "module": "leftovers",
       "title": "Registry leftovers",
       "summary": "Review registry leftovers in both registry views without guessing shared keys.",
-      "document": "docs/registry-scanning.md",
+      "document": "docs/help/leftover-review.md",
       "keywords": [
         "registry",
         "leftovers",
-        "scan"
+        "scan",
+        "registry view"
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli scan registry --key <KEY>"
     },
     {
       "topic_id": "ownership-review",
