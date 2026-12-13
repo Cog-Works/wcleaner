@@ -649,6 +649,14 @@ enum PrivacyHistoryCommand {
 
 #[derive(Subcommand)]
 enum HistoryCommand {
+    PurgeOlderThan {
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+        #[arg(long)]
+        days: u64,
+        #[arg(long)]
+        confirm: bool,
+    },
     Export {
         #[arg(long)]
         database: PathBuf,
@@ -4042,6 +4050,45 @@ fn run() -> anyhow::Result<()> {
                     std::fs::write(&output, history_text(&export))?;
                 }
             }
+        }
+        Command::History {
+            command:
+                HistoryCommand::PurgeOlderThan {
+                    database,
+                    days,
+                    confirm,
+                },
+        } => {
+            if !confirm {
+                return Err(approval_required(
+                    "history retention purge requires --confirm after reviewing that terminal operation history will be deleted",
+                ));
+            }
+            if !database.is_file() {
+                return Err(target_invalid(format!(
+                    "history database does not exist: {}",
+                    database.display()
+                )));
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let retention_seconds = days
+                .checked_mul(86_400)
+                .ok_or_else(|| target_invalid("history retention day count is too large"))?;
+            let cutoff = now.saturating_sub(retention_seconds);
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let report = store.purge_operation_history_older_than(cutoff)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "database": database,
+                    "cutoff_epoch_seconds": cutoff,
+                    "purged_count": report.purged_operation_ids.len(),
+                    "retained_unfinished_count": report.retained_unfinished_operation_ids.len(),
+                    "report": report,
+                }))?
+            );
         }
         Command::Recover {
             command: RecoverCommand::Reconcile { database },

@@ -59,6 +59,12 @@ impl OperationItemState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OperationRetentionReport {
+    pub purged_operation_ids: Vec<String>,
+    pub retained_unfinished_operation_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OperationItemRecord {
     pub item_key: String,
     pub state: String,
@@ -622,6 +628,41 @@ impl Store {
             .map_err(StorageError::from)
     }
 
+    pub fn purge_operation_history_older_than(
+        &mut self,
+        cutoff_epoch_seconds: u64,
+    ) -> Result<OperationRetentionReport, StorageError> {
+        let cutoff = i64::try_from(cutoff_epoch_seconds).unwrap_or(i64::MAX);
+        let tx = self.conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT id, state FROM operations
+             WHERE updated_epoch_seconds < ?1
+             ORDER BY updated_epoch_seconds, id",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut report = OperationRetentionReport {
+            purged_operation_ids: Vec::new(),
+            retained_unfinished_operation_ids: Vec::new(),
+        };
+        for (operation_id, state) in rows {
+            if matches!(state.as_str(), "completed" | "failed" | "cancelled") {
+                tx.execute(
+                    "DELETE FROM operations WHERE id = ?1",
+                    params![operation_id],
+                )?;
+                report.purged_operation_ids.push(operation_id);
+            } else {
+                report.retained_unfinished_operation_ids.push(operation_id);
+            }
+        }
+        tx.commit()?;
+        Ok(report)
+    }
+
     pub fn unfinished_operations(&self) -> Result<Vec<(String, String)>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, state FROM operations
@@ -919,6 +960,55 @@ mod tests {
         assert_eq!(history[0].operation_id, "op-history");
         assert_eq!(history[0].items[0].state, "failed");
         assert!(history[0].items[0].payload_json.contains("fixture failure"));
+    }
+
+    #[test]
+    fn history_retention_purges_only_terminal_operations() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .record_operation(&plan("op-old-complete"), OperationState::Running, 10)
+            .unwrap();
+        store
+            .update_operation_state(
+                "op-old-complete",
+                OperationState::Completed,
+                &serde_json::json!({}),
+                20,
+            )
+            .unwrap();
+        store
+            .record_operation(&plan("op-old-running"), OperationState::Running, 10)
+            .unwrap();
+        store
+            .record_operation(&plan("op-new-failed"), OperationState::Running, 100)
+            .unwrap();
+        store
+            .update_operation_state(
+                "op-new-failed",
+                OperationState::Failed,
+                &serde_json::json!({}),
+                110,
+            )
+            .unwrap();
+        let report = store.purge_operation_history_older_than(50).unwrap();
+        assert_eq!(report.purged_operation_ids, vec!["op-old-complete"]);
+        assert_eq!(
+            report.retained_unfinished_operation_ids,
+            vec!["op-old-running"]
+        );
+        let history = store.operation_history(10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(
+            history
+                .iter()
+                .any(|operation| operation.operation_id == "op-old-running")
+        );
+        assert!(
+            history
+                .iter()
+                .any(|operation| operation.operation_id == "op-new-failed")
+        );
+        assert_eq!(store.journal_len("op-old-complete").unwrap(), 0);
     }
 
     #[test]
