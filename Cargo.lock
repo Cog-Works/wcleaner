@@ -4398,6 +4398,8 @@ dependencies = [
  "wcleaner-backup",
  "wcleaner-browser",
  "wcleaner-core",
+ "wcleaner-exporters",
+ "wcleaner-scanner",
  "wcleaner-storage",
  "wcleaner-windows",
  "zgx",

@@ -713,6 +713,52 @@ pub enum PathDisposition {
     Candidate,
 }
 
+pub fn is_protected_user_document_name(name: &str) -> bool {
+    let Some(extension) = std::path::Path::new(name)
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    matches!(
+        extension.as_str(),
+        "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "xlsm"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "pdf"
+            | "txt"
+            | "rtf"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "mp3"
+            | "wav"
+            | "flac"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "eml"
+            | "msg"
+            | "db"
+            | "sqlite"
+    )
+}
+
 pub fn evaluate_path(path: &str, custom_exclusions: &[String]) -> PathDisposition {
     let normalized = normalize_path(path);
     if custom_exclusions
@@ -1413,6 +1459,22 @@ mod tests {
             validate_privileged_request(&outside),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
+    }
+
+    #[test]
+    fn protected_document_name_policy_covers_personal_formats() {
+        for name in [
+            "Report.docx",
+            "budget.XLSX",
+            "photo.jpg",
+            "archive.zip",
+            "notes.txt",
+        ] {
+            assert!(is_protected_user_document_name(name));
+        }
+        for name in ["crash.dmp", "scratch.tmp", "app.log", "no-extension"] {
+            assert!(!is_protected_user_document_name(name));
+        }
     }
 
     #[test]

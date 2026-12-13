@@ -24,8 +24,28 @@ enum DesktopModule {
     OperationHistory,
     BrowserExtensions,
     Backups,
+    JunkFiles,
     Tools,
     Autoruns,
+}
+
+#[derive(Clone)]
+struct JunkInventory {
+    rows: Vec<wcleaner_scanner::FileCandidate>,
+    eligible_bytes: u64,
+    issue_count: usize,
+    truncated: bool,
+}
+
+impl JunkInventory {
+    fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            eligible_bytes: 0,
+            issue_count: 0,
+            truncated: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -36,6 +56,7 @@ struct DesktopData {
     autoruns: Rc<Vec<wcleaner_windows::StartupEntry>>,
     browser_inventory: Rc<wcleaner_browser::BrowserInventoryReport>,
     backup_rows: Rc<Vec<BackupRow>>,
+    junk_inventory: Rc<JunkInventory>,
     hunter_windows: Rc<Vec<wcleaner_windows::HunterWindowIdentity>>,
     windows_apps: Rc<Vec<wcleaner_windows::StoreAppEntry>>,
     operation_history: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
@@ -56,6 +77,7 @@ impl DesktopData {
             autoruns: Rc::new(Vec::new()),
             browser_inventory: Rc::new(wcleaner_browser::BrowserInventoryReport::default()),
             backup_rows: Rc::new(Vec::new()),
+            junk_inventory: Rc::new(JunkInventory::empty()),
             hunter_windows: Rc::new(Vec::new()),
             windows_apps: Rc::new(Vec::new()),
             operation_history: Rc::new(Vec::new()),
@@ -69,6 +91,7 @@ struct DesktopDataLoad {
     autoruns: Vec<wcleaner_windows::StartupEntry>,
     browser_inventory: wcleaner_browser::BrowserInventoryReport,
     backup_rows: Vec<BackupRow>,
+    junk_inventory: JunkInventory,
     hunter_windows: Vec<wcleaner_windows::HunterWindowIdentity>,
     windows_apps: Vec<wcleaner_windows::StoreAppEntry>,
     operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
@@ -109,6 +132,10 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
+    let junk_inventory = load_junk_inventory(cancel.clone());
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
     let windows_apps = wcleaner_windows::discover_store_apps().unwrap_or_default();
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
@@ -122,6 +149,7 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         autoruns,
         browser_inventory,
         backup_rows,
+        junk_inventory,
         windows_apps,
         operation_history,
         hunter_windows,
@@ -138,6 +166,7 @@ impl DesktopData {
             autoruns: Rc::new(loaded.autoruns),
             browser_inventory: Rc::new(loaded.browser_inventory),
             backup_rows: Rc::new(loaded.backup_rows),
+            junk_inventory: Rc::new(loaded.junk_inventory),
             hunter_windows: Rc::new(loaded.hunter_windows),
             windows_apps: Rc::new(loaded.windows_apps),
             operation_history: Rc::new(loaded.operation_history),
@@ -356,6 +385,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &status,
                                 backup_list(data.backup_rows.clone(), &search),
                             ),
+                            DesktopModule::JunkFiles => module_shell(
+                                "Junk files",
+                                query.clone(),
+                                &status,
+                                junk_files_list(data.junk_inventory.clone(), &search),
+                            ),
                             DesktopModule::Tools => module_shell(
                                 "Windows tools",
                                 query.clone(),
@@ -450,6 +485,62 @@ async fn measure_scrolling_frames(
     }
 }
 
+fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
+    let mut roots = Vec::new();
+    if let Some(temp) = std::env::var_os("TEMP") {
+        roots.push(std::path::PathBuf::from(temp));
+    }
+    roots.push(std::path::PathBuf::from(r"C:\Windows\Temp"));
+    let scan_roots = roots
+        .into_iter()
+        .map(|path| {
+            wcleaner_scanner::FileScanRoot::owned_install_path(path, "default junk scan root")
+        })
+        .collect();
+    let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+        roots: scan_roots,
+        intensity: wcleaner_core::ScanIntensity::Safe,
+        custom_exclusions: Vec::new(),
+        max_depth: 6,
+        max_entries: 5_000,
+        cancel_after_entries: None,
+        cancel_requested: Some(cancel),
+    });
+    let patterns = ["*.tmp", "*.dmp", "*.chk", "~*.*"];
+    let mut rows = report
+        .candidates
+        .into_iter()
+        .filter(|candidate| {
+            let name = std::path::Path::new(&candidate.path)
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_default();
+            candidate.logical_bytes > 0
+                && !wcleaner_core::is_protected_user_document_name(&name)
+                && patterns
+                    .iter()
+                    .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
+        right
+            .reclaimable_bytes
+            .cmp(&left.reclaimable_bytes)
+            .then(right.logical_bytes.cmp(&left.logical_bytes))
+            .then(left.path.cmp(&right.path))
+    });
+    let eligible_bytes = rows
+        .iter()
+        .map(|candidate| candidate.reclaimable_bytes)
+        .sum();
+    JunkInventory {
+        rows,
+        eligible_bytes,
+        issue_count: report.issues.len(),
+        truncated: report.truncated,
+    }
+}
+
 fn inventory_entries() -> Vec<InstallEntry> {
     if let Some(rows) = std::env::args().find_map(|arg| {
         arg.strip_prefix("--fixture-rows=")
@@ -517,6 +608,11 @@ fn module_navigation(selected: Signal<DesktopModule>, refresh_control: View) -> 
             selected.clone(),
             DesktopModule::Backups,
             "Backup Manager",
+        ))
+        .child(nav_button(
+            selected.clone(),
+            DesktopModule::JunkFiles,
+            "Junk files",
         ))
         .child(nav_button(
             selected.clone(),
@@ -762,6 +858,47 @@ fn load_backup_rows() -> Vec<BackupRow> {
     }
     rows.sort_by_key(|row| std::cmp::Reverse(row.created_epoch_seconds));
     rows
+}
+
+fn junk_files_list(inventory: Rc<JunkInventory>, search: &str) -> View {
+    let filtered = inventory
+        .rows
+        .iter()
+        .filter(|candidate| search.is_empty() || candidate.path.to_lowercase().contains(search))
+        .take(200)
+        .cloned()
+        .collect::<Vec<_>>();
+    let rows = filtered
+        .into_iter()
+        .map(|candidate| {
+            let disposition = format!("{:?}", candidate.assessment.disposition);
+            row().w_full().px(10.).py(8.).gap(12.).items_center().child(
+                column()
+                    .w_full()
+                    .gap(2.)
+                    .child(text(candidate.path).text_size(14.))
+                    .child(
+                        text(format!(
+                            "{} · logical {} bytes · reclaimable {} bytes",
+                            disposition, candidate.logical_bytes, candidate.reclaimable_bytes
+                        ))
+                        .text_size(12.),
+                    ),
+            )
+        })
+        .collect::<Vec<_>>();
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!(
+            "{} eligible junk files shown from {} bytes; {} scan issues{}; read-only preview, results capped at 200",
+            rows.len(),
+            inventory.eligible_bytes,
+            inventory.issue_count,
+            if inventory.truncated { "; scan truncated" } else { "" }
+        )))
+        .children_vec(rows)
 }
 
 fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
