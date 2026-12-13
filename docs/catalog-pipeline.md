@@ -1,0 +1,33 @@
+# Clean-room catalog production pipeline
+
+WC-54 adds `wcleaner-catalog-pipeline`, plus the checked-in target selection in `catalog/target-matrix.json`. The pipeline is the gate between clean-room capture evidence and the signed static catalog format from WC-55.
+
+## Implemented
+
+- A schema-one target matrix with exactly 25 representative application targets spanning archive, browser, communication, developer, document, engineering, finance, gaming, graphics, media, productivity, runtime, security, and system-utility categories. The selection mixes open-source, freeware, commercial, and subscription license models.
+- Validation that target IDs are unique and safe, capture variants are unique and non-empty, categories/license models are diverse, and rationale is recorded for every target.
+- A schema-one production manifest for catalog records. Each record carries product identity, version, locale, architecture, the embedded WC-51 normalized trace, and provenance.
+- Required provenance per record: clean-room VM name/OS/build/architecture/image hash; capture time and variant; pseudonymous reviewer identity; approval state; independent clean-room replay status; cleanup verification status; and SHA-256 evidence references for installer input, raw trace capture, normalized trace, redaction review, replay log, and cleanup report.
+- Validation that record/trace/capture/VM architecture agree, version and locale agree, capture precedes review/replay, redaction review is approved, independent replay passes in a separate clean-room VM, and cleanup verification is complete.
+- Validation that the normalized-trace evidence hash matches the embedded normalized trace. Only hashes are represented in the manifest schema; raw proprietary installers, installer payloads, and capture logs have no representation and are not publishable artifacts.
+- Conservative rejection of unredacted user-profile paths, user SIDs, email-like personal identifiers, credential assignments, data URIs, and long embedded base64 payloads anywhere in the target matrix or production manifest.
+- Static publishing into `index.json` plus immutable `bundles/<sha256>.json` objects. Publishing sorts records deterministically, validates the resulting WC-55 bundle, signs the index with an offline Ed25519 key, and writes through sibling temporary files.
+- CLI tools:
+  - `wcleaner-catalog-target-matrix --matrix catalog/target-matrix.json`
+  - `wcleaner-catalog-publisher --manifest production.json --output static-catalog --signing-key-file offline-seed.hex --key-id catalog-YYYY`
+
+`pinned-at-capture` in the target matrix is a capture-slot placeholder, not a claim that an application was captured. A production manifest must replace it with the exact captured version and evidence hashes.
+
+## Safety and provenance boundaries
+
+- Signing keys must remain offline. Never commit seed files, keys, licensed installers, raw vendor logs, personal capture output, or activation data.
+- Reviewer identity is a role or pseudonymous identifier such as `catalog-reviewer-01`, not an email address or personal account.
+- Evidence references are SHA-256 digests only. They prove review continuity without redistributing proprietary installers or logs.
+- The validator is deliberately conservative and may reject benign text resembling personal identifiers or embedded payloads; publishable catalog data should use scoped placeholders and digest references instead.
+
+## Current gaps
+
+- No licensed applications have been installed or captured, and no real production catalog records exist yet.
+- No automated clean-room VM image builder, hypervisor orchestration, installer acquisition process, license-compliance review workflow, or capture runner exists yet.
+- Independent replay and cleanup evidence are validated structurally, but the replay executor that produces that evidence remains future work.
+- The checked-in 25-target selection is the initial coverage matrix; it is not evidence of application support or parity.

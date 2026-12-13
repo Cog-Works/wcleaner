@@ -1,0 +1,405 @@
+{
+  "schema_version": 1,
+  "targets": [
+    {
+      "target_id": "seven-zip",
+      "product_name": "7-Zip",
+      "publisher": "Igor Pavlov",
+      "category": "archive",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        },
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X86"
+        }
+      ],
+      "rationale": "High-volume archiver with a small machine-wide MSI/EXE footprint."
+    },
+    {
+      "target_id": "notepad-plus-plus",
+      "product_name": "Notepad++",
+      "publisher": "Don Ho",
+      "category": "developer-editor",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        },
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X86"
+        }
+      ],
+      "rationale": "Common editor with per-machine files, shell integration, and updater components."
+    },
+    {
+      "target_id": "vlc-media-player",
+      "product_name": "VLC media player",
+      "publisher": "VideoLAN",
+      "category": "media",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        },
+        {
+          "version": "pinned-at-capture",
+          "locale": "de-DE",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Widely deployed multimedia suite with codecs, shortcuts, and shared shell associations."
+    },
+    {
+      "target_id": "mozilla-firefox",
+      "product_name": "Mozilla Firefox",
+      "publisher": "Mozilla",
+      "category": "browser",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        },
+        {
+          "version": "pinned-at-capture",
+          "locale": "de-DE",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Browser installer family with maintenance services, profile data, and protocol associations."
+    },
+    {
+      "target_id": "keepass",
+      "product_name": "KeePass",
+      "publisher": "Dominik Reichl",
+      "category": "security",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Security utility covering machine files, user configuration, and file associations."
+    },
+    {
+      "target_id": "audacity",
+      "product_name": "Audacity",
+      "publisher": "Audacity Team",
+      "category": "audio",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Audio production application with bundled libraries and user-level settings."
+    },
+    {
+      "target_id": "gimp",
+      "product_name": "GIMP",
+      "publisher": "The GIMP Team",
+      "category": "graphics",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Large open-source graphics suite with many bundled dependencies and plug-ins."
+    },
+    {
+      "target_id": "inkscape",
+      "product_name": "Inkscape",
+      "publisher": "Inkscape Project",
+      "category": "graphics",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Vector graphics suite with shared MIME/file associations and extension data."
+    },
+    {
+      "target_id": "libreoffice",
+      "product_name": "LibreOffice",
+      "publisher": "The Document Foundation",
+      "category": "productivity",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        },
+        {
+          "version": "pinned-at-capture",
+          "locale": "fr-FR",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Office suite with multi-component installation, file associations, and localization needs."
+    },
+    {
+      "target_id": "visual-studio-code",
+      "product_name": "Visual Studio Code",
+      "publisher": "Microsoft",
+      "category": "developer-editor",
+      "license_model": "freeware",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Editor distribution with updater service/tasks, shell integration, and user extensions."
+    },
+    {
+      "target_id": "git-for-windows",
+      "product_name": "Git for Windows",
+      "publisher": "The Git Project",
+      "category": "developer-tool",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Developer toolchain with PATH changes, shell integration, and machine configuration."
+    },
+    {
+      "target_id": "python",
+      "product_name": "Python",
+      "publisher": "Python Software Foundation",
+      "category": "developer-runtime",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Runtime family with launcher, PATH entries, file associations, and per-version side-by-side installs."
+    },
+    {
+      "target_id": "nodejs",
+      "product_name": "Node.js",
+      "publisher": "OpenJS Foundation",
+      "category": "developer-runtime",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Runtime installer with global package manager integration and PATH changes."
+    },
+    {
+      "target_id": "powertoys",
+      "product_name": "Microsoft PowerToys",
+      "publisher": "Microsoft",
+      "category": "system-utility",
+      "license_model": "open-source",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "System utility suite with startup tasks, explorer integration, and per-user settings."
+    },
+    {
+      "target_id": "google-chrome",
+      "product_name": "Google Chrome",
+      "publisher": "Google",
+      "category": "browser",
+      "license_model": "freeware",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "High-volume proprietary browser with update services/tasks and deep shell integration."
+    },
+    {
+      "target_id": "adobe-acrobat-reader",
+      "product_name": "Adobe Acrobat Reader",
+      "publisher": "Adobe",
+      "category": "document",
+      "license_model": "freeware",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Document reader with browser plug-ins, shell handlers, services, and updater state."
+    },
+    {
+      "target_id": "zoom-workplace",
+      "product_name": "Zoom Workplace",
+      "publisher": "Zoom",
+      "category": "communication",
+      "license_model": "subscription",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Communication client with per-machine or per-user install modes and meeting protocol handlers."
+    },
+    {
+      "target_id": "slack",
+      "product_name": "Slack",
+      "publisher": "Salesforce",
+      "category": "communication",
+      "license_model": "subscription",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Collaboration client with auto-start, update machinery, and user data separation."
+    },
+    {
+      "target_id": "discord",
+      "product_name": "Discord",
+      "publisher": "Discord",
+      "category": "communication",
+      "license_model": "freeware",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Chat client known for per-user installation and updater-owned application directories."
+    },
+    {
+      "target_id": "spotify",
+      "product_name": "Spotify",
+      "publisher": "Spotify",
+      "category": "media",
+      "license_model": "subscription",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Media client with per-user installation, startup integration, and cache-heavy leftovers."
+    },
+    {
+      "target_id": "steam",
+      "product_name": "Steam",
+      "publisher": "Valve",
+      "category": "gaming",
+      "license_model": "freeware",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Gaming launcher with service components, large mutable content libraries, and protocol handlers."
+    },
+    {
+      "target_id": "epic-games-launcher",
+      "product_name": "Epic Games Launcher",
+      "publisher": "Epic Games",
+      "category": "gaming",
+      "license_model": "freeware",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Gaming launcher with prerequisites, services, and separately installed game content."
+    },
+    {
+      "target_id": "microsoft-365-apps",
+      "product_name": "Microsoft 365 Apps",
+      "publisher": "Microsoft",
+      "category": "productivity",
+      "license_model": "subscription",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Subscription office suite representing click-to-run services, scheduled tasks, and shared licensing state."
+    },
+    {
+      "target_id": "autocad",
+      "product_name": "AutoCAD",
+      "publisher": "Autodesk",
+      "category": "engineering",
+      "license_model": "commercial",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Commercial engineering application representing licensed suites, prerequisites, and activation artifacts."
+    },
+    {
+      "target_id": "quickbooks-desktop",
+      "product_name": "QuickBooks Desktop",
+      "publisher": "Intuit",
+      "category": "finance",
+      "license_model": "commercial",
+      "capture_variants": [
+        {
+          "version": "pinned-at-capture",
+          "locale": "en-US",
+          "architecture": "X64"
+        }
+      ],
+      "rationale": "Commercial finance application representing licensing, database services, and shared company-data considerations."
+    }
+  ]
+}

@@ -529,29 +529,39 @@ fn validate_downloaded_bundle(
     Ok(())
 }
 
-fn validate_bundle_shape(
-    bundle: &CatalogBundle,
-    expected_bundle_id: &str,
-    byte_len: usize,
-) -> Result<(), CatalogError> {
+pub fn validate_bundle(bundle: &CatalogBundle) -> Result<(), CatalogError> {
     if bundle.schema_version != CATALOG_SCHEMA_VERSION {
         return Err(CatalogError::UnsupportedSchemaVersion(
             bundle.schema_version,
         ));
     }
-    if bundle.bundle_id != expected_bundle_id || byte_len == 0 {
+    if bundle.bundle_id.trim().is_empty() {
         return Err(CatalogError::BundleDescriptorMismatch {
-            bundle_id: expected_bundle_id.to_string(),
+            bundle_id: bundle.bundle_id.clone(),
         });
     }
     let mut ids = BTreeSet::new();
     for record in &bundle.records {
         if record.record_id.trim().is_empty() || !ids.insert(record.record_id.clone()) {
             return Err(CatalogError::BundleDescriptorMismatch {
-                bundle_id: expected_bundle_id.to_string(),
+                bundle_id: bundle.bundle_id.clone(),
             });
         }
         validate_catalog_record(record)?;
+    }
+    Ok(())
+}
+
+fn validate_bundle_shape(
+    bundle: &CatalogBundle,
+    expected_bundle_id: &str,
+    byte_len: usize,
+) -> Result<(), CatalogError> {
+    validate_bundle(bundle)?;
+    if bundle.bundle_id != expected_bundle_id || byte_len == 0 {
+        return Err(CatalogError::BundleDescriptorMismatch {
+            bundle_id: expected_bundle_id.to_string(),
+        });
     }
     Ok(())
 }
