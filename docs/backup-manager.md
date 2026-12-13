@@ -12,7 +12,7 @@ Implemented:
 Explicit gaps:
 
 - No zgx Backup Manager restore/purge actions, retention policy controls, storage settings UI, or operation-journal linking exists yet.
-- Full-key registry restoration remains broad by design. Selective registry-value backups restore only approved values and preserve siblings, but exact leaf-absence restoration remains incomplete.
+- Full-key registry restoration remains broad by design. Selective registry-value backups restore only approved values and preserve siblings; values absent when backed up are removed if they reappear before restore. The absence-restore behavior is covered by adapter-level tests, while live registry round-trip evidence remains disposable-VM validation.
 - Vendor uninstaller changes remain separate and are not represented as reversible backup entries.
 - CLI restore runs in the invoking security context. Production rollback should route through the authenticated elevated worker when elevated ownership or ACL restoration is required.
 - Shell Recycle Bin integration, alternate streams, timestamps, and offline recovery media guidance remain incomplete.
@@ -23,7 +23,7 @@ CLI verification commands now expose the same hash/manifest validation used befo
 
 `backup purge-older-than --days N --confirm` now implements explicit age-based retention for file and registry backup catalogs. Corrupt backup IDs are retained and reported rather than guessed or silently discarded. Omitting `--confirm` was locally verified to fail before vault access or mutation. GUI retention controls remain absent.
 
-Registry backup manifests now distinguish full-key format records from selective value records. Selective rollback restores only approved values and preserves sibling values/subkeys; full-key rollback remains intentionally broad and operation-scoped. Retry creation no longer overwrites an existing verified registry or file backup with partial post-crash state.
+Registry backup manifests now distinguish full-key format records from selective value records. Selective rollback restores only approved values, preserves sibling values/subkeys, and removes approved values that were absent at backup time; full-key rollback remains intentionally broad and operation-scoped. Retry creation no longer overwrites an existing verified registry or file backup with partial post-crash state.
 
 Purge commands now accept `--database` (default `%LOCALAPPDATA%\WCleaner\history.db`, with local-file fallback when `LOCALAPPDATA` is unavailable) and scan unfinished operation records for nested backup-ID fields. Age-based purge skips those active recovery backups and reports them as retained; manual purge of one active backup fails before vault mutation. Missing database files mean no known active operations, so operators restoring from a non-default database must pass the correct `--database`; an existing but unreadable/corrupt database fails closed. Unit evidence covers nested payload discovery and shows completing the operation releases the protection.
 

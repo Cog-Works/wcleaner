@@ -461,6 +461,7 @@ mod tests {
         fingerprint: String,
         snapshot: RegistryKeySnapshot,
         restored: Option<RegistryKeySnapshot>,
+        deleted_selected_values: Vec<String>,
         fail_restore: bool,
     }
 
@@ -493,6 +494,16 @@ mod tests {
             if self.fail_restore {
                 return Err("injected restore failure".into());
             }
+            self.deleted_selected_values = value_names
+                .iter()
+                .filter(|name| {
+                    !snapshot
+                        .values
+                        .iter()
+                        .any(|value| value.name.eq_ignore_ascii_case(name))
+                })
+                .cloned()
+                .collect();
             let mut restored = snapshot.clone();
             restored.values.retain(|value| {
                 value_names
@@ -616,6 +627,7 @@ mod tests {
             fingerprint: "machine".into(),
             snapshot: snapshot(),
             restored: None,
+            deleted_selected_values: vec![],
             fail_restore: false,
         };
         let manifest = backup_registry_key(
@@ -641,6 +653,7 @@ mod tests {
             fingerprint: "machine".into(),
             snapshot: snapshot(),
             restored: None,
+            deleted_selected_values: vec![],
             fail_restore: false,
         };
         let manifest = backup_registry_values(
@@ -664,12 +677,13 @@ mod tests {
     }
 
     #[test]
-    fn selective_registry_backup_records_missing_values_as_absent() {
+    fn selective_registry_restore_restores_missing_values_as_absent() {
         let temp = tempfile::tempdir().unwrap();
-        let registry = MemoryRegistry {
+        let mut registry = MemoryRegistry {
             fingerprint: "machine".into(),
             snapshot: snapshot(),
             restored: None,
+            deleted_selected_values: vec![],
             fail_restore: false,
         };
         let manifest = backup_registry_values(
@@ -684,6 +698,9 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.selected_value_names, vec!["Missing"]);
         verify_registry_backup(temp.path(), &manifest.backup_id).unwrap();
+        restore_registry_backup(&mut registry, temp.path(), &manifest.backup_id).unwrap();
+        assert_eq!(registry.deleted_selected_values, vec!["Missing"]);
+        assert!(registry.restored.unwrap().values.is_empty());
     }
 
     #[test]
@@ -693,6 +710,7 @@ mod tests {
             fingerprint: "machine".into(),
             snapshot: snapshot(),
             restored: None,
+            deleted_selected_values: vec![],
             fail_restore: false,
         };
         let first = backup_registry_key(
@@ -740,6 +758,7 @@ mod tests {
             fingerprint: "machine".into(),
             snapshot: snapshot(),
             restored: None,
+            deleted_selected_values: vec![],
             fail_restore: false,
         };
         let manifest = backup_registry_key(
@@ -769,12 +788,14 @@ mod tests {
             fingerprint: "machine-a".into(),
             snapshot: snapshot(),
             restored: None,
+            deleted_selected_values: vec![],
             fail_restore: false,
         };
         let mut target = MemoryRegistry {
             fingerprint: "machine-b".into(),
             snapshot: snapshot(),
             restored: None,
+            deleted_selected_values: vec![],
             fail_restore: false,
         };
         let manifest = backup_registry_key(
