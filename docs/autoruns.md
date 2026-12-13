@@ -54,3 +54,14 @@ A synthetic `WCleanerFxTest` startup entry pointing at fixture-lab data complete
 - Negative control evidence for these commands (missing approval exit 3, protected/unknown targets exit 4) was collected separately.
 
 Two real bugs were found and fixed through this evidence: repeated Ctrl-C handler registration failed any multi-scan CLI operation, and `write_registry_startup_entry` opened keys write-only but then enumerated values, which requires read access (`options.read().write()`). Elevated execution ran without an interactive UAC prompt because the shell itself was already elevated; standard-user UAC behavior remains separate evidence.
+
+
+## Extended live round-trip evidence (Windows Server 2022 x64, synthetic items)
+
+Startup folder, scheduled task, and service lifecycles were additionally verified end-to-end through the real elevated worker:
+
+- `startup-folder-add` created `WCleanerFxLink.lnk` in the per-user startup folder (completed 1); the entry appeared in `autoruns list`; `autoruns remove` completed 1 and the folder returned to exactly its prior content.
+- `task-add` registered `WCleanerFxTask` (completed 1, verified present via Get-ScheduledTask); `task-set-enabled --disable` completed 1 and PowerShell reported state `Disabled`; `task-remove` completed 1 and the task verified absent afterwards.
+- `service-add` registered `WCleanerFxSvc` as a disabled Win32 own-process service (completed 1); `service-set-start-type --start-type manual` completed 1 and PowerShell verified `Manual`; `service-remove` completed 1 and the service verified absent afterwards.
+
+Combined with the registry lifecycle evidence above, all four autorun kinds now have add/change/remove round-trip evidence on this platform with exact reversal and no residue. Standard-user UAC prompt/denial and multi-user isolation remain separate evidence tracks.
