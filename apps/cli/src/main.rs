@@ -1347,6 +1347,11 @@ fn run() -> anyhow::Result<()> {
                         path.display()
                     )));
                 }
+                let confidence = if path.is_dir() {
+                    wcleaner_core::Confidence::High
+                } else {
+                    wcleaner_core::Confidence::Low
+                };
                 (
                     "exact-path",
                     serde_json::json!({"path": path}),
@@ -1355,7 +1360,7 @@ fn run() -> anyhow::Result<()> {
                         evidence: vec![wcleaner_core::OwnershipEvidence {
                             kind: wcleaner_core::EvidenceKind::InstallPath,
                             detail: "exact user-supplied forced-removal scan path".into(),
-                            confidence: wcleaner_core::Confidence::Low,
+                            confidence,
                         }],
                         similar_name_only: false,
                         shared_dependency: false,
