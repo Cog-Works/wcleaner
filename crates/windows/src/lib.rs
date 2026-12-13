@@ -4391,9 +4391,9 @@ pub fn create_service(
     start_type: u32,
 ) -> Result<serde_json::Value, String> {
     use windows::Win32::System::Services::{
-        CloseServiceHandle, CreateServiceW, OpenSCManagerW, OpenServiceW,
-        SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ERROR, SERVICE_QUERY_CONFIG,
-        SERVICE_START_TYPE, SERVICE_WIN32_OWN_PROCESS,
+        CloseServiceHandle, CreateServiceW, OpenSCManagerW, OpenServiceW, SC_MANAGER_ALL_ACCESS,
+        SC_MANAGER_CONNECT, SERVICE_ERROR, SERVICE_QUERY_CONFIG, SERVICE_START_TYPE,
+        SERVICE_WIN32_OWN_PROCESS,
     };
     use windows::core::PCWSTR;
 
