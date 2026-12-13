@@ -103,6 +103,10 @@ enum WindowsAppsCommand {
         #[arg(long = "match")]
         match_patterns: Vec<String>,
     },
+    PlanReset {
+        #[arg(long, required = true)]
+        package_full_name: Vec<String>,
+    },
     PlanRemove {
         #[arg(long, required = true)]
         package_full_name: Vec<String>,
@@ -2858,6 +2862,38 @@ fn run() -> anyhow::Result<()> {
                 })
                 .collect::<Vec<_>>();
             println!("{}", serde_json::to_string_pretty(&entries)?);
+        }
+        Command::WindowsApps {
+            command: WindowsAppsCommand::PlanReset { package_full_name },
+        } => {
+            let entries =
+                wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
+            let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
+            let reset_available = wcleaner_windows::reset_appx_package_available();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "scan_only": true,
+                    "mutation_enabled": false,
+                    "reset_available": reset_available,
+                    "batch_size": selected.len(),
+                    "packages": selected.iter().map(|entry| serde_json::json!({
+                        "name": entry.name,
+                        "package_full_name": entry.package_full_name,
+                        "publisher": entry.publisher,
+                        "version": entry.version,
+                        "identity_sha256": wcleaner_windows::store_app_identity_sha256(entry),
+                        "data_loss_warning": "reset deletes the app's local data for the current user but keeps the package installed",
+                        "current_user_registration": true,
+                        "provisioning_unchanged": true,
+                    })).collect::<Vec<_>>(),
+                }))?
+            );
+            if !reset_available {
+                return Err(blocked_by_state(
+                    "Reset-AppxPackage is unavailable on this Windows installation",
+                ));
+            }
         }
         Command::WindowsApps {
             command: WindowsAppsCommand::PlanRemove { package_full_name },

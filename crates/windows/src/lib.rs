@@ -3267,6 +3267,19 @@ pub fn remove_store_app_package(
     }))
 }
 
+pub fn reset_appx_package_available() -> bool {
+    std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "if (Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }",
+        ])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 pub fn discover_store_apps() -> Result<Vec<StoreAppEntry>, String> {
     let output = std::process::Command::new(
         r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
