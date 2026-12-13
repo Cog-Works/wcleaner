@@ -7,7 +7,8 @@ use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
     CaptureBenchmarkError, CaptureComparisonInput, CaptureOperation, CapturePauseRange,
     CaptureSessionRecovery, KERNEL_REGISTRY_PROVIDER, KernelCaptureBuffering, ProcessRole,
-    TraceCompleteness, capture_kernel_file_and_registry_events_with_buffering,
+    TraceCompleteness, cancel_capture_session_state,
+    capture_kernel_file_and_registry_events_with_buffering,
     capture_kernel_file_events_with_buffering, capture_session_state_path,
     compare_snapshot_with_events, format_capture_system_time, incomplete_trace_fallback,
     inspect_capture_session_state, kernel_file_observations, kernel_registry_observations,
@@ -51,6 +52,8 @@ enum Command {
         shell_first_launch: bool,
         #[arg(long)]
         brokered_noise: bool,
+        #[arg(long)]
+        cancel_during_capture: bool,
     },
     #[command(hide = true)]
     InspectTraceXml {
@@ -111,6 +114,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             script_first_launch,
             shell_first_launch,
             brokered_noise,
+            cancel_during_capture,
         } => run_synthetic(
             &root,
             &output,
@@ -123,6 +127,7 @@ fn main() -> Result<(), CaptureBenchmarkError> {
                 script_first_launch,
                 shell_first_launch,
                 brokered_noise,
+                cancel_during_capture,
                 buffering: KernelCaptureBuffering {
                     buffer_size_kb: etw_buffer_size_kb,
                     minimum_buffers: etw_minimum_buffers,
@@ -225,6 +230,7 @@ struct SyntheticBenchmarkOptions {
     script_first_launch: bool,
     shell_first_launch: bool,
     brokered_noise: bool,
+    cancel_during_capture: bool,
     buffering: KernelCaptureBuffering,
 }
 
@@ -252,6 +258,7 @@ fn run_synthetic(
         script_first_launch,
         shell_first_launch,
         brokered_noise,
+        cancel_during_capture,
         buffering,
     } = options;
     let operation_options = SyntheticOperationOptions {
@@ -313,13 +320,17 @@ fn run_synthetic(
             &xml_path,
             buffering,
             || {
-                timed_synthetic_operations(
+                let outcome = timed_synthetic_operations(
                     &captured_target,
                     &operation_options,
                     noise,
                     &noise_trigger,
                     &mut captured_ms,
-                )
+                )?;
+                if cancel_during_capture {
+                    cancel_active_capture_measurement(&etl_path)?;
+                }
+                Ok(outcome)
             },
         )?
     } else {
@@ -330,13 +341,17 @@ fn run_synthetic(
             &xml_path,
             buffering,
             || {
-                timed_synthetic_operations(
+                let outcome = timed_synthetic_operations(
                     &captured_target,
                     &operation_options,
                     noise,
                     &noise_trigger,
                     &mut captured_ms,
-                )
+                )?;
+                if cancel_during_capture {
+                    cancel_active_capture_measurement(&etl_path)?;
+                }
+                Ok(outcome)
             },
         )?
     };
@@ -411,6 +426,16 @@ struct SyntheticOperationsOutcome {
     roles: BTreeMap<u32, ProcessRole>,
     pause_ranges: Vec<CapturePauseRange>,
     excluded_paths: Vec<PathBuf>,
+}
+
+fn cancel_active_capture_measurement(etl_path: &Path) -> Result<(), CaptureBenchmarkError> {
+    if cancel_capture_session_state(&capture_session_state_path(etl_path))? {
+        Ok(())
+    } else {
+        Err(CaptureBenchmarkError::InvalidInput(
+            "capture cancellation measurement did not find an active capture marker".into(),
+        ))
+    }
 }
 
 fn timed_synthetic_operations(

@@ -1139,6 +1139,22 @@ pub fn cancel_capture_session_state(path: &Path) -> Result<bool, CaptureBenchmar
     Ok(true)
 }
 
+fn finalize_capture_session_state(path: &Path) -> Result<(), CaptureBenchmarkError> {
+    let mut state: CaptureSessionState = serde_json::from_slice(&std::fs::read(path)?)?;
+    if state.schema_version != CAPTURE_SESSION_STATE_SCHEMA_VERSION
+        || state.session_name.trim().is_empty()
+    {
+        return Err(CaptureBenchmarkError::InvalidInput(
+            "capture session state has an unsupported schema or empty session name".into(),
+        ));
+    }
+    if state.status != CaptureSessionStatus::Active {
+        return Ok(());
+    }
+    state.status = CaptureSessionStatus::Finalized;
+    write_capture_session_state(path, &state)
+}
+
 pub fn validate_kernel_capture_buffering(
     buffering: &KernelCaptureBuffering,
 ) -> Result<(), CaptureBenchmarkError> {
@@ -1354,10 +1370,7 @@ where
         )?;
         let xml = std::fs::read_to_string(xml_path)?;
         let parsed = parse_tracerpt_xml_detailed(&xml)?;
-        let mut finalized: CaptureSessionState =
-            serde_json::from_slice(&std::fs::read(state_path)?)?;
-        finalized.status = CaptureSessionStatus::Finalized;
-        write_capture_session_state(state_path, &finalized)?;
+        finalize_capture_session_state(state_path)?;
         Ok((operation_output, parsed))
     })();
     if capture_result.is_err() {
@@ -3139,6 +3152,35 @@ mod tests {
         assert_eq!(
             inspect_capture_session_state(&state_path).unwrap(),
             CaptureSessionRecovery::InterruptedRequiresSnapshotReconciliation
+        );
+    }
+
+    #[test]
+    fn capture_finalization_preserves_cancelled_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("capture.session-state.json");
+        let mut state = CaptureSessionState {
+            schema_version: CAPTURE_SESSION_STATE_SCHEMA_VERSION,
+            session_name: "wc-capture-test".into(),
+            owner_process_id: 1,
+            started_epoch_seconds: 10,
+            status: CaptureSessionStatus::Active,
+        };
+        write_capture_session_state(&state_path, &state).unwrap();
+        finalize_capture_session_state(&state_path).unwrap();
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::Finalized
+        );
+
+        state.status = CaptureSessionStatus::Cancelled;
+        write_capture_session_state(&state_path, &state).unwrap();
+        let cancelled_bytes = std::fs::read(&state_path).unwrap();
+        finalize_capture_session_state(&state_path).unwrap();
+        assert_eq!(std::fs::read(&state_path).unwrap(), cancelled_bytes);
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::CancelledDiscard
         );
     }
 
