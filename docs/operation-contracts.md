@@ -71,3 +71,9 @@ Cancellation is a first-class terminal state for the current batch. Already comp
 ## Storage and privacy
 
 Plans, journal entries, settings, history, and recovery metadata are stored locally in SQLite. Backup payloads live separately in the protected vault. Inventory and traces are never uploaded by default. Exports omit sensitive values by default and escape untrusted names in spreadsheet formats.
+
+## Elevated launch boundary
+
+The Windows adapter can launch only the fixed sibling executable `wcleaner-elevated-worker.exe` with the fixed `--ipc` argument. The launcher API does not accept an executable path, shell command, script, or caller-controlled argument list. UAC cancellation is mapped to a distinct `ElevatedLaunchError::Cancelled` outcome rather than an execution failure that could be mistaken for completed work. The returned process handle is owned and closed exactly once.
+
+UAC cancellation, wrong-user IPC rejection, expiry under a real elevated session, and noninteractive-session behavior still require disposable interactive VM evidence; those paths are not exercised on the development machine.

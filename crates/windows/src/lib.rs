@@ -1399,6 +1399,100 @@ fn restore_point_api_error(stage: &'static str) -> RestorePointError {
     }
 }
 
+#[derive(Debug)]
+pub struct ElevatedWorkerLaunch {
+    process_handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl ElevatedWorkerLaunch {
+    pub fn is_running(&self) -> bool {
+        use windows_sys::Win32::Foundation::STILL_ACTIVE;
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+        let mut exit_code = 0u32;
+        // SAFETY: `process_handle` is an owned process handle returned by
+        // ShellExecuteExW and remains valid until this value is dropped.
+        // `exit_code` is a valid output pointer that outlives the call.
+        let ok = unsafe { GetExitCodeProcess(self.process_handle, &mut exit_code) };
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+}
+
+impl Drop for ElevatedWorkerLaunch {
+    fn drop(&mut self) {
+        if !self.process_handle.is_null() {
+            // SAFETY: this handle was returned by ShellExecuteExW with
+            // SEE_MASK_NOCLOSEPROCESS and is closed exactly once here.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.process_handle);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ElevatedLaunchError {
+    Cancelled,
+    Failed(String),
+    WorkerMissing(std::path::PathBuf),
+}
+
+pub fn bundled_elevated_worker_path() -> Result<std::path::PathBuf, String> {
+    let current = std::env::current_exe().map_err(|error| error.to_string())?;
+    let directory = current
+        .parent()
+        .ok_or_else(|| "current executable has no parent directory".to_string())?;
+    Ok(directory.join("wcleaner-elevated-worker.exe"))
+}
+
+pub fn launch_bundled_elevated_worker() -> Result<ElevatedWorkerLaunch, ElevatedLaunchError> {
+    use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+
+    let worker = bundled_elevated_worker_path().map_err(ElevatedLaunchError::Failed)?;
+    if !worker.is_file() {
+        return Err(ElevatedLaunchError::WorkerMissing(worker));
+    }
+    let worker_wide = registry_wide(&worker.to_string_lossy());
+    let verb_wide = registry_wide("runas");
+    let parameters_wide = registry_wide("--ipc");
+    let directory_wide = registry_wide(
+        &worker
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""))
+            .to_string_lossy(),
+    );
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb_wide.as_ptr(),
+        lpFile: worker_wide.as_ptr(),
+        lpParameters: parameters_wide.as_ptr(),
+        lpDirectory: directory_wide.as_ptr(),
+        nShow: 1,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a correctly sized structure. All wide strings are
+    // null-terminated and outlive the call. SEE_MASK_NOCLOSEPROCESS makes the
+    // returned process handle an owned handle that ElevatedWorkerLaunch closes.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        // SAFETY: called immediately after ShellExecuteExW failure before any
+        // other Windows API can overwrite the thread error state.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if error == ERROR_CANCELLED {
+            return Err(ElevatedLaunchError::Cancelled);
+        }
+        return Err(ElevatedLaunchError::Failed(
+            std::io::Error::from_raw_os_error(error as i32).to_string(),
+        ));
+    }
+    Ok(ElevatedWorkerLaunch {
+        process_handle: info.hProcess,
+    })
+}
+
 #[cfg(test)]
 mod registry_encoding_tests {
     use super::*;
@@ -1417,6 +1511,12 @@ mod registry_encoding_tests {
         assert_eq!(description[0], 'W' as u16);
         assert!(description.contains(&0));
         assert!(restore_point_description(&"x".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn bundled_worker_path_uses_fixed_sibling_executable_name() {
+        let path = bundled_elevated_worker_path().unwrap();
+        assert_eq!(path.file_name().unwrap(), "wcleaner-elevated-worker.exe");
     }
 
     #[test]
