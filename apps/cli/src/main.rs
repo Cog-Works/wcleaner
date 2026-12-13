@@ -1170,6 +1170,54 @@ fn elevated_connect_failure(error: wcleaner_windows::ElevatedIpcError) -> anyhow
     }
 }
 
+fn collect_execution_outcome(
+    value: &serde_json::Value,
+    cancelled: &mut bool,
+    failed_items: &mut u64,
+) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if object.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true) {
+                *cancelled = true;
+            }
+            if let Some(failed) = object
+                .get("failed_items")
+                .and_then(serde_json::Value::as_u64)
+            {
+                *failed_items = failed_items.saturating_add(failed);
+            }
+            for child in object.values() {
+                collect_execution_outcome(child, cancelled, failed_items);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                collect_execution_outcome(child, cancelled, failed_items);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn print_operation_output(output: &serde_json::Value) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(output)?);
+    let mut cancelled = false;
+    let mut failed_items = 0;
+    collect_execution_outcome(output, &mut cancelled, &mut failed_items);
+    if cancelled {
+        return Err(operation_cancelled(
+            "operation was cancelled; review the machine-readable output before retrying",
+        ));
+    }
+    if failed_items > 0 {
+        return Err(cli_exit_error(
+            EXIT_OPERATIONAL_FAILURE,
+            format!("operation completed with {failed_items} failed item(s)"),
+        ));
+    }
+    Ok(())
+}
+
 fn cli_cancellation_token() -> anyhow::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handler_cancel = cancel.clone();
@@ -1749,21 +1797,18 @@ fn run() -> anyhow::Result<()> {
                 )?)
             };
             let cleanup_executed = cleanup_report.is_some();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "vendor": vendor_report,
-                    "restore_point": restore_point,
-                    "cleanup": cleanup_report,
-                    "cleanup_skipped": false,
-                    "post_uninstall_scan": {
-                        "file_candidates": file_report.candidates.len(),
-                        "registry_candidates": registry_report.candidates.len(),
-                        "automatic_target_count": cleanup_target_count,
-                        "automatic_targets_executed": cleanup_executed,
-                    }
-                }))?
-            );
+            print_operation_output(&serde_json::json!({
+                "vendor": vendor_report,
+                "restore_point": restore_point,
+                "cleanup": cleanup_report,
+                "cleanup_skipped": false,
+                "post_uninstall_scan": {
+                    "file_candidates": file_report.candidates.len(),
+                    "registry_candidates": registry_report.candidates.len(),
+                    "automatic_target_count": cleanup_target_count,
+                    "automatic_targets_executed": cleanup_executed,
+                }
+            }))?;
         }
         Command::Uninstall {
             command:
@@ -1784,7 +1829,7 @@ fn run() -> anyhow::Result<()> {
                 forced_msi,
                 allow_restore_point_unavailable,
             )?;
-            println!("{}", serde_json::to_string_pretty(&output)?);
+            print_operation_output(&output)?;
         }
         Command::Uninstall {
             command:
@@ -1876,14 +1921,11 @@ fn run() -> anyhow::Result<()> {
                 &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "target_kind": outcome.target_kind,
-                    "target": outcome.target_identity,
-                    "cleanup": report,
-                }))?
-            );
+            print_operation_output(&serde_json::json!({
+                "target_kind": outcome.target_kind,
+                "target": outcome.target_identity,
+                "cleanup": report,
+            }))?;
         }
         Command::Uninstall {
             command:
@@ -3823,6 +3865,19 @@ fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_output_failure_and_cancellation_are_classified() {
+        let cancelled = serde_json::json!({"vendor":{"cancelled":true,"failed_items":0}});
+        let error = print_operation_output(&cancelled).unwrap_err();
+        let exit = error.downcast_ref::<CliExitError>().unwrap();
+        assert_eq!(exit.code, EXIT_CANCELLED);
+
+        let failed = serde_json::json!({"outer":[{"failed_items":2}]});
+        let error = print_operation_output(&failed).unwrap_err();
+        let exit = error.downcast_ref::<CliExitError>().unwrap();
+        assert_eq!(exit.code, EXIT_OPERATIONAL_FAILURE);
+    }
 
     #[test]
     fn forced_scan_path_rejects_broad_roots_and_accepts_specific_remnants() {
