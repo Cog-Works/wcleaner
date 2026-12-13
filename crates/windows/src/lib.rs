@@ -314,6 +314,26 @@ pub fn file_scan_roots_for_install_all_profiles(
     )
 }
 
+fn search_location_is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn plain_search_directory(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.is_dir() && !search_location_is_reparse_point(&metadata))
+        .unwrap_or(false)
+}
+
 pub fn file_scan_roots_for_install_in_locations(
     entry: &InstallEntry,
     search_locations: &[std::path::PathBuf],
@@ -345,6 +365,9 @@ pub fn file_scan_roots_for_install_in_locations(
     exact_names.dedup();
 
     for location in search_locations {
+        if !plain_search_directory(location) {
+            continue;
+        }
         let Ok(children) = std::fs::read_dir(location) else {
             continue;
         };
@@ -1523,6 +1546,26 @@ mod tests {
             expand_profile_image_path(r"%systemroot%\system32"),
             format!(r"{system_root}\system32")
         );
+    }
+
+    #[test]
+    fn file_scan_locations_reject_files_missing_paths_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("not-a-directory");
+        std::fs::write(&file, b"fixture").unwrap();
+        let directory = temp.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        for path in [file.as_path(), temp.path().join("missing").as_path()] {
+            assert!(!plain_search_directory(path));
+        }
+        assert!(plain_search_directory(&directory));
+        #[cfg(windows)]
+        {
+            let link = temp.path().join("linked-directory");
+            if std::os::windows::fs::symlink_dir(&directory, &link).is_ok() {
+                assert!(!plain_search_directory(&link));
+            }
+        }
     }
 
     #[test]

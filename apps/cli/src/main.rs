@@ -714,6 +714,8 @@ enum UninstallCommand {
         exclusions: Vec<String>,
         #[arg(long)]
         all_user_profiles: bool,
+        #[arg(long = "search-location")]
+        search_locations: Vec<PathBuf>,
     },
     ExecuteVendor {
         #[arg(long, required = true)]
@@ -746,6 +748,8 @@ enum UninstallCommand {
         exclusions: Vec<String>,
         #[arg(long)]
         all_user_profiles: bool,
+        #[arg(long = "search-location")]
+        search_locations: Vec<PathBuf>,
     },
     ForcedScan {
         #[arg(long)]
@@ -892,6 +896,38 @@ fn cleanup_targets_for_path(
         }
     }
     Ok(targets)
+}
+
+fn file_scan_roots_with_custom_locations(
+    entry: &wcleaner_core::InstallEntry,
+    all_user_profiles: bool,
+    custom_locations: &[PathBuf],
+) -> (
+    Vec<wcleaner_scanner::FileScanRoot>,
+    Option<wcleaner_windows::ProfileSearchLocationReport>,
+    Vec<PathBuf>,
+) {
+    let (base_locations, report) = if all_user_profiles {
+        let report = wcleaner_windows::all_user_profile_search_locations();
+        (report.locations.clone(), Some(report))
+    } else {
+        (wcleaner_windows::default_profile_search_locations(), None)
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut locations = Vec::new();
+    for location in base_locations
+        .into_iter()
+        .chain(custom_locations.iter().cloned())
+    {
+        if seen.insert(wcleaner_core::normalize_path(&location.to_string_lossy())) {
+            locations.push(location);
+        }
+    }
+    (
+        wcleaner_windows::file_scan_roots_for_install_in_locations(entry, &locations),
+        report,
+        locations,
+    )
 }
 
 fn execute_privileged_file_targets(
@@ -1781,6 +1817,7 @@ fn run() -> anyhow::Result<()> {
                     max_entries,
                     exclusions,
                     all_user_profiles,
+                    search_locations,
                 },
         } => {
             if !approve {
@@ -1874,11 +1911,8 @@ fn run() -> anyhow::Result<()> {
             }
 
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
-            let file_roots = if all_user_profiles {
-                wcleaner_windows::file_scan_roots_for_install_all_profiles(entry).0
-            } else {
-                wcleaner_windows::file_scan_roots_for_install(entry)
-            };
+            let (file_roots, _, search_locations_used) =
+                file_scan_roots_with_custom_locations(entry, all_user_profiles, &search_locations);
             let file_report =
                 wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                     roots: file_roots,
@@ -1962,6 +1996,7 @@ fn run() -> anyhow::Result<()> {
                 "cleanup": cleanup_report,
                 "cleanup_skipped": false,
                 "post_uninstall_scan": {
+                    "search_locations": search_locations_used,
                     "file_candidates": file_report.candidates.len(),
                     "registry_candidates": registry_report.candidates.len(),
                     "automatic_target_count": cleanup_target_count,
@@ -2201,6 +2236,7 @@ fn run() -> anyhow::Result<()> {
                     max_entries,
                     exclusions,
                     all_user_profiles,
+                    search_locations,
                 },
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?;
@@ -2239,13 +2275,8 @@ fn run() -> anyhow::Result<()> {
                 created_epoch_seconds: now,
             };
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
-            let (file_roots, profile_location_report) = if all_user_profiles {
-                let (roots, report) =
-                    wcleaner_windows::file_scan_roots_for_install_all_profiles(entry);
-                (roots, Some(report))
-            } else {
-                (wcleaner_windows::file_scan_roots_for_install(entry), None)
-            };
+            let (file_roots, profile_location_report, search_locations_used) =
+                file_scan_roots_with_custom_locations(entry, all_user_profiles, &search_locations);
             let file_report =
                 wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                     roots: file_roots,
@@ -2292,6 +2323,8 @@ fn run() -> anyhow::Result<()> {
                         "preview": file_report.candidates.iter().take(100).collect::<Vec<_>>(),
                         "issue_preview": file_report.issues.iter().take(20).collect::<Vec<_>>(),
                         "all_user_profiles": all_user_profiles,
+                        "custom_search_locations": search_locations,
+                        "search_locations": search_locations_used,
                         "profile_locations": profile_location_report,
                     },
                     "registry_scan": {
@@ -4316,6 +4349,43 @@ fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_search_locations_are_deduplicated_and_scanned_for_exact_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom = temp.path().join("custom");
+        std::fs::create_dir(&custom).unwrap();
+        let exact = custom.join("Alpha");
+        std::fs::create_dir(&exact).unwrap();
+        let entry = wcleaner_core::InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Alpha".into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: wcleaner_core::AccountScope::CurrentUser,
+            kind: wcleaner_core::InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let (roots, _, locations) =
+            file_scan_roots_with_custom_locations(&entry, false, &[custom.clone(), custom.clone()]);
+        assert_eq!(
+            locations
+                .iter()
+                .filter(|location| *location == &custom)
+                .count(),
+            1
+        );
+        assert!(roots.iter().any(|root| root.path == exact));
+    }
 
     #[test]
     fn operation_output_failure_and_cancellation_are_classified() {
