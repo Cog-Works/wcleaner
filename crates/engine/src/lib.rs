@@ -19,6 +19,30 @@ pub struct ExecutionReport {
     pub cancelled: bool,
 }
 
+pub struct QuarantineExecutor<'a> {
+    pub vault: &'a std::path::Path,
+    pub operation_id: &'a str,
+    pub now_epoch_seconds: u64,
+}
+
+impl ItemExecutor for QuarantineExecutor<'_> {
+    fn execute(&mut self, target: &CleanupTarget) -> Result<serde_json::Value, String> {
+        let path = match target {
+            CleanupTarget::File { path } | CleanupTarget::Directory { path } => path,
+            _ => return Err("quarantine executor supports file and directory targets only".into()),
+        };
+        let manifest = wcleaner_backup::quarantine_path(
+            std::path::Path::new(path),
+            self.vault,
+            self.operation_id,
+            target,
+            self.now_epoch_seconds,
+        )
+        .map_err(|error| error.to_string())?;
+        serde_json::to_value(&manifest).map_err(|error| error.to_string())
+    }
+}
+
 pub trait ItemExecutor {
     fn execute(&mut self, target: &CleanupTarget) -> Result<serde_json::Value, String>;
 }
@@ -296,5 +320,27 @@ mod tests {
                 .unwrap()
                 .contains(&("op-reconcile".into(), "interrupted".into()))
         );
+    }
+
+    #[test]
+    fn quarantine_executor_round_trips_a_disposable_file_fixture() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("fixture.txt");
+        std::fs::write(&source, "fixture").unwrap();
+        let vault = temp.path().join("vault");
+        let target = CleanupTarget::File {
+            path: source.display().to_string(),
+        };
+        let mut executor = QuarantineExecutor {
+            vault: &vault,
+            operation_id: "op-quarantine",
+            now_epoch_seconds: 2,
+        };
+        let result = executor.execute(&target).unwrap();
+        assert!(!source.exists());
+        let backup_id = result["backup_id"].as_str().unwrap();
+        wcleaner_backup::verify_backup(&vault, backup_id).unwrap();
+        wcleaner_backup::restore_backup(&vault, backup_id, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "fixture");
     }
 }

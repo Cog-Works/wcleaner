@@ -1,0 +1,25 @@
+# File quarantine and recovery vault
+
+Implementation anchor: `crates/backup`
+
+The vault currently supports recoverable file and directory quarantine for approved targets. All repository tests use disposable temporary fixtures; destructive operations are not wired to broad machine scans or the CLI.
+
+## Current guarantees
+
+- Sources are copied into a staging area, hashed with SHA-256, verified, committed with a format-versioned manifest, and only then removed from the source location.
+- Verification failure or copy failure blocks source deletion.
+- Restores verify every backup hash before writing and refuse to replace an existing destination.
+- Root links and links inside directory trees are rejected rather than followed.
+- Vault/source overlap is rejected before copying.
+- Backup manifests validate relative paths so manifest data cannot traverse outside the backup root.
+- Repeating quarantine after the source was already removed returns the existing backup identity for the same operation/item key.
+- Unicode file names and nested directories round-trip in tests.
+- The engine exposes a `QuarantineExecutor` for approved file/directory targets, but no broad product workflow invokes it yet.
+
+## Explicit gaps before WC-17 can close
+
+- Windows ACLs, ownership, timestamps, alternate streams, and shell Recycle Bin deletion are not yet preserved or used.
+- Locked-file and cross-volume behavior need disposable-volume fixture evidence.
+- Hard links are copied as independent content and do not yet preserve link identity.
+- Backup-space reservation must run before copying in the elevated execution path.
+- Restore currently leaves the backup in the vault for Backup Manager retention/manual purge; selective rollback semantics are WC-18 work.

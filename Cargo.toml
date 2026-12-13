@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/backup",
     "crates/engine",
     "apps/cli",
     "apps/desktop",
@@ -20,6 +21,7 @@ repository = "https://github.com/suryavamsi6/wcleaner"
 rust-version = "1.100"
 
 [workspace.dependencies]
+wcleaner-backup = { path = "crates/backup" }
 wcleaner-core = { path = "crates/core" }
 wcleaner-engine = { path = "crates/engine" }
 wcleaner-fixtures = { path = "crates/fixtures" }
@@ -34,6 +36,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 same-file = "1.0.6"
 tempfile = "3.27.0"
 serde_json = "1.0.149"
+sha2 = "0.11.0"
 thiserror = "2.0.17"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }

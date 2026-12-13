@@ -1,0 +1,466 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use thiserror::Error;
+use walkdir::WalkDir;
+use wcleaner_core::stable_hex_digest;
+use wcleaner_storage::operation_item_key;
+
+const BACKUP_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Error)]
+pub enum BackupError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("backup traversal failed: {0}")]
+    Traversal(#[from] walkdir::Error),
+    #[error(transparent)]
+    Storage(#[from] wcleaner_storage::StorageError),
+    #[error("links are not quarantined: {0}")]
+    LinkNotSupported(String),
+    #[error("backup vault must not contain or be contained by the source")]
+    OverlappingVault,
+    #[error("backup verification failed for {path}")]
+    VerificationFailed { path: String },
+    #[error("restore target already exists: {0}")]
+    RestoreTargetExists(String),
+    #[error("backup manifest is invalid or unsupported")]
+    InvalidManifest,
+    #[error("manifest contains an unsafe backup path")]
+    UnsafeBackupPath,
+    #[error("backup is missing or incomplete")]
+    MissingBackup,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BackupEntry {
+    pub relative_path: String,
+    pub is_directory: bool,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub readonly: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub format_version: u32,
+    pub backup_id: String,
+    pub operation_id: String,
+    pub item_key: String,
+    pub original_path: String,
+    pub original_is_directory: bool,
+    pub entries: Vec<BackupEntry>,
+    pub created_epoch_seconds: u64,
+}
+
+impl BackupManifest {
+    pub fn load(vault: &Path, backup_id: &str) -> Result<Self, BackupError> {
+        let manifest: Self = serde_json::from_str(&fs::read_to_string(
+            backup_root(vault, backup_id).join("manifest.json"),
+        )?)?;
+        if manifest.format_version != BACKUP_FORMAT_VERSION || manifest.backup_id != backup_id {
+            return Err(BackupError::InvalidManifest);
+        }
+        for entry in &manifest.entries {
+            validate_relative_path(&entry.relative_path)?;
+        }
+        Ok(manifest)
+    }
+}
+
+pub fn quarantine_path(
+    source: &Path,
+    vault: &Path,
+    operation_id: &str,
+    item_key_seed: &wcleaner_core::CleanupTarget,
+    now_epoch_seconds: u64,
+) -> Result<BackupManifest, BackupError> {
+    let item_key = operation_item_key(item_key_seed)?;
+    let backup_id = stable_hex_digest(format!("{operation_id}:{item_key}").as_bytes());
+    let final_root = backup_root(vault, &backup_id);
+    if final_root.join("manifest.json").exists() && !source.exists() {
+        return BackupManifest::load(vault, &backup_id);
+    }
+    if !source.exists() {
+        return Err(BackupError::MissingBackup);
+    }
+
+    let source_meta = fs::symlink_metadata(source)?;
+    if source_meta.file_type().is_symlink() {
+        return Err(BackupError::LinkNotSupported(source.display().to_string()));
+    }
+    reject_overlapping_paths(source, vault)?;
+
+    let staging = vault.join(format!(".staging-{backup_id}"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
+
+    let mut entries = Vec::new();
+    if source_meta.is_dir() {
+        copy_directory_verified(source, &staging.join("content"), &mut entries)?;
+    } else if source_meta.is_file() {
+        copy_file_verified(source, &staging.join("content"), "content", &mut entries)?;
+    } else {
+        return Err(BackupError::LinkNotSupported(source.display().to_string()));
+    }
+
+    let manifest = BackupManifest {
+        format_version: BACKUP_FORMAT_VERSION,
+        backup_id,
+        operation_id: operation_id.into(),
+        item_key,
+        original_path: source.display().to_string(),
+        original_is_directory: source_meta.is_dir(),
+        entries,
+        created_epoch_seconds: now_epoch_seconds,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    fs::write(staging.join("manifest.json"), manifest_json)?;
+    verify_backup_entries(&staging, &manifest.entries)?;
+
+    if final_root.exists() {
+        fs::remove_dir_all(&final_root)?;
+    }
+    if let Some(parent) = final_root.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&staging, &final_root)?;
+
+    if source_meta.is_dir() {
+        fs::remove_dir_all(source)?;
+    } else {
+        fs::remove_file(source)?;
+    }
+    Ok(manifest)
+}
+
+pub fn restore_backup(
+    vault: &Path,
+    backup_id: &str,
+    restore_destination: Option<&Path>,
+) -> Result<BackupManifest, BackupError> {
+    let manifest = BackupManifest::load(vault, backup_id)?;
+    let root = backup_root(vault, backup_id);
+    verify_backup_entries(&root, &manifest.entries)?;
+    let destination = restore_destination
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(&manifest.original_path));
+    if destination.exists() {
+        return Err(BackupError::RestoreTargetExists(
+            destination.display().to_string(),
+        ));
+    }
+
+    if manifest.original_is_directory {
+        fs::create_dir_all(&destination)?;
+    } else if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut directories = BTreeSet::new();
+    for entry in &manifest.entries {
+        if entry.is_directory {
+            directories.insert(entry.relative_path.clone());
+        }
+    }
+    for relative in directories {
+        fs::create_dir_all(destination.join(Path::new(&relative)))?;
+    }
+    for entry in manifest.entries.iter().filter(|entry| !entry.is_directory) {
+        let source = if entry.relative_path == "content" {
+            root.join("content")
+        } else {
+            root.join("content").join(Path::new(&entry.relative_path))
+        };
+        let target = if manifest.original_is_directory {
+            destination.join(Path::new(&entry.relative_path))
+        } else {
+            destination.clone()
+        };
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&source, &target)?;
+        let restored_hash = hash_file(&target)?;
+        if Some(restored_hash) != entry.sha256 {
+            return Err(BackupError::VerificationFailed {
+                path: target.display().to_string(),
+            });
+        }
+        if entry.readonly {
+            let mut permissions = fs::metadata(&target)?.permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&target, permissions)?;
+        }
+    }
+    Ok(manifest)
+}
+
+pub fn verify_backup(vault: &Path, backup_id: &str) -> Result<BackupManifest, BackupError> {
+    let manifest = BackupManifest::load(vault, backup_id)?;
+    verify_backup_entries(&backup_root(vault, backup_id), &manifest.entries)?;
+    Ok(manifest)
+}
+
+fn backup_root(vault: &Path, backup_id: &str) -> PathBuf {
+    vault.join("backups").join(backup_id)
+}
+
+fn copy_directory_verified(
+    source: &Path,
+    destination: &Path,
+    entries: &mut Vec<BackupEntry>,
+) -> Result<(), BackupError> {
+    fs::create_dir_all(destination)?;
+    for item in WalkDir::new(source).follow_links(false) {
+        let item = item?;
+        if item.path() == source {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(item.path())?;
+        if metadata.file_type().is_symlink() {
+            return Err(BackupError::LinkNotSupported(
+                item.path().display().to_string(),
+            ));
+        }
+        let relative = item
+            .path()
+            .strip_prefix(source)
+            .map_err(|_| BackupError::UnsafeBackupPath)?
+            .iter()
+            .map(|part| part.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        validate_relative_path(&relative)?;
+        if metadata.is_dir() {
+            fs::create_dir_all(destination.join(&relative))?;
+            entries.push(BackupEntry {
+                relative_path: relative,
+                is_directory: true,
+                size_bytes: 0,
+                sha256: None,
+                readonly: metadata.permissions().readonly(),
+            });
+        } else if metadata.is_file() {
+            copy_file_verified(
+                item.path(),
+                &destination.join(&relative),
+                &relative,
+                entries,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_verified(
+    source: &Path,
+    destination: &Path,
+    relative: &str,
+    entries: &mut Vec<BackupEntry>,
+) -> Result<(), BackupError> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(source, destination)?;
+    let source_hash = hash_file(source)?;
+    let copied_hash = hash_file(destination)?;
+    if source_hash != copied_hash {
+        return Err(BackupError::VerificationFailed {
+            path: destination.display().to_string(),
+        });
+    }
+    let metadata = fs::metadata(source)?;
+    entries.push(BackupEntry {
+        relative_path: relative.into(),
+        is_directory: false,
+        size_bytes: metadata.len(),
+        sha256: Some(source_hash),
+        readonly: metadata.permissions().readonly(),
+    });
+    if metadata.permissions().readonly() {
+        let mut permissions = fs::metadata(destination)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(destination, permissions)?;
+    }
+    Ok(())
+}
+
+fn verify_backup_entries(root: &Path, entries: &[BackupEntry]) -> Result<(), BackupError> {
+    for entry in entries {
+        validate_relative_path(&entry.relative_path)?;
+        if entry.is_directory {
+            continue;
+        }
+        let path = root.join("content").join(Path::new(&entry.relative_path));
+        if entry.relative_path == "content" {
+            return verify_single_file_backup(root, entry);
+        }
+        if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+            return Err(BackupError::LinkNotSupported(path.display().to_string()));
+        }
+        if Some(hash_file(&path)?) != entry.sha256 {
+            return Err(BackupError::VerificationFailed {
+                path: path.display().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn verify_single_file_backup(root: &Path, entry: &BackupEntry) -> Result<(), BackupError> {
+    let path = root.join("content");
+    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        return Err(BackupError::LinkNotSupported(path.display().to_string()));
+    }
+    if Some(hash_file(&path)?) != entry.sha256 {
+        return Err(BackupError::VerificationFailed {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn hash_file(path: &Path) -> Result<String, BackupError> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn validate_relative_path(path: &str) -> Result<(), BackupError> {
+    let path = Path::new(path);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(BackupError::UnsafeBackupPath);
+    }
+    Ok(())
+}
+
+fn reject_overlapping_paths(source: &Path, vault: &Path) -> Result<(), BackupError> {
+    let source = source.canonicalize()?;
+    fs::create_dir_all(vault)?;
+    let vault = vault.canonicalize()?;
+    if source.starts_with(&vault) || vault.starts_with(&source) {
+        return Err(BackupError::OverlappingVault);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wcleaner_core::CleanupTarget;
+
+    fn target(path: &Path) -> CleanupTarget {
+        CleanupTarget::File {
+            path: path.display().to_string(),
+        }
+    }
+
+    #[test]
+    fn file_round_trips_through_verified_quarantine() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("unicodé-file.txt");
+        fs::write(&source, "important fixture").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
+        assert!(!source.exists());
+        verify_backup(&vault, &manifest.backup_id).unwrap();
+        restore_backup(&vault, &manifest.backup_id, None).unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), "important fixture");
+    }
+
+    #[test]
+    fn directory_round_trips_nested_unicode_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Fixture Dir");
+        let nested = source.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("ー.txt"), "nested content").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
+        assert!(!source.exists());
+        restore_backup(&vault, &manifest.backup_id, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(nested.join("ー.txt")).unwrap(),
+            "nested content"
+        );
+    }
+
+    #[test]
+    fn corrupt_backup_blocks_restoration() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("file.txt");
+        fs::write(&source, "original").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
+        fs::write(
+            backup_root(&vault, &manifest.backup_id).join("content"),
+            "corrupt",
+        )
+        .unwrap();
+        assert!(restore_backup(&vault, &manifest.backup_id, None).is_err());
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn restore_refuses_to_replace_existing_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("file.txt");
+        fs::write(&source, "original").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
+        fs::write(&source, "newer").unwrap();
+        assert!(matches!(
+            restore_backup(&vault, &manifest.backup_id, None),
+            Err(BackupError::RestoreTargetExists(_))
+        ));
+        assert_eq!(fs::read_to_string(&source).unwrap(), "newer");
+    }
+
+    #[test]
+    fn vault_inside_source_is_rejected_before_copying() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        let vault = source.join("vault");
+        assert!(matches!(
+            quarantine_path(&source, &vault, "op-1", &target(&source), 10),
+            Err(BackupError::OverlappingVault)
+        ));
+        assert!(source.exists());
+    }
+
+    #[test]
+    fn quarantine_is_idempotent_when_source_is_already_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("file.txt");
+        fs::write(&source, "original").unwrap();
+        let vault = temp.path().join("vault");
+        let first = quarantine_path(&source, &vault, "op-1", &target(&source), 10).unwrap();
+        let second = quarantine_path(&source, &vault, "op-1", &target(&source), 11).unwrap();
+        assert_eq!(first.backup_id, second.backup_id);
+    }
+}
