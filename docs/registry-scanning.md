@@ -14,6 +14,10 @@ Registry scanning is read-only. It enumerates explicitly supplied roots in a sel
 - Cancellation and entry truncation are explicit report states, never success states.
 - Both registry views use the same scanning logic through the narrow Windows registry adapter.
 
+## Root derivation
+
+Registered uninstall keys become high-confidence owned roots. Startup `Run`/`RunOnce` keys remain shared roots and only matching product, publisher, or display-name values can become candidates. Machine-scope entries scan machine startup keys; current-user entries scan current-user startup keys. Per-account opt-in for additional users remains a fixture/UI requirement.
+
 ## Current coverage
 
 In-memory tests cover the shared-key owned-value case, unreadable keys, exclusions, cancellation, deterministic behavior, and traversal bounds. A read-only smoke scan of the machine uninstall key succeeds. Per-account opt-in, redirected hive fixtures, and destructive registry round-trips remain disposable-VM validation work and do not run on the development machine.

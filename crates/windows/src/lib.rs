@@ -5,7 +5,7 @@ use wcleaner_core::{
     AccountScope, Confidence, EvidenceKind, InstallEntry, InstallKind, OwnershipEvidence,
     RegistryView, stable_hex_digest,
 };
-use wcleaner_scanner::FileScanRoot;
+use wcleaner_scanner::{FileScanRoot, RegistryScanRoot};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HLOCAL, LocalFree,
 };
@@ -185,6 +185,75 @@ pub fn file_scan_roots_for_install_in_locations(
 
 fn normalized_match_term(value: &str) -> String {
     value.trim().to_lowercase()
+}
+
+pub fn registry_scan_roots_for_install(entry: &InstallEntry) -> Vec<RegistryScanRoot> {
+    let view = entry.registry_view.clone().unwrap_or(RegistryView::X64);
+    let mut roots = Vec::new();
+    if let Some(key_path) = entry
+        .registry_key
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        roots.push(RegistryScanRoot {
+            key_path: key_path.into(),
+            view: view.clone(),
+            evidence: vec![OwnershipEvidence {
+                kind: EvidenceKind::ProductId,
+                detail: format!("registered uninstall key for {}", entry.display_name),
+                confidence: Confidence::High,
+            }],
+            shared_key: false,
+            match_terms: vec![],
+        });
+    }
+
+    let mut terms = vec![entry.display_name.clone()];
+    if let Some(product_id) = &entry.product_id {
+        terms.push(product_id.clone());
+    }
+    if let Some(publisher) = &entry.publisher {
+        terms.push(publisher.clone());
+    }
+    terms.retain(|term| !term.trim().is_empty());
+    terms.sort_by_key(|term| term.to_lowercase());
+    terms.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+
+    let scopes: &[&str] = match entry.account_scope {
+        AccountScope::CurrentUser => &["HKCU"],
+        AccountScope::Machine => &["HKLM"],
+        AccountScope::AllUsers => &["HKLM", "HKCU"],
+    };
+    for scope in scopes {
+        for suffix in [
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        ] {
+            roots.push(RegistryScanRoot {
+                key_path: format!(r"{scope}\{suffix}"),
+                view: view.clone(),
+                evidence: vec![
+                    OwnershipEvidence {
+                        kind: EvidenceKind::DisplayName,
+                        detail: format!("startup value may reference {}", entry.display_name),
+                        confidence: Confidence::Medium,
+                    },
+                    OwnershipEvidence {
+                        kind: EvidenceKind::SharedOwnership,
+                        detail: "shared startup key requires value-level evidence".into(),
+                        confidence: Confidence::Medium,
+                    },
+                ],
+                shared_key: true,
+                match_terms: terms.clone(),
+            });
+        }
+    }
+    roots.sort_by_key(|root| root.key_path.to_lowercase());
+    roots.dedup_by(|left, right| {
+        left.key_path.eq_ignore_ascii_case(&right.key_path) && left.view == right.view
+    });
+    roots
 }
 
 pub fn discover_desktop_installs() -> Result<Vec<InstallEntry>, WindowsAdapterError> {
@@ -821,6 +890,46 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let space = ensure_free_space(temp.path(), 0).unwrap();
         assert!(space.total_bytes > 0);
+    }
+
+    #[test]
+    fn registry_roots_keep_owned_key_separate_from_shared_startup_values() {
+        let entry = InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Alpha".into(),
+            version: None,
+            publisher: Some("Publisher".into()),
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: Some(r"HKCU\Software\Vendor\Alpha".into()),
+            product_id: Some("{PRODUCT}".into()),
+            owner_sid: None,
+            registry_view: Some(RegistryView::X64),
+            account_scope: AccountScope::CurrentUser,
+            kind: InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let roots = registry_scan_roots_for_install(&entry);
+        let owned = roots
+            .iter()
+            .find(|root| root.key_path.ends_with(r"Vendor\Alpha"))
+            .unwrap();
+        assert!(!owned.shared_key);
+        assert!(
+            roots
+                .iter()
+                .filter(|root| root.shared_key)
+                .all(|root| root.key_path.starts_with("HKCU"))
+        );
+        assert!(
+            roots
+                .iter()
+                .filter(|root| root.shared_key)
+                .all(|root| root.match_terms.contains(&"{PRODUCT}".to_string()))
+        );
     }
 
     #[test]
