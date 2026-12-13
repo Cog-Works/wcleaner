@@ -63,6 +63,14 @@ enum Command {
         #[command(subcommand)]
         command: HistoryCommand,
     },
+    WindowsHistory {
+        #[command(subcommand)]
+        command: PrivacyHistoryCommand,
+    },
+    OfficeHistory {
+        #[command(subcommand)]
+        command: PrivacyHistoryCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -231,6 +239,16 @@ impl From<ScanLevel> for wcleaner_core::ScanIntensity {
 }
 
 #[derive(Subcommand)]
+enum PrivacyHistoryCommand {
+    Scan {
+        #[arg(long, default_value_t = 6)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 20_000)]
+        max_entries: usize,
+    },
+}
+
+#[derive(Subcommand)]
 enum HistoryCommand {
     Export {
         #[arg(long)]
@@ -300,6 +318,51 @@ enum InventoryOutputFormat {
     Txt,
     Html,
     Xls,
+}
+
+fn privacy_categories(definitions: &[(&'static str, &str, &str)]) -> Vec<(&'static str, PathBuf)> {
+    definitions
+        .iter()
+        .filter_map(|(category, variable, relative)| {
+            std::env::var_os(variable).map(|base| (*category, PathBuf::from(base).join(relative)))
+        })
+        .filter(|(_, path)| path.exists())
+        .collect()
+}
+
+fn print_privacy_categories(
+    categories: Vec<(&'static str, PathBuf)>,
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<(), anyhow::Error> {
+    let output = categories
+        .into_iter()
+        .map(|(category, path)| {
+            let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
+                    &path,
+                    "privacy history category",
+                )],
+                intensity: wcleaner_core::ScanIntensity::Safe,
+                custom_exclusions: vec![],
+                max_depth,
+                max_entries,
+            });
+            serde_json::json!({
+                "category": category,
+                "path": path,
+                "logical_bytes": report.candidates.iter().map(|candidate| candidate.logical_bytes).sum::<u64>(),
+                "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&report),
+                "entries": report.candidates.len(),
+                "issues": report.issues,
+                "truncated": report.truncated,
+                "content_enumerated": false,
+                "read_only": true
+            })
+        })
+        .collect::<Vec<_>>();
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
 }
 
 fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
@@ -936,6 +999,46 @@ fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
 
+        Command::WindowsHistory {
+            command:
+                PrivacyHistoryCommand::Scan {
+                    max_depth,
+                    max_entries,
+                },
+        } => {
+            let categories = privacy_categories(&[
+                ("recent-files", "APPDATA", r"Microsoft\Windows\Recent"),
+                (
+                    "automatic-jump-lists",
+                    "APPDATA",
+                    r"Microsoft\Windows\Recent\AutomaticDestinations",
+                ),
+                (
+                    "custom-jump-lists",
+                    "APPDATA",
+                    r"Microsoft\Windows\Recent\CustomDestinations",
+                ),
+                (
+                    "windows-error-reports",
+                    "LOCALAPPDATA",
+                    r"Microsoft\Windows\WER",
+                ),
+            ]);
+            print_privacy_categories(categories, max_depth, max_entries)?;
+        }
+        Command::OfficeHistory {
+            command:
+                PrivacyHistoryCommand::Scan {
+                    max_depth,
+                    max_entries,
+                },
+        } => {
+            let categories = privacy_categories(&[
+                ("office-recent", "APPDATA", r"Microsoft\Office\Recent"),
+                ("office-roaming", "APPDATA", r"Microsoft\Office"),
+            ]);
+            print_privacy_categories(categories, max_depth, max_entries)?;
+        }
         Command::History {
             command:
                 HistoryCommand::Export {
