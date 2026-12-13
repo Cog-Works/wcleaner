@@ -152,6 +152,15 @@ impl Approval {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PrivilegedSessionHello {
+    pub protocol_version: u32,
+    pub operation_id: OperationId,
+    pub session_secret: String,
+}
+
+pub const PRIVILEGED_IPC_PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PrivilegedOperation {
     CreateRestorePoint {
         operation_id: OperationId,

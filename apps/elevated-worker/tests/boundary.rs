@@ -72,3 +72,102 @@ fn worker_validates_typed_request_shape() {
     assert!(output.contains(r#""status":"unsupported""#), "{output}");
     assert!(!output.contains("rejected"), "{output}");
 }
+
+fn wait_for_port(secret_path: &std::path::Path) -> u16 {
+    for _ in 0..80 {
+        if let Ok(contents) = std::fs::read_to_string(secret_path)
+            && let Some(port) = contents.lines().nth(1).and_then(|line| line.parse().ok())
+        {
+            return port;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("worker did not publish an IPC port");
+}
+
+fn spawn_ipc_worker(secret_path: &std::path::Path, secret: &str) -> std::process::Child {
+    std::fs::write(secret_path, format!("{secret}\n")).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"))
+        .args(["--ipc", &secret_path.to_string_lossy()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn connect_authenticated(
+    port: u16,
+    secret: &str,
+    operation_id: &str,
+) -> (std::net::TcpStream, std::io::BufReader<std::net::TcpStream>) {
+    let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+    let hello = wcleaner_core::PrivilegedSessionHello {
+        protocol_version: wcleaner_core::PRIVILEGED_IPC_PROTOCOL_VERSION,
+        operation_id: operation_id.into(),
+        session_secret: secret.into(),
+    };
+    stream
+        .write_all((serde_json::to_string(&hello).unwrap() + "\n").as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    let reader = std::io::BufReader::new(stream.try_clone().unwrap());
+    (stream, reader)
+}
+
+#[test]
+fn ipc_rejects_wrong_session_secret() {
+    let temp = tempfile::tempdir().unwrap();
+    let secret_path = temp.path().join("session.secret");
+    let secret = "correct-secret-012345678901234567890123456789";
+    let mut child = spawn_ipc_worker(&secret_path, secret);
+    let port = wait_for_port(&secret_path);
+    let (mut stream, mut reader) = connect_authenticated(port, "wrong-secret", "op-1");
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    assert!(line.contains("rejected"), "{line}");
+    stream.flush().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn ipc_authenticates_and_binds_one_operation() {
+    let temp = tempfile::tempdir().unwrap();
+    let secret_path = temp.path().join("session.secret");
+    let secret = "correct-secret-012345678901234567890123456789";
+    let mut child = spawn_ipc_worker(&secret_path, secret);
+    let port = wait_for_port(&secret_path);
+    let (mut stream, mut reader) = connect_authenticated(port, secret, "op-1");
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    assert!(line.contains("ready"), "{line}");
+
+    let request = valid_request();
+    stream
+        .write_all((serde_json::to_string(&request).unwrap() + "\n").as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    line.clear();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    assert!(line.contains("unsupported"), "{line}");
+
+    let mut wrong_operation = valid_request();
+    wrong_operation.operation = PrivilegedOperation::DeleteApprovedTargets {
+        operation_id: "op-other".into(),
+    };
+    stream
+        .write_all((serde_json::to_string(&wrong_operation).unwrap() + "\n").as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    line.clear();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    assert!(
+        line.contains("outside this authenticated session"),
+        "{line}"
+    );
+
+    drop(reader);
+    drop(stream);
+    let _ = child.kill();
+    let _ = child.wait();
+}

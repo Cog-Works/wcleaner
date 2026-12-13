@@ -1444,7 +1444,9 @@ pub fn bundled_elevated_worker_path() -> Result<std::path::PathBuf, String> {
     Ok(directory.join("wcleaner-elevated-worker.exe"))
 }
 
-pub fn launch_bundled_elevated_worker() -> Result<ElevatedWorkerLaunch, ElevatedLaunchError> {
+pub fn launch_bundled_elevated_worker(
+    secret_path: &std::path::Path,
+) -> Result<ElevatedWorkerLaunch, ElevatedLaunchError> {
     use windows_sys::Win32::Foundation::ERROR_CANCELLED;
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -1456,7 +1458,8 @@ pub fn launch_bundled_elevated_worker() -> Result<ElevatedWorkerLaunch, Elevated
     }
     let worker_wide = registry_wide(&worker.to_string_lossy());
     let verb_wide = registry_wide("runas");
-    let parameters_wide = registry_wide("--ipc");
+    let parameters = format!("--ipc \"{}\"", secret_path.to_string_lossy());
+    let parameters_wide = registry_wide(&parameters);
     let directory_wide = registry_wide(
         &worker
             .parent()
@@ -1647,6 +1650,169 @@ pub fn browser_profile_roots_for_current_user() -> Vec<wcleaner_browser::Browser
     roots
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ElevatedIpcError {
+    #[error("failed to generate IPC secret: {0}")]
+    Crypto(String),
+    #[error("IPC I/O failed: {0}")]
+    Io(String),
+    #[error("elevated worker launch failed: {0:?}")]
+    Launch(ElevatedLaunchError),
+    #[error("elevated worker IPC session was rejected: {0}")]
+    Rejected(String),
+    #[error("timed out waiting for elevated worker IPC")]
+    Timeout,
+}
+
+pub struct ElevatedIpcSession {
+    reader: std::io::BufReader<std::net::TcpStream>,
+    writer: std::net::TcpStream,
+    secret_path: std::path::PathBuf,
+    operation_id: String,
+    worker: ElevatedWorkerLaunch,
+}
+
+impl ElevatedIpcSession {
+    pub fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    pub fn worker_is_running(&self) -> bool {
+        self.worker.is_running()
+    }
+
+    pub fn send_request(
+        &mut self,
+        request: &wcleaner_core::PrivilegedRequest,
+    ) -> Result<serde_json::Value, ElevatedIpcError> {
+        use std::io::{BufRead, Write};
+        let line = serde_json::to_string(request).map_err(|error| {
+            ElevatedIpcError::Io(format!("failed to encode typed request: {error}"))
+        })?;
+        writeln!(self.writer, "{line}").map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        self.writer
+            .flush()
+            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        let mut response = String::new();
+        self.reader
+            .read_line(&mut response)
+            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        if response.is_empty() {
+            return Err(ElevatedIpcError::Io(
+                "elevated worker closed IPC without a response".into(),
+            ));
+        }
+        serde_json::from_str(&response)
+            .map_err(|error| ElevatedIpcError::Io(format!("invalid worker response: {error}")))
+    }
+}
+
+impl Drop for ElevatedIpcSession {
+    fn drop(&mut self) {
+        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+        let _ = std::fs::remove_file(&self.secret_path);
+    }
+}
+
+pub fn launch_authenticated_worker_session(
+    operation_id: &str,
+) -> Result<ElevatedIpcSession, ElevatedIpcError> {
+    use std::io::{BufRead, Write};
+
+    if operation_id.is_empty() {
+        return Err(ElevatedIpcError::Rejected(
+            "operation id must not be empty".into(),
+        ));
+    }
+    let secret = ipc_random_hex(32)?;
+    let unique = ipc_random_hex(8)?;
+    let secret_path = std::env::temp_dir().join(format!("wcleaner-ipc-{unique}.secret"));
+    std::fs::write(&secret_path, format!("{secret}\n"))
+        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+    let worker = launch_bundled_elevated_worker(&secret_path).map_err(ElevatedIpcError::Launch)?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let port = loop {
+        if let Ok(contents) = std::fs::read_to_string(&secret_path)
+            && let Some(port) = contents
+                .lines()
+                .nth(1)
+                .and_then(|line| line.parse::<u16>().ok())
+        {
+            break port;
+        }
+        if std::time::Instant::now() >= deadline || !worker.is_running() {
+            let _ = std::fs::remove_file(&secret_path);
+            return Err(ElevatedIpcError::Timeout);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+
+    let mut writer = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+    let reader_stream = writer
+        .try_clone()
+        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+    let mut reader = std::io::BufReader::new(reader_stream);
+    let hello = wcleaner_core::PrivilegedSessionHello {
+        protocol_version: wcleaner_core::PRIVILEGED_IPC_PROTOCOL_VERSION,
+        operation_id: operation_id.into(),
+        session_secret: secret,
+    };
+    let hello =
+        serde_json::to_string(&hello).map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+    writeln!(writer, "{hello}").map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+    writer
+        .flush()
+        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+    let mut response = String::new();
+    reader
+        .read_line(&mut response)
+        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+    let response_json: serde_json::Value =
+        serde_json::from_str(&response).map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+    if response_json.get("status").and_then(|value| value.as_str()) != Some("ready") {
+        let detail = response_json
+            .get("detail")
+            .and_then(|value| value.as_str())
+            .unwrap_or("worker rejected IPC session")
+            .to_string();
+        let _ = std::fs::remove_file(&secret_path);
+        return Err(ElevatedIpcError::Rejected(detail));
+    }
+    Ok(ElevatedIpcSession {
+        reader,
+        writer,
+        secret_path,
+        operation_id: operation_id.into(),
+        worker,
+    })
+}
+
+fn ipc_random_hex(byte_count: usize) -> Result<String, ElevatedIpcError> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = vec![0u8; byte_count];
+    // SAFETY: `bytes` is a valid writable buffer for exactly its length. A
+    // null algorithm handle with BCRYPT_USE_SYSTEM_PREFERRED_RNG selects the
+    // system-preferred random number generator.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(ElevatedIpcError::Crypto(format!(
+            "BCryptGenRandom status {status}"
+        )));
+    }
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 #[cfg(test)]
 mod registry_encoding_tests {
     use super::*;
@@ -1694,6 +1860,15 @@ mod registry_encoding_tests {
         assert_eq!(mixed.action, VendorUninstallAction::RepairOrModify);
         let ambiguous = parse_vendor_uninstall_command(r#"msiexec.exe {FIXTURE-GUID}"#).unwrap();
         assert_eq!(ambiguous.action, VendorUninstallAction::Ambiguous);
+    }
+
+    #[test]
+    fn ipc_randomness_has_expected_shape_and_changes() {
+        let first = ipc_random_hex(32).unwrap();
+        let second = ipc_random_hex(32).unwrap();
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, second);
+        assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
     }
 
     #[test]

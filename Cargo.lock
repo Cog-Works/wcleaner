@@ -4030,6 +4030,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde_json",
+ "tempfile",
  "tracing-subscriber",
  "wcleaner-core",
  "wcleaner-windows",
@@ -4087,6 +4088,7 @@ dependencies = [
 name = "wcleaner-windows"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
