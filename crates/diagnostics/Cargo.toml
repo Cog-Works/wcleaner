@@ -16,3 +16,4 @@ wcleaner-storage.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wcleaner-core.workspace = true

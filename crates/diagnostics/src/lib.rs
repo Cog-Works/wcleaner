@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use wcleaner_storage::OperationHistoryRecord;
+use wcleaner_storage::{OperationHistoryRecord, ReadOnlyStore};
 
 pub const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
 pub const OPERATION_HISTORY_SECTION_ID: &str = "operation-history";
@@ -108,6 +108,8 @@ pub enum DiagnosticError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Storage(#[from] wcleaner_storage::StorageError),
 }
 
 pub fn prepare_export(input: DiagnosticInput) -> Result<PreparedDiagnosticExport, DiagnosticError> {
@@ -164,6 +166,21 @@ pub fn write_approved_export(
     }
     std::fs::rename(&temporary, path)?;
     Ok(())
+}
+
+pub fn operation_history_section_from_store(
+    path: impl AsRef<Path>,
+    limit: usize,
+) -> Result<DiagnosticSection, DiagnosticError> {
+    let store = ReadOnlyStore::open_existing(path)?;
+    let records = store.operation_history(limit)?;
+    let unfinished_count = store.unfinished_operations()?.len();
+    let mut section = operation_history_section(&records);
+    section.entries.push(DiagnosticEntry::Text {
+        label: "unfinished-operation-count".into(),
+        value: unfinished_count.to_string(),
+    });
+    Ok(section)
 }
 
 pub fn operation_history_section(records: &[OperationHistoryRecord]) -> DiagnosticSection {
@@ -389,7 +406,8 @@ impl Redactor {
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
-    use wcleaner_storage::{OperationHistoryRecord, OperationItemRecord};
+    use wcleaner_core::{AccountScope, CleanupTarget, Module, OperationPlan, ScanIntensity};
+    use wcleaner_storage::{OperationHistoryRecord, OperationItemRecord, OperationState, Store};
 
     use super::*;
 
@@ -454,6 +472,49 @@ mod tests {
         let prepared = prepare_export(input()).unwrap();
         write_approved_export(&path, &prepared, &prepared.approval()).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), prepared.canonical_json());
+    }
+
+    fn storage_plan(id: &str) -> OperationPlan {
+        OperationPlan {
+            id: id.into(),
+            module: Module::DesktopUninstall,
+            account_scope: AccountScope::CurrentUser,
+            scan_intensity: Some(ScanIntensity::Safe),
+            targets: vec![CleanupTarget::File {
+                path: r"C:\Program Files\Fixture\secret.dll".into(),
+            }],
+            requested_by_sid: "S-1-5-user".into(),
+            created_epoch_seconds: 1,
+        }
+    }
+
+    #[test]
+    fn read_only_store_section_reads_snapshot_without_target_payloads() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("wcleaner.db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .record_operation(&storage_plan("op-readonly"), OperationState::Running, 20)
+                .unwrap();
+        }
+        let section = operation_history_section_from_store(&path, 10).unwrap();
+        let json = serde_json::to_string(&section).unwrap();
+        assert!(json.contains("op-readonly"));
+        assert!(json.contains("unfinished-operation-count"));
+        assert!(json.contains("\"value\":\"1\""));
+        assert!(json.contains("items=1 completed=0 failed=0"));
+        assert!(!json.contains("secret.dll"));
+        assert!(!json.contains("Program Files"));
+        assert!(!json.contains("S-1-5-user"));
+    }
+
+    #[test]
+    fn read_only_store_section_never_creates_missing_database() {
+        let directory = tempdir().unwrap();
+        let missing = directory.path().join("missing.db");
+        assert!(operation_history_section_from_store(&missing, 10).is_err());
+        assert!(!missing.exists());
     }
 
     #[test]
