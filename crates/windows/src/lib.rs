@@ -199,6 +199,11 @@ fn expand_profile_image_path(path: &str) -> String {
         ("%systemroot%", "SystemRoot"),
         ("%systemdrive%", "SystemDrive"),
         ("%windir%", "SystemRoot"),
+        ("%programfiles%", "ProgramFiles"),
+        ("%programfiles(x86)%", "ProgramFiles(x86)"),
+        ("%programdata%", "ProgramData"),
+        ("%appdata%", "APPDATA"),
+        ("%localappdata%", "LOCALAPPDATA"),
     ] {
         if let Some(value) = std::env::var_os(env_name) {
             expanded = replace_ascii_case_insensitive(
@@ -2759,6 +2764,7 @@ pub struct StartupEntry {
     pub registry_view: Option<RegistryView>,
     pub enabled: bool,
     pub enabled_detail: String,
+    pub publisher: Option<String>,
 }
 
 pub fn enumerate_startup_entries() -> Vec<StartupEntry> {
@@ -2818,6 +2824,7 @@ pub fn enumerate_startup_entries() -> Vec<StartupEntry> {
                 registry_view: Some(view.clone()),
                 enabled,
                 enabled_detail,
+                publisher: None,
             });
         }
     }
@@ -2859,12 +2866,14 @@ pub fn enumerate_startup_entries() -> Vec<StartupEntry> {
                 registry_view: None,
                 enabled: true,
                 enabled_detail: "startup folder entries are enabled while present".into(),
+                publisher: None,
             });
         }
     }
     entries.extend(service_startup_entries());
     entries.extend(scheduled_task_startup_entries());
     entries.sort_by_key(|entry| entry.name.to_lowercase());
+    enrich_startup_publishers(&mut entries);
     entries
 }
 
@@ -3242,6 +3251,7 @@ fn service_startup_entries() -> Vec<StartupEntry> {
                     registry_view: None,
                     enabled,
                     enabled_detail: start_detail.into(),
+                    publisher: None,
                 });
             }
         }
@@ -3391,6 +3401,7 @@ fn scheduled_task_entry(root: &std::path::Path, path: &std::path::Path) -> Optio
                 triggers.join(",")
             }
         ),
+        publisher: None,
     })
 }
 
@@ -3814,6 +3825,13 @@ fn file_version_company_name(path: &std::path::Path) -> Option<String> {
         utf16_query_string(&block, &format!(r"\StringFileInfo\{language}\CompanyName"))
             .filter(|company| !company.trim().is_empty())
     })
+}
+
+fn enrich_startup_publishers(entries: &mut [StartupEntry]) {
+    for entry in entries {
+        entry.publisher = service_executable_path(&entry.command)
+            .and_then(|path| file_version_company_name(&path));
+    }
 }
 
 fn enrich_service_publishers(entries: &mut [ServiceEntry]) {

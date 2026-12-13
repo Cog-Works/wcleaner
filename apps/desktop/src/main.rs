@@ -1423,6 +1423,9 @@ fn autoruns_list(
     let filtered = entries
         .iter()
         .filter(|entry| {
+            !entry.source.starts_with("service:") && !entry.source.starts_with("scheduled-task:")
+        })
+        .filter(|entry| {
             search.is_empty()
                 || entry.name.to_lowercase().contains(search)
                 || entry.command.to_lowercase().contains(search)
@@ -1488,7 +1491,14 @@ fn autoruns_list(
                     .w_full()
                     .gap(2.)
                     .child(text(entry.name).text_size(15.))
-                    .child(text(entry.command).text_size(12.)),
+                    .child(
+                        text(if let Some(publisher) = entry.publisher {
+                            format!("{publisher} · {}", entry.command)
+                        } else {
+                            entry.command
+                        })
+                        .text_size(12.),
+                    ),
             )
             .child(
                 text(if entry.enabled { "Enabled" } else { "Disabled" })
