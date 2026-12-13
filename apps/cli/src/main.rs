@@ -225,6 +225,16 @@ enum BackupCommand {
         #[arg(long)]
         vault: Option<PathBuf>,
     },
+    OperationDetails {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        include_targets: bool,
+    },
     VerifyFile {
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -3248,6 +3258,38 @@ fn run() -> anyhow::Result<()> {
                     "corrupt_registry_backup_count": registry.corrupt_backup_ids.len(),
                     "vault_file_bytes": vault_bytes,
                     "configuration_environment_variable": "WCLEANER_BACKUP_VAULT",
+                }))?
+            );
+        }
+        Command::Backup {
+            command:
+                BackupCommand::OperationDetails {
+                    vault,
+                    database,
+                    operation_id,
+                    include_targets,
+                },
+        } => {
+            let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
+                .map_err(|error| target_invalid(error.to_string()))?;
+            let record = store
+                .operation_history_record(&operation_id)?
+                .ok_or_else(|| {
+                    target_invalid(format!("operation id not found in history: {operation_id}"))
+                })?;
+            let mut output = export_history(&[record], include_targets);
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            attach_backup_links(&mut output, &vault)?;
+            let files = wcleaner_backup::list_file_backups(&vault)?;
+            let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "operation": output[0],
+                    "file_backups": files.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
+                    "registry_backups": registry.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
+                    "vendor_changes_reversible": false,
+                    "read_only": true,
                 }))?
             );
         }

@@ -6,12 +6,12 @@ Implemented:
 - File backups support selective restore by vault-relative path. A subset can be restored first and disjoint remainder later; unknown selections fail before any restore output is created.
 - Existing root directories are accepted only for explicit selective directory restores. Existing root files and nested target files/links conflict before any selected payload is copied, are never replaced, and all detected file conflicts are returned together through the CLI's structured target/error output rather than stopping at the first conflict.
 - Manual purge is typed by validated backup ID and requires explicit CLI confirmation.
-- CLI surface: `backup list-files`, `backup list-registry`, `backup storage-info`, `backup verify-file`, `backup verify-registry`, `backup restore-file`, `backup restore-registry`, `backup purge-file`, `backup purge-registry`, and `backup purge-older-than`.
+- CLI surface: `backup list-files`, `backup list-registry`, `backup storage-info`, `backup operation-details`, `backup verify-file`, `backup verify-registry`, `backup restore-file`, `backup restore-registry`, `backup purge-file`, `backup purge-registry`, and `backup purge-older-than`.
 - Registry restoration continues to verify snapshot hash, machine identity, and typed values before mutation.
 
 Explicit gaps:
 
-- No zgx Backup Manager restore/purge actions, retention policy controls, storage settings UI, typed per-operation vault binding, or operation-journal linking exists yet.
+- No zgx Backup Manager restore/purge actions, retention policy controls, storage settings UI, or typed per-operation vault binding exists yet.
 - Full-key registry restoration remains broad by design. Selective registry-value backups restore only approved values and preserve siblings; values absent when backed up are removed if they reappear before restore. The absence-restore behavior is covered by adapter-level tests, while live registry round-trip evidence remains disposable-VM validation.
 - Vendor uninstaller changes remain separate and are not represented as reversible backup entries.
 - CLI restore runs in the invoking security context. Production rollback should route through the authenticated elevated worker when elevated ownership or ACL restoration is required.
@@ -27,3 +27,4 @@ Registry backup manifests now distinguish full-key format records from selective
 
 Purge commands now accept `--database` (default `%LOCALAPPDATA%\WCleaner\history.db`, with local-file fallback when `LOCALAPPDATA` is unavailable) and scan unfinished operation records for nested backup-ID fields. Age-based purge skips those active recovery backups and reports them as retained; manual purge of one active backup fails before vault mutation. Missing database files mean no known active operations, so operators restoring from a non-default database must pass the correct `--database`; an existing but unreadable/corrupt database fails closed. Unit evidence covers nested payload discovery and shows completing the operation releases the protection.
 
+`backup operation-details` is a read-only Backup Manager/history join: it resolves one exact operation ID through `ReadOnlyStore`, redacts target details unless `--include-targets` is explicit, attaches verified file/registry backup manifests for that operation, and explicitly marks vendor uninstaller changes as not reversible. Missing/corrupt history fails before vault mutation; Windows Server 2022 x64 negative evidence for a missing database exited 4 with structured `target_invalid`.
