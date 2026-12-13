@@ -142,6 +142,8 @@ pub struct KernelFileEvent {
     pub parent_process_id: Option<u32>,
     pub process_sequence_number: Option<u64>,
     pub parent_process_sequence_number: Option<u64>,
+    pub process_token_elevation_type: Option<u32>,
+    pub process_token_is_elevated: Option<bool>,
     pub image_name: Option<String>,
     pub status: Option<u32>,
     pub disposition: Option<u32>,
@@ -533,6 +535,19 @@ pub fn infer_process_roles(
 ) -> BTreeMap<u32, ProcessRole> {
     let root_identity = normalize_path_identity(&install_root.display().to_string());
     let reused_process_ids = process_ids_with_reuse(events);
+    let mut process_starts = BTreeMap::new();
+    for event in events {
+        if event.provider != KERNEL_PROCESS_PROVIDER || event.event_id != 1 {
+            continue;
+        }
+        let Some(subject) = event.subject_process_id else {
+            continue;
+        };
+        if reused_process_ids.contains(&subject) {
+            continue;
+        }
+        process_starts.entry(subject).or_insert(event);
+    }
     let mut roles = seed_roles
         .iter()
         .filter(|(process_id, _)| !reused_process_ids.contains(*process_id))
@@ -567,6 +582,12 @@ pub fn infer_process_roles(
             {
                 continue;
             }
+            if process_starts
+                .get(&parent)
+                .is_some_and(|parent_start| process_token_privilege_differs(event, parent_start))
+            {
+                continue;
+            }
             let inferred = if image_is_installed {
                 Some(ProcessRole::FirstLaunch)
             } else {
@@ -586,6 +607,18 @@ pub fn infer_process_roles(
         }
     }
     roles
+}
+
+fn process_token_privilege_differs(
+    subject_start: &KernelFileEvent,
+    parent_start: &KernelFileEvent,
+) -> bool {
+    (subject_start.process_token_elevation_type.is_some()
+        && parent_start.process_token_elevation_type.is_some()
+        && subject_start.process_token_elevation_type != parent_start.process_token_elevation_type)
+        || (subject_start.process_token_is_elevated.is_some()
+            && parent_start.process_token_is_elevated.is_some()
+            && subject_start.process_token_is_elevated != parent_start.process_token_is_elevated)
 }
 
 fn is_script_interpreter_image(image_name: &str) -> bool {
@@ -654,6 +687,10 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             .or_else(|| event_data_u64(event_node, "SequenceNumber"));
         let parent_process_sequence_number =
             event_data_u64(event_node, "ParentProcessSequenceNumber");
+        let process_token_elevation_type = event_data_u64(event_node, "ProcessTokenElevationType")
+            .and_then(|value| u32::try_from(value).ok());
+        let process_token_is_elevated =
+            event_data_u64(event_node, "ProcessTokenIsElevated").map(|value| value != 0);
         let image_name = event_data_text(event_node, "ImageName");
         parsed.events.push(KernelFileEvent {
             provider,
@@ -666,6 +703,8 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
             parent_process_id,
             process_sequence_number,
             parent_process_sequence_number,
+            process_token_elevation_type,
+            process_token_is_elevated,
             image_name,
             status: event_data_status(event_node, "Status"),
             disposition: event_data_status(event_node, "Disposition"),
@@ -1521,14 +1560,44 @@ mod tests {
     }
 
     #[test]
+    fn token_elevation_mismatch_blocks_role_inheritance() {
+        let process_start = |subject, parent, elevation_type, elevated| KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            subject_process_id: Some(subject),
+            parent_process_id: Some(parent),
+            process_token_elevation_type: Some(elevation_type),
+            process_token_is_elevated: Some(elevated),
+            image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            process_start(1, 0, 3, false),
+            process_start(42, 1, 2, true),
+            process_start(43, 1, 3, false),
+            process_start(44, 42, 3, false),
+        ];
+        let roles = infer_process_roles(
+            &events,
+            &BTreeMap::from([(1, ProcessRole::Installer)]),
+            Path::new("C:/Fixture"),
+        );
+        assert!(!roles.contains_key(&42));
+        assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
+        assert!(!roles.contains_key(&44));
+    }
+
+    #[test]
     fn tracerpt_xml_extracts_process_sequence_numbers() {
-        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Kernel-Process" /><EventID>1</EventID><Execution ProcessID="1" ThreadID="84" /></System><EventData><Data Name="ProcessID">       42</Data><Data Name="ParentProcessID">       1</Data><Data Name="ProcessSequenceNumber">       700</Data><Data Name="ParentProcessSequenceNumber">       100</Data><Data Name="ImageName">\Device\HarddiskVolume3\Fixture\app.exe</Data></EventData></Event></Events>"##;
+        let xml = r##"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Kernel-Process" /><EventID>1</EventID><Execution ProcessID="1" ThreadID="84" /></System><EventData><Data Name="ProcessID">       42</Data><Data Name="ParentProcessID">       1</Data><Data Name="ProcessSequenceNumber">       700</Data><Data Name="ParentProcessSequenceNumber">       100</Data><Data Name="ProcessTokenElevationType">       2</Data><Data Name="ProcessTokenIsElevated">       1</Data><Data Name="ImageName">\Device\HarddiskVolume3\Fixture\app.exe</Data></EventData></Event></Events>"##;
         let events = parse_tracerpt_xml(xml).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].subject_process_id, Some(42));
         assert_eq!(events[0].parent_process_id, Some(1));
         assert_eq!(events[0].process_sequence_number, Some(700));
         assert_eq!(events[0].parent_process_sequence_number, Some(100));
+        assert_eq!(events[0].process_token_elevation_type, Some(2));
+        assert_eq!(events[0].process_token_is_elevated, Some(true));
     }
 
     #[test]
