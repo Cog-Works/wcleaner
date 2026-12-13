@@ -183,6 +183,26 @@ enum BackupCommand {
     },
 }
 
+fn junk_candidate_meets_age(
+    candidate: &wcleaner_scanner::FileCandidate,
+    min_age_days: Option<u64>,
+) -> bool {
+    let Some(days) = min_age_days else {
+        return true;
+    };
+    let minimum_age = std::time::Duration::from_secs(days.saturating_mul(24 * 60 * 60));
+    let Ok(metadata) = std::fs::symlink_metadata(&candidate.path) else {
+        return false;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    modified
+        .elapsed()
+        .map(|age| age >= minimum_age)
+        .unwrap_or(false)
+}
+
 fn infer_junk_account_scope(roots: &[PathBuf]) -> wcleaner_core::AccountScope {
     let machine_roots = [r"C:\Windows", r"C:\ProgramData"];
     if roots.iter().any(|root| {
@@ -240,6 +260,8 @@ enum JunkCommand {
         max_depth: usize,
         #[arg(long, default_value_t = 50_000)]
         max_entries: usize,
+        #[arg(long)]
+        min_age_days: Option<u64>,
     },
     Clean {
         #[arg(long)]
@@ -252,6 +274,8 @@ enum JunkCommand {
         max_depth: usize,
         #[arg(long, default_value_t = 50_000)]
         max_entries: usize,
+        #[arg(long)]
+        min_age_days: Option<u64>,
         #[arg(long)]
         database: PathBuf,
         #[arg(long)]
@@ -1742,6 +1766,7 @@ fn main() -> anyhow::Result<()> {
                     exclusions,
                     max_depth,
                     max_entries,
+                    min_age_days,
                     database,
                     approve,
                     approve_automatic_cleanup,
@@ -1795,6 +1820,7 @@ fn main() -> anyhow::Result<()> {
                     .map(|name| name.to_string_lossy())
                     .unwrap_or_default();
                 candidate.logical_bytes > 0
+                    && junk_candidate_meets_age(candidate, min_age_days)
                     && patterns
                         .iter()
                         .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
@@ -1875,6 +1901,7 @@ fn main() -> anyhow::Result<()> {
                     exclusions,
                     max_depth,
                     max_entries,
+                    min_age_days,
                 },
         } => {
             let roots = if root.is_empty() {
@@ -1922,6 +1949,7 @@ fn main() -> anyhow::Result<()> {
                         .map(|name| name.to_string_lossy())
                         .unwrap_or_default();
                     candidate.logical_bytes > 0
+                        && junk_candidate_meets_age(candidate, min_age_days)
                         && patterns
                             .iter()
                             .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
@@ -1935,6 +1963,7 @@ fn main() -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "roots": roots,
                     "patterns": patterns,
+                    "min_age_days": min_age_days,
                     "exclusions": exclusions,
                     "candidates": candidates,
                     "candidate_count": candidates.len(),
