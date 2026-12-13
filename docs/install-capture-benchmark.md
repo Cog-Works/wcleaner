@@ -10,6 +10,7 @@
 - Windows Event Tracing capture through the built-in `logman` and `tracerpt` tools using `Microsoft-Windows-Kernel-File` plus `Microsoft-Windows-Kernel-Process`.
 - Parsing of tracerpt XML, including trace-header `EventsLost` and `BuffersLost` fields.
 - Conservative incomplete-trace fallback decisions.
+- Versioned capture-session state markers: the benchmark writes an active marker before starting ETW and finalizes it only after the trace is stopped, exported, and parsed. Missing, malformed, unsupported, or still-active markers are treated conservatively as interrupted captures requiring snapshot reconciliation.
 - A synthetic benchmark runner that uses the current process as the installer and separate helper processes as child, first-launch, and unrelated-noise writers. The child helper launches a nested grandchild writer to exercise process-tree attribution; the first-launch helper is copied beneath the install root and is classified from its process-start image path rather than a manually seeded role.
 
 ## Local measurement
@@ -43,7 +44,7 @@ Chosen direction for WC-50 design: use ETW as the primary monitored-install capt
 ## Incomplete-trace fallback
 
 - Complete trace: eligible for WC-51 normalization as a trace candidate.
-- Dropped events or missing restart boundary: require snapshot reconciliation; automatic replay remains blocked until reconciliation proves completeness.
+- Dropped events, missing capture-finalization state, or missing restart boundary: require snapshot reconciliation; automatic replay remains blocked until reconciliation proves completeness.
 - Cancelled capture: discard the capture; cancellation must never produce a successful install trace.
 
 ## Running the prototype
@@ -53,12 +54,12 @@ wcleaner-capture-benchmark run-synthetic --root <EMPTY_DIR> --output <REPORT_JSO
 wcleaner-capture-benchmark run-synthetic --root <EMPTY_DIR> --output <REPORT_JSON> --bulk-files 500
 ```
 
-The first form defaults to 100 installer bulk files. The root must be absent or empty. The runner creates only fixed synthetic directories beneath it. It starts and stops a uniquely named ETW session and makes a best-effort session cleanup. ETL/XML output can contain file paths from unrelated system activity because kernel tracing is system-wide; treat those files as sensitive diagnostics and do not commit them.
+The first form defaults to 100 installer bulk files. The root must be absent or empty. The runner creates only fixed synthetic directories beneath it. It starts and stops a uniquely named ETW session, writes a capture session-state JSON marker beside the ETL output, and makes a best-effort session cleanup. ETL/XML output can contain file paths from unrelated system activity because kernel tracing is system-wide; treat those files as sensitive diagnostics and do not commit them.
 
 ## Remaining WC-06 gaps
 
 - Registry capture is not implemented; the prototype covers kernel file events only.
-- No real nested installer, reboot boundary, large installer workload, or high-load dropped-event run has been measured.
+- No real nested installer, reboot/power-loss boundary, large installer workload, or high-load dropped-event run has been measured. The recovery marker logic is implemented and smoke-tested, but it is prototype state rather than a production crash-durable journal.
 - Wall-clock overhead now has a synthetic 500-file data point but still needs a real installer fixture corpus and repeated runs before it can guide production limits.
 - Event correlation uses kernel process-start parentage and image-path containment for the synthetic first launch, but does not yet distinguish install-phase execution from post-install first launch or handle process-id reuse, elevated broker boundaries, or script interpreters.
 - No production capture session, ETW parser, cancellation path, privilege model, or WC-51 normalization integration exists.

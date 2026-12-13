@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -10,6 +10,7 @@ use wcleaner_scanner::{FileSystemSnapshotDiff, diff_file_snapshots, snapshot_fil
 pub const CAPTURE_BENCHMARK_SCHEMA_VERSION: u32 = 1;
 pub const KERNEL_FILE_PROVIDER: &str = "Microsoft-Windows-Kernel-File";
 pub const KERNEL_PROCESS_PROVIDER: &str = "Microsoft-Windows-Kernel-Process";
+pub const CAPTURE_SESSION_STATE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -144,6 +145,32 @@ pub struct ParsedKernelTrace {
     pub events: Vec<KernelFileEvent>,
     pub events_lost: u64,
     pub buffers_lost: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureSessionStatus {
+    Active,
+    Finalized,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureSessionState {
+    pub schema_version: u32,
+    pub session_name: String,
+    pub owner_process_id: u32,
+    pub started_epoch_seconds: u64,
+    pub status: CaptureSessionStatus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureSessionRecovery {
+    NoState,
+    Finalized,
+    InterruptedRequiresSnapshotReconciliation,
+    CancelledDiscard,
 }
 
 #[derive(Debug, Error)]
@@ -415,10 +442,71 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedKernelTrace, Captu
     Ok(parsed)
 }
 
+pub fn capture_session_state_path(etl_path: &Path) -> PathBuf {
+    etl_path.with_extension("session-state.json")
+}
+
+pub fn write_capture_session_state(
+    path: &Path,
+    state: &CaptureSessionState,
+) -> Result<(), CaptureBenchmarkError> {
+    if state.schema_version != CAPTURE_SESSION_STATE_SCHEMA_VERSION
+        || state.session_name.trim().is_empty()
+    {
+        return Err(CaptureBenchmarkError::InvalidInput(
+            "capture session state has an unsupported schema or empty session name".into(),
+        ));
+    }
+    validate_session_name(&state.session_name)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(state)?)?;
+    Ok(())
+}
+
+pub fn inspect_capture_session_state(
+    path: &Path,
+) -> Result<CaptureSessionRecovery, CaptureBenchmarkError> {
+    if !path.exists() {
+        return Ok(CaptureSessionRecovery::NoState);
+    }
+    let state: CaptureSessionState = match serde_json::from_slice(&std::fs::read(path)?) {
+        Ok(state) => state,
+        Err(_) => return Ok(CaptureSessionRecovery::InterruptedRequiresSnapshotReconciliation),
+    };
+    if state.schema_version != CAPTURE_SESSION_STATE_SCHEMA_VERSION
+        || state.session_name.trim().is_empty()
+    {
+        return Ok(CaptureSessionRecovery::InterruptedRequiresSnapshotReconciliation);
+    }
+    Ok(match state.status {
+        CaptureSessionStatus::Active => {
+            CaptureSessionRecovery::InterruptedRequiresSnapshotReconciliation
+        }
+        CaptureSessionStatus::Finalized => CaptureSessionRecovery::Finalized,
+        CaptureSessionStatus::Cancelled => CaptureSessionRecovery::CancelledDiscard,
+    })
+}
+
 pub fn capture_kernel_file_events<T, F>(
     session_name: &str,
     etl_path: &Path,
     xml_path: &Path,
+    operation: F,
+) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
+where
+    F: FnOnce() -> Result<T, CaptureBenchmarkError>,
+{
+    let state_path = capture_session_state_path(etl_path);
+    capture_kernel_file_events_with_state(session_name, etl_path, xml_path, &state_path, operation)
+}
+
+pub fn capture_kernel_file_events_with_state<T, F>(
+    session_name: &str,
+    etl_path: &Path,
+    xml_path: &Path,
+    state_path: &Path,
     operation: F,
 ) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
 where
@@ -431,6 +519,19 @@ where
     if let Some(parent) = xml_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    write_capture_session_state(
+        state_path,
+        &CaptureSessionState {
+            schema_version: CAPTURE_SESSION_STATE_SCHEMA_VERSION,
+            session_name: session_name.into(),
+            owner_process_id: std::process::id(),
+            started_epoch_seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or_default(),
+            status: CaptureSessionStatus::Active,
+        },
+    )?;
     let providers_path = etl_path.with_extension("providers.txt");
     std::fs::write(
         &providers_path,
@@ -469,7 +570,11 @@ where
         ],
     )?;
     let xml = std::fs::read_to_string(xml_path)?;
-    Ok((operation_output, parse_tracerpt_xml_detailed(&xml)?))
+    let parsed = parse_tracerpt_xml_detailed(&xml)?;
+    let mut finalized: CaptureSessionState = serde_json::from_slice(&std::fs::read(state_path)?)?;
+    finalized.status = CaptureSessionStatus::Finalized;
+    write_capture_session_state(state_path, &finalized)?;
+    Ok((operation_output, parsed))
 }
 
 pub fn synthetic_ground_truth() -> Vec<KnownInstallOperation> {
@@ -903,5 +1008,46 @@ mod tests {
         );
         assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
         assert_eq!(roles.get(&44), Some(&ProcessRole::FirstLaunch));
+    }
+
+    #[test]
+    fn capture_session_state_distinguishes_finalized_active_cancelled_and_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("capture.session-state.json");
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::NoState
+        );
+        let mut state = CaptureSessionState {
+            schema_version: CAPTURE_SESSION_STATE_SCHEMA_VERSION,
+            session_name: "wc-capture-test".into(),
+            owner_process_id: 1,
+            started_epoch_seconds: 10,
+            status: CaptureSessionStatus::Active,
+        };
+        write_capture_session_state(&state_path, &state).unwrap();
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::InterruptedRequiresSnapshotReconciliation
+        );
+        state.status = CaptureSessionStatus::Finalized;
+        write_capture_session_state(&state_path, &state).unwrap();
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::Finalized
+        );
+        state.status = CaptureSessionStatus::Cancelled;
+        write_capture_session_state(&state_path, &state).unwrap();
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::CancelledDiscard
+        );
+        state.schema_version = 99;
+        assert!(write_capture_session_state(&state_path, &state).is_err());
+        std::fs::write(&state_path, b"partial-json").unwrap();
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::InterruptedRequiresSnapshotReconciliation
+        );
     }
 }

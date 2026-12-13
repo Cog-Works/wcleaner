@@ -4,8 +4,9 @@ use std::process::Command as ProcessCommand;
 
 use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
-    CaptureBenchmarkError, CaptureComparisonInput, ProcessRole, TraceCompleteness,
-    capture_kernel_file_events, compare_snapshot_with_events, measure_wall_clock,
+    CaptureBenchmarkError, CaptureComparisonInput, CaptureSessionRecovery, ProcessRole,
+    TraceCompleteness, capture_kernel_file_events, capture_session_state_path,
+    compare_snapshot_with_events, inspect_capture_session_state, measure_wall_clock,
     synthetic_ground_truth_with_bulk, synthetic_paths,
 };
 
@@ -87,10 +88,20 @@ fn run_synthetic(
         .map(|metadata| metadata.len())
         .unwrap_or(0);
     let dropped_events = trace.events_lost.saturating_add(trace.buffers_lost);
-    let completeness = if dropped_events == 0 {
-        TraceCompleteness::Complete
-    } else {
-        TraceCompleteness::EventsDropped { dropped_events }
+    let recovery = inspect_capture_session_state(&capture_session_state_path(&etl_path))?;
+    let completeness = match recovery {
+        CaptureSessionRecovery::NoState
+        | CaptureSessionRecovery::InterruptedRequiresSnapshotReconciliation => {
+            TraceCompleteness::RestartBoundaryMissing
+        }
+        CaptureSessionRecovery::CancelledDiscard => TraceCompleteness::Cancelled,
+        CaptureSessionRecovery::Finalized => {
+            if dropped_events == 0 {
+                TraceCompleteness::Complete
+            } else {
+                TraceCompleteness::EventsDropped { dropped_events }
+            }
+        }
     };
     let ground_truth = synthetic_ground_truth_with_bulk(bulk_files);
     let report = compare_snapshot_with_events(CaptureComparisonInput {
