@@ -76,3 +76,5 @@ The same machine-readable failure classification now applies to secure erasure, 
 `inventory remove-list-entry --stable-id <id> --approve` removes only the registry uninstall listing after identity revalidation and full-key backup; it never uninstalls the program.
 
 `inventory rename --stable-id <id> --new-name <name> --approve` renames only the registry listing DisplayName after identity revalidation, selective backup, and post-write verification; it never modifies the program.
+
+`inventory change`/`inventory repair --stable-id <id> [--launch]` resolve vendor modify/repair commands read-only and only spawn the unelevated vendor flow after explicit `--launch` consent.

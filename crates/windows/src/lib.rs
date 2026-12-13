@@ -2803,6 +2803,69 @@ pub enum VendorUninstallPlanError {
     TargetChanged(String),
 }
 
+pub fn validate_vendor_maintenance_command(
+    command: &str,
+) -> Result<VendorUninstallCommand, String> {
+    let parsed = parse_vendor_uninstall_command(command).map_err(|error| error.to_string())?;
+    let executable = std::path::Path::new(&parsed.program);
+    let file_name = executable
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let blocked_interpreters = [
+        "cmd.exe",
+        "cmd",
+        "powershell.exe",
+        "powershell",
+        "pwsh.exe",
+        "pwsh",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+    ];
+    if blocked_interpreters.contains(&file_name.as_str()) {
+        return Err("maintenance command uses a scripting or DLL interpreter".into());
+    }
+    if !parsed.windows_installer {
+        if file_name != "msiexec.exe" && file_name != "msiexec" && !file_name.ends_with(".exe") {
+            return Err("maintenance program is not an executable".into());
+        }
+        if !executable.is_absolute() {
+            return Err("maintenance program path is not absolute".into());
+        }
+        if !executable.is_file() {
+            return Err(
+                "maintenance program path does not exist in the current machine state".into(),
+            );
+        }
+    }
+    Ok(parsed)
+}
+
+pub fn launch_vendor_maintenance_program(
+    program: &str,
+    arguments: &[String],
+) -> Result<u32, String> {
+    let executable = if std::path::Path::new(program).is_absolute() {
+        program.to_string()
+    } else {
+        std::path::Path::new(r"C:\Windows\System32")
+            .join(program)
+            .display()
+            .to_string()
+    };
+    let child = std::process::Command::new(&executable)
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("failed to launch vendor maintenance program: {error}"))?;
+    Ok(child.id())
+}
+
 pub fn resolve_vendor_uninstall_invocation(
     entries: &[InstallEntry],
     stable_id: &str,

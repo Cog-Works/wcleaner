@@ -1047,6 +1047,18 @@ enum InventoryCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
+    Change {
+        #[arg(long)]
+        stable_id: String,
+        #[arg(long)]
+        launch: bool,
+    },
+    Repair {
+        #[arg(long)]
+        stable_id: String,
+        #[arg(long)]
+        launch: bool,
+    },
     List {
         #[arg(long)]
         include_hidden: bool,
@@ -2978,6 +2990,116 @@ fn run() -> anyhow::Result<()> {
                 "does_not_uninstall": true,
                 "warning": "only the registry listing DisplayName changed; program files and registration are otherwise untouched",
                 "execution": report,
+            }))?;
+        }
+        Command::Inventory {
+            command: InventoryCommand::Change { stable_id, launch },
+        } => {
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let matches = entries
+                .iter()
+                .filter(|entry| entry.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(target_invalid(format!(
+                    "stable install ID must resolve to exactly one entry, found {}",
+                    matches.len()
+                )));
+            }
+            let entry = matches[0];
+            let metadata = wcleaner_windows::program_details_metadata(entry);
+            if metadata.no_modify == Some(true) {
+                return Err(target_invalid(format!(
+                    "install entry {stable_id} is marked NoModify; change is disabled by the vendor"
+                )));
+            }
+            let modify_path = metadata.modify_path.clone().ok_or_else(|| {
+                target_invalid(format!(
+                    "install entry {stable_id} has no ModifyPath; change is unsupported"
+                ))
+            })?;
+            let parsed = wcleaner_windows::validate_vendor_maintenance_command(&modify_path)
+                .map_err(target_invalid)?;
+            let launched_pid = if launch {
+                Some(
+                    wcleaner_windows::launch_vendor_maintenance_program(
+                        &parsed.program,
+                        &parsed.arguments,
+                    )
+                    .map_err(|error| anyhow::anyhow!(error))?,
+                )
+            } else {
+                None
+            };
+            print_operation_output(&serde_json::json!({
+                "stable_id": stable_id,
+                "display_name": entry.display_name,
+                "modify_path": modify_path,
+                "program": parsed.program,
+                "arguments": parsed.arguments,
+                "launch_consent_required": true,
+                "launched": launch,
+                "launched_pid": launched_pid,
+                "unelevated_vendor_flow": true,
+                "note": "the vendor program controls its own elevation and modification flow",
+            }))?;
+        }
+        Command::Inventory {
+            command: InventoryCommand::Repair { stable_id, launch },
+        } => {
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let matches = entries
+                .iter()
+                .filter(|entry| entry.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(target_invalid(format!(
+                    "stable install ID must resolve to exactly one entry, found {}",
+                    matches.len()
+                )));
+            }
+            let entry = matches[0];
+            let metadata = wcleaner_windows::program_details_metadata(entry);
+            if metadata.no_repair == Some(true) {
+                return Err(target_invalid(format!(
+                    "install entry {stable_id} is marked NoRepair; repair is disabled by the vendor"
+                )));
+            }
+            if metadata.windows_installer != Some(true) {
+                return Err(target_invalid(format!(
+                    "install entry {stable_id} is not a Windows Installer package; automatic repair is unsupported"
+                )));
+            }
+            let product_id = entry.product_id.clone().ok_or_else(|| {
+                target_invalid(format!(
+                    "install entry {stable_id} has no product ID for MSI repair"
+                ))
+            })?;
+            let command = format!("msiexec.exe /f {product_id}");
+            let parsed = wcleaner_windows::validate_vendor_maintenance_command(&command)
+                .map_err(target_invalid)?;
+            let launched_pid = if launch {
+                Some(
+                    wcleaner_windows::launch_vendor_maintenance_program(
+                        &parsed.program,
+                        &parsed.arguments,
+                    )
+                    .map_err(|error| anyhow::anyhow!(error))?,
+                )
+            } else {
+                None
+            };
+            print_operation_output(&serde_json::json!({
+                "stable_id": stable_id,
+                "display_name": entry.display_name,
+                "repair_command": command,
+                "program": parsed.program,
+                "arguments": parsed.arguments,
+                "launch_consent_required": true,
+                "launched": launch,
+                "launched_pid": launched_pid,
+                "unelevated_vendor_flow": true,
+                "note": "the vendor program controls its own elevation and repair flow",
             }))?;
         }
         Command::Inventory {
