@@ -45,28 +45,59 @@ impl From<&InstallEntry> for InventoryExportRow {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WildcardToken {
+    Literal(char),
+    AnySingle,
+    AnyMany,
+}
+
+fn wildcard_tokens(pattern: &str) -> Vec<WildcardToken> {
+    let mut tokens = Vec::new();
+    let mut escaped = false;
+    for character in pattern.chars() {
+        if escaped {
+            tokens.push(WildcardToken::Literal(character));
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '*' {
+            tokens.push(WildcardToken::AnyMany);
+        } else if character == '?' {
+            tokens.push(WildcardToken::AnySingle);
+        } else {
+            tokens.push(WildcardToken::Literal(character));
+        }
+    }
+    if escaped {
+        tokens.push(WildcardToken::Literal('\\'));
+    }
+    tokens
+}
 pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let text = text.to_lowercase().chars().collect::<Vec<_>>();
-    let pattern_lower = pattern.to_lowercase().chars().collect::<Vec<_>>();
-    let mut dp = vec![vec![false; text.len() + 1]; pattern_lower.len() + 1];
+    let pattern_tokens = wildcard_tokens(&pattern.to_lowercase());
+    let mut dp = vec![vec![false; text.len() + 1]; pattern_tokens.len() + 1];
     dp[0][0] = true;
-    for pattern_index in 1..=pattern_lower.len() {
-        if pattern_lower[pattern_index - 1] == '*' {
+    for pattern_index in 1..=pattern_tokens.len() {
+        if pattern_tokens[pattern_index - 1] == WildcardToken::AnyMany {
             dp[pattern_index][0] = dp[pattern_index - 1][0];
         }
     }
-    for pattern_index in 1..=pattern_lower.len() {
+    for pattern_index in 1..=pattern_tokens.len() {
         for text_index in 1..=text.len() {
-            dp[pattern_index][text_index] = match pattern_lower[pattern_index - 1] {
-                '*' => dp[pattern_index - 1][text_index] || dp[pattern_index][text_index - 1],
-                '?' => dp[pattern_index - 1][text_index - 1],
-                character => {
+            dp[pattern_index][text_index] = match pattern_tokens[pattern_index - 1] {
+                WildcardToken::AnyMany => {
+                    dp[pattern_index - 1][text_index] || dp[pattern_index][text_index - 1]
+                }
+                WildcardToken::AnySingle => dp[pattern_index - 1][text_index - 1],
+                WildcardToken::Literal(character) => {
                     dp[pattern_index - 1][text_index - 1] && character == text[text_index - 1]
                 }
             };
         }
     }
-    dp[pattern_lower.len()][text.len()]
+    dp[pattern_tokens.len()][text.len()]
 }
 
 pub fn inventory_rows(entries: &[InstallEntry]) -> Vec<InventoryExportRow> {
@@ -216,6 +247,16 @@ mod tests {
         assert!(wildcard_matches("fixture", "FIXTURE"));
         assert!(!wildcard_matches("fixture", "other"));
         assert!(wildcard_matches("*", ""));
+    }
+
+    #[test]
+    fn wildcard_matching_supports_unicode_and_escaped_literals() {
+        assert!(wildcard_matches("micro*", "Microsoft Edge"));
+        assert!(wildcard_matches("????", "éåøü"));
+        assert!(wildcard_matches(r"literal\*", "literal*"));
+        assert!(wildcard_matches(r"literal\?", "literal?"));
+        assert!(wildcard_matches(r"literal\\", "literal\\"));
+        assert!(!wildcard_matches(r"literal\*", "literalx"));
     }
 
     #[test]
