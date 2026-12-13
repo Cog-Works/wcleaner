@@ -351,21 +351,23 @@ fn execute_vendor_uninstall_stage_with_mode(
                     &serde_json::json!({"error": error, "stage":"vendor_uninstall"}),
                     now_epoch_seconds + 2,
                 )?;
-                store.update_operation_state(
-                    &plan.id,
-                    OperationState::Failed,
-                    &serde_json::json!({"reason":"vendor uninstall failed"}),
-                    now_epoch_seconds + 3,
-                )?;
                 report.failed_items += 1;
-                return Ok(report);
             }
         }
     }
+    let final_state = if report.failed_items == 0 {
+        OperationState::Completed
+    } else {
+        OperationState::Failed
+    };
     store.update_operation_state(
         &plan.id,
-        OperationState::Completed,
-        &serde_json::json!({"stage":"vendor_uninstall"}),
+        final_state,
+        &serde_json::json!({
+            "stage":"vendor_uninstall",
+            "failed_items": report.failed_items,
+            "completed_items": report.completed_items,
+        }),
         now_epoch_seconds + 3,
     )?;
     Ok(report)
@@ -838,6 +840,7 @@ mod tests {
         calls: usize,
         stable_ids: Vec<String>,
         fail: bool,
+        fail_on: Option<String>,
         reboot_required: bool,
     }
 
@@ -845,7 +848,7 @@ mod tests {
         fn run_vendor_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String> {
             self.stable_ids.push(stable_id.into());
             self.calls += 1;
-            if self.fail {
+            if self.fail || self.fail_on.as_deref() == Some(stable_id) {
                 Err("vendor failed".into())
             } else if self.reboot_required {
                 Ok(
@@ -880,6 +883,7 @@ mod tests {
             calls: 0,
             stable_ids: Vec::new(),
             fail: false,
+            fail_on: None,
             reboot_required: false,
         };
         let report = execute_vendor_uninstall_stage(
@@ -914,6 +918,7 @@ mod tests {
             calls: 0,
             stable_ids: Vec::new(),
             fail: false,
+            fail_on: None,
             reboot_required: false,
         };
         let report = execute_vendor_uninstall_stage(
@@ -941,6 +946,49 @@ mod tests {
     }
 
     #[test]
+    fn vendor_batch_continues_after_independent_item_failure() {
+        let mut store = Store::in_memory().unwrap();
+        let mut plan = vendor_plan("op-vendor-mixed");
+        plan.targets.push(CleanupTarget::InstallEntry {
+            stable_id: "second-fixture".into(),
+            expected_identity_sha256: "second-identity".into(),
+        });
+        let mut executor = RecordingVendorExecutor {
+            calls: 0,
+            stable_ids: Vec::new(),
+            fail: false,
+            fail_on: Some("stable-fixture".into()),
+            reboot_required: false,
+        };
+        let report = execute_vendor_uninstall_stage(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert_eq!(report.failed_items, 1);
+        assert_eq!(report.completed_items, 1);
+        assert_eq!(executor.calls, 2);
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("failed")
+        );
+        let items = store.all_operation_items(&plan.id).unwrap();
+        let states = items
+            .iter()
+            .map(|item| item.state.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(states.iter().filter(|state| **state == "failed").count(), 1);
+        assert_eq!(
+            states.iter().filter(|state| **state == "completed").count(),
+            1
+        );
+    }
+
+    #[test]
     fn vendor_reboot_outcome_blocks_cleanup_until_restart() {
         let mut store = Store::in_memory().unwrap();
         let plan = vendor_plan("op-vendor-reboot");
@@ -948,6 +996,7 @@ mod tests {
             calls: 0,
             stable_ids: Vec::new(),
             fail: false,
+            fail_on: None,
             reboot_required: true,
         };
         let report = execute_vendor_uninstall_stage(
@@ -999,6 +1048,7 @@ mod tests {
             calls: 0,
             stable_ids: Vec::new(),
             fail: false,
+            fail_on: None,
             reboot_required: false,
         };
         assert!(matches!(
