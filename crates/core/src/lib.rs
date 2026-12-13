@@ -332,14 +332,14 @@ pub fn normalize_path(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CandidateDisposition {
     Candidate,
     ManualReview,
     Excluded,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CandidateReason {
     ProtectedRoot,
     UserData,
@@ -358,7 +358,7 @@ pub enum CandidateReason {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CandidateAssessment {
     pub disposition: CandidateDisposition,
     pub reasons: Vec<CandidateReason>,

@@ -9,11 +9,14 @@ WCleaner is an offline-first Windows uninstaller and cleanup suite written in Ru
 - `apps/elevated-worker` — typed-operation worker boundary; no arbitrary elevated command execution
 - `crates/core` — shared typed contracts, approval invalidation, ownership and protection policy
 - `crates/windows` — narrow Windows adapters, currently uninstall registry and MSI discovery
+- `crates/scanner` — bounded read-only file leftover indexing and size accounting
 - `crates/storage` — SQLite migrations, operation journal, and recovery state
 - `crates/fixtures` — resettable synthetic fixture generation
 - `docs/parity-matrix.tsv` — versioned Revo Pro 5.5.6 behavioral checklist
 - `docs/operation-contracts.md` — privilege, approval, cancellation, and recovery boundaries
 - `docs/inventory-discovery.md` — inventory source, identity, merge, and evidence rules
+- `docs/ownership-policy.md` — deterministic ownership evidence and exclusion rules
+- `docs/file-scanning.md` — bounded traversal, hard-link, and size-accounting rules
 - `docs/storage.md` — local SQLite integrity, migration, and privacy rules
 - `PLAN.md` — milestone roadmap and release criteria
 

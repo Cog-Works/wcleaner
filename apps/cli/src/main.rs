@@ -23,6 +23,41 @@ enum Command {
         #[command(subcommand)]
         command: FixtureCommand,
     },
+    Scan {
+        #[command(subcommand)]
+        command: ScanCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScanCommand {
+    Files {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, value_enum, default_value_t = ScanLevel::Safe)]
+        intensity: ScanLevel,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 10_000)]
+        max_entries: usize,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum ScanLevel {
+    Safe,
+    Moderate,
+    Advanced,
+}
+
+impl From<ScanLevel> for wcleaner_core::ScanIntensity {
+    fn from(value: ScanLevel) -> Self {
+        match value {
+            ScanLevel::Safe => Self::Safe,
+            ScanLevel::Moderate => Self::Moderate,
+            ScanLevel::Advanced => Self::Advanced,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -97,6 +132,27 @@ fn main() -> anyhow::Result<()> {
             };
             std::fs::write(&output, contents)
                 .with_context(|| format!("failed to write {}", output.display()))?;
+        }
+        Command::Scan {
+            command:
+                ScanCommand::Files {
+                    root,
+                    intensity,
+                    max_depth,
+                    max_entries,
+                },
+        } => {
+            let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
+                    &root,
+                    "explicit CLI scan root",
+                )],
+                intensity: intensity.into(),
+                custom_exclusions: vec![],
+                max_depth,
+                max_entries,
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Fixture {
             command: FixtureCommand::Create { root },
