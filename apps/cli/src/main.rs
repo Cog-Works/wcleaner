@@ -268,6 +268,52 @@ fn automatic_junk_targets(
     )
 }
 
+fn is_protected_user_document_name(name: &str) -> bool {
+    let Some(extension) = std::path::Path::new(name)
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    matches!(
+        extension.as_str(),
+        "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "xlsm"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "pdf"
+            | "txt"
+            | "rtf"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "mp3"
+            | "wav"
+            | "flac"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "eml"
+            | "msg"
+            | "db"
+            | "sqlite"
+    )
+}
+
 fn junk_candidate_meets_age(
     candidate: &wcleaner_scanner::FileCandidate,
     min_age_days: Option<u64>,
@@ -2590,6 +2636,7 @@ fn run() -> anyhow::Result<()> {
                     .map(|name| name.to_string_lossy())
                     .unwrap_or_default();
                 candidate.logical_bytes > 0
+                    && !is_protected_user_document_name(&name)
                     && junk_candidate_meets_age(candidate, min_age_days)
                     && patterns
                         .iter()
@@ -2714,6 +2761,7 @@ fn run() -> anyhow::Result<()> {
                         .map(|name| name.to_string_lossy())
                         .unwrap_or_default();
                     candidate.logical_bytes > 0
+                        && !is_protected_user_document_name(&name)
                         && junk_candidate_meets_age(candidate, min_age_days)
                         && patterns
                             .iter()
@@ -2743,6 +2791,21 @@ fn run() -> anyhow::Result<()> {
                 cancelled: report.cancelled,
             };
             let automatic_targets = automatic_junk_targets(&filtered_report);
+            let protected_documents_excluded = report
+                .candidates
+                .iter()
+                .filter(|candidate| {
+                    let name = std::path::Path::new(&candidate.path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_default();
+                    candidate.logical_bytes > 0
+                        && is_protected_user_document_name(&name)
+                        && patterns
+                            .iter()
+                            .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
+                })
+                .count();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -2754,6 +2817,7 @@ fn run() -> anyhow::Result<()> {
                     "approval_fingerprint": cleanup_target_set_fingerprint(&automatic_targets),
                     "automatic_candidate_count": automatic_targets.len(),
                     "candidate_count": candidates.len(),
+                    "protected_documents_excluded": protected_documents_excluded,
                     "reclaimable_bytes": candidates.iter().map(|candidate| candidate.reclaimable_bytes).sum::<u64>(),
                     "issues": report.issues,
                     "truncated": report.truncated,
@@ -3250,6 +3314,22 @@ mod tests {
         ));
         let cli_error = error.downcast_ref::<CliExitError>().unwrap();
         assert_eq!(cli_error.code, EXIT_CANCELLED);
+    }
+
+    #[test]
+    fn protected_document_names_are_never_automatic_junk_targets() {
+        for name in [
+            "Report.docx",
+            "budget.XLSX",
+            "photo.jpg",
+            "archive.zip",
+            "notes.txt",
+        ] {
+            assert!(is_protected_user_document_name(name));
+        }
+        for name in ["crash.dmp", "scratch.tmp", "app.log", "no-extension"] {
+            assert!(!is_protected_user_document_name(name));
+        }
     }
 
     #[test]
