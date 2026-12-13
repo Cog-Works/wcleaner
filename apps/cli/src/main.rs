@@ -1205,11 +1205,12 @@ fn collect_execution_outcome(
     }
 }
 
-fn print_operation_output(output: &serde_json::Value) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string_pretty(output)?);
+fn print_operation_output(output: &impl serde::Serialize) -> anyhow::Result<()> {
+    let value = serde_json::to_value(output)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
     let mut cancelled = false;
     let mut failed_items = 0;
-    collect_execution_outcome(output, &mut cancelled, &mut failed_items);
+    collect_execution_outcome(&value, &mut cancelled, &mut failed_items);
     if cancelled {
         return Err(operation_cancelled(
             "operation was cancelled; review the machine-readable output before retrying",
@@ -2504,7 +2505,7 @@ fn run() -> anyhow::Result<()> {
                 &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_operation_output(&report)?;
         }
         Command::Browser {
             command: BrowserCommand::ExtensionPlan { stable_id },
@@ -2630,7 +2631,7 @@ fn run() -> anyhow::Result<()> {
         } => {
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
             let report = wcleaner_browser::inventory_browser_profiles(&roots);
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_operation_output(&report)?;
         }
         Command::Backup {
             command: BackupCommand::ListFiles { vault },
@@ -3015,14 +3016,11 @@ fn run() -> anyhow::Result<()> {
                 "startup-state",
                 account_scope,
             )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "startup_id": entry.id,
-                    "desired_enabled": desired_enabled,
-                    "execution": report,
-                }))?
-            );
+            print_operation_output(&serde_json::json!({
+                "startup_id": entry.id,
+                "desired_enabled": desired_enabled,
+                "execution": report,
+            }))?;
         }
         Command::Autoruns {
             command:
@@ -3070,14 +3068,11 @@ fn run() -> anyhow::Result<()> {
                 "startup-add",
                 account_scope,
             )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "startup_id": startup_id,
-                    "added": true,
-                    "execution": report,
-                }))?
-            );
+            print_operation_output(&serde_json::json!({
+                "startup_id": startup_id,
+                "added": true,
+                "execution": report,
+            }))?;
         }
         Command::Autoruns {
             command:
@@ -3132,14 +3127,11 @@ fn run() -> anyhow::Result<()> {
                 "startup-remove",
                 account_scope,
             )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "startup_id": entry.id,
-                    "removed": true,
-                    "execution": report,
-                }))?
-            );
+            print_operation_output(&serde_json::json!({
+                "startup_id": entry.id,
+                "removed": true,
+                "execution": report,
+            }))?;
         }
         Command::Tools {
             command: ToolsCommand::List { match_patterns },
@@ -3320,7 +3312,7 @@ fn run() -> anyhow::Result<()> {
                 &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_operation_output(&report)?;
         }
         Command::Junk {
             command:
@@ -3512,7 +3504,7 @@ fn run() -> anyhow::Result<()> {
                 cancel_after_entries: None,
                 cancel_requested: Some(cancel_requested),
             });
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_operation_output(&report)?;
         }
         Command::Scan {
             command:
@@ -3547,7 +3539,7 @@ fn run() -> anyhow::Result<()> {
                     cancel_after_entries: None,
                 },
             );
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_operation_output(&report)?;
         }
 
         Command::WindowsHistory {
@@ -3613,7 +3605,7 @@ fn run() -> anyhow::Result<()> {
                 "cli-windows-history-clean",
                 wcleaner_core::AccountScope::CurrentUser,
             )?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_operation_output(&report)?;
         }
         Command::OfficeHistory {
             command:
@@ -3791,7 +3783,7 @@ fn run() -> anyhow::Result<()> {
                 &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_operation_output(&report)?;
         }
         Command::SecureDelete {
             path,
@@ -3901,16 +3893,13 @@ fn run() -> anyhow::Result<()> {
                 "cli-secure-delete",
                 account_scope,
             )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "execution": report,
-                    "irreversible": true,
-                    "recoverable_backup_created": false,
-                    "physical_erasure_guaranteed": false,
-                    "media_note": "overwriting is not a physical erasure guarantee on SSD, flash, copy-on-write, or wear-leveled media"
-                }))?
-            );
+            print_operation_output(&serde_json::json!({
+                "execution": report,
+                "irreversible": true,
+                "recoverable_backup_created": false,
+                "physical_erasure_guaranteed": false,
+                "media_note": "overwriting is not a physical erasure guarantee on SSD, flash, copy-on-write, or wear-leveled media"
+            }))?;
         }
         Command::Fixture {
             command: FixtureCommand::Create { root },
