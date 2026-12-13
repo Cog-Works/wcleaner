@@ -567,10 +567,10 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
                         .disabled(!can_launch)
                         .child(text(if can_launch {
                             "Launch"
-                        } else if tool.spec.changes_system_state {
-                            "Manual confirmation required"
-                        } else {
+                        } else if !tool.available {
                             "Unavailable"
+                        } else {
+                            "Manual confirmation required"
                         }))
                         .on_click(move || {
                             let _ = wcleaner_windows::launch_windows_tool(launch_id);
