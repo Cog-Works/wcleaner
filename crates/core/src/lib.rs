@@ -332,6 +332,129 @@ pub fn normalize_path(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CandidateDisposition {
+    Candidate,
+    ManualReview,
+    Excluded,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CandidateReason {
+    ProtectedRoot,
+    UserData,
+    RedirectedPath,
+    CustomExclusion,
+    SharedDependency,
+    SimilarNameOnly,
+    NoOwnershipEvidence,
+    BelowThreshold {
+        highest: Confidence,
+    },
+    Evidence {
+        kind: EvidenceKind,
+        confidence: Confidence,
+        detail: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateAssessment {
+    pub disposition: CandidateDisposition,
+    pub reasons: Vec<CandidateReason>,
+}
+
+impl ScanIntensity {
+    pub fn evidence_threshold(&self) -> Confidence {
+        match self {
+            Self::Safe => Confidence::High,
+            Self::Moderate => Confidence::Medium,
+            Self::Advanced => Confidence::Low,
+        }
+    }
+}
+
+pub fn assess_candidate(
+    path: &str,
+    evidence: &[OwnershipEvidence],
+    intensity: &ScanIntensity,
+    similar_name_only: bool,
+    shared_dependency: bool,
+    custom_exclusions: &[String],
+) -> CandidateAssessment {
+    if let PathDisposition::ReviewOnly(reason) = evaluate_path(path, custom_exclusions) {
+        let reason = match reason {
+            ProtectionReason::WindowsRoot => CandidateReason::ProtectedRoot,
+            ProtectionReason::UserDocuments => CandidateReason::UserData,
+            ProtectionReason::RedirectedPath => CandidateReason::RedirectedPath,
+            ProtectionReason::CustomExclusion => CandidateReason::CustomExclusion,
+            ProtectionReason::AmbiguousOwnership => CandidateReason::NoOwnershipEvidence,
+            ProtectionReason::SharedDependency => CandidateReason::SharedDependency,
+        };
+        let disposition = if reason == CandidateReason::CustomExclusion {
+            CandidateDisposition::Excluded
+        } else {
+            CandidateDisposition::ManualReview
+        };
+        return CandidateAssessment {
+            disposition,
+            reasons: vec![reason],
+        };
+    }
+
+    if shared_dependency {
+        return CandidateAssessment {
+            disposition: CandidateDisposition::ManualReview,
+            reasons: vec![CandidateReason::SharedDependency],
+        };
+    }
+    if similar_name_only {
+        return CandidateAssessment {
+            disposition: CandidateDisposition::ManualReview,
+            reasons: vec![CandidateReason::SimilarNameOnly],
+        };
+    }
+    if evidence.is_empty() {
+        return CandidateAssessment {
+            disposition: CandidateDisposition::ManualReview,
+            reasons: vec![CandidateReason::NoOwnershipEvidence],
+        };
+    }
+
+    let mut ordered = evidence.to_vec();
+    ordered.sort_by(|left, right| {
+        right
+            .confidence
+            .cmp(&left.confidence)
+            .then_with(|| format!("{:?}", left.kind).cmp(&format!("{:?}", right.kind)))
+            .then_with(|| left.detail.cmp(&right.detail))
+    });
+    let highest = ordered
+        .iter()
+        .map(|item| item.confidence)
+        .max()
+        .unwrap_or(Confidence::Low);
+    let mut reasons = ordered
+        .iter()
+        .map(|item| CandidateReason::Evidence {
+            kind: item.kind.clone(),
+            confidence: item.confidence,
+            detail: item.detail.clone(),
+        })
+        .collect::<Vec<_>>();
+    if highest < intensity.evidence_threshold() {
+        reasons.push(CandidateReason::BelowThreshold { highest });
+        return CandidateAssessment {
+            disposition: CandidateDisposition::ManualReview,
+            reasons,
+        };
+    }
+    CandidateAssessment {
+        disposition: CandidateDisposition::Candidate,
+        reasons,
+    }
+}
+
 pub fn stable_hex_digest(bytes: &[u8]) -> String {
     // FNV-1a is sufficient for plan invalidation fingerprints; it is not a
     // security boundary and avoids pulling a hashing dependency into core.
@@ -481,6 +604,123 @@ mod tests {
             validate_privileged_request(&outside),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
+    }
+
+    #[test]
+    fn ownership_policy_ranks_evidence_deterministically() {
+        let evidence = vec![
+            OwnershipEvidence {
+                kind: EvidenceKind::DisplayName,
+                detail: "same display name".into(),
+                confidence: Confidence::Low,
+            },
+            OwnershipEvidence {
+                kind: EvidenceKind::ProductId,
+                detail: "product guid".into(),
+                confidence: Confidence::High,
+            },
+        ];
+        let first = assess_candidate(
+            r"C:\Program Files\Fixture\config.ini",
+            &evidence,
+            &ScanIntensity::Safe,
+            false,
+            false,
+            &[],
+        );
+        let second = assess_candidate(
+            r"C:\Program Files\Fixture\config.ini",
+            &evidence,
+            &ScanIntensity::Safe,
+            false,
+            false,
+            &[],
+        );
+        assert_eq!(first, second);
+        assert_eq!(first.disposition, CandidateDisposition::Candidate);
+        assert!(!first.reasons.is_empty());
+    }
+
+    #[test]
+    fn ownership_policy_never_auto_selects_shared_or_excluded_items() {
+        let strong = vec![OwnershipEvidence {
+            kind: EvidenceKind::ProductId,
+            detail: "product guid".into(),
+            confidence: Confidence::High,
+        }];
+        let shared = assess_candidate(
+            r"C:\Program Files\Common Files\shared.dll",
+            &strong,
+            &ScanIntensity::Advanced,
+            false,
+            true,
+            &[],
+        );
+        assert_eq!(shared.disposition, CandidateDisposition::ManualReview);
+        assert_eq!(shared.reasons, vec![CandidateReason::SharedDependency]);
+
+        let excluded = assess_candidate(
+            r"C:\Program Files\Fixture\file.dll",
+            &strong,
+            &ScanIntensity::Advanced,
+            false,
+            false,
+            &[r"C:\Program Files\Fixture".into()],
+        );
+        assert_eq!(excluded.disposition, CandidateDisposition::Excluded);
+        assert_eq!(excluded.reasons, vec![CandidateReason::CustomExclusion]);
+    }
+
+    #[test]
+    fn ownership_policy_applies_scan_thresholds() {
+        let medium = vec![OwnershipEvidence {
+            kind: EvidenceKind::InstallPath,
+            detail: "install directory".into(),
+            confidence: Confidence::Medium,
+        }];
+        let safe = assess_candidate(
+            r"C:\Program Files\Fixture\file.dll",
+            &medium,
+            &ScanIntensity::Safe,
+            false,
+            false,
+            &[],
+        );
+        assert_eq!(safe.disposition, CandidateDisposition::ManualReview);
+        assert!(matches!(
+            safe.reasons.last(),
+            Some(CandidateReason::BelowThreshold {
+                highest: Confidence::Medium
+            })
+        ));
+        let moderate = assess_candidate(
+            r"C:\Program Files\Fixture\file.dll",
+            &medium,
+            &ScanIntensity::Moderate,
+            false,
+            false,
+            &[],
+        );
+        assert_eq!(moderate.disposition, CandidateDisposition::Candidate);
+    }
+
+    #[test]
+    fn similar_names_require_manual_review() {
+        let strong = vec![OwnershipEvidence {
+            kind: EvidenceKind::DisplayName,
+            detail: "similar display name".into(),
+            confidence: Confidence::High,
+        }];
+        let assessment = assess_candidate(
+            r"C:\Program Files\FixtureCopy\file.dll",
+            &strong,
+            &ScanIntensity::Advanced,
+            true,
+            false,
+            &[],
+        );
+        assert_eq!(assessment.disposition, CandidateDisposition::ManualReview);
+        assert_eq!(assessment.reasons, vec![CandidateReason::SimilarNameOnly]);
     }
 
     #[test]
