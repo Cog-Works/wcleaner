@@ -665,6 +665,7 @@ pub fn infer_process_roles(
         }
         process_starts.entry(subject).or_insert(event);
     }
+    let script_evidence_process_ids = script_evidence_process_ids(events, &root_identity);
     let mut roles = seed_roles
         .iter()
         .filter(|(process_id, _)| !reused_process_ids.contains(*process_id))
@@ -692,20 +693,19 @@ pub fn infer_process_roles(
                 .as_deref()
                 .and_then(|image| relative_event_path(image, &root_identity))
                 .is_some_and(|relative| !relative.is_empty());
-            if event
-                .image_name
-                .as_deref()
-                .is_some_and(is_script_interpreter_image)
-            {
-                continue;
-            }
             if process_starts
                 .get(&parent)
                 .is_some_and(|parent_start| process_token_privilege_differs(event, parent_start))
             {
                 continue;
             }
-            let inferred = if image_is_installed {
+            let image_is_script_interpreter = event
+                .image_name
+                .as_deref()
+                .is_some_and(is_script_interpreter_image);
+            let inferred = if image_is_installed
+                || (image_is_script_interpreter && script_evidence_process_ids.contains(&subject))
+            {
                 Some(ProcessRole::FirstLaunch)
             } else {
                 roles
@@ -724,6 +724,40 @@ pub fn infer_process_roles(
         }
     }
     roles
+}
+
+fn script_evidence_process_ids(events: &[KernelFileEvent], root_identity: &str) -> BTreeSet<u32> {
+    events
+        .iter()
+        .filter(|event| event.provider == KERNEL_FILE_PROVIDER && matches!(event.event_id, 10 | 12))
+        .filter_map(|event| {
+            let file_name = event.file_name.as_deref()?;
+            if !is_script_file_path(file_name)
+                || relative_event_path(file_name, root_identity)
+                    .is_none_or(|relative| relative.is_empty())
+            {
+                return None;
+            }
+            event.process_id
+        })
+        .collect()
+}
+
+fn is_script_file_path(path: &str) -> bool {
+    let normalized = path.replace('/', "\\");
+    let file_name = normalized
+        .trim_end_matches('\\')
+        .rsplit('\\')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let Some((_, extension)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        extension,
+        "cmd" | "bat" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "hta"
+    )
 }
 
 fn process_token_privilege_differs(
@@ -2246,8 +2280,8 @@ mod tests {
     }
 
     #[test]
-    fn script_interpreters_do_not_inherit_process_roles() {
-        let events = vec![
+    fn script_interpreters_use_script_evidence_or_inherit_child_roles() {
+        let process_events = vec![
             KernelFileEvent {
                 provider: KERNEL_PROCESS_PROVIDER.into(),
                 event_id: 1,
@@ -2266,12 +2300,32 @@ mod tests {
             },
         ];
         let roles = infer_process_roles(
+            &process_events,
+            &BTreeMap::from([(1, ProcessRole::Installer)]),
+            Path::new("C:/Fixture"),
+        );
+        assert_eq!(roles.get(&42), Some(&ProcessRole::ChildProcess));
+        assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
+
+        let mut events = process_events;
+        events[0].parent_process_id = Some(99);
+        events.insert(
+            0,
+            KernelFileEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 12,
+                process_id: Some(42),
+                file_name: Some(r"\Device\HarddiskVolume3\Fixture\app\first-run.cmd".into()),
+                ..KernelFileEvent::default()
+            },
+        );
+        let roles = infer_process_roles(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer)]),
             Path::new("C:/Fixture"),
         );
-        assert!(!roles.contains_key(&42));
-        assert!(!roles.contains_key(&43));
+        assert_eq!(roles.get(&42), Some(&ProcessRole::FirstLaunch));
+        assert_eq!(roles.get(&43), Some(&ProcessRole::FirstLaunch));
     }
 
     #[test]

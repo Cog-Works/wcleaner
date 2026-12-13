@@ -9,10 +9,11 @@ use wcleaner_capture_benchmark::{
     CaptureSessionRecovery, KERNEL_REGISTRY_PROVIDER, KernelCaptureBuffering, ProcessRole,
     TraceCompleteness, capture_kernel_file_and_registry_events_with_buffering,
     capture_kernel_file_events_with_buffering, capture_session_state_path,
-    compare_snapshot_with_events, format_capture_system_time, inspect_capture_session_state,
-    kernel_file_observations, kernel_registry_observations, measure_wall_clock,
-    parse_tracerpt_xml_detailed, synthetic_ground_truth_with_bulk_mode_and_lifecycle,
-    synthetic_paths, validate_kernel_capture_buffering,
+    compare_snapshot_with_events, format_capture_system_time, incomplete_trace_fallback,
+    inspect_capture_session_state, kernel_file_observations, kernel_registry_observations,
+    measure_wall_clock, parse_tracerpt_xml_detailed,
+    synthetic_ground_truth_with_bulk_mode_and_lifecycle, synthetic_paths,
+    validate_kernel_capture_buffering,
 };
 
 #[derive(Parser)]
@@ -307,8 +308,6 @@ fn run_synthetic(
         CaptureSessionRecovery::Finalized => {
             if dropped_events != 0 {
                 TraceCompleteness::EventsDropped { dropped_events }
-            } else if script_first_launch {
-                TraceCompleteness::AttributionAmbiguous
             } else {
                 TraceCompleteness::Complete
             }
@@ -319,7 +318,7 @@ fn run_synthetic(
         script_first_launch,
         lifecycle_files,
     );
-    let report = compare_snapshot_with_events(CaptureComparisonInput {
+    let mut report = compare_snapshot_with_events(CaptureComparisonInput {
         pause_ranges: &pause_ranges,
         excluded_paths: &excluded_paths,
         root: &captured_target,
@@ -333,6 +332,14 @@ fn run_synthetic(
         before_snapshot: before_capture_snapshot.as_ref(),
         lifecycle_file_sets: lifecycle_files,
     });
+    if script_first_launch
+        && report.completeness == TraceCompleteness::Complete
+        && report.event_tracing.evaluation.first_launch_attributed
+            < report.event_tracing.evaluation.first_launch_expected
+    {
+        report.completeness = TraceCompleteness::AttributionAmbiguous;
+        report.fallback = incomplete_trace_fallback(report.completeness);
+    }
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
     }
