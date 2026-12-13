@@ -787,6 +787,168 @@ fn open_registry_path(view: &RegistryView, key_path: &str) -> Result<Key, String
     options.open(relative).map_err(|error| error.to_string())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct HunterInstallMatch {
+    pub stable_id: String,
+    pub display_name: String,
+    pub install_location: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct HunterWindowIdentity {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_id: u32,
+    pub process_path: Option<String>,
+    pub install_matches: Vec<HunterInstallMatch>,
+    pub ambiguous: bool,
+}
+
+struct RawHunterWindow {
+    hwnd: isize,
+    title: String,
+    process_id: u32,
+}
+
+unsafe extern "system" fn enum_hunter_windows(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    state: windows_sys::Win32::Foundation::LPARAM,
+) -> i32 {
+    // SAFETY: `state` is the live `Vec<RawHunterWindow>` passed by the synchronous
+    // `EnumWindows` caller below, and the callback does not outlive that call.
+    unsafe {
+        if windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let length = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(hwnd);
+        if length <= 0 {
+            return 1;
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let copied = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+            hwnd,
+            buffer.as_mut_ptr(),
+            buffer.len() as i32,
+        );
+        if copied <= 0 {
+            return 1;
+        }
+        let mut process_id = 0u32;
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            hwnd,
+            &mut process_id,
+        );
+        let windows = state as *mut Vec<RawHunterWindow>;
+        if !windows.is_null() {
+            (*windows).push(RawHunterWindow {
+                hwnd: hwnd as isize,
+                title: String::from_utf16_lossy(&buffer[..copied as usize]),
+                process_id,
+            });
+        }
+        1
+    }
+}
+
+fn hunter_process_path(process_id: u32) -> Option<String> {
+    if process_id == 0 {
+        return None;
+    }
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::OpenProcess(
+            windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            process_id,
+        );
+        if process.is_null() {
+            return None;
+        }
+        let mut buffer = vec![0u16; 32_768];
+        let mut length = buffer.len() as u32;
+        let result = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
+            process,
+            0,
+            buffer.as_mut_ptr(),
+            &mut length,
+        );
+        windows_sys::Win32::Foundation::CloseHandle(process);
+        if result == 0 || length == 0 {
+            None
+        } else {
+            Some(String::from_utf16_lossy(&buffer[..length as usize]))
+        }
+    }
+}
+
+fn normalized_location(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn hunter_matches_for_path(
+    process_path: &str,
+    entries: &[InstallEntry],
+) -> Vec<HunterInstallMatch> {
+    let process_path = normalized_location(process_path);
+    let mut matches = entries
+        .iter()
+        .filter_map(|entry| {
+            let location = entry.install_location.as_deref()?;
+            let root = normalized_location(location);
+            let contained = process_path == root
+                || process_path
+                    .strip_prefix(&root)
+                    .is_some_and(|rest| rest.starts_with('\\'));
+            contained.then(|| HunterInstallMatch {
+                stable_id: entry.stable_id.clone(),
+                display_name: entry.display_name.clone(),
+                install_location: location.to_string(),
+            })
+        })
+        .collect::<Vec<_>>();
+    matches.sort_by(|left, right| {
+        right
+            .install_location
+            .len()
+            .cmp(&left.install_location.len())
+            .then_with(|| left.stable_id.cmp(&right.stable_id))
+    });
+    matches.dedup_by(|left, right| left.stable_id == right.stable_id);
+    matches
+}
+
+pub fn enumerate_hunter_window_identities(entries: &[InstallEntry]) -> Vec<HunterWindowIdentity> {
+    let mut raw_windows: Vec<RawHunterWindow> = Vec::new();
+    // SAFETY: the vector is live for the entire synchronous enumeration, and the
+    // callback does not retain the pointer after `EnumWindows` returns.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(
+            Some(enum_hunter_windows),
+            (&mut raw_windows as *mut Vec<RawHunterWindow>)
+                as windows_sys::Win32::Foundation::LPARAM,
+        );
+    }
+    raw_windows
+        .into_iter()
+        .map(|window| {
+            let process_path = hunter_process_path(window.process_id);
+            let install_matches = process_path
+                .as_deref()
+                .map(|path| hunter_matches_for_path(path, entries))
+                .unwrap_or_default();
+            HunterWindowIdentity {
+                hwnd: window.hwnd,
+                title: window.title,
+                process_id: window.process_id,
+                process_path,
+                ambiguous: install_matches.len() > 1,
+                install_matches,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3248,6 +3410,30 @@ mod registry_encoding_tests {
         assert_eq!(mixed.action, VendorUninstallAction::RepairOrModify);
         let ambiguous = parse_vendor_uninstall_command(r#"msiexec.exe {FIXTURE-GUID}"#).unwrap();
         assert_eq!(ambiguous.action, VendorUninstallAction::Ambiguous);
+    }
+
+    #[test]
+    fn hunter_matching_uses_longest_install_location_without_sibling_matches() {
+        let mut outer = resolved_identity_fixture();
+        outer.stable_id = "outer".into();
+        outer.install_location = Some(r"C:\Program Files\Fixture".into());
+        let mut inner = resolved_identity_fixture();
+        inner.stable_id = "inner".into();
+        inner.install_location = Some(r"C:\Program Files\Fixture\Nested".into());
+        let entries = vec![outer, inner];
+        let nested = crate::hunter_matches_for_path(
+            r"c:\program files\fixture\nested\bin\app.exe",
+            &entries,
+        );
+        assert_eq!(
+            nested.first().map(|matched| matched.stable_id.as_str()),
+            Some("inner")
+        );
+        assert_eq!(nested.len(), 2);
+        assert!(
+            crate::hunter_matches_for_path(r"c:\program files\fixture-other\app.exe", &entries)
+                .is_empty()
+        );
     }
 
     #[test]

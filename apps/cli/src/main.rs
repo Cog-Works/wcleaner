@@ -15,6 +15,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Hunter {
+        #[command(subcommand)]
+        command: HunterCommand,
+    },
     Inventory {
         #[command(subcommand)]
         command: InventoryCommand,
@@ -284,6 +288,11 @@ enum UninstallCommand {
         #[arg(long, default_value_t = 10_000)]
         max_entries: usize,
     },
+}
+
+#[derive(Subcommand)]
+enum HunterCommand {
+    Windows,
 }
 
 #[derive(Subcommand)]
@@ -593,6 +602,13 @@ fn main() -> anyhow::Result<()> {
                     "note": "read-only plan; execution is not exposed until guided recovery and scan selection are complete"
                 }))?
             );
+        }
+        Command::Hunter {
+            command: HunterCommand::Windows,
+        } => {
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
+            println!("{}", serde_json::to_string_pretty(&windows)?);
         }
         Command::Inventory {
             command:
