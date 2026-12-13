@@ -210,6 +210,12 @@ pub struct KernelFileEvent {
     pub value_name: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProcessRoleEvidence {
+    pub process_roles: BTreeMap<u32, ProcessRole>,
+    pub instance_roles: BTreeMap<(u32, u64), ProcessRole>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ParsedKernelTrace {
     pub events: Vec<KernelFileEvent>,
@@ -411,12 +417,142 @@ fn correlated_kernel_file_name(
         .cloned()
 }
 
+struct ProcessInstanceLifetime {
+    process_id: u32,
+    started_system_time: String,
+    ended_system_time: Option<String>,
+    role: Option<ProcessRole>,
+}
+
+fn process_instance_lifetimes(
+    events: &[KernelFileEvent],
+    instance_roles: &BTreeMap<(u32, u64), ProcessRole>,
+) -> Vec<ProcessInstanceLifetime> {
+    let mut starts = Vec::new();
+    let mut stops = BTreeMap::new();
+    let mut seen_start_instances = BTreeSet::new();
+    for (event_index, event) in events.iter().enumerate() {
+        if event.provider != KERNEL_PROCESS_PROVIDER || !matches!(event.event_id, 1 | 2) {
+            continue;
+        }
+        let (Some(process_id), Some(system_time)) = (
+            event.subject_process_id,
+            event
+                .system_time
+                .as_deref()
+                .and_then(normalized_capture_system_time),
+        ) else {
+            continue;
+        };
+        if event.event_id == 1 {
+            if event
+                .process_sequence_number
+                .is_some_and(|sequence| !seen_start_instances.insert((process_id, sequence)))
+            {
+                continue;
+            }
+            starts.push((
+                process_id,
+                event.process_sequence_number,
+                system_time,
+                event_index,
+            ));
+        } else if let Some(sequence) = event.process_sequence_number {
+            stops.entry((process_id, sequence)).or_insert(system_time);
+        }
+    }
+    starts.sort_by_key(|(process_id, _, system_time, event_index)| {
+        (*process_id, system_time.clone(), *event_index)
+    });
+    let mut lifetimes = Vec::new();
+    for (index, (process_id, sequence, started_system_time, _)) in starts.iter().enumerate() {
+        let next_start = starts[index + 1..]
+            .iter()
+            .find(|(next_process_id, _, _, _)| next_process_id == process_id)
+            .map(|(_, _, next_started, _)| next_started);
+        let stopped = sequence.and_then(|sequence| stops.get(&(*process_id, sequence)));
+        let ended_system_time = match (stopped, next_start) {
+            (Some(stopped), Some(next_started)) => Some(stopped.min(next_started)),
+            (Some(stopped), None) => Some(stopped),
+            (None, Some(next_started)) => Some(next_started),
+            (None, None) => None,
+        };
+        if ended_system_time.is_some_and(|ended| ended < started_system_time) {
+            continue;
+        }
+        lifetimes.push(ProcessInstanceLifetime {
+            process_id: *process_id,
+            started_system_time: started_system_time.clone(),
+            ended_system_time: ended_system_time.cloned(),
+            role: sequence
+                .and_then(|sequence| instance_roles.get(&(*process_id, sequence)).copied()),
+        });
+    }
+    lifetimes
+}
+
+fn kernel_event_process_role(
+    event: &KernelFileEvent,
+    role_evidence: &ProcessRoleEvidence,
+    lifetimes: &[ProcessInstanceLifetime],
+) -> ProcessRole {
+    let Some(process_id) = event.process_id else {
+        return ProcessRole::Unknown;
+    };
+    let process_lifetimes = lifetimes
+        .iter()
+        .filter(|lifetime| lifetime.process_id == process_id)
+        .collect::<Vec<_>>();
+    if process_lifetimes.is_empty() {
+        return role_evidence
+            .process_roles
+            .get(&process_id)
+            .copied()
+            .unwrap_or(ProcessRole::Unknown);
+    }
+    let Some(system_time) = event
+        .system_time
+        .as_deref()
+        .and_then(normalized_capture_system_time)
+    else {
+        return ProcessRole::Unknown;
+    };
+    let matching = process_lifetimes
+        .iter()
+        .filter(|lifetime| {
+            lifetime.started_system_time.as_str() <= system_time.as_str()
+                && lifetime
+                    .ended_system_time
+                    .as_deref()
+                    .is_none_or(|stopped| system_time.as_str() <= stopped)
+        })
+        .collect::<Vec<_>>();
+    if matching.len() == 1 {
+        matching[0].role.unwrap_or(ProcessRole::Unknown)
+    } else {
+        ProcessRole::Unknown
+    }
+}
+
 pub fn kernel_file_observations(
     events: &[KernelFileEvent],
     process_roles: &BTreeMap<u32, ProcessRole>,
     root: &Path,
 ) -> Vec<CaptureObservation> {
+    let role_evidence = ProcessRoleEvidence {
+        process_roles: process_roles.clone(),
+        instance_roles: BTreeMap::new(),
+    };
+    kernel_file_observations_with_evidence(events, &role_evidence, root)
+}
+
+pub fn kernel_file_observations_with_evidence(
+    events: &[KernelFileEvent],
+    role_evidence: &ProcessRoleEvidence,
+    root: &Path,
+) -> Vec<CaptureObservation> {
     let root_identity = normalize_path_identity(&root.display().to_string());
+    let lifetimes = process_instance_lifetimes(events, &role_evidence.instance_roles);
     let mut seen = BTreeSet::new();
     let mut observations = Vec::new();
     let mut names_by_file_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -453,10 +589,7 @@ pub fn kernel_file_observations(
         if relative_path.is_empty() {
             continue;
         }
-        let role = event
-            .process_id
-            .and_then(|pid| process_roles.get(&pid).copied())
-            .unwrap_or(ProcessRole::Unknown);
+        let role = kernel_event_process_role(event, role_evidence, &lifetimes);
         let key = (relative_path.clone(), operation, role);
         if !seen.insert(key) {
             continue;
@@ -657,11 +790,11 @@ pub fn process_ids_with_reuse(events: &[KernelFileEvent]) -> BTreeSet<u32> {
         .collect()
 }
 
-pub fn infer_process_roles(
+pub fn infer_process_role_evidence(
     events: &[KernelFileEvent],
     seed_roles: &BTreeMap<u32, ProcessRole>,
     install_root: &Path,
-) -> BTreeMap<u32, ProcessRole> {
+) -> ProcessRoleEvidence {
     let root_identity = normalize_path_identity(&install_root.display().to_string());
     let reused_process_ids = process_ids_with_reuse(events);
     let mut process_starts = BTreeMap::new();
@@ -775,7 +908,18 @@ pub fn infer_process_roles(
             changed |= added;
         }
     }
-    roles
+    ProcessRoleEvidence {
+        process_roles: roles,
+        instance_roles,
+    }
+}
+
+pub fn infer_process_roles(
+    events: &[KernelFileEvent],
+    seed_roles: &BTreeMap<u32, ProcessRole>,
+    install_root: &Path,
+) -> BTreeMap<u32, ProcessRole> {
+    infer_process_role_evidence(events, seed_roles, install_root).process_roles
 }
 
 fn script_evidence_process_ids(events: &[KernelFileEvent], root_identity: &str) -> BTreeSet<u32> {
@@ -1454,8 +1598,9 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
         kernel_events_missing_timestamps: missing_timestamp_count,
         kernel_events_after_filtering: events.len(),
     });
-    let inferred_roles = infer_process_roles(events, input.process_roles, input.root);
-    let event_observations = kernel_file_observations(events, &inferred_roles, input.root);
+    let role_evidence = infer_process_role_evidence(events, input.process_roles, input.root);
+    let event_observations =
+        kernel_file_observations_with_evidence(events, &role_evidence, input.root);
     let concurrent_noise_measurement =
         concurrent_noise_measurement(events, &event_observations, input.root);
     let event_final_state_observations = final_state_observations(&event_observations);
@@ -2624,10 +2769,176 @@ mod tests {
     }
 
     #[test]
+    fn file_events_use_process_instance_lifetimes_for_reused_pids() {
+        let process_start =
+            |subject, parent, sequence, parent_sequence, time: &str| KernelFileEvent {
+                provider: KERNEL_PROCESS_PROVIDER.into(),
+                event_id: 1,
+                system_time: Some(time.into()),
+                subject_process_id: Some(subject),
+                parent_process_id: Some(parent),
+                process_sequence_number: sequence,
+                parent_process_sequence_number: parent_sequence,
+                image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+                ..KernelFileEvent::default()
+            };
+        let process_stop = |subject, sequence, time: &str| KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 2,
+            system_time: Some(time.into()),
+            subject_process_id: Some(subject),
+            process_sequence_number: sequence,
+            ..KernelFileEvent::default()
+        };
+        let file_create = |path: &str, time: &str| KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            system_time: Some(time.into()),
+            process_id: Some(42),
+            task: "CreateNewFile".into(),
+            file_name: Some(path.into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            process_start(
+                42,
+                1,
+                Some(700),
+                Some(100),
+                "2026-01-01T00:00:01.000000000+00:00",
+            ),
+            process_stop(42, Some(700), "2026-01-01T00:00:03.000000000+00:00"),
+            process_start(
+                42,
+                99,
+                Some(701),
+                Some(900),
+                "2026-01-01T00:00:04.000000000+00:00",
+            ),
+            file_create(
+                r"\Device\HarddiskVolume3\Fixture\app\before-reuse.dat",
+                "2026-01-01T00:00:02.000000000+00:00",
+            ),
+            file_create(
+                r"\Device\HarddiskVolume3\Fixture\app\after-reuse.dat",
+                "2026-01-01T00:00:05.000000000+00:00",
+            ),
+            file_create(
+                r"\Device\HarddiskVolume3\Fixture\app\after-stop.dat",
+                "2026-01-01T00:00:03.500000000+00:00",
+            ),
+        ];
+        let role_evidence = infer_process_role_evidence(
+            &events,
+            &BTreeMap::from([(1, ProcessRole::Installer)]),
+            Path::new("C:/Fixture"),
+        );
+        assert!(!role_evidence.process_roles.contains_key(&42));
+        let observations = kernel_file_observations_with_evidence(
+            &events,
+            &role_evidence,
+            Path::new("C:/Fixture"),
+        );
+        let role_for = |path: &str| {
+            observations
+                .iter()
+                .find(|observation| observation.observed_path == path)
+                .map(|observation| observation.process_role)
+        };
+        assert_eq!(
+            role_for(r"app\before-reuse.dat"),
+            Some(ProcessRole::ChildProcess)
+        );
+        assert_eq!(role_for(r"app\after-reuse.dat"), Some(ProcessRole::Unknown));
+        assert_eq!(role_for(r"app\after-stop.dat"), Some(ProcessRole::Unknown));
+    }
+
+    #[test]
+    fn next_process_start_bounds_lifetime_when_stop_is_missing() {
+        let process_start = |sequence, time: &str| KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            system_time: Some(time.into()),
+            subject_process_id: Some(42),
+            parent_process_id: Some(1),
+            process_sequence_number: sequence,
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            process_start(Some(700), "2026-01-01T00:00:01.000000000+00:00"),
+            process_start(Some(701), "2026-01-01T00:00:03.000000000+00:00"),
+        ];
+        let lifetimes = process_instance_lifetimes(&events, &BTreeMap::new());
+        assert_eq!(lifetimes.len(), 2);
+        assert_eq!(
+            lifetimes[0].ended_system_time.as_deref(),
+            Some("2026-01-01T00:00:03.000000000+00:00")
+        );
+        assert_eq!(lifetimes[1].ended_system_time, None);
+    }
+
+    #[test]
+    fn file_events_before_process_start_do_not_use_later_instance_role() {
+        let process_start = KernelFileEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            system_time: Some("2026-01-01T00:00:02.000000000+00:00".into()),
+            subject_process_id: Some(42),
+            parent_process_id: Some(1),
+            process_sequence_number: Some(700),
+            parent_process_sequence_number: Some(100),
+            image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+            ..KernelFileEvent::default()
+        };
+        let file_create = |path: &str, time: &str| KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            system_time: Some(time.into()),
+            process_id: Some(42),
+            task: "CreateNewFile".into(),
+            file_name: Some(path.into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            file_create(
+                r"\Device\HarddiskVolume3\Fixture\app\too-early.dat",
+                "2026-01-01T00:00:01.000000000+00:00",
+            ),
+            process_start,
+            file_create(
+                r"\Device\HarddiskVolume3\Fixture\app\inside-lifetime.dat",
+                "2026-01-01T00:00:03.000000000+00:00",
+            ),
+        ];
+        let role_evidence = infer_process_role_evidence(
+            &events,
+            &BTreeMap::from([(1, ProcessRole::Installer)]),
+            Path::new("C:/Fixture"),
+        );
+        let observations = kernel_file_observations_with_evidence(
+            &events,
+            &role_evidence,
+            Path::new("C:/Fixture"),
+        );
+        let role_for = |path: &str| {
+            observations
+                .iter()
+                .find(|observation| observation.observed_path == path)
+                .map(|observation| observation.process_role)
+        };
+        assert_eq!(role_for(r"app\too-early.dat"), Some(ProcessRole::Unknown));
+        assert_eq!(
+            role_for(r"app\inside-lifetime.dat"),
+            Some(ProcessRole::ChildProcess)
+        );
+    }
+
+    #[test]
     fn duplicated_process_start_export_with_same_sequence_is_not_reuse() {
         let event = KernelFileEvent {
             provider: KERNEL_PROCESS_PROVIDER.into(),
             event_id: 1,
+            system_time: Some("2026-01-01T00:00:01.000000000+00:00".into()),
             subject_process_id: Some(42),
             parent_process_id: Some(1),
             process_sequence_number: Some(700),
@@ -2635,6 +2946,10 @@ mod tests {
         };
         let events = vec![event.clone(), event];
         assert!(!process_ids_with_reuse(&events).contains(&42));
+        assert_eq!(
+            process_instance_lifetimes(&events, &BTreeMap::new()).len(),
+            1
+        );
     }
 
     #[test]
