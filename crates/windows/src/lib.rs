@@ -634,7 +634,7 @@ fn wide_string(value: &[u16]) -> Option<String> {
     Some(String::from_utf16_lossy(&value[..len]))
 }
 
-fn current_user_sid() -> Option<String> {
+pub fn current_user_sid() -> Option<String> {
     unsafe {
         // SAFETY: the process token handle is opened, queried, and closed in
         // this scope. The token information buffer is sized from the first
@@ -1697,7 +1697,7 @@ unsafe fn wide_pointer_to_string(value: windows_sys::core::PWSTR) -> String {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct VendorUninstallInvocation {
     pub stable_id: String,
     pub display_name: String,

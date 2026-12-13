@@ -19,6 +19,10 @@ enum Command {
         #[command(subcommand)]
         command: InventoryCommand,
     },
+    Uninstall {
+        #[command(subcommand)]
+        command: UninstallCommand,
+    },
     Browser {
         #[command(subcommand)]
         command: BrowserCommand,
@@ -213,6 +217,20 @@ enum RecoverCommand {
 }
 
 #[derive(Subcommand)]
+enum UninstallCommand {
+    Plan {
+        #[arg(long)]
+        stable_id: String,
+        #[arg(long, value_enum, default_value_t = ScanLevel::Moderate)]
+        intensity: ScanLevel,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 10_000)]
+        max_entries: usize,
+    },
+}
+
+#[derive(Subcommand)]
 enum InventoryCommand {
     List {
         #[arg(long)]
@@ -361,6 +379,100 @@ fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        Command::Uninstall {
+            command:
+                UninstallCommand::Plan {
+                    stable_id,
+                    intensity,
+                    max_depth,
+                    max_entries,
+                },
+        } => {
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let matches = entries
+                .iter()
+                .filter(|entry| entry.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                anyhow::bail!(
+                    "stable install ID must resolve to exactly one entry, found {}",
+                    matches.len()
+                );
+            }
+            let entry = matches[0];
+            let invocation =
+                wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let target = wcleaner_core::install_entry_cleanup_target(entry);
+            let plan = wcleaner_core::OperationPlan {
+                id: format!(
+                    "cli-uninstall-{}",
+                    wcleaner_core::stable_hex_digest(
+                        format!("{}|{now}|{user_sid}", entry.stable_id).as_bytes()
+                    )
+                ),
+                module: wcleaner_core::Module::DesktopUninstall,
+                account_scope: entry.account_scope.clone(),
+                scan_intensity: Some(intensity.clone().into()),
+                targets: vec![target],
+                requested_by_sid: user_sid.clone(),
+                created_epoch_seconds: now,
+            };
+            let approval = wcleaner_core::Approval {
+                operation_id: plan.id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 900,
+            };
+            let scan_level: wcleaner_core::ScanIntensity = intensity.into();
+            let file_report =
+                wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                    roots: wcleaner_windows::file_scan_roots_for_install(entry),
+                    intensity: scan_level.clone(),
+                    custom_exclusions: vec![],
+                    max_depth,
+                    max_entries,
+                });
+            let registry_report = wcleaner_scanner::scan_registry_roots(
+                &wcleaner_windows::WindowsRegistryProvider,
+                &wcleaner_scanner::RegistryScanOptions {
+                    roots: wcleaner_windows::registry_scan_roots_for_install(entry),
+                    intensity: scan_level,
+                    custom_exclusions: vec![],
+                    max_depth,
+                    max_entries,
+                    cancel_after_entries: None,
+                },
+            );
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "plan": plan,
+                    "approval_preview": approval,
+                    "vendor_invocation": invocation,
+                    "file_scan": {
+                        "candidates": file_report.candidates.len(),
+                        "issues": file_report.issues.len(),
+                        "truncated": file_report.truncated,
+                        "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&file_report),
+                    },
+                    "registry_scan": {
+                        "candidates": registry_report.candidates.len(),
+                        "issues": registry_report.issues.len(),
+                        "truncated": registry_report.truncated,
+                        "cancelled": registry_report.cancelled,
+                    },
+                    "execution_enabled": false,
+                    "note": "read-only plan; execution is not exposed until guided recovery and scan selection are complete"
+                }))?
+            );
+        }
         Command::Inventory {
             command:
                 InventoryCommand::List {

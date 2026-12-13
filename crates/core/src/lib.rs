@@ -70,6 +70,13 @@ pub fn install_entry_identity_hash(entry: &InstallEntry) -> String {
     )
 }
 
+pub fn install_entry_cleanup_target(entry: &InstallEntry) -> CleanupTarget {
+    CleanupTarget::InstallEntry {
+        stable_id: entry.stable_id.clone(),
+        expected_identity_sha256: install_entry_identity_hash(entry),
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Module {
     DesktopUninstall,

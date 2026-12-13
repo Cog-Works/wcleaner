@@ -14,3 +14,9 @@ Explicit gaps:
 - Wildcard matching covers display names and product IDs, not every field.
 - Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package.
 - Paging, machine-readable operation exit codes, destructive CLI operations, and parity comparison against the reference manual remain incomplete.
+
+## Standard uninstall planning
+
+`wcleaner-cli uninstall plan --stable-id <id>` performs a read-only standard-uninstall preview. It resolves exactly one inventory entry, validates the vendor command conservatively, creates an approval fingerprint containing the install identity hash, and summarizes bounded file/registry scan roots without deleting anything. Inventory list output now starts with the stable ID required by this command.
+
+Execution remains unavailable in the CLI until guided recovery selection, review, journaling, and interactive cancellation are complete.

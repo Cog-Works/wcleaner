@@ -83,6 +83,35 @@ impl ElevatedItemExecutor {
             now_epoch_seconds,
         })
     }
+
+    pub fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String> {
+        if !self
+            .plan
+            .targets
+            .iter()
+            .any(|target| matches!(target, CleanupTarget::InstallEntry { .. }))
+        {
+            return Err("vendor uninstall plan contains no install entry target".into());
+        }
+        let request = PrivilegedRequest {
+            plan: self.plan.clone(),
+            approval: self.approval.clone(),
+            operation: PrivilegedOperation::RunVendorUninstaller {
+                operation_id: self.plan.id.clone(),
+            },
+            executing_user_sid: self.plan.requested_by_sid.clone(),
+            now_epoch_seconds: self.now_epoch_seconds,
+        };
+        let response = self
+            .session
+            .send_request(&request)
+            .map_err(|error| error.to_string())?;
+        if response.get("status").and_then(serde_json::Value::as_str) == Some("completed") {
+            Ok(response)
+        } else {
+            Err(format!("vendor uninstall failed: {response}"))
+        }
+    }
 }
 
 fn privileged_delete_operation_for_target(
