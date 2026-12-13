@@ -41,7 +41,7 @@ The CLI now uses stable process exit codes for broad machine-consumable failure 
 | 3 | Required approval or confirmation was not supplied; no operation starts |
 | 4 | Requested target identity is missing, ambiguous, unknown, or unsupported |
 | 5 | Execution is blocked by current machine/operation state, such as an active browser/Office process, failed restore-point preflight, or a backup still referenced by unfinished recovery |
-| 6 | Cancelled before mutation or completion |
+| 6 | Cancelled before mutation or completion, including denied/cancelled elevation |
 
 Local Windows Server 2022 x64 evidence: omitting `--approve` for vendor uninstall or startup state changes exited 3, a missing stable install ID exited 4, an unsupported Chromium privacy category exited 4, an unknown Windows tool ID exited 4, invalid `--limit` input exited 2, omitting both startup `--enable`/`--disable` exited 2 through clap, and successful inventory listing exited 0. Coverage is not yet uniform across all legacy errors; uncategorized operational failures remain exit 1 rather than being guessed.
 
@@ -50,3 +50,5 @@ Local Windows Server 2022 x64 evidence: omitting `--approve` for vendor uninstal
 ## Secure deletion
 
 `secure-delete` is an irreversible permanent-erasure command, separate from recoverable cleanup. Use `--scan-only` first for read-only target review and a SHA-256 approval fingerprint over the exact file/tree content. Mutation requires `--confirm-irreversible` plus `--approval-fingerprint`; user-data locations additionally require `--allow-user-data`. Windows system and redirected/network paths are rejected, and the worker refuses content/type/tree changes since review. `--passes` accepts 1 through 7. Output states that no recoverable backup exists and that overwriting does not guarantee physical erasure on SSD, flash, copy-on-write, or wear-leveled media. No real destructive erasure was run on this development machine.
+
+Elevated-helper launch errors now preserve the Windows cancellation distinction through the typed IPC connector. Unit evidence maps a cancelled UAC launch to exit `6`; interactive UAC denial and timeout behavior still require manual/disposable-machine validation because triggering real elevation prompts is intentionally not automated on the development machine.

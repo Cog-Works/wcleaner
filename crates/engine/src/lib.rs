@@ -85,8 +85,16 @@ impl ElevatedItemExecutor {
         approval: &Approval,
         now_epoch_seconds: u64,
     ) -> Result<Self, String> {
-        let session = wcleaner_windows::launch_authenticated_worker_session(&plan.id)
-            .map_err(|error| error.to_string())?;
+        Self::connect_with_error(plan, approval, now_epoch_seconds)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn connect_with_error(
+        plan: &OperationPlan,
+        approval: &Approval,
+        now_epoch_seconds: u64,
+    ) -> Result<Self, wcleaner_windows::ElevatedIpcError> {
+        let session = wcleaner_windows::launch_authenticated_worker_session(&plan.id)?;
         Ok(Self {
             session,
             plan: plan.clone(),

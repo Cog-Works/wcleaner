@@ -769,8 +769,7 @@ fn execute_privileged_file_targets(
         granted_by_sid: user_sid,
         expires_epoch_seconds: now + 300,
     };
-    let mut executor = wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
-        .map_err(anyhow::Error::msg)?;
+    let mut executor = connect_elevated_executor(&plan, &approval, now)?;
     let mut store = wcleaner_storage::Store::open(database)?;
     Ok(wcleaner_engine::execute_plan(
         &mut store,
@@ -1101,6 +1100,24 @@ fn operation_cancelled(message: impl Into<String>) -> anyhow::Error {
     cli_exit_error(EXIT_CANCELLED, message)
 }
 
+fn connect_elevated_executor(
+    plan: &wcleaner_core::OperationPlan,
+    approval: &wcleaner_core::Approval,
+    now: u64,
+) -> anyhow::Result<wcleaner_engine::ElevatedItemExecutor> {
+    wcleaner_engine::ElevatedItemExecutor::connect_with_error(plan, approval, now)
+        .map_err(elevated_connect_failure)
+}
+
+fn elevated_connect_failure(error: wcleaner_windows::ElevatedIpcError) -> anyhow::Error {
+    match error {
+        wcleaner_windows::ElevatedIpcError::Launch(
+            wcleaner_windows::ElevatedLaunchError::Cancelled,
+        ) => operation_cancelled("elevated helper launch was cancelled; no operation started"),
+        error => anyhow::Error::msg(error.to_string()),
+    }
+}
+
 fn cli_cancellation_token() -> anyhow::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handler_cancel = cancel.clone();
@@ -1195,8 +1212,7 @@ fn run() -> anyhow::Result<()> {
                 expires_epoch_seconds: now + 900,
             };
             let mut vendor_executor =
-                wcleaner_engine::ElevatedItemExecutor::connect(&vendor_plan, &vendor_approval, now)
-                    .map_err(anyhow::Error::msg)?;
+                connect_elevated_executor(&vendor_plan, &vendor_approval, now)?;
             let restore_point = match vendor_executor.create_restore_point() {
                 Ok(receipt) => receipt,
                 Err(error) if allow_restore_point_unavailable => serde_json::json!({
@@ -1286,12 +1302,8 @@ fn run() -> anyhow::Result<()> {
                     granted_by_sid: user_sid,
                     expires_epoch_seconds: cleanup_now + 900,
                 };
-                let mut cleanup_executor = wcleaner_engine::ElevatedItemExecutor::connect(
-                    &cleanup_plan,
-                    &cleanup_approval,
-                    cleanup_now,
-                )
-                .map_err(anyhow::Error::msg)?;
+                let mut cleanup_executor =
+                    connect_elevated_executor(&cleanup_plan, &cleanup_approval, cleanup_now)?;
                 Some(wcleaner_engine::execute_plan(
                     &mut store,
                     &cleanup_plan,
@@ -1409,9 +1421,7 @@ fn run() -> anyhow::Result<()> {
                 granted_by_sid: user_sid,
                 expires_epoch_seconds: now + 300,
             };
-            let mut executor =
-                wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
-                    .map_err(anyhow::Error::msg)?;
+            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let restore_point = match executor.create_restore_point() {
                 Ok(receipt) => receipt,
                 Err(error) if allow_restore_point_unavailable => serde_json::json!({
@@ -1977,9 +1987,7 @@ fn run() -> anyhow::Result<()> {
                 granted_by_sid: user_sid,
                 expires_epoch_seconds: now + 300,
             };
-            let mut executor =
-                wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
-                    .map_err(anyhow::Error::msg)?;
+            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let running = wcleaner_windows::browser_processes_running(&root.browser);
             if !running.is_empty() {
                 return Err(blocked_by_state(
@@ -2632,9 +2640,7 @@ fn run() -> anyhow::Result<()> {
                 granted_by_sid: user_sid,
                 expires_epoch_seconds: now + 300,
             };
-            let mut executor =
-                wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
-                    .map_err(anyhow::Error::msg)?;
+            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let mut store = wcleaner_storage::Store::open(&database)?;
             let report = wcleaner_engine::execute_plan(
                 &mut store,
@@ -3087,9 +3093,7 @@ fn run() -> anyhow::Result<()> {
                 granted_by_sid: user_sid,
                 expires_epoch_seconds: now + approval_seconds,
             };
-            let mut executor =
-                wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
-                    .map_err(anyhow::Error::msg)?;
+            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let report = wcleaner_engine::resume_interrupted_operation(
                 &mut store,
                 &operation_id,
@@ -3236,6 +3240,15 @@ fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_elevation_maps_to_stable_cancelled_exit() {
+        let error = elevated_connect_failure(wcleaner_windows::ElevatedIpcError::Launch(
+            wcleaner_windows::ElevatedLaunchError::Cancelled,
+        ));
+        let cli_error = error.downcast_ref::<CliExitError>().unwrap();
+        assert_eq!(cli_error.code, EXIT_CANCELLED);
+    }
 
     #[test]
     fn junk_approval_fingerprint_is_sha256_order_independent_and_exact() {
