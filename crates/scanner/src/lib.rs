@@ -232,6 +232,8 @@ pub struct RegistryScanOptions {
     pub max_depth: usize,
     pub max_entries: usize,
     pub cancel_after_entries: Option<usize>,
+    #[serde(skip)]
+    pub cancel_requested: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -289,6 +291,10 @@ pub fn scan_registry_roots(
             if options
                 .cancel_after_entries
                 .is_some_and(|limit| visited >= limit)
+                || options
+                    .cancel_requested
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.load(Ordering::Acquire))
             {
                 report.cancelled = true;
                 break 'roots;
@@ -1057,6 +1063,7 @@ mod tests {
             max_depth: 4,
             max_entries: 100,
             cancel_after_entries: None,
+            cancel_requested: None,
         }
     }
 
@@ -1066,6 +1073,27 @@ mod tests {
             detail: "fixture product".into(),
             confidence: Confidence::High,
         }]
+    }
+
+    #[test]
+    fn registry_scan_cancellation_token_is_explicit() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            normalize_registry_path(r"HKLM\Software\Fixture"),
+            (vec![], vec![]),
+        );
+        let provider = MemoryRegistry { keys };
+        let mut options = registry_options(RegistryScanRoot {
+            key_path: r"HKLM\Software\Fixture".into(),
+            view: RegistryView::X64,
+            evidence: strong_evidence(),
+            shared_key: false,
+            match_terms: vec![],
+        });
+        options.cancel_requested = Some(Arc::new(AtomicBool::new(true)));
+        let report = scan_registry_roots(&provider, &options);
+        assert!(report.cancelled);
+        assert!(report.candidates.is_empty());
     }
 
     #[test]

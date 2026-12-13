@@ -1734,7 +1734,7 @@ fn scan_forced_removal_target(
         max_depth,
         max_entries,
         cancel_after_entries: None,
-        cancel_requested,
+        cancel_requested: cancel_requested.clone(),
     });
     let registry_report = if registry_roots.is_empty() {
         wcleaner_scanner::RegistryScanReport::default()
@@ -1748,6 +1748,7 @@ fn scan_forced_removal_target(
                 max_depth,
                 max_entries,
                 cancel_after_entries: None,
+                cancel_requested,
             },
         )
     };
@@ -2085,6 +2086,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     cancel_after_entries: None,
+                    cancel_requested: Some(cancellation.clone()),
                 },
             );
             if file_report.cancelled || registry_report.cancelled {
@@ -2459,6 +2461,7 @@ fn run() -> anyhow::Result<()> {
                 search_locations_used,
                 skipped_search_locations,
             ) = file_scan_roots_with_custom_locations(entry, all_user_profiles, &search_locations);
+            let scan_cancellation = cli_cancellation_token()?;
             let file_report =
                 wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                     roots: file_roots,
@@ -2467,7 +2470,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     cancel_after_entries: None,
-                    cancel_requested: None,
+                    cancel_requested: Some(scan_cancellation.clone()),
                 });
             let registry_report = wcleaner_scanner::scan_registry_roots(
                 &wcleaner_windows::WindowsRegistryProvider,
@@ -2478,6 +2481,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     cancel_after_entries: None,
+                    cancel_requested: Some(scan_cancellation),
                 },
             );
             let automatic_cleanup_targets =
@@ -4166,6 +4170,7 @@ fn run() -> anyhow::Result<()> {
                     exclusions,
                 },
         } => {
+            let cancel_requested = cli_cancellation_token()?;
             let report = wcleaner_scanner::scan_registry_roots(
                 &wcleaner_windows::WindowsRegistryProvider,
                 &wcleaner_scanner::RegistryScanOptions {
@@ -4185,6 +4190,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     cancel_after_entries: None,
+                    cancel_requested: Some(cancel_requested),
                 },
             );
             print_operation_output(&report)?;
