@@ -288,6 +288,8 @@ enum JunkCommand {
         max_entries: usize,
         #[arg(long)]
         min_age_days: Option<u64>,
+        #[arg(long, value_enum, default_value_t = JunkScanSort::Size)]
+        sort: JunkScanSort,
     },
     Clean {
         #[arg(long)]
@@ -309,6 +311,12 @@ enum JunkCommand {
         #[arg(long)]
         approve_automatic_cleanup: bool,
     },
+}
+
+#[derive(Clone, ValueEnum)]
+enum JunkScanSort {
+    Size,
+    Path,
 }
 
 #[derive(Subcommand)]
@@ -691,6 +699,8 @@ fn measure_privacy_categories(
                 custom_exclusions: vec![],
                 max_depth,
                 max_entries,
+                cancel_after_entries: None,
+                cancel_requested: None,
             });
             serde_json::json!({
                 "category": category,
@@ -984,6 +994,8 @@ fn main() -> anyhow::Result<()> {
                     custom_exclusions: exclusions.clone(),
                     max_depth,
                     max_entries,
+                    cancel_after_entries: None,
+                    cancel_requested: None,
                 });
             let registry_report = wcleaner_scanner::scan_registry_roots(
                 &wcleaner_windows::WindowsRegistryProvider,
@@ -1198,6 +1210,8 @@ fn main() -> anyhow::Result<()> {
                     custom_exclusions: exclusions.clone(),
                     max_depth,
                     max_entries,
+                    cancel_after_entries: None,
+                    cancel_requested: None,
                 });
             let registry_report = wcleaner_scanner::scan_registry_roots(
                 &wcleaner_windows::WindowsRegistryProvider,
@@ -1400,6 +1414,8 @@ fn main() -> anyhow::Result<()> {
                             custom_exclusions: vec![],
                             max_depth,
                             max_entries,
+                            cancel_after_entries: None,
+                            cancel_requested: None,
                         });
                     categories.push(serde_json::json!({
                         "browser": root.browser,
@@ -1999,6 +2015,8 @@ fn main() -> anyhow::Result<()> {
                 custom_exclusions: exclusions,
                 max_depth,
                 max_entries,
+                cancel_after_entries: None,
+                cancel_requested: None,
             });
             let mut filtered = report.clone();
             filtered.candidates.retain(|candidate| {
@@ -2089,6 +2107,7 @@ fn main() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     min_age_days,
+                    sort,
                 },
         } => {
             let roots = if root.is_empty() {
@@ -2126,8 +2145,10 @@ fn main() -> anyhow::Result<()> {
                 custom_exclusions: exclusions.clone(),
                 max_depth,
                 max_entries,
+                cancel_after_entries: None,
+                cancel_requested: None,
             });
-            let candidates = report
+            let mut candidates = report
                 .candidates
                 .iter()
                 .filter(|candidate| {
@@ -2145,6 +2166,16 @@ fn main() -> anyhow::Result<()> {
                         })
                 })
                 .collect::<Vec<_>>();
+            match sort {
+                JunkScanSort::Size => candidates.sort_by(|left, right| {
+                    right
+                        .reclaimable_bytes
+                        .cmp(&left.reclaimable_bytes)
+                        .then(right.logical_bytes.cmp(&left.logical_bytes))
+                        .then(left.path.cmp(&right.path))
+                }),
+                JunkScanSort::Path => candidates.sort_by(|left, right| left.path.cmp(&right.path)),
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -2157,6 +2188,7 @@ fn main() -> anyhow::Result<()> {
                     "reclaimable_bytes": candidates.iter().map(|candidate| candidate.reclaimable_bytes).sum::<u64>(),
                     "issues": report.issues,
                     "truncated": report.truncated,
+                    "cancelled": report.cancelled,
                     "read_only": true
                 }))?
             );
@@ -2222,6 +2254,8 @@ fn main() -> anyhow::Result<()> {
                 custom_exclusions: exclusions.clone(),
                 max_depth,
                 max_entries,
+                cancel_after_entries: None,
+                cancel_requested: None,
             });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }

@@ -2,6 +2,10 @@ use same_file::Handle;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use walkdir::WalkDir;
 use wcleaner_core::{
     CandidateAssessment, CandidateDisposition, CleanupTarget, Confidence, EvidenceKind,
@@ -38,6 +42,9 @@ pub struct FileScanOptions {
     pub custom_exclusions: Vec<String>,
     pub max_depth: usize,
     pub max_entries: usize,
+    pub cancel_after_entries: Option<usize>,
+    #[serde(skip)]
+    pub cancel_requested: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -61,6 +68,7 @@ pub struct FileScanReport {
     pub candidates: Vec<FileCandidate>,
     pub issues: Vec<FileScanIssue>,
     pub truncated: bool,
+    pub cancelled: bool,
 }
 
 pub fn scan_file_roots(options: &FileScanOptions) -> FileScanReport {
@@ -101,6 +109,17 @@ pub fn scan_file_roots(options: &FileScanOptions) -> FileScanReport {
             .follow_links(false)
             .max_depth(options.max_depth)
         {
+            if options
+                .cancel_after_entries
+                .is_some_and(|limit| visited >= limit)
+                || options
+                    .cancel_requested
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+            {
+                report.cancelled = true;
+                break 'roots;
+            }
             if visited >= options.max_entries {
                 report.truncated = true;
                 break 'roots;
@@ -682,6 +701,7 @@ mod tests {
             ],
             issues: vec![],
             truncated: false,
+            cancelled: false,
         };
         let registry = RegistryScanReport {
             candidates: vec![
@@ -737,6 +757,8 @@ mod tests {
             custom_exclusions: vec![],
             max_depth: 8,
             max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
         });
         let files = report
             .candidates
@@ -767,6 +789,8 @@ mod tests {
             custom_exclusions: vec![install.to_string_lossy().to_string()],
             max_depth: 8,
             max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
         });
         assert!(report.candidates.iter().all(|candidate| {
             candidate.assessment.disposition == CandidateDisposition::Excluded
@@ -787,9 +811,41 @@ mod tests {
             custom_exclusions: vec![],
             max_depth: 8,
             max_entries: 2,
+            cancel_after_entries: None,
+            cancel_requested: None,
         });
         assert!(report.truncated);
         assert!(report.candidates.len() <= 2);
+    }
+
+    #[test]
+    fn file_scan_cancellation_is_explicit() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Fixture");
+        std::fs::create_dir_all(&install).unwrap();
+        for index in 0..5 {
+            std::fs::write(install.join(format!("file-{index}")), b"fixture").unwrap();
+        }
+        let mut options = FileScanOptions {
+            roots: vec![FileScanRoot::owned_install_path(&install, "install key")],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: vec![],
+            max_depth: 8,
+            max_entries: 100,
+            cancel_after_entries: Some(1),
+            cancel_requested: None,
+        };
+        let bounded = scan_file_roots(&options);
+        assert!(bounded.cancelled);
+        assert!(!bounded.truncated);
+        assert!(bounded.candidates.len() <= 1);
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        options.cancel_after_entries = None;
+        options.cancel_requested = Some(cancel);
+        let requested = scan_file_roots(&options);
+        assert!(requested.cancelled);
+        assert!(requested.candidates.is_empty());
     }
 
     #[cfg(windows)]
@@ -820,6 +876,8 @@ mod tests {
             custom_exclusions: vec![],
             max_depth: 8,
             max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
         });
         assert!(
             !report
@@ -854,6 +912,8 @@ mod tests {
             custom_exclusions: vec![],
             max_depth: 8,
             max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
         });
         assert!(report.candidates.is_empty());
         assert!(
@@ -906,6 +966,8 @@ mod tests {
             custom_exclusions: vec![],
             max_depth: 8,
             max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
         });
         // SAFETY: `handle` was successfully returned by CreateFileW and is
         // closed exactly once after scanning.
@@ -938,6 +1000,8 @@ mod tests {
             custom_exclusions: vec![],
             max_depth: 8,
             max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
         };
         let first = scan_file_roots(&options);
         let second = scan_file_roots(&options);
