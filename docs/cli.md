@@ -19,11 +19,11 @@ Explicit gaps:
 
 `wcleaner-cli uninstall plan --stable-id <id>` performs a read-only standard-uninstall preview. It resolves exactly one inventory entry, validates the vendor command conservatively, creates an approval fingerprint containing the install identity hash, and summarizes bounded file/registry scan roots without deleting anything. It also derives automatic cleanup target candidates only from policy-approved evidence, suppressing descendants already covered by selected parent directories/keys and counting manual-review items separately. Inventory list output now starts with the stable ID required by this command.
 
-Execution remains unavailable in the CLI until guided recovery selection, review, journaling, and interactive cancellation are complete.
+Typed staged execution exists behind explicit approval and recovery preflight, but real destructive validation remains limited to disposable VMs; guided selection/review and interactive cancellation are still incomplete.
 
 Inventory list/export now support `--offset` and `--limit` paging and include stable IDs in text/HTML/XLS exports. Locally verified: listing with `--limit 2` returned two rows, and a limited TXT export included the `Stable ID` header. Wildcard matching remains available through repeated `--match` patterns.
 
-Uninstall planning now embeds automatically selected leftover file/registry targets in the proposed operation plan before computing the approval fingerprint, so the previewed approval covers both the vendor uninstall target and the exact proposed cleanup scope. Locally verified with Docker Desktop: one install target plus four automatic cleanup targets were included in the read-only plan. Execution remains disabled pending guided selection/review.
+Uninstall planning now embeds automatically selected leftover file/registry targets in the proposed operation plan before computing the approval fingerprint, so the previewed approval covers both the vendor uninstall target and the exact proposed cleanup scope. Locally verified with Docker Desktop: one install target plus four automatic cleanup targets were included in the read-only plan. Interactive guided selection/review remains incomplete.
 
 `inventory details --stable-id` now returns read-only entry metadata, identity hash, derived file/registry scan roots, and vendor-uninstall resolution when safe. Locally verified against Docker Desktop on Windows Server 2022. Entry editing and maintenance/repair actions remain absent.
 
@@ -42,5 +42,5 @@ The CLI now uses stable process exit codes for broad machine-consumable failure 
 | 4 | Requested target identity is missing, ambiguous, unknown, or unsupported |
 | 5 | Execution is blocked by current machine/operation state, such as an active browser/Office process, failed restore-point preflight, or a backup still referenced by unfinished recovery |
 
-Local Windows Server 2022 x64 evidence: omitting `--approve` for vendor uninstall exited 3, a missing stable install ID exited 4, an unknown Windows tool ID exited 4, invalid `--limit` input exited 2, and successful inventory listing exited 0. Coverage is not yet uniform across all legacy errors; uncategorized operational failures remain exit 1 rather than being guessed.
+Local Windows Server 2022 x64 evidence: omitting `--approve` for vendor uninstall or startup state changes exited 3, a missing stable install ID exited 4, an unsupported Chromium privacy category exited 4, an unknown Windows tool ID exited 4, invalid `--limit` input exited 2, omitting both startup `--enable`/`--disable` exited 2 through clap, and successful inventory listing exited 0. Coverage is not yet uniform across all legacy errors; uncategorized operational failures remain exit 1 rather than being guessed.
 

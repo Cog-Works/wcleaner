@@ -98,7 +98,7 @@ enum AutorunsCommand {
     SetEnabled {
         #[arg(long)]
         id: String,
-        #[arg(long)]
+        #[arg(long, required_unless_present = "disable", conflicts_with = "disable")]
         enable: bool,
         #[arg(long)]
         disable: bool,
@@ -646,10 +646,10 @@ fn cleanup_targets_for_path(
         }]);
     }
     if !metadata.is_dir() {
-        anyhow::bail!(
+        return Err(target_invalid(format!(
             "cleanup target is neither a file nor directory: {}",
             path.display()
-        );
+        )));
     }
     let mut targets = Vec::new();
     for child in std::fs::read_dir(path)? {
@@ -1756,16 +1756,26 @@ fn run() -> anyhow::Result<()> {
                     "code-cache" => "Code Cache",
                     "local-storage" => "Local Storage",
                     "session-storage" => "Session Storage",
-                    _ => anyhow::bail!("unsupported Chromium privacy category: {category}"),
+                    _ => {
+                        return Err(target_invalid(format!(
+                            "unsupported Chromium privacy category: {category}"
+                        )));
+                    }
                 },
                 wcleaner_browser::BrowserKind::Firefox => match category.as_str() {
                     "history" => "places.sqlite",
                     "cookies" => "cookies.sqlite",
                     "cache" => "cache2",
-                    _ => anyhow::bail!("unsupported Firefox privacy category: {category}"),
+                    _ => {
+                        return Err(target_invalid(format!(
+                            "unsupported Firefox privacy category: {category}"
+                        )));
+                    }
                 },
                 wcleaner_browser::BrowserKind::InternetExplorer => {
-                    anyhow::bail!("Internet Explorer privacy cleanup is not implemented")
+                    return Err(target_invalid(
+                        "Internet Explorer privacy cleanup is not implemented",
+                    ));
                 }
             };
             let path = root.root.join(relative);
@@ -2053,18 +2063,15 @@ fn run() -> anyhow::Result<()> {
                 AutorunsCommand::SetEnabled {
                     id,
                     enable,
-                    disable,
+                    disable: _,
                     approve,
                     database,
                 },
         } => {
-            if enable == disable {
-                anyhow::bail!("pass exactly one of --enable or --disable");
-            }
             if !approve {
-                anyhow::bail!(
-                    "startup state changes require --approve after reviewing the exact startup entry"
-                );
+                return Err(approval_required(
+                    "startup state changes require --approve after reviewing the exact startup entry",
+                ));
             }
             let entry = wcleaner_windows::enumerate_startup_entries()
                 .into_iter()
@@ -2619,10 +2626,14 @@ fn run() -> anyhow::Result<()> {
             let Some((_, variable, relative)) =
                 definitions.iter().find(|(name, _, _)| *name == category)
             else {
-                anyhow::bail!("unsupported Windows history category: {category}");
+                return Err(target_invalid(format!(
+                    "unsupported Windows history category: {category}"
+                )));
             };
             let Some(base) = std::env::var_os(variable) else {
-                anyhow::bail!("Windows history category base path is unavailable");
+                return Err(target_invalid(
+                    "Windows history category base path is unavailable",
+                ));
             };
             let path = PathBuf::from(base).join(relative);
             if !path.exists() {
@@ -2683,7 +2694,9 @@ fn run() -> anyhow::Result<()> {
             let targets = match category.as_str() {
                 "office-recent" => {
                     let Some(base) = std::env::var_os("APPDATA") else {
-                        anyhow::bail!("Office history category base path is unavailable");
+                        return Err(target_invalid(
+                            "Office history category base path is unavailable",
+                        ));
                     };
                     let path = PathBuf::from(base).join(r"Microsoft\Office\Recent");
                     if !path.exists() {
@@ -2707,7 +2720,11 @@ fn run() -> anyhow::Result<()> {
                     }
                     targets
                 }
-                _ => anyhow::bail!("unsupported Office history category: {category}"),
+                _ => {
+                    return Err(target_invalid(format!(
+                        "unsupported Office history category: {category}"
+                    )));
+                }
             };
             if targets.is_empty() {
                 println!(
