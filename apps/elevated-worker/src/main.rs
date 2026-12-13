@@ -154,6 +154,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::RestoreRegistryKey { .. }
             | PrivilegedOperation::QuarantineFile { .. }
             | PrivilegedOperation::RestoreQuarantinedFile { .. }
+            | PrivilegedOperation::DeleteRegistryKey { .. }
+            | PrivilegedOperation::DeleteRegistryValue { .. }
+            | PrivilegedOperation::DeleteApprovedTargets { .. }
     );
     if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
         return serde_json::json!({
