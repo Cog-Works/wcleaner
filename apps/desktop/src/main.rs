@@ -353,6 +353,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     data.entries.clone(),
                                     &search,
                                     content_offset.clone(),
+                                    inventory_status.clone(),
                                 ),
                             ),
                             DesktopModule::Hunter => module_shell(
@@ -654,6 +655,7 @@ fn inventory_list_filtered(
     entries: Rc<Vec<InstallEntry>>,
     search: &str,
     offset: Signal<f32>,
+    export_status: Signal<String>,
 ) -> View {
     let filtered = entries
         .iter()
@@ -672,11 +674,58 @@ fn inventory_list_filtered(
     let count = filtered.len();
     let row_entries = Rc::new(filtered);
     let list_entries = row_entries.clone();
+    let export_entries = row_entries.clone();
     column()
         .w_full()
         .h_full()
         .gap(8.)
-        .child(text(format!("{count} entries discovered")))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.)
+                .child(text(format!("{count} entries discovered")))
+                .child(
+                    button()
+                        .px(10.)
+                        .py(5.)
+                        .child(text("Export HTML").text_size(13.))
+                        .on_click(move || {
+                            let rows = wcleaner_exporters::inventory_rows(&export_entries);
+                            let contents = wcleaner_exporters::export_inventory(
+                                &rows,
+                                wcleaner_exporters::InventoryExportFormat::Html,
+                            );
+                            let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+                                export_status.set("Export failed: LOCALAPPDATA unavailable".into());
+                                return;
+                            };
+                            let directory = std::path::PathBuf::from(base)
+                                .join("WCleaner")
+                                .join("Exports");
+                            let result = std::fs::create_dir_all(&directory).and_then(|_| {
+                                let stamp = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|duration| duration.as_secs())
+                                    .unwrap_or(0);
+                                let path = directory.join(format!("inventory-{stamp}.html"));
+                                std::fs::write(&path, contents).map(|_| path)
+                            });
+                            match result {
+                                Ok(path) => {
+                                    export_status.set(format!(
+                                        "Exported {} inventory rows to {}",
+                                        rows.len(),
+                                        path.display()
+                                    ));
+                                }
+                                Err(error) => {
+                                    export_status.set(format!("Inventory export failed: {error}"));
+                                }
+                            }
+                        }),
+                ),
+        )
         .child(
             virtual_list(
                 offset,
