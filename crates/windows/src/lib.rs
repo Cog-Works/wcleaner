@@ -2100,6 +2100,8 @@ pub fn enumerate_startup_entries() -> Vec<StartupEntry> {
             });
         }
     }
+    entries.extend(service_startup_entries());
+    entries.extend(scheduled_task_startup_entries());
     entries.sort_by_key(|entry| entry.name.to_lowercase());
     entries
 }
@@ -2138,6 +2140,244 @@ fn startup_approved_state(
         };
     }
     (true, "no StartupApproved entry; treated as enabled".into())
+}
+
+fn service_startup_entries() -> Vec<StartupEntry> {
+    use windows::Win32::System::Services::{
+        ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW, SC_ENUM_PROCESS_INFO,
+        SC_MANAGER_ENUMERATE_SERVICE, SERVICE_AUTO_START, SERVICE_BOOT_START, SERVICE_DISABLED,
+        SERVICE_STATE_ALL, SERVICE_SYSTEM_START, SERVICE_WIN32,
+    };
+    use windows::core::PCWSTR;
+
+    let manager =
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ENUMERATE_SERVICE) };
+    let Ok(manager) = manager else {
+        return Vec::new();
+    };
+    let mut bytes_needed = 0u32;
+    let mut returned = 0u32;
+    let mut resume = 0u32;
+    let _ = unsafe {
+        EnumServicesStatusExW(
+            manager,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_STATE_ALL,
+            None,
+            &mut bytes_needed,
+            &mut returned,
+            Some(&mut resume),
+            PCWSTR::null(),
+        )
+    };
+    if bytes_needed == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u8; bytes_needed as usize];
+    let mut entries = Vec::new();
+    loop {
+        returned = 0;
+        let result = unsafe {
+            EnumServicesStatusExW(
+                manager,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(&mut buffer),
+                &mut bytes_needed,
+                &mut returned,
+                Some(&mut resume),
+                PCWSTR::null(),
+            )
+        };
+        for index in 0..returned as usize {
+            let status = unsafe {
+                (buffer.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW)
+                    .add(index)
+                    .read_unaligned()
+            };
+            let service_name = unsafe { status.lpServiceName.to_string() }.unwrap_or_default();
+            let display_name = unsafe { status.lpDisplayName.to_string() }.unwrap_or_default();
+            let (command, start_type) = service_config(manager, &service_name).unwrap_or_default();
+            let enabled = start_type != SERVICE_DISABLED.0;
+            let start_detail = match start_type {
+                value if value == SERVICE_BOOT_START.0 => "boot start",
+                value if value == SERVICE_SYSTEM_START.0 => "system start",
+                value if value == SERVICE_AUTO_START.0 => "automatic start",
+                value if value == SERVICE_DISABLED.0 => "disabled",
+                _ => "manual or unknown start",
+            };
+            if !service_name.is_empty() {
+                entries.push(StartupEntry {
+                    id: stable_hex_digest(format!("startup-service|{service_name}").as_bytes()),
+                    name: if display_name.is_empty() {
+                        service_name.clone()
+                    } else {
+                        display_name
+                    },
+                    command,
+                    source: format!("service:{service_name}"),
+                    account_scope: "machine".into(),
+                    enabled,
+                    enabled_detail: start_detail.into(),
+                });
+            }
+        }
+        if result.is_ok() || resume == 0 {
+            break;
+        }
+    }
+    entries
+}
+
+fn service_config(
+    manager: windows::Win32::System::Services::SC_HANDLE,
+    service_name: &str,
+) -> Option<(String, u32)> {
+    use windows::Win32::System::Services::{
+        OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SERVICE_QUERY_CONFIG,
+    };
+
+    let service_name_wide: Vec<u16> = service_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let service = unsafe {
+        OpenServiceW(
+            manager,
+            windows::core::PCWSTR(service_name_wide.as_ptr()),
+            SERVICE_QUERY_CONFIG,
+        )
+    }
+    .ok()?;
+    let mut needed = 0u32;
+    let _ = unsafe { QueryServiceConfigW(service, None, 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    let result = unsafe {
+        QueryServiceConfigW(
+            service,
+            Some(buffer.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW),
+            needed,
+            &mut needed,
+        )
+    };
+    result.ok()?;
+    let config = unsafe { (buffer.as_ptr() as *const QUERY_SERVICE_CONFIGW).read_unaligned() };
+    let command = unsafe { config.lpBinaryPathName.to_string() }.unwrap_or_default();
+    Some((command, config.dwStartType.0))
+}
+
+fn scheduled_task_startup_entries() -> Vec<StartupEntry> {
+    let root = std::path::PathBuf::from(r"C:\Windows\System32\Tasks");
+    let mut entries = Vec::new();
+    collect_scheduled_task_entries(&root, &root, 0, &mut entries);
+    entries
+}
+
+fn collect_scheduled_task_entries(
+    root: &std::path::Path,
+    directory: &std::path::Path,
+    depth: usize,
+    entries: &mut Vec<StartupEntry>,
+) {
+    if depth > 8 || entries.len() >= 5000 {
+        return;
+    }
+    let Ok(children) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for child in children.flatten() {
+        let path = child.path();
+        if path.is_dir() {
+            collect_scheduled_task_entries(root, &path, depth + 1, entries);
+        } else if path.is_file()
+            && let Some(entry) = scheduled_task_entry(root, &path)
+        {
+            entries.push(entry);
+        }
+    }
+}
+
+fn scheduled_task_entry(root: &std::path::Path, path: &std::path::Path) -> Option<StartupEntry> {
+    let bytes = std::fs::read(path).ok()?;
+    let xml = if bytes.starts_with(&[0xff, 0xfe]) {
+        let bytes = &bytes[2..];
+        let units = (0..bytes.len() / 2)
+            .map(|index| u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]))
+            .collect::<Vec<_>>();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    if !xml.contains("<Task") {
+        return None;
+    }
+    let relative = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let uri = xml_tag_text(&xml, "URI")
+        .unwrap_or_else(|| format!("/{relative}"))
+        .replace('\\', "/");
+    let command = xml_tag_text(&xml, "Command").unwrap_or_default();
+    let arguments = xml_tag_text(&xml, "Arguments").unwrap_or_default();
+    let command = if arguments.is_empty() {
+        command
+    } else {
+        format!("{command} {arguments}")
+    };
+    let enabled = xml_tag_text(&xml, "Enabled")
+        .map(|value| !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let mut triggers = Vec::new();
+    for (tag, label) in [
+        ("BootTrigger", "boot"),
+        ("LogonTrigger", "logon"),
+        ("TimeTrigger", "time"),
+        ("CalendarTrigger", "calendar"),
+        ("EventTrigger", "event"),
+    ] {
+        if xml.contains(tag) {
+            triggers.push(label);
+        }
+    }
+    let name = uri
+        .trim_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(&uri)
+        .to_string();
+    Some(StartupEntry {
+        id: stable_hex_digest(format!("startup-task|{uri}").as_bytes()),
+        name,
+        command,
+        source: format!("scheduled-task:{uri}"),
+        account_scope: "machine".into(),
+        enabled,
+        enabled_detail: format!(
+            "{}; triggers: {}",
+            if enabled { "enabled" } else { "disabled" },
+            if triggers.is_empty() {
+                "unknown".into()
+            } else {
+                triggers.join(",")
+            }
+        ),
+    })
+}
+
+fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_string())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
