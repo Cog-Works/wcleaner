@@ -9,7 +9,7 @@ Implemented:
 
 Explicit gaps:
 
-- No zgx searchable launcher UI or custom user-defined tools exist yet.
+- A zgx searchable launcher page exists. Custom user-defined tools do not. State-changing tools are disabled in the GUI pending explicit confirmation.
 - Elevation is not brokered through the authenticated helper; tools requiring elevation may fail or show their own prompt depending on context.
 - Console-based tools are launched directly rather than wrapped in a persistent console window.
 - Tool outcomes, cancellation, and per-OS launch evidence beyond this Windows Server 2022 development VM are not yet recorded.

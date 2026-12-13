@@ -7,11 +7,20 @@ use zgx::frame::FrameClock;
 use zgx::reactive::Signal;
 use zgx_desktop::{Application, WindowOptions};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DesktopModule {
+    Programs,
+    Tools,
+    Autoruns,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let entries = Rc::new(inventory_entries());
+    let tools = Rc::new(wcleaner_windows::windows_tools_status());
+    let autoruns = Rc::new(wcleaner_windows::enumerate_startup_entries());
 
     Application::new()
         .window(WindowOptions {
@@ -23,12 +32,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run(move |cx| {
             let smoke = std::env::args().any(|arg| arg == "--smoke-test");
             let offset = cx.ui.signal(0.);
+            let module = cx.ui.signal(DesktopModule::Programs);
+            let query = cx.ui.signal(String::new());
+            let content_entries = entries.clone();
+            let content_tools = tools.clone();
+            let content_autoruns = autoruns.clone();
+            let content_offset = offset.clone();
+            let content_query = query.clone();
+            let content_module = module.clone();
             let view = cx.render(
                 row()
                     .w_full()
                     .h_full()
-                    .child(module_navigation())
-                    .child(inventory_list(entries.clone(), offset.clone())),
+                    .child(module_navigation(module.clone()))
+                    .child(switch(
+                        move || (content_module.get(), content_query.get().to_lowercase()),
+                        move |(selected, search), _cx| match selected {
+                            DesktopModule::Programs => module_shell(
+                                "Installed programs",
+                                query.clone(),
+                                inventory_list_filtered(
+                                    content_entries.clone(),
+                                    &search,
+                                    content_offset.clone(),
+                                ),
+                            ),
+                            DesktopModule::Tools => module_shell(
+                                "Windows tools",
+                                query.clone(),
+                                windows_tools_list(content_tools.clone(), &search),
+                            ),
+                            DesktopModule::Autoruns => module_shell(
+                                "Startup programs",
+                                query.clone(),
+                                autoruns_list(content_autoruns.clone(), &search),
+                            ),
+                        },
+                    )),
             );
             if smoke {
                 let scene = cx.ui.scene.clone();
@@ -131,7 +171,7 @@ fn inventory_entries() -> Vec<InstallEntry> {
     wcleaner_windows::discover_desktop_installs().unwrap_or_default()
 }
 
-fn module_navigation() -> View {
+fn module_navigation(selected: Signal<DesktopModule>) -> View {
     column()
         .w(220.)
         .h_full()
@@ -140,23 +180,71 @@ fn module_navigation() -> View {
         .bg(rgb(0x101820))
         .text_color(rgb(0xf4f7fa))
         .child(text("WCleaner").text_size(24.))
-        .child(text("Programs").text_size(15.))
-        .child(text("Forced removal").text_size(15.))
-        .child(text("Windows apps").text_size(15.))
-        .child(text("Browser extensions").text_size(15.))
-        .child(text("Traced programs").text_size(15.))
-        .child(text("Tools").text_size(15.))
+        .child(nav_button(
+            selected.clone(),
+            DesktopModule::Programs,
+            "Programs",
+        ))
+        .child(nav_button(
+            selected.clone(),
+            DesktopModule::Tools,
+            "Windows tools",
+        ))
+        .child(nav_button(
+            selected,
+            DesktopModule::Autoruns,
+            "Startup programs",
+        ))
 }
 
-fn inventory_list(entries: Rc<Vec<InstallEntry>>, offset: Signal<f32>) -> View {
-    let count = entries.len();
-    let row_entries = entries.clone();
+fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: &'static str) -> View {
+    button()
+        .w_full()
+        .px(10.)
+        .py(7.)
+        .child(text(label).text_size(15.))
+        .on_click(move || {
+            selected.set(module.clone());
+        })
+}
+
+fn module_shell(title: &'static str, query: Signal<String>, content: View) -> View {
     column()
         .w_full()
         .h_full()
         .p(16.)
         .gap(12.)
-        .child(text("Installed programs").text_size(24.))
+        .child(text(title).text_size(24.))
+        .child(text_input("Search", query).w(420.))
+        .child(content)
+}
+
+fn inventory_list_filtered(
+    entries: Rc<Vec<InstallEntry>>,
+    search: &str,
+    offset: Signal<f32>,
+) -> View {
+    let filtered = entries
+        .iter()
+        .filter(|entry| {
+            search.is_empty()
+                || entry.display_name.to_lowercase().contains(search)
+                || entry
+                    .publisher
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(search)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let count = filtered.len();
+    let row_entries = Rc::new(filtered);
+    let list_entries = row_entries.clone();
+    column()
+        .w_full()
+        .h_full()
+        .gap(8.)
         .child(text(format!("{count} entries discovered")))
         .child(
             virtual_list(
@@ -166,7 +254,7 @@ fn inventory_list(entries: Rc<Vec<InstallEntry>>, offset: Signal<f32>) -> View {
                 move || count,
                 |index| index,
                 move |_, index, _| {
-                    let entry = &row_entries[index];
+                    let entry = &list_entries[index];
                     row()
                         .w_full()
                         .h_full()
@@ -183,4 +271,110 @@ fn inventory_list(entries: Rc<Vec<InstallEntry>>, offset: Signal<f32>) -> View {
             .keyboard_navigation(true)
             .id("inventory-list"),
         )
+}
+
+fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, search: &str) -> View {
+    let filtered = tools
+        .iter()
+        .filter(|tool| {
+            search.is_empty()
+                || tool.spec.name.to_lowercase().contains(search)
+                || tool.spec.id.contains(search)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut rows = Vec::new();
+    for tool in filtered {
+        let launch_id = tool.spec.id;
+        let can_launch = tool.available && !tool.spec.changes_system_state;
+        rows.push(
+            row()
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .gap(12.)
+                .items_center()
+                .child(
+                    column()
+                        .w_full()
+                        .gap(2.)
+                        .child(text(tool.spec.name).text_size(15.))
+                        .child(
+                            text(format!(
+                                "{} · {}",
+                                tool.availability_detail, tool.spec.side_effect
+                            ))
+                            .text_size(12.),
+                        ),
+                )
+                .child(
+                    button()
+                        .px(10.)
+                        .py(5.)
+                        .disabled(!can_launch)
+                        .child(text(if can_launch {
+                            "Launch"
+                        } else if tool.spec.changes_system_state {
+                            "Manual confirmation required"
+                        } else {
+                            "Unavailable"
+                        }))
+                        .on_click(move || {
+                            let _ = wcleaner_windows::launch_windows_tool(launch_id);
+                        }),
+                ),
+        );
+    }
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!("{} tools", rows.len())))
+        .children_vec(rows)
+}
+
+fn autoruns_list(entries: Rc<Vec<wcleaner_windows::StartupEntry>>, search: &str) -> View {
+    let filtered = entries
+        .iter()
+        .filter(|entry| {
+            search.is_empty()
+                || entry.name.to_lowercase().contains(search)
+                || entry.command.to_lowercase().contains(search)
+                || entry.source.to_lowercase().contains(search)
+        })
+        .take(200)
+        .cloned()
+        .collect::<Vec<_>>();
+    let rows = filtered
+        .into_iter()
+        .map(|entry| {
+            row()
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .gap(12.)
+                .items_center()
+                .child(
+                    column()
+                        .w_full()
+                        .gap(2.)
+                        .child(text(entry.name).text_size(15.))
+                        .child(text(entry.command).text_size(12.)),
+                )
+                .child(
+                    text(if entry.enabled { "Enabled" } else { "Disabled" })
+                        .w(90.)
+                        .text_size(13.),
+                )
+        })
+        .collect::<Vec<_>>();
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!(
+            "{} entries shown; results are capped at 200",
+            rows.len()
+        )))
+        .children_vec(rows)
 }

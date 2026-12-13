@@ -12,4 +12,4 @@ Explicit gaps:
 - Win32 service inventory is implemented through the Service Control Manager, including binary path and start type. Scheduled task definitions are parsed as data from System32 task XML without executing tasks or expanding XML entities. Drivers, shell extensions, AppInit, Winlogon, image hijack, and other autoruns locations are not yet inventoried.
 - Shortcut target parsing, file signatures, publisher metadata, startup impact, last-used timestamps, task principal/run-level filtering, and live task runtime state are not yet implemented.
 - Disable/enable/delete operations are intentionally absent until reversible backups, per-location approval, validation, and disposable-VM tests exist.
-- No zgx Startup Manager UI exists yet.
+- A read-only zgx startup inventory page exists; it is capped at 200 rows pending virtualized filtering and reversible mutation workflows.
