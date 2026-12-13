@@ -2,6 +2,7 @@ use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wcleaner_catalog::{
     BundleDescriptor, CatalogCache, CatalogError, SignedCatalogIndex, StalePolicy, TrustedKeys,
@@ -10,6 +11,59 @@ use wcleaner_catalog::{
 
 pub const DEFAULT_MAX_INDEX_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+pub const TRANSPORT_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const MAX_TRANSPORT_CONFIG_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogTransportConfig {
+    pub schema_version: u32,
+    pub mirrors: Vec<String>,
+    pub max_index_bytes: Option<u64>,
+    pub max_bundle_bytes: Option<u64>,
+    pub max_download_bytes_per_second: Option<u64>,
+}
+
+pub fn validate_transport_config(config: &CatalogTransportConfig) -> Result<(), TransportError> {
+    if config.schema_version != TRANSPORT_CONFIG_SCHEMA_VERSION {
+        return Err(TransportError::InvalidTransportConfig(
+            "unsupported schema version".into(),
+        ));
+    }
+    if config.mirrors.is_empty() {
+        return Err(TransportError::InvalidTransportConfig(
+            "at least one mirror is required".into(),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for mirror in &config.mirrors {
+        let normalized = validate_base_url(mirror)?;
+        if !seen.insert(normalized) {
+            return Err(TransportError::InvalidTransportConfig(
+                "duplicate mirror".into(),
+            ));
+        }
+    }
+    if config.max_index_bytes == Some(0) || config.max_bundle_bytes == Some(0) {
+        return Err(TransportError::InvalidTransportConfig(
+            "response limits must be nonzero".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn load_transport_config(
+    path: impl AsRef<std::path::Path>,
+) -> Result<CatalogTransportConfig, TransportError> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() > MAX_TRANSPORT_CONFIG_BYTES {
+        return Err(TransportError::InvalidTransportConfig(
+            "configuration file is too large".into(),
+        ));
+    }
+    let config: CatalogTransportConfig = serde_json::from_slice(&bytes)?;
+    validate_transport_config(&config)?;
+    Ok(config)
+}
 
 pub trait StaticTransport {
     fn download(
@@ -403,6 +457,8 @@ pub enum TransportError {
     Catalog(#[from] CatalogError),
     #[error("static catalog URL is invalid: {0}")]
     InvalidBaseUrl(String),
+    #[error("static catalog transport configuration is invalid: {0}")]
+    InvalidTransportConfig(String),
     #[error("static catalog endpoint {url} returned HTTP {status}")]
     HttpStatus { url: String, status: u16 },
     #[error("static catalog response from {url} exceeds {max_bytes} bytes")]
@@ -664,6 +720,49 @@ mod tests {
                 response_bytes,
             })
         }
+    }
+
+    #[test]
+    fn transport_config_loads_ordered_mirrors_and_rejects_invalid_shapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("catalog-transport.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "schema_version": 1,
+                "mirrors": ["https://primary.example/catalog", "https://mirror.example/catalog"],
+                "max_index_bytes": 2048,
+                "max_bundle_bytes": 4096,
+                "max_download_bytes_per_second": 1024
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = load_transport_config(&path).unwrap();
+        assert_eq!(config.mirrors.len(), 2);
+        assert_eq!(config.max_index_bytes, Some(2048));
+
+        let mut duplicate = config.clone();
+        duplicate.mirrors = vec![
+            "https://primary.example/catalog".into(),
+            "https://primary.example/catalog/".into(),
+        ];
+        assert!(matches!(
+            validate_transport_config(&duplicate),
+            Err(TransportError::InvalidTransportConfig(_))
+        ));
+        let mut empty = config.clone();
+        empty.mirrors.clear();
+        assert!(matches!(
+            validate_transport_config(&empty),
+            Err(TransportError::InvalidTransportConfig(_))
+        ));
+        let mut zero_limit = config;
+        zero_limit.max_bundle_bytes = Some(0);
+        assert!(matches!(
+            validate_transport_config(&zero_limit),
+            Err(TransportError::InvalidTransportConfig(_))
+        ));
     }
 
     #[test]

@@ -7,12 +7,15 @@ use wcleaner_catalog::{
 };
 use wcleaner_catalog_transport::{
     CatalogDownloader, DEFAULT_MAX_BUNDLE_BYTES, DEFAULT_MAX_INDEX_BYTES, UreqTransport,
+    load_transport_config,
 };
 
 #[derive(Parser)]
 #[command(about = "Download a signed static catalog into the validated offline cache")]
 struct Cli {
-    #[arg(long = "base-url", required = true)]
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long = "base-url")]
     base_urls: Vec<String>,
     #[arg(long)]
     cache_dir: PathBuf,
@@ -22,16 +25,17 @@ struct Cli {
     trusted_key_store: Option<PathBuf>,
     #[arg(long)]
     now_epoch_seconds: Option<u64>,
-    #[arg(long, default_value_t = DEFAULT_MAX_INDEX_BYTES)]
-    max_index_bytes: u64,
-    #[arg(long, default_value_t = DEFAULT_MAX_BUNDLE_BYTES)]
-    max_bundle_bytes: u64,
-    #[arg(long, default_value_t = 0)]
-    max_download_bytes_per_second: u64,
+    #[arg(long)]
+    max_index_bytes: Option<u64>,
+    #[arg(long)]
+    max_bundle_bytes: Option<u64>,
+    #[arg(long)]
+    max_download_bytes_per_second: Option<u64>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let config = cli.config.as_ref().map(load_transport_config).transpose()?;
     if cli.trusted_keys.is_empty() == cli.trusted_key_store.is_none() {
         return Err("exactly one of --trusted-key or --trusted-key-store is required".into());
     }
@@ -51,11 +55,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|duration| duration.as_secs())
             .unwrap_or_default()
     });
+    let max_index_bytes = cli
+        .max_index_bytes
+        .or_else(|| config.as_ref().and_then(|config| config.max_index_bytes))
+        .unwrap_or(DEFAULT_MAX_INDEX_BYTES);
+    let max_bundle_bytes = cli
+        .max_bundle_bytes
+        .or_else(|| config.as_ref().and_then(|config| config.max_bundle_bytes))
+        .unwrap_or(DEFAULT_MAX_BUNDLE_BYTES);
+    let max_download_bytes_per_second = cli
+        .max_download_bytes_per_second
+        .or_else(|| {
+            config
+                .as_ref()
+                .and_then(|config| config.max_download_bytes_per_second)
+        })
+        .unwrap_or(0);
+    let configured_mirrors = if cli.base_urls.is_empty() {
+        config
+            .as_ref()
+            .map(|config| config.mirrors.clone())
+            .unwrap_or_default()
+    } else {
+        cli.base_urls.clone()
+    };
+    if configured_mirrors.is_empty() {
+        return Err("at least one --base-url or config mirror is required".into());
+    }
     let downloader = CatalogDownloader::new(
-        UreqTransport::default().with_bandwidth_limit(cli.max_download_bytes_per_second),
+        UreqTransport::default().with_bandwidth_limit(max_download_bytes_per_second),
     )
-    .with_limits(cli.max_index_bytes, cli.max_bundle_bytes);
-    let base_urls = cli.base_urls.iter().map(String::as_str).collect::<Vec<_>>();
+    .with_limits(max_index_bytes, max_bundle_bytes);
+    let base_urls = configured_mirrors
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
     let report = downloader.download_and_install_from_mirrors(
         &base_urls,
         &CatalogCache::new(cli.cache_dir),

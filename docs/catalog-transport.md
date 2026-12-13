@@ -15,18 +15,41 @@
 - Object-level reuse and byte-range resumable updates. Before downloading each referenced bundle, the transport validates the existing content-addressed cache object and skips the network request when it already matches the signed descriptor. Corrupt cached objects fail closed instead of being silently overwritten. Incomplete downloads are streamed into a separate `<sha256>.partial` cache object; a later update sends an HTTP `Range` request from the exact partial length and appends the remaining bytes. Servers that ignore the range cause one fresh restart rather than silently mixing bytes. A partial object is never planner-facing catalog data, is validated against the signed size/digest/bundle shape before installation, and is discarded when complete-but-corrupt so it cannot poison future updates.
 - Ordered mirror fallback through `download_and_install_from_mirrors` and its cancellation-aware variant. Mirrors are tried in configured order; a successful report records `source_base_url`; failures are aggregated when no mirror is usable. Cancellation is never treated as a mirror failure and stops the fallback immediately. Partially installed valid bundle objects from a failed mirror are content-addressed cache inputs only and cannot activate an index until a complete signed index/bundle set is validated.
 - Optional bandwidth throttling in the concrete `UreqTransport` through `with_bandwidth_limit(bytes_per_second)`. The limiter sleeps between 16 KiB chunks to approximate an average rate while preserving maximum response-size enforcement. A zero value disables throttling. Because downloads are synchronous, the limiter cannot make cancellation interrupt an already blocked socket read.
+- Schema-versioned transport configuration through `load_transport_config`. Schema-one files contain ordered mirrors plus optional index/bundle/bandwidth limits; validation rejects unsupported schema versions, empty or duplicate mirrors, invalid mirror URLs, oversized config files, and zero response-size limits. This is a validated configuration source, not scheduler or product integration.
 - Rollback protection remains enforced by `CatalogCache::install_signed_index`; disconnected startup continues through `load_last_known_good` with stale data explicitly marked.
 
 ## Operator update command
 
-`wcleaner-catalog-update` downloads and installs a signed static catalog:
+`wcleaner-catalog-update` downloads and installs a signed static catalog. Mirrors and limits may come from explicit arguments or a schema-one config file; explicit `--base-url`/limit arguments take precedence over config values:
 
 ```powershell
+wcleaner-catalog-update `
+  --config catalog-transport.json `
+  --cache-dir <CATALOG_CACHE> `
+  --trusted-key-store trusted-keys.json
+
 wcleaner-catalog-update `
   --base-url https://example.invalid/catalog `
   --cache-dir <CATALOG_CACHE> `
   --trusted-key-store trusted-keys.json
 ```
+
+A transport config has the form:
+
+```json
+{
+  "schema_version": 1,
+  "mirrors": [
+    "https://primary.example/catalog",
+    "https://mirror.example/catalog"
+  ],
+  "max_index_bytes": 1048576,
+  "max_bundle_bytes": 67108864,
+  "max_download_bytes_per_second": 0
+}
+```
+
+`max_download_bytes_per_second` zero disables throttling; the response-size fields must be nonzero when present. The file supplies mirror order but does not schedule updates or prove that the configured mirrors are production-approved distribution endpoints.
 
 The schema-one pinning file has the form:
 
@@ -57,6 +80,6 @@ Passing trusted keys on the command line is an operator/testing convenience. Pro
 
 ## Current gaps
 
-- No update scheduler, CDN configuration, production mirror configuration source, cancellation integration into a product workflow, production bandwidth configuration source, production key ceremony/distribution channel, or desktop/app-CLI integration exists yet. Cancellation, object-level cache reuse, byte-range resume, mirror fallback, and bandwidth throttling exist only as library/operator infrastructure.
+- No update scheduler, CDN deployment, production-approved mirror endpoint list, cancellation integration into a product workflow, production key ceremony/distribution channel, or desktop/app-CLI integration exists yet. Cancellation, object-level cache reuse, byte-range resume, mirror fallback, bandwidth throttling, and mirror configuration exist only as library/operator infrastructure.
 - Static base URLs are simple HTTP/HTTPS prefixes; no URL-signing, authentication, or private bucket support exists. Private distribution should be a separate decision because catalog authenticity is already signature-based.
 - Tests use loopback HTTP fixtures, not a real CDN or production catalog.
