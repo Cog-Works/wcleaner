@@ -18,3 +18,5 @@ Explicit gaps:
 - Active recovery-set protection, expiry behavior, shell Recycle Bin integration, alternate streams, timestamps, and offline recovery media guidance remain incomplete.
 
 A read-only zgx Backup Manager catalog page now lists file and registry backups, corrupt backup IDs, operation IDs, source paths, entry counts, and registry snapshot hashes. Restore/purge actions remain unavailable in the GUI pending confirmation and recovery workflow wiring.
+
+CLI verification commands now expose the same hash/manifest validation used before restore: `backup verify-file` and `backup verify-registry`. They are read-only and fail closed for missing/corrupt/invalid backups.

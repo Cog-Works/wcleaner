@@ -121,6 +121,18 @@ enum BackupCommand {
         #[arg(long)]
         vault: Option<PathBuf>,
     },
+    VerifyFile {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+    },
+    VerifyRegistry {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+    },
     RestoreFile {
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -1081,6 +1093,20 @@ fn main() -> anyhow::Result<()> {
                     &vault
                 )?)?
             );
+        }
+        Command::Backup {
+            command: BackupCommand::VerifyFile { vault, backup_id },
+        } => {
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            let manifest = wcleaner_backup::verify_backup(&vault, &backup_id)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+        }
+        Command::Backup {
+            command: BackupCommand::VerifyRegistry { vault, backup_id },
+        } => {
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            let manifest = wcleaner_backup::registry::verify_registry_backup(&vault, &backup_id)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
         }
         Command::Backup {
             command:
