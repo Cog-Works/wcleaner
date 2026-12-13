@@ -4204,6 +4204,79 @@ fn run_scheduled_task_powershell(
     Ok(output)
 }
 
+pub fn validate_scheduled_task_action(program: &str, arguments: &str) -> Result<(), String> {
+    if program.is_empty() || program.len() > 1024 || program.chars().any(|c| c.is_control()) {
+        return Err(
+            "scheduled task action program is empty, too long, or contains control characters"
+                .into(),
+        );
+    }
+    let path = std::path::Path::new(program);
+    if !path.is_absolute() {
+        return Err("scheduled task action program must be an absolute path".into());
+    }
+    if !path.is_file() {
+        return Err("scheduled task action program does not exist or is not a file".into());
+    }
+    if arguments.len() > 1024 || arguments.chars().any(|c| c.is_control()) {
+        return Err(
+            "scheduled task action arguments are too long or contain control characters".into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn create_scheduled_task_logon(
+    task_path: &str,
+    task_name: &str,
+    program: &str,
+    arguments: &str,
+) -> Result<serde_json::Value, String> {
+    if !valid_scheduled_task_identity(task_path, task_name) {
+        return Err("scheduled task identity is invalid".into());
+    }
+    validate_scheduled_task_action(program, arguments)?;
+    let task_file = std::path::Path::new(r"C:\Windows\System32\Tasks")
+        .join(task_path.trim_matches('\\'))
+        .join(task_name);
+    if task_file.exists() {
+        return Err(format!(
+            "scheduled task {task_path}{task_name} already exists; refusing to overwrite"
+        ));
+    }
+    let script = "$action = if ([string]::IsNullOrEmpty($env:WCLEANER_TASK_ARGUMENTS)) { New-ScheduledTaskAction -Execute $env:WCLEANER_TASK_PROGRAM } else { New-ScheduledTaskAction -Execute $env:WCLEANER_TASK_PROGRAM -Argument $env:WCLEANER_TASK_ARGUMENTS }; $trigger = New-ScheduledTaskTrigger -AtLogOn; Register-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -Action $action -Trigger $trigger -ErrorAction Stop | Out-Null";
+    let output =
+        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("WCLEANER_TASK_PATH", task_path)
+            .env("WCLEANER_TASK_NAME", task_name)
+            .env("WCLEANER_TASK_PROGRAM", program)
+            .env("WCLEANER_TASK_ARGUMENTS", arguments)
+            .output()
+            .map_err(|error| {
+                format!("failed to start PowerShell scheduled task creation: {error}")
+            })?;
+    if !output.status.success() {
+        return Err(format!(
+            "PowerShell scheduled task creation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let mut io = WindowsScheduledTaskIo;
+    let state = io
+        .query_task_state(task_path, task_name)
+        .map_err(|error| format!("scheduled task creation did not verify afterwards: {error}"))?;
+    Ok(serde_json::json!({
+        "task_path": task_path,
+        "task_name": task_name,
+        "action_program": program,
+        "action_arguments": arguments,
+        "trigger": "at-logon",
+        "state_after_creation": state,
+        "reversal": format!("unregister the created task exactly: Unregister-ScheduledTask -TaskName <name> -TaskPath <path> for {task_path}{task_name}")
+    }))
+}
+
 impl ScheduledTaskIo for WindowsScheduledTaskIo {
     fn query_task_state(&mut self, task_path: &str, task_name: &str) -> Result<String, String> {
         let output = run_scheduled_task_powershell(

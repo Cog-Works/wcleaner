@@ -596,6 +596,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::StartupFolderEntryRemoval { .. }
                     | CleanupTarget::ServiceStartType { .. }
                     | CleanupTarget::StartupFolderEntryAddition { .. }
+                    | CleanupTarget::ScheduledTaskAddition { .. }
                     | CleanupTarget::ScheduledTaskState { .. }
                     | CleanupTarget::InstallListingRemoval { .. }
                     | CleanupTarget::InstallListingRename { .. }
@@ -1257,6 +1258,19 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 })
             })
         })(),
+        PrivilegedOperation::CreateScheduledTask {
+            task_path,
+            task_name,
+            action_program,
+            action_arguments,
+            ..
+        } => wcleaner_windows::create_scheduled_task_logon(
+            task_path,
+            task_name,
+            action_program,
+            action_arguments,
+        )
+        .map(|result| serde_json::json!({"scheduled_task_addition": result})),
         PrivilegedOperation::RunVendorUninstaller { stable_id, .. }
         | PrivilegedOperation::RunForcedMsiUninstaller { stable_id, .. } => {
             let prefer_quiet = match &request.operation {

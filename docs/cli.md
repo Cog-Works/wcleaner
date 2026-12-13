@@ -82,3 +82,4 @@ The same machine-readable failure classification now applies to secure erasure, 
 `uninstall execute-vendor --prefer-quiet --interactive-fallback` retries only failed batch items interactively in a separate journaled operation; reboot-pending or cancelled batches are never retried.
 
 `autoruns startup-folder-add` creates a validated per-user startup shortcut through the approval/journal pipeline; creation never overwrites an existing shortcut and reversal is deletion of the created `.lnk`.
+`autoruns task-add` registers a validated at-logon scheduled task through the approval pipeline; creation never overwrites an existing task and reversal is exact unregistering.

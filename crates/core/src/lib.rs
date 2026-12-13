@@ -156,6 +156,12 @@ pub enum CleanupTarget {
         target_path: String,
         arguments: String,
     },
+    ScheduledTaskAddition {
+        task_path: String,
+        task_name: String,
+        action_program: String,
+        action_arguments: String,
+    },
     ScheduledTaskState {
         task_path: String,
         task_name: String,
@@ -359,6 +365,13 @@ pub enum PrivilegedOperation {
         target_path: String,
         arguments: String,
     },
+    CreateScheduledTask {
+        operation_id: OperationId,
+        task_path: String,
+        task_name: String,
+        action_program: String,
+        action_arguments: String,
+    },
     SetScheduledTaskEnabled {
         operation_id: OperationId,
         task_path: String,
@@ -439,6 +452,7 @@ impl PrivilegedOperation {
             | Self::RemoveStartupFolderEntry { operation_id, .. }
             | Self::SetServiceStartType { operation_id, .. }
             | Self::CreateStartupFolderShortcut { operation_id, .. }
+            | Self::CreateScheduledTask { operation_id, .. }
             | Self::SetScheduledTaskEnabled { operation_id, .. }
             | Self::RemoveInstallListing { operation_id, .. }
             | Self::RenameInstallListing { operation_id, .. }
@@ -702,6 +716,51 @@ pub fn validate_privileged_request(
                         && approved_link.eq_ignore_ascii_case(link_path)
                         && approved_target.eq_ignore_ascii_case(target_path)
                         && approved_arguments == arguments
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::CreateScheduledTask {
+            task_path,
+            task_name,
+            action_program,
+            action_arguments,
+            ..
+        } => {
+            let valid = !task_path.is_empty()
+                && task_path.len() <= 512
+                && !task_path.chars().any(|character| character.is_control())
+                && !task_name.is_empty()
+                && task_name.len() <= 512
+                && !task_name
+                    .chars()
+                    .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+                && !action_program.is_empty()
+                && action_program.len() <= 1024
+                && !action_program
+                    .chars()
+                    .any(|character| character.is_control())
+                && action_arguments.len() <= 1024
+                && !action_arguments
+                    .chars()
+                    .any(|character| character.is_control());
+            if !valid {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::ScheduledTaskAddition {
+                        task_path: approved_path,
+                        task_name: approved_name,
+                        action_program: approved_program,
+                        action_arguments: approved_arguments
+                    } if approved_path == task_path
+                        && approved_name == task_name
+                        && approved_program.eq_ignore_ascii_case(action_program)
+                        && approved_arguments == action_arguments
                 )
             });
             if !approved {
@@ -1473,6 +1532,67 @@ mod tests {
         );
         assert_eq!(
             validate_privileged_request(&wrong_service),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn scheduled_task_addition_requires_exact_approved_identity() {
+        let mut plan = plan(AccountScope::Machine);
+        plan.module = Module::Autoruns;
+        plan.targets = vec![CleanupTarget::ScheduledTaskAddition {
+            task_path: "\\".into(),
+            task_name: "FixtureTask".into(),
+            action_program: "C:\\Fixture\\fixture.exe".into(),
+            action_arguments: "--run".into(),
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::CreateScheduledTask {
+                operation_id: plan.id.clone(),
+                task_path: "\\".into(),
+                task_name: "FixtureTask".into(),
+                action_program: "C:\\Fixture\\fixture.exe".into(),
+                action_arguments: "--run".into(),
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+
+        for (name, program) in [
+            ("OtherTask", "C:\\Fixture\\fixture.exe"),
+            ("FixtureTask", "C:\\Fixture\\other.exe"),
+        ] {
+            let invalid = request_for(
+                &plan,
+                PrivilegedOperation::CreateScheduledTask {
+                    operation_id: plan.id.clone(),
+                    task_path: "\\".into(),
+                    task_name: name.into(),
+                    action_program: program.into(),
+                    action_arguments: "--run".into(),
+                },
+                100,
+            );
+            assert_eq!(
+                validate_privileged_request(&invalid),
+                Err(PrivilegedRequestError::TargetOutsidePlan)
+            );
+        }
+
+        let control = request_for(
+            &plan,
+            PrivilegedOperation::CreateScheduledTask {
+                operation_id: plan.id.clone(),
+                task_path: "\\".into(),
+                task_name: "FixtureTask".into(),
+                action_program: "C:\\Fixture\\fixture.exe".into(),
+                action_arguments: format!("bad{}", char::from(7u8)),
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&control),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
     }

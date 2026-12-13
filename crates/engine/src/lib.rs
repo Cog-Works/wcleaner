@@ -558,6 +558,18 @@ fn privileged_delete_operation_for_target(
             target_path: target_path.clone(),
             arguments: arguments.clone(),
         }),
+        CleanupTarget::ScheduledTaskAddition {
+            task_path,
+            task_name,
+            action_program,
+            action_arguments,
+        } => Ok(PrivilegedOperation::CreateScheduledTask {
+            operation_id: operation_id.into(),
+            task_path: task_path.clone(),
+            task_name: task_name.clone(),
+            action_program: action_program.clone(),
+            action_arguments: action_arguments.clone(),
+        }),
         CleanupTarget::StartupFolderEntryRemoval {
             startup_id,
             name,

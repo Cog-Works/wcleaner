@@ -219,6 +219,20 @@ enum AutorunsCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
+    TaskAdd {
+        #[arg(long, default_value = "\\")]
+        path: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        program: String,
+        #[arg(long, default_value = "")]
+        arguments: String,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
     StartupFolderAdd {
         #[arg(long)]
         name: String,
@@ -4501,6 +4515,58 @@ fn run() -> anyhow::Result<()> {
                 "task_path": path,
                 "task_name": name,
                 "desired_enabled": desired_enabled,
+                "execution": report,
+            }))?;
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::TaskAdd {
+                    path,
+                    name,
+                    program,
+                    arguments,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "scheduled task additions require --approve after reviewing the exact task identity, program, and arguments",
+                ));
+            }
+            if !wcleaner_windows::valid_scheduled_task_identity(&path, &name) {
+                return Err(target_invalid(
+                    "scheduled task path/name is empty, too long, or contains invalid characters",
+                ));
+            }
+            wcleaner_windows::validate_scheduled_task_action(&program, &arguments)
+                .map_err(target_invalid)?;
+            let task_file = std::path::Path::new(r"C:\Windows\System32\Tasks")
+                .join(path.trim_matches('\\'))
+                .join(&name);
+            if task_file.exists() {
+                return Err(target_invalid(format!(
+                    "scheduled task {path}{name} already exists; remove it before re-adding"
+                )));
+            }
+            let target = wcleaner_core::CleanupTarget::ScheduledTaskAddition {
+                task_path: path.clone(),
+                task_name: name.clone(),
+                action_program: program.clone(),
+                action_arguments: arguments.clone(),
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![target],
+                &database,
+                "scheduled-task-add",
+                wcleaner_core::AccountScope::Machine,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "task_path": path,
+                "task_name": name,
+                "action_program": program,
+                "trigger": "at-logon",
                 "execution": report,
             }))?;
         }
