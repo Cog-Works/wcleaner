@@ -16,3 +16,5 @@ Explicit gaps:
 - Vendor uninstaller changes remain separate and are not represented as reversible backup entries.
 - CLI restore runs in the invoking security context. Production rollback should route through the authenticated elevated worker when elevated ownership or ACL restoration is required.
 - Active recovery-set protection, expiry behavior, shell Recycle Bin integration, alternate streams, timestamps, and offline recovery media guidance remain incomplete.
+
+A read-only zgx Backup Manager catalog page now lists file and registry backups, corrupt backup IDs, operation IDs, source paths, entry counts, and registry snapshot hashes. Restore/purge actions remain unavailable in the GUI pending confirmation and recovery workflow wiring.

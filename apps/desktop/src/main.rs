@@ -11,6 +11,7 @@ use zgx_desktop::{Application, WindowOptions};
 enum DesktopModule {
     Programs,
     BrowserExtensions,
+    Backups,
     Tools,
     Autoruns,
 }
@@ -25,6 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let browser_inventory = Rc::new(wcleaner_browser::inventory_browser_profiles(
         &wcleaner_windows::browser_profile_roots_for_current_user(),
     ));
+    let backup_rows = Rc::new(load_backup_rows());
 
     Application::new()
         .window(WindowOptions {
@@ -42,6 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_tools = tools.clone();
             let content_autoruns = autoruns.clone();
             let content_browser_inventory = browser_inventory.clone();
+            let content_backup_rows = backup_rows.clone();
             let content_offset = offset.clone();
             let content_query = query.clone();
             let content_module = module.clone();
@@ -66,6 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Browser extensions",
                                 query.clone(),
                                 browser_extensions_list(content_browser_inventory.clone(), &search),
+                            ),
+                            DesktopModule::Backups => module_shell(
+                                "Backup Manager",
+                                query.clone(),
+                                backup_list(content_backup_rows.clone(), &search),
                             ),
                             DesktopModule::Tools => module_shell(
                                 "Windows tools",
@@ -199,6 +207,11 @@ fn module_navigation(selected: Signal<DesktopModule>) -> View {
             selected.clone(),
             DesktopModule::BrowserExtensions,
             "Browser extensions",
+        ))
+        .child(nav_button(
+            selected.clone(),
+            DesktopModule::Backups,
+            "Backup Manager",
         ))
         .child(nav_button(
             selected.clone(),
@@ -354,6 +367,119 @@ fn browser_extensions_list(
         .gap(6.)
         .child(text(format!(
             "{} extensions shown; results are capped at 200; read-only inventory",
+            rows.len()
+        )))
+        .children_vec(rows)
+}
+
+#[derive(Clone)]
+struct BackupRow {
+    kind: &'static str,
+    backup_id: String,
+    operation_id: String,
+    source: String,
+    detail: String,
+    created_epoch_seconds: u64,
+}
+
+fn load_backup_rows() -> Vec<BackupRow> {
+    let vault = std::path::Path::new(r"C:\ProgramData")
+        .join("WCleaner")
+        .join("BackupVault");
+    let mut rows = Vec::new();
+    if let Ok(catalog) = wcleaner_backup::list_file_backups(&vault) {
+        rows.extend(catalog.backups.into_iter().map(|backup| BackupRow {
+            kind: "file",
+            backup_id: backup.backup_id,
+            operation_id: backup.operation_id,
+            detail: format!("{} entries", backup.entries.len()),
+            source: backup.original_path,
+            created_epoch_seconds: backup.created_epoch_seconds,
+        }));
+        rows.extend(
+            catalog
+                .corrupt_backup_ids
+                .into_iter()
+                .map(|backup_id| BackupRow {
+                    kind: "file",
+                    detail: "corrupt backup".into(),
+                    backup_id,
+                    operation_id: "unknown".into(),
+                    source: "unavailable".into(),
+                    created_epoch_seconds: 0,
+                }),
+        );
+    }
+    if let Ok(catalog) = wcleaner_backup::registry::list_registry_backups(&vault) {
+        rows.extend(catalog.backups.into_iter().map(|backup| BackupRow {
+            kind: "registry",
+            backup_id: backup.backup_id,
+            operation_id: backup.operation_id,
+            detail: format!("{:?} · hash {}", backup.view, &backup.snapshot_sha256[..8]),
+            source: backup.key_path,
+            created_epoch_seconds: backup.created_epoch_seconds,
+        }));
+        rows.extend(
+            catalog
+                .corrupt_backup_ids
+                .into_iter()
+                .map(|backup_id| BackupRow {
+                    kind: "registry",
+                    detail: "corrupt backup".into(),
+                    backup_id,
+                    operation_id: "unknown".into(),
+                    source: "unavailable".into(),
+                    created_epoch_seconds: 0,
+                }),
+        );
+    }
+    rows.sort_by_key(|row| std::cmp::Reverse(row.created_epoch_seconds));
+    rows
+}
+
+fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
+    let filtered = backups
+        .iter()
+        .filter(|backup| {
+            search.is_empty()
+                || backup.backup_id.to_lowercase().contains(search)
+                || backup.operation_id.to_lowercase().contains(search)
+                || backup.source.to_lowercase().contains(search)
+        })
+        .take(200)
+        .cloned()
+        .collect::<Vec<_>>();
+    let rows = filtered
+        .into_iter()
+        .map(|backup| {
+            row()
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .gap(12.)
+                .items_center()
+                .child(
+                    column()
+                        .w_full()
+                        .gap(2.)
+                        .child(text(backup.source).text_size(15.))
+                        .child(
+                            text(format!(
+                                "{} · {} · operation {}",
+                                backup.kind, backup.detail, backup.operation_id
+                            ))
+                            .text_size(12.),
+                        ),
+                )
+                .child(text(backup.backup_id).w(220.).text_size(12.))
+        })
+        .collect::<Vec<_>>();
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!(
+            "{} backups shown; read-only catalog",
             rows.len()
         )))
         .children_vec(rows)

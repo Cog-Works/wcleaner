@@ -4020,6 +4020,7 @@ name = "wcleaner-desktop"
 version = "0.1.0"
 dependencies = [
  "tracing-subscriber",
+ "wcleaner-backup",
  "wcleaner-browser",
  "wcleaner-core",
  "wcleaner-windows",
