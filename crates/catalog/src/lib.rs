@@ -187,6 +187,8 @@ pub enum CatalogError {
     StaleIndex { expired_at: u64, now: u64 },
     #[error("catalog index rollback: cached version {cached}, candidate version {candidate}")]
     IndexRollback { cached: u64, candidate: u64 },
+    #[error("invalid catalog index: {0}")]
+    InvalidCatalogIndex(String),
     #[error("bundle digest mismatch for {bundle_id}")]
     BundleDigestMismatch { bundle_id: String },
     #[error("catalog bundle compression failed: {0}")]
@@ -446,6 +448,11 @@ pub fn validate_index(
             required: payload.minimum_reader_schema_version,
             current: CATALOG_SCHEMA_VERSION,
         });
+    }
+    if payload.expires_epoch_seconds <= payload.generated_epoch_seconds {
+        return Err(CatalogError::InvalidCatalogIndex(
+            "index expiration must be after its generation time".into(),
+        ));
     }
     let key = keys.for_index(&index.key_id, payload.generated_epoch_seconds)?;
     let signature_bytes = decode_hex(&index.signature_hex, "signature")?;
@@ -1226,6 +1233,22 @@ mod tests {
     }
 
     #[test]
+    fn signed_index_rejects_non_positive_expiration_interval() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let descriptor = cache
+            .install_bundle(&bundle(vec![record("record-a")]))
+            .unwrap();
+        for expires in [99, 100] {
+            let index = signed_index(1, expires, vec![descriptor.clone()], BTreeSet::new());
+            assert!(matches!(
+                validate_index(&index, &trusted_keys(), 50, StalePolicy::Reject),
+                Err(CatalogError::InvalidCatalogIndex(_))
+            ));
+        }
+    }
+
+    #[test]
     fn signed_index_rejects_invalid_bundle_descriptor_digest() {
         let temp = tempfile::tempdir().unwrap();
         let cache = CatalogCache::new(temp.path());
@@ -1347,7 +1370,7 @@ mod tests {
         let descriptor = cache
             .install_bundle(&bundle(vec![record("record-a")]))
             .unwrap();
-        let stale = signed_index(1, 100, vec![descriptor.clone()], BTreeSet::new());
+        let stale = signed_index(1, 120, vec![descriptor.clone()], BTreeSet::new());
         assert!(matches!(
             cache.install_signed_index(&stale, &trusted_keys(), 150),
             Err(CatalogError::StaleIndex { .. })
