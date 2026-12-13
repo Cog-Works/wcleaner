@@ -661,6 +661,7 @@ pub fn resume_vendor_uninstall_operation(
                 .as_bool()
         })
         .collect::<Vec<_>>();
+    forced_votes.sort_unstable();
     forced_votes.dedup();
     let forced_msi = match forced_votes.as_slice() {
         [forced] => *forced,
@@ -725,7 +726,9 @@ pub fn resume_vendor_uninstall_operation(
         match execution {
             Ok(result) => {
                 let mut result = result;
-                result["forced_msi"] = serde_json::json!(forced_msi);
+                if let Some(object) = result.as_object_mut() {
+                    object.insert("forced_msi".into(), serde_json::json!(forced_msi));
+                }
                 let reboot_required = json_contains_reboot_required(&result);
                 if reboot_required
                     && let Some(object) = result

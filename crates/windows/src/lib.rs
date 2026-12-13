@@ -3267,6 +3267,114 @@ pub fn remove_store_app_package(
     }))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ServiceEntry {
+    pub name: String,
+    pub display_name: String,
+    pub state: String,
+    pub start_mode: String,
+    pub path_name: Option<String>,
+    pub start_name: Option<String>,
+    pub process_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduledTaskEntry {
+    pub task_name: String,
+    pub task_path: String,
+    pub state: String,
+    pub author: Option<String>,
+    pub description: Option<String>,
+}
+
+fn run_readonly_powershell_json(
+    command: &str,
+    error_context: &str,
+) -> Result<serde_json::Value, String> {
+    let output =
+        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", command])
+            .output()
+            .map_err(|error| format!("failed to start PowerShell {error_context}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "PowerShell {error_context} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("invalid {error_context} JSON: {error}"))
+}
+
+fn json_values(value: serde_json::Value) -> Vec<serde_json::Value> {
+    match value {
+        serde_json::Value::Array(values) => values,
+        serde_json::Value::Null => vec![],
+        single => vec![single],
+    }
+}
+
+fn json_u32(value: &serde_json::Value, key: &str) -> Option<u32> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+}
+
+fn parse_service_entries_json(value: serde_json::Value) -> Vec<ServiceEntry> {
+    let mut entries = json_values(value)
+        .iter()
+        .filter_map(|value| {
+            Some(ServiceEntry {
+                name: json_string(value, "Name")?,
+                display_name: json_string(value, "DisplayName").unwrap_or_default(),
+                state: json_string(value, "State").unwrap_or_default(),
+                start_mode: json_string(value, "StartMode").unwrap_or_default(),
+                path_name: json_string(value, "PathName"),
+                start_name: json_string(value, "StartName"),
+                process_id: json_u32(value, "ProcessId"),
+            })
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.name.to_lowercase());
+    entries
+}
+
+fn parse_scheduled_task_entries_json(value: serde_json::Value) -> Vec<ScheduledTaskEntry> {
+    let mut entries = json_values(value)
+        .iter()
+        .filter_map(|value| {
+            Some(ScheduledTaskEntry {
+                task_name: json_string(value, "TaskName")?,
+                task_path: json_string(value, "TaskPath").unwrap_or_default(),
+                state: json_string(value, "State")
+                    .map(|state| state.to_string())
+                    .unwrap_or_default(),
+                author: json_string(value, "Author"),
+                description: json_string(value, "Description"),
+            })
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| format!("{}{}", entry.task_path, entry.task_name).to_lowercase());
+    entries
+}
+
+pub fn enumerate_services() -> Result<Vec<ServiceEntry>, String> {
+    let value = run_readonly_powershell_json(
+        "Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName,StartName,ProcessId | ConvertTo-Json -Compress",
+        "service inventory",
+    )?;
+    Ok(parse_service_entries_json(value))
+}
+
+pub fn enumerate_scheduled_tasks() -> Result<Vec<ScheduledTaskEntry>, String> {
+    let value = run_readonly_powershell_json(
+        "Get-ScheduledTask | Select-Object TaskName,TaskPath,State,Author,Description | ConvertTo-Json -Compress",
+        "scheduled task inventory",
+    )?;
+    Ok(parse_scheduled_task_entries_json(value))
+}
+
 pub fn reset_appx_package_available() -> bool {
     std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
         .args([
@@ -4602,6 +4710,28 @@ mod registry_encoding_tests {
         let vault = temp.path().join("vault");
         ensure_protected_backup_vault(&vault).unwrap();
         assert!(vault.is_dir());
+    }
+
+    #[test]
+    fn service_and_task_inventory_parsers_handle_single_or_multiple_rows() {
+        let services = parse_service_entries_json(serde_json::json!({
+            "Name": "FixtureSvc",
+            "DisplayName": "Fixture Service",
+            "State": "Running",
+            "StartMode": "Auto",
+            "PathName": r"C:\Fixture\svc.exe",
+            "StartName": "LocalSystem",
+            "ProcessId": 123
+        }));
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].process_id, Some(123));
+
+        let tasks = parse_scheduled_task_entries_json(serde_json::json!([
+            {"TaskName":"B","TaskPath":"\\","State":"Ready","Author":null,"Description":null},
+            {"TaskName":"A","TaskPath":"\\","State":"Disabled","Author":"Fixture","Description":"test"}
+        ]));
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].task_name, "A");
     }
 
     #[test]

@@ -139,6 +139,14 @@ enum AutorunsCommand {
         #[arg(long = "match")]
         match_patterns: Vec<String>,
     },
+    Services {
+        #[arg(long = "match")]
+        match_patterns: Vec<String>,
+    },
+    Tasks {
+        #[arg(long = "match")]
+        match_patterns: Vec<String>,
+    },
     SetEnabled {
         #[arg(long)]
         id: String,
@@ -3129,6 +3137,47 @@ fn run() -> anyhow::Result<()> {
                         || match_patterns.iter().any(|pattern| {
                             wcleaner_exporters::wildcard_matches(pattern, &entry.name)
                                 || wcleaner_exporters::wildcard_matches(pattern, &entry.command)
+                        })
+                })
+                .collect::<Vec<_>>();
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        }
+        Command::Autoruns {
+            command: AutorunsCommand::Services { match_patterns },
+        } => {
+            let entries = wcleaner_windows::enumerate_services()
+                .map_err(|error| anyhow::anyhow!(error))?
+                .into_iter()
+                .filter(|entry| {
+                    match_patterns.is_empty()
+                        || match_patterns.iter().any(|pattern| {
+                            wcleaner_exporters::wildcard_matches(pattern, &entry.name)
+                                || wcleaner_exporters::wildcard_matches(
+                                    pattern,
+                                    &entry.display_name,
+                                )
+                                || entry.path_name.as_deref().is_some_and(|path| {
+                                    wcleaner_exporters::wildcard_matches(pattern, path)
+                                })
+                        })
+                })
+                .collect::<Vec<_>>();
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        }
+        Command::Autoruns {
+            command: AutorunsCommand::Tasks { match_patterns },
+        } => {
+            let entries = wcleaner_windows::enumerate_scheduled_tasks()
+                .map_err(|error| anyhow::anyhow!(error))?
+                .into_iter()
+                .filter(|entry| {
+                    match_patterns.is_empty()
+                        || match_patterns.iter().any(|pattern| {
+                            wcleaner_exporters::wildcard_matches(pattern, &entry.task_name)
+                                || wcleaner_exporters::wildcard_matches(pattern, &entry.task_path)
+                                || entry.author.as_deref().is_some_and(|author| {
+                                    wcleaner_exporters::wildcard_matches(pattern, author)
+                                })
                         })
                 })
                 .collect::<Vec<_>>();
