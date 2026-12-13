@@ -4032,9 +4032,8 @@ fn run() -> anyhow::Result<()> {
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             let history = store.operation_history(limit)?;
             let mut export = export_history(&history, include_targets);
-            if let Some(vault) = vault {
-                attach_backup_links(&mut export, &vault)?;
-            }
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            attach_backup_links(&mut export, &vault)?;
             match format {
                 ExportFormat::Json => {
                     std::fs::write(&output, serde_json::to_string_pretty(&export)?)?;
