@@ -43,7 +43,7 @@ The CLI now uses stable process exit codes for broad machine-consumable failure 
 | 5 | Execution is blocked by current machine/operation state, such as an active browser/Office process, failed restore-point preflight, or a backup still referenced by unfinished recovery |
 | 6 | Cancelled before mutation or completion, including denied/cancelled elevation |
 
-Local Windows Server 2022 x64 evidence: omitting `--approve` for vendor uninstall or startup state changes exited 3, a missing stable install ID exited 4, an unsupported Chromium privacy category exited 4, an unknown Windows tool ID exited 4, invalid `--limit` input exited 2, omitting both startup `--enable`/`--disable` exited 2 through clap, and successful inventory listing exited 0. Coverage is not yet uniform across all legacy errors; uncategorized operational failures remain exit 1 rather than being guessed.
+Runtime failures now write one machine-readable JSON object to stderr with `error.class`, `error.exit_code`, `error.message`, and `error.chain`; successful operation reports remain JSON on stdout. Clap syntax/help errors still use clap's native text output and exit 2/0 behavior. Local Windows Server 2022 x64 evidence: omitting `--approve` for vendor uninstall or startup state changes exited 3, a missing stable install ID exited 4, an unsupported Chromium privacy category exited 4, an unknown Windows tool ID exited 4, invalid `--limit` input exited 2, omitting both startup `--enable`/`--disable` exited 2 through clap, and successful inventory listing exited 0. An unknown forced-cleanup selection exited 4 with parseable stderr class `target_invalid`. Uncategorized operational failures remain exit 1 rather than being guessed.
 
 
 

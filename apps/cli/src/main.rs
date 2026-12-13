@@ -1485,6 +1485,16 @@ fn cli_cancellation_token() -> anyhow::Result<std::sync::Arc<std::sync::atomic::
     Ok(cancel)
 }
 
+fn cli_error_class(code: u8) -> &'static str {
+    match code {
+        EXIT_APPROVAL_REQUIRED => "approval_required",
+        EXIT_TARGET_INVALID => "target_invalid",
+        EXIT_BLOCKED_BY_STATE => "blocked_by_state",
+        EXIT_CANCELLED => "cancelled",
+        _ => "operational_failure",
+    }
+}
+
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -1493,7 +1503,21 @@ fn main() -> std::process::ExitCode {
                 .downcast_ref::<CliExitError>()
                 .map(|cli_error| cli_error.code)
                 .unwrap_or(EXIT_OPERATIONAL_FAILURE);
-            eprintln!("Error: {error:?}");
+            let chain = error
+                .chain()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>();
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "error": {
+                        "class": cli_error_class(code),
+                        "exit_code": code,
+                        "message": error.to_string(),
+                        "chain": chain,
+                    }
+                })
+            );
             std::process::ExitCode::from(code)
         }
     }
