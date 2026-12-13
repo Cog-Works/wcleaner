@@ -26,3 +26,5 @@ The engine now supports approved restart resume: interrupted or pending-restart 
 `wcleaner-cli recover resume` now exposes approved restart recovery. It requires `--approve`, reloads the journaled plan, creates a short-lived current-user approval, uses the typed elevated executor, and refuses closed before touching the database when approval is absent. Locally verified: omitting `--approve` fails before opening or mutating the database.
 
 File quarantine execution now treats post-uninstall targets that are already absent as journaled no-ops (`already_absent`) instead of failures. This is intentional for vendor-uninstall cleanup races and remains idempotent; registry/shared targets are unchanged.
+
+Vendor-uninstall operations are deliberately not blindly resumed: if interruption leaves an install entry without a completed checkpoint, resume now fails closed for manual review because the vendor outcome is unknown and rerunning the uninstaller may not be idempotent. The operation remains `interrupted`, no target executes, and ordinary file/registry leftovers still resume idempotently. Unit evidence covers the no-mutation refusal path.

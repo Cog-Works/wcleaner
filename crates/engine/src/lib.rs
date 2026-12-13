@@ -422,18 +422,28 @@ pub fn resume_interrupted_operation(
     approval
         .validate(&plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
-    store.update_operation_state(
-        operation_id,
-        OperationState::Running,
-        &serde_json::json!({"reason":"approved restart resume"}),
-        now_epoch_seconds,
-    )?;
     let completed_keys = store
         .all_operation_items(operation_id)?
         .into_iter()
         .filter(|item| item.state == "completed")
         .map(|item| item.item_key)
         .collect::<std::collections::BTreeSet<_>>();
+    let has_unfinished_vendor_target = plan.targets.iter().any(|target| {
+        matches!(target, CleanupTarget::InstallEntry { .. })
+            && wcleaner_storage::operation_item_key(target)
+                .is_ok_and(|key| !completed_keys.contains(&key))
+    });
+    if has_unfinished_vendor_target {
+        return Err(EngineError::InvalidResumeState(
+            "vendor uninstall outcome is unknown after interruption; manual review required".into(),
+        ));
+    }
+    store.update_operation_state(
+        operation_id,
+        OperationState::Running,
+        &serde_json::json!({"reason":"approved restart resume"}),
+        now_epoch_seconds,
+    )?;
     let mut report = ExecutionReport {
         operation_id: operation_id.into(),
         completed_items: 0,
@@ -863,6 +873,48 @@ mod tests {
         assert_eq!(
             store.operation_state(&plan.id).unwrap().as_deref(),
             Some("completed")
+        );
+    }
+
+    #[test]
+    fn resume_refuses_unknown_vendor_uninstall_outcome_without_mutation() {
+        let mut store = Store::in_memory().unwrap();
+        let mut vendor_plan = plan("op-vendor-resume");
+        vendor_plan.targets = vec![CleanupTarget::InstallEntry {
+            stable_id: "fixture-install".into(),
+            expected_identity_sha256: "fixture-identity".into(),
+        }];
+        store
+            .record_operation(&vendor_plan, OperationState::Running, 2)
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &vendor_plan.id,
+                &vendor_plan.targets[0],
+                OperationItemState::InProgress,
+                &serde_json::json!({}),
+                3,
+            )
+            .unwrap();
+        reconcile_startup(&mut store, 4).unwrap();
+        let mut executor = RecordingExecutor {
+            executed: vec![],
+            fail_on: None,
+        };
+        let error = resume_interrupted_operation(
+            &mut store,
+            &vendor_plan.id,
+            &approval(&vendor_plan),
+            &mut executor,
+            &mut || false,
+            5,
+        )
+        .unwrap_err();
+        assert!(matches!(error, EngineError::InvalidResumeState(_)));
+        assert!(executor.executed.is_empty());
+        assert_eq!(
+            store.operation_state(&vendor_plan.id).unwrap().as_deref(),
+            Some("interrupted")
         );
     }
 
