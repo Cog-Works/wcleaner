@@ -10,31 +10,31 @@
 - Windows Event Tracing capture through the built-in `logman` and `tracerpt` tools using `Microsoft-Windows-Kernel-File` plus `Microsoft-Windows-Kernel-Process`.
 - Parsing of tracerpt XML, including trace-header `EventsLost` and `BuffersLost` fields.
 - Conservative incomplete-trace fallback decisions.
-- A synthetic benchmark runner that uses the current process as the installer and separate helper processes as child, first-launch, and unrelated-noise writers. The child helper launches a nested grandchild writer to exercise process-tree attribution.
+- A synthetic benchmark runner that uses the current process as the installer and separate helper processes as child, first-launch, and unrelated-noise writers. The child helper launches a nested grandchild writer to exercise process-tree attribution; the first-launch helper is copied beneath the install root and is classified from its process-start image path rather than a manually seeded role.
 
 ## Local measurement
 
-The smoke run on Windows Server 2022 x64 used seven expected logical operations: installer-created application directory/two files, one child-process file, one nested grandchild-process file, and first-launch-created user directory/file. It also created an unrelated noise directory/file inside the measured root.
+The smoke run on Windows Server 2022 x64 used eight expected logical operations: installer-created application directory/two files plus a copied first-launch executable, one child-process file, one nested grandchild-process file, and first-launch-created user directory/file. It also created an unrelated noise directory/file inside the measured root.
 
 | Measurement | Snapshot diff | Kernel file ETW |
 | --- | ---: | ---: |
-| Expected operations matched | 7/7 | 7/7 |
+| Expected operations matched | 8/8 | 8/8 |
 | Expected operations missed | 0 | 0 |
 | Unrelated observations | 2 | 2 |
-| Unattributed observations | 9 | 0 |
-| Installer operations attributed | 0/3 | 3/3 |
+| Unattributed observations | 10 | 0 |
+| Installer operations attributed | 0/4 | 4/4 |
 | Child-process operations attributed | 0/2 | 2/2 |
 | First-launch operations attributed | 0/2 | 2/2 |
 
-The same small run measured 10 ms baseline versus 11 ms captured wall-clock time for the tiny write set, so wall-clock overhead was small but within workload noise. The trace required 196,608 bytes and produced 1,027 parsed system-wide events for that tiny install.
+The same small run measured 61 ms baseline versus 58 ms captured wall-clock time, so overhead was below workload noise because copying the helper executable dominated the tiny workload. The trace required 237,568 bytes and produced 1,307 parsed system-wide events for that tiny install.
 
-A scale run with `--bulk-files 500` produced 508 expected logical operations: 500 installer bulk files plus the bulk directory and the seven base role operations. Both methods matched 508/508 operations, ETW attributed installer 504/504, child 2/2, and first launch 2/2, and no events or buffers were lost. Wall-clock time increased from 47 ms without capture to 218 ms during kernel ETW capture (171 ms added in the second of two runs; the first run added 143 ms). The trace required 1,146,880 bytes and produced about 6,345 parsed system-wide events. These numbers are prototype data points on one Windows Server 2022 x64 VM, not production overhead guarantees.
+A scale run with `--bulk-files 500` produced 509 expected logical operations: 500 installer bulk files plus the bulk directory and the eight base role operations. Both methods matched 509/509 operations, ETW attributed installer 505/505, child 2/2, and first launch 2/2, and no events or buffers were lost. Wall-clock time increased from 108 ms without capture to 297 ms during kernel ETW capture (189 ms added). The trace required 1,196,032 bytes and produced 6,622 parsed system-wide events. These numbers are prototype data points on one Windows Server 2022 x64 VM, not production overhead guarantees.
 
 ## Interpretation and capture decision
 
 Snapshot diffing is simple and had complete recall in this controlled scenario, but it cannot distinguish installer, child process, first launch, or unrelated concurrent writes. Every snapshot observation was unattributed.
 
-Kernel file ETW also had complete recall and correctly attributed all synthetic roles, including the nested grandchild through kernel process-start parentage. The cost is operational complexity: capture is system-wide, produces far more events than install operations, must be filtered to a controlled scope, and requires exact event semantics. In particular, kernel-file event 12 (`Create`) is an open/create request and must not be treated as proof of file creation; event 30 (`CreateNewFile`) is the useful creation signal in this prototype.
+Kernel file ETW also had complete recall and correctly attributed all synthetic roles, including the nested grandchild through kernel process-start parentage and the first launch through the executable image path beneath the install root. The cost is operational complexity: capture is system-wide, produces far more events than install operations, must be filtered to a controlled scope, and requires exact event semantics. In particular, kernel-file event 12 (`Create`) is an open/create request and must not be treated as proof of file creation; event 30 (`CreateNewFile`) is the useful creation signal in this prototype.
 
 The scale run also shows the cost of broad kernel file tracing: several times the tiny install workload time on this development VM and megabyte-scale system-wide event output. A production design therefore needs bounded buffering, scope filtering before persistence, explicit trace-size/time limits, and cancellation that discards partial traces.
 
@@ -60,5 +60,5 @@ The first form defaults to 100 installer bulk files. The root must be absent or 
 - Registry capture is not implemented; the prototype covers kernel file events only.
 - No real nested installer, reboot boundary, large installer workload, or high-load dropped-event run has been measured.
 - Wall-clock overhead now has a synthetic 500-file data point but still needs a real installer fixture corpus and repeated runs before it can guide production limits.
-- Event correlation uses kernel process-start parentage for the synthetic nested process, but does not yet handle process-id reuse, elevated broker boundaries, script interpreters, or installer first-launch detection.
+- Event correlation uses kernel process-start parentage and image-path containment for the synthetic first launch, but does not yet distinguish install-phase execution from post-install first launch or handle process-id reuse, elevated broker boundaries, or script interpreters.
 - No production capture session, ETW parser, cancellation path, privilege model, or WC-51 normalization integration exists.

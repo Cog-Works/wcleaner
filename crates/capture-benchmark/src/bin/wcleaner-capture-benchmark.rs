@@ -144,7 +144,14 @@ fn perform_synthetic_operations(
         "child-state",
         true,
     )?;
-    let first = spawn_helper(&root.join("user").join("first-run.dat"), "first-run", false)?;
+    let first_launch_exe = root.join("app").join("first-run.exe");
+    std::fs::copy(std::env::current_exe()?, &first_launch_exe)?;
+    let first = spawn_helper_with_exe(
+        &first_launch_exe,
+        &root.join("user").join("first-run.dat"),
+        "first-run",
+        false,
+    )?;
     let noise = spawn_helper(
         &root.join("noise").join("background.tmp"),
         "background-noise",
@@ -153,7 +160,6 @@ fn perform_synthetic_operations(
     let roles = BTreeMap::from([
         (std::process::id(), ProcessRole::Installer),
         (child.id(), ProcessRole::ChildProcess),
-        (first.id(), ProcessRole::FirstLaunch),
         (noise.id(), ProcessRole::Unrelated),
     ]);
     wait_helper(child, "child")?;
@@ -167,7 +173,16 @@ fn spawn_helper(
     contents: &str,
     spawn_grandchild: bool,
 ) -> Result<std::process::Child, CaptureBenchmarkError> {
-    Ok(ProcessCommand::new(std::env::current_exe()?)
+    spawn_helper_with_exe(&std::env::current_exe()?, path, contents, spawn_grandchild)
+}
+
+fn spawn_helper_with_exe(
+    exe: &Path,
+    path: &Path,
+    contents: &str,
+    spawn_grandchild: bool,
+) -> Result<std::process::Child, CaptureBenchmarkError> {
+    Ok(ProcessCommand::new(exe)
         .arg("helper-write")
         .arg("--path")
         .arg(path)

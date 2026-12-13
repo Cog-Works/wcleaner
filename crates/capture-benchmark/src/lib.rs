@@ -306,7 +306,9 @@ pub fn kernel_file_observations(
 pub fn infer_process_roles(
     events: &[KernelFileEvent],
     seed_roles: &BTreeMap<u32, ProcessRole>,
+    install_root: &Path,
 ) -> BTreeMap<u32, ProcessRole> {
+    let root_identity = normalize_path_identity(&install_root.display().to_string());
     let mut roles = seed_roles.clone();
     let mut changed = true;
     while changed {
@@ -322,14 +324,26 @@ pub fn infer_process_roles(
             if roles.contains_key(&subject) {
                 continue;
             }
-            let Some(parent_role) = roles.get(&parent).copied() else {
+            let image_is_installed = event
+                .image_name
+                .as_deref()
+                .and_then(|image| relative_event_path(image, &root_identity))
+                .is_some_and(|relative| !relative.is_empty());
+            let inferred = if image_is_installed {
+                Some(ProcessRole::FirstLaunch)
+            } else {
+                roles
+                    .get(&parent)
+                    .copied()
+                    .map(|parent_role| match parent_role {
+                        ProcessRole::Installer => ProcessRole::ChildProcess,
+                        other => other,
+                    })
+            };
+            let Some(role) = inferred else {
                 continue;
             };
-            let inherited = match parent_role {
-                ProcessRole::Installer => ProcessRole::ChildProcess,
-                other => other,
-            };
-            roles.insert(subject, inherited);
+            roles.insert(subject, role);
             changed = true;
         }
     }
@@ -479,6 +493,12 @@ pub fn synthetic_ground_truth() -> Vec<KnownInstallOperation> {
             ProcessRole::Installer,
         ),
         (
+            "installer-copy-first-run",
+            r"app\first-run.exe",
+            CaptureOperation::Create,
+            ProcessRole::Installer,
+        ),
+        (
             "child-write-state",
             r"app\child-state.dat",
             CaptureOperation::Create,
@@ -553,7 +573,7 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
     let empty = wcleaner_scanner::FileSystemSnapshot::default();
     let diff = diff_file_snapshots(&empty, &after);
     let snapshot_observations = snapshot_observations(&diff);
-    let inferred_roles = infer_process_roles(input.events, input.process_roles);
+    let inferred_roles = infer_process_roles(input.events, input.process_roles, input.root);
     let event_observations = kernel_file_observations(input.events, &inferred_roles, input.root);
     let snapshot_evaluation = evaluate_capture(input.ground_truth, &snapshot_observations);
     let event_evaluation = evaluate_capture(input.ground_truth, &event_observations);
@@ -850,7 +870,7 @@ mod tests {
     #[test]
     fn bulk_ground_truth_includes_directory_and_each_file() {
         let truth = synthetic_ground_truth_with_bulk(2);
-        assert_eq!(truth.len(), 10);
+        assert_eq!(truth.len(), 11);
         assert!(
             truth
                 .iter()
@@ -860,7 +880,7 @@ mod tests {
 
     #[test]
     fn process_start_events_infer_descendant_roles() {
-        let process_start = |subject, parent| KernelFileEvent {
+        let process_start = |subject, parent, image_name: &str| KernelFileEvent {
             provider: KERNEL_PROCESS_PROVIDER.into(),
             event_id: 1,
             process_id: Some(parent),
@@ -869,13 +889,19 @@ mod tests {
             file_name: None,
             subject_process_id: Some(subject),
             parent_process_id: Some(parent),
-            image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+            image_name: Some(image_name.into()),
         };
-        let events = vec![process_start(42, 1), process_start(43, 42)];
+        let events = vec![
+            process_start(42, 1, r"\Device\HarddiskVolume3\Windows\helper.exe"),
+            process_start(43, 42, r"\Device\HarddiskVolume3\Windows\helper.exe"),
+            process_start(44, 1, r"\Device\HarddiskVolume3\Fixture\app\first-run.exe"),
+        ];
         let roles = infer_process_roles(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer), (42, ProcessRole::ChildProcess)]),
+            Path::new("C:/Fixture"),
         );
         assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
+        assert_eq!(roles.get(&44), Some(&ProcessRole::FirstLaunch));
     }
 }
