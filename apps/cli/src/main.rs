@@ -146,6 +146,12 @@ fn default_backup_vault() -> PathBuf {
 #[derive(Subcommand)]
 enum BrowserCommand {
     Extensions,
+    HistoryScan {
+        #[arg(long, default_value_t = 6)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 20_000)]
+        max_entries: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -568,6 +574,68 @@ fn main() -> anyhow::Result<()> {
             };
             std::fs::write(&output, contents)
                 .with_context(|| format!("failed to write {}", output.display()))?;
+        }
+        Command::Browser {
+            command:
+                BrowserCommand::HistoryScan {
+                    max_depth,
+                    max_entries,
+                },
+        } => {
+            let roots = wcleaner_windows::browser_profile_roots_for_current_user();
+            let mut categories = Vec::new();
+            for root in roots {
+                let relative = match root.browser {
+                    wcleaner_browser::BrowserKind::Chrome
+                    | wcleaner_browser::BrowserKind::Edge
+                    | wcleaner_browser::BrowserKind::Opera => vec![
+                        ("history", "History"),
+                        ("cookies", "Network/Cookies"),
+                        ("cache", "Cache"),
+                        ("code-cache", "Code Cache"),
+                        ("local-storage", "Local Storage"),
+                        ("session-storage", "Session Storage"),
+                    ],
+                    wcleaner_browser::BrowserKind::Firefox => vec![
+                        ("history", "places.sqlite"),
+                        ("cookies", "cookies.sqlite"),
+                        ("cache", "cache2"),
+                    ],
+                    wcleaner_browser::BrowserKind::InternetExplorer => vec![],
+                };
+                for (category, child) in relative {
+                    let path = root.root.join(child);
+                    if !path.exists() {
+                        continue;
+                    }
+                    let report =
+                        wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                            roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
+                                &path,
+                                "browser privacy data category",
+                            )],
+                            intensity: wcleaner_core::ScanIntensity::Safe,
+                            custom_exclusions: vec![],
+                            max_depth,
+                            max_entries,
+                        });
+                    categories.push(serde_json::json!({
+                        "browser": root.browser,
+                        "profile_id": root.profile_id,
+                        "profile_name": root.profile_name,
+                        "category": category,
+                        "path": path,
+                        "logical_bytes": report.candidates.iter().map(|candidate| candidate.logical_bytes).sum::<u64>(),
+                        "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&report),
+                        "entries": report.candidates.len(),
+                        "issues": report.issues,
+                        "truncated": report.truncated,
+                        "content_enumerated": false,
+                        "read_only": true
+                    }));
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&categories)?);
         }
         Command::Browser {
             command: BrowserCommand::Extensions,
