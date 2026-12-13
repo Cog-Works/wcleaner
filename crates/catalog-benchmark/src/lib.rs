@@ -8,6 +8,8 @@ use wcleaner_catalog_matching::{
 use wcleaner_tracing::TraceArchitecture;
 
 pub const COMPARISON_CORPUS_SCHEMA_VERSION: u32 = 1;
+pub const BENCHMARK_CASE_SET_SCHEMA_VERSION: u32 = 1;
+pub const BENCHMARK_RUN_SCHEMA_VERSION: u32 = 1;
 pub const REQUIRED_COMPARISON_TARGET_COUNT: usize = 50;
 pub const MINIMUM_LONG_TAIL_TARGETS: usize = 10;
 
@@ -73,6 +75,19 @@ pub struct BenchmarkCase {
     pub tier: CorpusTier,
     pub query: InstalledProgramQuery,
     pub expected: MatchOutcomeKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkCaseSet {
+    pub schema_version: u32,
+    pub cases: Vec<BenchmarkCase>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MatchBenchmarkRun {
+    pub schema_version: u32,
+    pub benchmark: MatchBenchmarkReport,
+    pub regressions: Vec<BenchmarkRegression>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -200,6 +215,8 @@ pub struct MaintenanceDecision {
 pub enum BenchmarkError {
     #[error("invalid comparison corpus: {0}")]
     InvalidCorpus(String),
+    #[error("invalid benchmark case set: {0}")]
+    InvalidBenchmarkCases(String),
     #[error("invalid catalog maintenance policy: {0}")]
     InvalidMaintenancePolicy(String),
 }
@@ -269,6 +286,36 @@ pub fn validate_comparison_corpus(corpus: &ComparisonCorpus) -> Result<(), Bench
         return Err(invalid(
             "comparison corpus must span at least eight categories",
         ));
+    }
+    Ok(())
+}
+
+pub fn validate_benchmark_cases(case_set: &BenchmarkCaseSet) -> Result<(), BenchmarkError> {
+    if case_set.schema_version != BENCHMARK_CASE_SET_SCHEMA_VERSION {
+        return Err(BenchmarkError::InvalidBenchmarkCases(
+            "unsupported benchmark case-set schema".into(),
+        ));
+    }
+    if case_set.cases.is_empty() {
+        return Err(BenchmarkError::InvalidBenchmarkCases(
+            "benchmark case set must not be empty".into(),
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for case in &case_set.cases {
+        if case.case_id.trim().is_empty()
+            || case.target_id.trim().is_empty()
+            || case.query.display_name.trim().is_empty()
+        {
+            return Err(BenchmarkError::InvalidBenchmarkCases(
+                "benchmark cases require case id, target id, and display name".into(),
+            ));
+        }
+        if !ids.insert(case.case_id.clone()) {
+            return Err(BenchmarkError::InvalidBenchmarkCases(
+                "duplicate benchmark case id".into(),
+            ));
+        }
     }
     Ok(())
 }

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "case_id": "example-exact-contoso-widget-1-0",
+      "target_id": "contoso-widget",
+      "tier": "core",
+      "query": {
+        "product_id": "contoso-widget",
+        "display_name": "Contoso Widget",
+        "version": "1.0",
+        "locale": "en-US",
+        "architecture": "X64"
+      },
+      "expected": "exact"
+    },
+    {
+      "case_id": "example-no-match-unknown-product",
+      "target_id": "unknown-product",
+      "tier": "long-tail",
+      "query": {
+        "product_id": "unknown-product",
+        "display_name": "Unknown Product",
+        "version": "9.9",
+        "locale": "en-US",
+        "architecture": "X64"
+      },
+      "expected": "no-match"
+    }
+  ]
+}

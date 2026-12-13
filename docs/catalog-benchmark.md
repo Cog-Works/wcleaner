@@ -29,6 +29,27 @@ The cleanup evaluator consumes externally produced observations. It does not exe
 
 The maintenance policy evaluator is deterministic decision logic only. It does not schedule jobs, refresh catalogs, publish revocations, or withdraw records by itself.
 
+## Benchmark runner
+
+`wcleaner-catalog-benchmark` now has two operator commands:
+
+```powershell
+wcleaner-catalog-benchmark validate-corpus catalog/comparison-corpus.json
+```
+
+```powershell
+wcleaner-catalog-benchmark evaluate-matches `
+  --cache-dir <SIGNED_CATALOG_CACHE> `
+  --cases catalog/benchmark-cases.example.json `
+  --trusted-key <key-id>=<ed25519-verifying-key-hex> `
+  --output benchmark-report.json `
+  --baseline previous-report.json
+```
+
+`evaluate-matches` loads the last usable signed catalog offline, evaluates the schema-versioned benchmark case set, writes a schema-versioned run report, and compares regressions against either a prior run file or a bare `MatchBenchmarkReport` baseline. `catalog/benchmark-cases.example.json` documents the input format only; it is not measured coverage.
+
+Passing trusted keys on the command line is an operator/testing convenience. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
+
 ## Remaining WC-58 gaps
 
 - No real comparison benchmark report exists yet because licensed reference installers, exact version pins, reproducible VM capture/replay evidence, and reviewed cleanup observations do not exist.
