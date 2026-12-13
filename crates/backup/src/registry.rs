@@ -64,6 +64,8 @@ pub enum RegistryBackupError {
     WrongMachine,
     #[error("registry backup id is invalid")]
     InvalidBackupId,
+    #[error("registry restore selection matched no backed-up values")]
+    EmptySelection,
 }
 
 pub trait RegistryBackupIo {
@@ -262,6 +264,48 @@ pub fn restore_registry_backup(
             .map_err(RegistryBackupError::Target)?;
     }
     Ok(snapshot)
+}
+
+pub fn restore_registry_backup_selected_values(
+    io: &mut dyn RegistryBackupIo,
+    vault: &Path,
+    backup_id: &str,
+    value_names: &[String],
+) -> Result<RegistryKeySnapshot, RegistryBackupError> {
+    if value_names.is_empty() {
+        return Err(RegistryBackupError::EmptySelection);
+    }
+    crate::validate_backup_id(backup_id).map_err(|_| RegistryBackupError::InvalidBackupId)?;
+    let root = registry_backup_root(vault, backup_id);
+    let (manifest, snapshot) = verify_registry_backup_at(&root)?;
+    if manifest.backup_id != backup_id {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    if manifest.machine_fingerprint != io.machine_fingerprint() {
+        return Err(RegistryBackupError::WrongMachine);
+    }
+    validate_snapshot_identity(&snapshot, &manifest.view, &manifest.key_path)?;
+    let mut selected_names = value_names.to_vec();
+    selected_names.sort_by_key(|name| name.to_lowercase());
+    selected_names.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    if !selected_names.iter().any(|selected| {
+        snapshot
+            .values
+            .iter()
+            .any(|value| value.name.eq_ignore_ascii_case(selected))
+    }) {
+        return Err(RegistryBackupError::EmptySelection);
+    }
+    let mut filtered = snapshot.clone();
+    filtered.subkeys.clear();
+    filtered.values.retain(|value| {
+        selected_names
+            .iter()
+            .any(|selected| selected.eq_ignore_ascii_case(&value.name))
+    });
+    io.restore_selected_values(&filtered, &selected_names)
+        .map_err(RegistryBackupError::Target)?;
+    Ok(filtered)
 }
 
 pub fn verify_registry_backup(
@@ -779,6 +823,38 @@ mod tests {
             verify_registry_backup(temp.path(), &manifest.backup_id),
             Err(RegistryBackupError::CorruptBackup)
         ));
+    }
+
+    #[test]
+    fn full_registry_backup_can_restore_only_reviewed_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut registry = MemoryRegistry {
+            fingerprint: "machine".into(),
+            snapshot: snapshot(),
+            restored: None,
+            deleted_selected_values: vec![],
+            fail_restore: false,
+        };
+        let manifest = backup_registry_key(
+            &registry,
+            temp.path(),
+            "op-full-selective-restore",
+            &RegistryView::X64,
+            r"HKCU\Software\Fixture",
+            10,
+        )
+        .unwrap();
+        let restored = restore_registry_backup_selected_values(
+            &mut registry,
+            temp.path(),
+            &manifest.backup_id,
+            &["Word".into(), "Missing".into()],
+        )
+        .unwrap();
+        assert_eq!(restored.values.len(), 1);
+        assert_eq!(restored.values[0].name, "Word");
+        assert!(restored.subkeys.is_empty());
+        assert_eq!(registry.deleted_selected_values, vec!["Missing"]);
     }
 
     #[test]

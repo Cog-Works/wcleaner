@@ -266,6 +266,8 @@ enum BackupCommand {
         vault: Option<PathBuf>,
         #[arg(long)]
         backup_id: String,
+        #[arg(long)]
+        select_value: Vec<String>,
     },
     PurgeOlderThan {
         #[arg(long)]
@@ -3393,12 +3395,25 @@ fn run() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&manifest)?);
         }
         Command::Backup {
-            command: BackupCommand::RestoreRegistry { vault, backup_id },
+            command:
+                BackupCommand::RestoreRegistry {
+                    vault,
+                    backup_id,
+                    select_value,
+                },
         } => {
             let vault = resolve_backup_vault(vault)?;
             let mut io = wcleaner_windows::WindowsRegistryBackupIo::default();
-            let snapshot =
-                wcleaner_backup::registry::restore_registry_backup(&mut io, &vault, &backup_id)?;
+            let snapshot = if select_value.is_empty() {
+                wcleaner_backup::registry::restore_registry_backup(&mut io, &vault, &backup_id)?
+            } else {
+                wcleaner_backup::registry::restore_registry_backup_selected_values(
+                    &mut io,
+                    &vault,
+                    &backup_id,
+                    &select_value,
+                )?
+            };
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
         }
         Command::Backup {
