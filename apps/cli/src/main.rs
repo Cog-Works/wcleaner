@@ -2768,6 +2768,7 @@ fn run() -> anyhow::Result<()> {
                     max_entries,
                 },
         } => {
+            let cancel_requested = cli_cancellation_token()?;
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
             let mut categories = Vec::new();
             for root in roots {
@@ -2811,7 +2812,7 @@ fn run() -> anyhow::Result<()> {
                             max_depth,
                             max_entries,
                             cancel_after_entries: None,
-                            cancel_requested: None,
+                            cancel_requested: Some(cancel_requested.clone()),
                         });
                     let exact_targets = cleanup_targets_for_path(&path).unwrap_or_default();
                     categories.push(serde_json::json!({
@@ -2827,6 +2828,7 @@ fn run() -> anyhow::Result<()> {
                         "approved_target_count": exact_targets.len(),
                         "issues": report.issues,
                         "truncated": report.truncated,
+                        "cancelled": report.cancelled,
                         "content_enumerated": true,
                         "read_only": true,
                         "browser_running": browser_running,
@@ -2835,7 +2837,7 @@ fn run() -> anyhow::Result<()> {
                     }));
                 }
             }
-            println!("{}", serde_json::to_string_pretty(&categories)?);
+            print_operation_output(&categories)?;
         }
         Command::Browser {
             command:
