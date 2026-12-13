@@ -23,3 +23,12 @@ Local Windows Server 2022 x64 evidence: omitting `--approve` exits 3 before prof
 Direct browser privacy cleanup execution now checks Ctrl-C between approved category targets. This does not interrupt an in-flight file deletion or close a browser that starts during that deletion; the pre-execution browser process race revalidation still applies.
 
 `browser history-scan` now wires the shared Ctrl-C cancellation token into bounded category scanning. Per-category output includes `cancelled`, and operation output is printed before recursive exit classification so cancellation exits 6 rather than reporting a successful partial scan. Synthetic Chrome-profile evidence on Windows Server 2022 x64: a cache category scanned read-only with `cancelled: false` and exited 0. Cancellation cannot stop one in-flight filesystem metadata operation.
+
+
+## Live per-profile cleanup evidence (Windows Server 2022 x64, synthetic profiles)
+
+- Firefox positive path: a synthetic profile seeded with `places.sqlite` plus control files (`cookies.sqlite`, `cache2` contents, `logins.json`) was scanned and cleaned through the real elevated worker with the scan-bound approval fingerprint. `browser clean --category history` completed 1 item; the history file was removed while cookies, cache contents, and logins survived byte-exact.
+- Chromium blocked-state negative evidence: with real Chrome processes running on the machine, `browser clean` against a synthetic Chrome `Profile 9` fixture exited 5 (`blocked_by_state`) listing the exact running process IDs before any mutation; the synthetic History, Cookies, Cache, and Bookmarks files all survived untouched. The running-browser interlock is enforced before elevation, not after.
+- Profile discovery note: Chromium discovery intentionally recognizes only `Default`/`Profile N` directory names — a custom-named fixture was correctly invisible until renamed to `Profile 9`, matching real Chromium layout expectations.
+
+Still unverified: real browser SQLite schemas with locked WAL files (the fixtures are plain files), cleaning immediately after real browser shutdown race, and Chromium positive-path execution (blocked here by running real Chrome, which was deliberately not killed because circumventing the protection under test would invalidate the evidence).
