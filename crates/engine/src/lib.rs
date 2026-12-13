@@ -118,6 +118,101 @@ impl ElevatedItemExecutor {
     }
 }
 
+pub trait VendorUninstallExecutor {
+    fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String>;
+}
+
+impl VendorUninstallExecutor for ElevatedItemExecutor {
+    fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String> {
+        ElevatedItemExecutor::run_vendor_uninstaller(self)
+    }
+}
+
+pub fn execute_vendor_uninstall_stage(
+    store: &mut Store,
+    plan: &OperationPlan,
+    approval: &Approval,
+    executor: &mut dyn VendorUninstallExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+) -> Result<ExecutionReport, EngineError> {
+    approval
+        .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
+        .map_err(EngineError::Approval)?;
+    if plan.targets.is_empty()
+        || !plan
+            .targets
+            .iter()
+            .all(|target| matches!(target, CleanupTarget::InstallEntry { .. }))
+    {
+        return Err(EngineError::InvalidResumeState(
+            "vendor uninstall stage requires only install entry targets".into(),
+        ));
+    }
+    store.record_operation(plan, OperationState::Running, now_epoch_seconds)?;
+    let mut report = ExecutionReport {
+        operation_id: plan.id.clone(),
+        completed_items: 0,
+        failed_items: 0,
+        cancelled: false,
+    };
+    for target in &plan.targets {
+        if should_cancel() {
+            store.update_operation_state(
+                &plan.id,
+                OperationState::Cancelled,
+                &serde_json::json!({"reason":"cancelled before vendor uninstall"}),
+                now_epoch_seconds + 1,
+            )?;
+            report.cancelled = true;
+            return Ok(report);
+        }
+        store.record_item_checkpoint(
+            &plan.id,
+            target,
+            OperationItemState::InProgress,
+            &serde_json::json!({"stage":"vendor_uninstall"}),
+            now_epoch_seconds + 1,
+        )?;
+        match executor.run_vendor_uninstaller() {
+            Ok(result) => {
+                store.record_item_checkpoint(
+                    &plan.id,
+                    target,
+                    OperationItemState::Completed,
+                    &result,
+                    now_epoch_seconds + 2,
+                )?;
+                report.completed_items += 1;
+            }
+            Err(error) => {
+                store.record_item_checkpoint(
+                    &plan.id,
+                    target,
+                    OperationItemState::Failed,
+                    &serde_json::json!({"error": error, "stage":"vendor_uninstall"}),
+                    now_epoch_seconds + 2,
+                )?;
+                store.update_operation_state(
+                    &plan.id,
+                    OperationState::Failed,
+                    &serde_json::json!({"reason":"vendor uninstall failed"}),
+                    now_epoch_seconds + 3,
+                )?;
+                report.failed_items += 1;
+                return Ok(report);
+            }
+        }
+    }
+    store.update_operation_state(
+        &plan.id,
+        OperationState::Completed,
+        &serde_json::json!({"stage":"vendor_uninstall"}),
+        now_epoch_seconds + 3,
+    )?;
+    Ok(report)
+}
+
 fn privileged_delete_operation_for_target(
     operation_id: &str,
     target: &CleanupTarget,
@@ -447,6 +542,90 @@ mod tests {
             granted_by_sid: plan.requested_by_sid.clone(),
             expires_epoch_seconds: 100,
         }
+    }
+
+    struct RecordingVendorExecutor {
+        calls: usize,
+        fail: bool,
+    }
+
+    impl VendorUninstallExecutor for RecordingVendorExecutor {
+        fn run_vendor_uninstaller(&mut self) -> Result<serde_json::Value, String> {
+            self.calls += 1;
+            if self.fail {
+                Err("vendor failed".into())
+            } else {
+                Ok(serde_json::json!({"vendor":"completed"}))
+            }
+        }
+    }
+
+    fn vendor_plan(id: &str) -> OperationPlan {
+        OperationPlan {
+            id: id.into(),
+            module: Module::DesktopUninstall,
+            account_scope: AccountScope::CurrentUser,
+            scan_intensity: Some(ScanIntensity::Safe),
+            targets: vec![CleanupTarget::InstallEntry {
+                stable_id: "stable-fixture".into(),
+                expected_identity_sha256: "identity".into(),
+            }],
+            requested_by_sid: "S-1-5-user".into(),
+            created_epoch_seconds: 1,
+        }
+    }
+
+    #[test]
+    fn vendor_stage_journals_success_before_cleanup() {
+        let mut store = Store::in_memory().unwrap();
+        let plan = vendor_plan("op-vendor");
+        let mut executor = RecordingVendorExecutor {
+            calls: 0,
+            fail: false,
+        };
+        let report = execute_vendor_uninstall_stage(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert_eq!(report.completed_items, 1);
+        assert_eq!(executor.calls, 1);
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("completed")
+        );
+        let items = store.all_operation_items(&plan.id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "completed");
+    }
+
+    #[test]
+    fn vendor_stage_rejects_mixed_cleanup_targets() {
+        let mut store = Store::in_memory().unwrap();
+        let mut plan = vendor_plan("op-vendor-mixed");
+        plan.targets.push(CleanupTarget::File {
+            path: r"C:\Fixture\file.txt".into(),
+        });
+        let mut executor = RecordingVendorExecutor {
+            calls: 0,
+            fail: false,
+        };
+        assert!(matches!(
+            execute_vendor_uninstall_stage(
+                &mut store,
+                &plan,
+                &approval(&plan),
+                &mut executor,
+                &mut || false,
+                2,
+            ),
+            Err(EngineError::InvalidResumeState(_))
+        ));
+        assert_eq!(executor.calls, 0);
     }
 
     #[test]

@@ -324,6 +324,14 @@ enum RecoverCommand {
 
 #[derive(Subcommand)]
 enum UninstallCommand {
+    ExecuteVendor {
+        #[arg(long)]
+        stable_id: String,
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        approve: bool,
+    },
     Plan {
         #[arg(long)]
         stable_id: String,
@@ -543,6 +551,73 @@ fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        Command::Uninstall {
+            command:
+                UninstallCommand::ExecuteVendor {
+                    stable_id,
+                    database,
+                    approve,
+                },
+        } => {
+            if !approve {
+                anyhow::bail!(
+                    "vendor uninstall execution requires --approve after reviewing the exact target"
+                );
+            }
+            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let matches = entries
+                .iter()
+                .filter(|entry| entry.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                anyhow::bail!(
+                    "stable install ID must resolve to exactly one entry, found {}",
+                    matches.len()
+                );
+            }
+            let entry = matches[0];
+            wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let plan = wcleaner_core::OperationPlan {
+                id: format!(
+                    "cli-vendor-uninstall-{}",
+                    wcleaner_core::stable_hex_digest(
+                        format!("{}|{now}|{user_sid}", entry.stable_id).as_bytes()
+                    )
+                ),
+                module: wcleaner_core::Module::DesktopUninstall,
+                account_scope: entry.account_scope.clone(),
+                scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+                targets: vec![wcleaner_core::install_entry_cleanup_target(entry)],
+                requested_by_sid: user_sid.clone(),
+                created_epoch_seconds: now,
+            };
+            let approval = wcleaner_core::Approval {
+                operation_id: plan.id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 300,
+            };
+            let mut executor =
+                wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now)
+                    .map_err(anyhow::Error::msg)?;
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let report = wcleaner_engine::execute_vendor_uninstall_stage(
+                &mut store,
+                &plan,
+                &approval,
+                &mut executor,
+                &mut || false,
+                now,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Command::Uninstall {
             command:
                 UninstallCommand::Plan {
