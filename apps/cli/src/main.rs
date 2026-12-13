@@ -51,6 +51,10 @@ enum Command {
         #[command(subcommand)]
         command: ScanCommand,
     },
+    Junk {
+        #[command(subcommand)]
+        command: JunkCommand,
+    },
     Recover {
         #[command(subcommand)]
         command: RecoverCommand,
@@ -142,6 +146,22 @@ fn default_backup_vault() -> PathBuf {
 #[derive(Subcommand)]
 enum BrowserCommand {
     Extensions,
+}
+
+#[derive(Subcommand)]
+enum JunkCommand {
+    Scan {
+        #[arg(long)]
+        root: Vec<PathBuf>,
+        #[arg(long = "pattern")]
+        patterns: Vec<String>,
+        #[arg(long = "exclude")]
+        exclusions: Vec<String>,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 50_000)]
+        max_entries: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -703,6 +723,84 @@ fn main() -> anyhow::Result<()> {
                     "repair_completed": false,
                     "note": "process launch only; tool completion and repair results are separate",
                     "tool": launched
+                }))?
+            );
+        }
+        Command::Junk {
+            command:
+                JunkCommand::Scan {
+                    root,
+                    patterns,
+                    exclusions,
+                    max_depth,
+                    max_entries,
+                },
+        } => {
+            let roots = if root.is_empty() {
+                let mut roots = Vec::new();
+                if let Some(temp) = std::env::var_os("TEMP") {
+                    roots.push(PathBuf::from(temp));
+                }
+                roots.push(PathBuf::from(r"C:\Windows\Temp"));
+                roots
+            } else {
+                root
+            };
+            let patterns = if patterns.is_empty() {
+                vec![
+                    "*.tmp".into(),
+                    "*.dmp".into(),
+                    "*.chk".into(),
+                    "~*.*".into(),
+                ]
+            } else {
+                patterns
+            };
+            let scan_roots = roots
+                .iter()
+                .map(|path| {
+                    wcleaner_scanner::FileScanRoot::owned_install_path(
+                        path,
+                        "explicit junk scan root",
+                    )
+                })
+                .collect();
+            let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                roots: scan_roots,
+                intensity: wcleaner_core::ScanIntensity::Safe,
+                custom_exclusions: exclusions.clone(),
+                max_depth,
+                max_entries,
+            });
+            let candidates = report
+                .candidates
+                .iter()
+                .filter(|candidate| {
+                    let name = std::path::Path::new(&candidate.path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_default();
+                    candidate.logical_bytes > 0
+                        && patterns
+                            .iter()
+                            .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
+                        && !exclusions.iter().any(|exclusion| {
+                            wcleaner_exporters::wildcard_matches(exclusion, &candidate.path)
+                        })
+                })
+                .collect::<Vec<_>>();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "roots": roots,
+                    "patterns": patterns,
+                    "exclusions": exclusions,
+                    "candidates": candidates,
+                    "candidate_count": candidates.len(),
+                    "reclaimable_bytes": candidates.iter().map(|candidate| candidate.reclaimable_bytes).sum::<u64>(),
+                    "issues": report.issues,
+                    "truncated": report.truncated,
+                    "read_only": true
                 }))?
             );
         }
