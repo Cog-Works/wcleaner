@@ -254,16 +254,17 @@
       "module": "windows-apps",
       "title": "Windows apps",
       "summary": "Inventory, reset, or remove Store and preinstalled Windows apps with account-scope awareness.",
-      "document": "docs/windows-apps.md",
+      "document": "docs/help/windows-apps.md",
       "keywords": [
         "windows apps",
         "store apps",
         "reset",
-        "remove"
+        "remove",
+        "package full name"
       ],
       "destructive": true,
       "requires_elevation": true,
-      "cli_command": null
+      "cli_command": "wcleaner-cli windows-apps list"
     },
     {
       "topic_id": "browser-extensions",
@@ -316,15 +317,16 @@
       "module": "junk",
       "title": "Junk file cleanup",
       "summary": "Configure junk categories, age filters, and exclusions before reversible cleanup.",
-      "document": "docs/junk-cleaner.md",
+      "document": "docs/help/junk-file-cleanup.md",
       "keywords": [
         "junk files",
         "cleanup",
-        "configure"
+        "configure",
+        "approval fingerprint"
       ],
       "destructive": true,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli junk scan"
     },
     {
       "topic_id": "autoruns",
