@@ -34,3 +34,5 @@ Purge commands now accept `--database` (default `%LOCALAPPDATA%\WCleaner\history
  Vault paths must be absolute non-root leaf paths without `..`, quotes, or control characters; CLI negative evidence for `--vault relative-vault` exited 4 with structured `target_invalid` before vault access.
 
 Restore preview evidence is adapter-level synthetic validation: selecting two restored files with one newer conflict reported exactly that conflict, preserved both current files, counted both selected files/bytes, and copied nothing.
+
+`backup restore-registry --select-value <name>` narrows a full-key backup restore to reviewed values only: values present at backup time are restored, values absent at backup time are deleted if they reappeared, and sibling values outside the selection are untouched.
