@@ -2153,20 +2153,29 @@ fn run() -> anyhow::Result<()> {
                 .ok_or_else(|| {
                     target_invalid("startup entry id was not found or was not unique")
                 })?;
-            let registry_view = entry.registry_view.clone().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "only registry Run/RunOnce startup entries support reversible removal"
-                )
-            })?;
-            let target = wcleaner_core::CleanupTarget::StartupEntryRemoval {
-                startup_id: entry.id.clone(),
-                name: entry.name.clone(),
-                command: entry.command.clone(),
-                source: entry.source.clone(),
-                registry_view,
-                expected_enabled: entry.enabled,
+            let target = if let Some(registry_view) = entry.registry_view.clone() {
+                wcleaner_core::CleanupTarget::StartupEntryRemoval {
+                    startup_id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    command: entry.command.clone(),
+                    source: entry.source.clone(),
+                    registry_view,
+                    expected_enabled: entry.enabled,
+                }
+            } else if entry.source.starts_with("startup-folder:") {
+                wcleaner_core::CleanupTarget::StartupFolderEntryRemoval {
+                    startup_id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    command: entry.command.clone(),
+                    source: entry.source.clone(),
+                    expected_enabled: entry.enabled,
+                }
+            } else {
+                return Err(target_invalid(
+                    "only registry Run/RunOnce and startup-folder entries support reversible removal",
+                ));
             };
-            let account_scope = if entry.source.to_ascii_uppercase().starts_with("HKLM\\") {
+            let account_scope = if entry.account_scope == "machine" {
                 wcleaner_core::AccountScope::Machine
             } else {
                 wcleaner_core::AccountScope::CurrentUser

@@ -160,6 +160,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::SetStartupEntryEnabled { .. }
             | PrivilegedOperation::AddStartupEntry { .. }
             | PrivilegedOperation::RemoveStartupEntry { .. }
+            | PrivilegedOperation::RemoveStartupFolderEntry { .. }
     );
     if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
         return serde_json::json!({
@@ -549,7 +550,8 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     }
                     CleanupTarget::StartupEntry { .. }
                     | CleanupTarget::StartupEntryAddition { .. }
-                    | CleanupTarget::StartupEntryRemoval { .. } => {
+                    | CleanupTarget::StartupEntryRemoval { .. }
+                    | CleanupTarget::StartupFolderEntryRemoval { .. } => {
                         Err("startup entries require typed startup state operations".into())
                     }
                     CleanupTarget::InstallEntry { .. } => unreachable!(),
@@ -673,6 +675,50 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "name": name,
                 "source": source,
                 "registry_backup_id": registry_backup_id,
+            }))
+        })(),
+        PrivilegedOperation::RemoveStartupFolderEntry {
+            operation_id,
+            startup_id,
+            name,
+            command,
+            source,
+            expected_enabled,
+        } => (|| -> Result<serde_json::Value, String> {
+            let entry =
+                wcleaner_windows::resolve_startup_folder_entry(startup_id, name, command, source)?;
+            if entry.enabled != *expected_enabled {
+                return Err("startup folder entry state changed since approval".into());
+            }
+            let path = std::path::Path::new(&entry.command);
+            if !path.exists() {
+                return Ok(serde_json::json!({
+                    "removed": false,
+                    "status": "already_absent",
+                    "path": entry.command,
+                }));
+            }
+            let target = CleanupTarget::StartupFolderEntryRemoval {
+                startup_id: startup_id.clone(),
+                name: name.clone(),
+                command: command.clone(),
+                source: source.clone(),
+                expected_enabled: *expected_enabled,
+            };
+            let manifest = wcleaner_backup::quarantine_path_with_security(
+                path,
+                &vault,
+                operation_id,
+                &target,
+                request.now_epoch_seconds,
+                &WorkerDiskSpaceProbe,
+                Some(&security_io),
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({
+                "removed": true,
+                "path": entry.command,
+                "file_backup_id": manifest.backup_id,
             }))
         })(),
         PrivilegedOperation::RemoveStartupEntry {

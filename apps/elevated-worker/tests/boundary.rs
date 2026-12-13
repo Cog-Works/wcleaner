@@ -377,6 +377,53 @@ fn worker_wires_typed_startup_removal_without_mutating_missing_entry() {
 }
 
 #[test]
+fn worker_wires_typed_startup_folder_removal_without_mutating_missing_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = OperationPlan {
+        id: "op-startup-folder-remove-missing".into(),
+        module: Module::Autoruns,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::StartupFolderEntryRemoval {
+            startup_id: "definitely-missing-startup-folder".into(),
+            name: "MissingFixture".into(),
+            command: r"C:\FixtureStartup\MissingFixture.lnk".into(),
+            source: r"startup-folder:C:\FixtureStartup".into(),
+            expected_enabled: true,
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::RemoveStartupFolderEntry {
+            operation_id: plan.id.clone(),
+            startup_id: "definitely-missing-startup-folder".into(),
+            name: "MissingFixture".into(),
+            command: r"C:\FixtureStartup\MissingFixture.lnk".into(),
+            source: r"startup-folder:C:\FixtureStartup".into(),
+            expected_enabled: true,
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("exactly one startup-folder entry"),
+        "missing startup-folder identity must fail before mutation: {output}"
+    );
+}
+
+#[test]
 fn worker_rejects_startup_addition_outside_run_keys_before_mutation() {
     let temp = tempfile::tempdir().unwrap();
     let source = r"HKCU\Software\WCleanerNotAStartupKey";

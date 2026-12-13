@@ -138,6 +138,13 @@ pub enum CleanupTarget {
         registry_view: RegistryView,
         expected_enabled: bool,
     },
+    StartupFolderEntryRemoval {
+        startup_id: String,
+        name: String,
+        command: String,
+        source: String,
+        expected_enabled: bool,
+    },
     InstallEntry {
         stable_id: StableInstallId,
         expected_identity_sha256: String,
@@ -277,6 +284,14 @@ pub enum PrivilegedOperation {
         registry_view: RegistryView,
         expected_enabled: bool,
     },
+    RemoveStartupFolderEntry {
+        operation_id: OperationId,
+        startup_id: String,
+        name: String,
+        command: String,
+        source: String,
+        expected_enabled: bool,
+    },
     RunVendorUninstaller {
         operation_id: OperationId,
     },
@@ -296,6 +311,7 @@ impl PrivilegedOperation {
             | Self::SetStartupEntryEnabled { operation_id, .. }
             | Self::AddStartupEntry { operation_id, .. }
             | Self::RemoveStartupEntry { operation_id, .. }
+            | Self::RemoveStartupFolderEntry { operation_id, .. }
             | Self::RunVendorUninstaller { operation_id } => operation_id,
         }
     }
@@ -476,6 +492,35 @@ pub fn validate_privileged_request(
                             && approved_command == command
                             && approved_source == source
                             && approved_view == registry_view
+                            && approved_enabled == expected_enabled
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::RemoveStartupFolderEntry {
+            startup_id,
+            name,
+            command,
+            source,
+            expected_enabled,
+            ..
+        } => {
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::StartupFolderEntryRemoval {
+                        startup_id: approved_id,
+                        name: approved_name,
+                        command: approved_command,
+                        source: approved_source,
+                        expected_enabled: approved_enabled
+                    }
+                        if approved_id == startup_id
+                            && approved_name == name
+                            && approved_command == command
+                            && approved_source == source
                             && approved_enabled == expected_enabled
                 )
             });
@@ -982,6 +1027,48 @@ mod tests {
                 source: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".into(),
                 registry_view: RegistryView::X64,
                 expected_enabled: false,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn startup_folder_removal_requires_exact_approved_entry_and_state() {
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.module = Module::Autoruns;
+        plan.targets = vec![CleanupTarget::StartupFolderEntryRemoval {
+            startup_id: "startup-folder-1".into(),
+            name: "Fixture".into(),
+            command: r"C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Fixture.lnk".into(),
+            source: r"startup-folder:C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup".into(),
+            expected_enabled: true,
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::RemoveStartupFolderEntry {
+                operation_id: plan.id.clone(),
+                startup_id: "startup-folder-1".into(),
+                name: "Fixture".into(),
+                command: r"C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Fixture.lnk".into(),
+                source: r"startup-folder:C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup".into(),
+                expected_enabled: true,
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+        let invalid = request_for(
+            &plan,
+            PrivilegedOperation::RemoveStartupFolderEntry {
+                operation_id: plan.id.clone(),
+                startup_id: "startup-folder-1".into(),
+                name: "Fixture".into(),
+                command: r"C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Other.lnk".into(),
+                source: r"startup-folder:C:\Users\Fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup".into(),
+                expected_enabled: true,
             },
             100,
         );

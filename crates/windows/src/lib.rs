@@ -2603,6 +2603,54 @@ pub fn resolve_startup_state_target(
     })
 }
 
+pub fn resolve_startup_folder_entry(
+    startup_id: &str,
+    expected_name: &str,
+    expected_command: &str,
+    expected_source: &str,
+) -> Result<StartupEntry, String> {
+    let matches = enumerate_startup_entries()
+        .into_iter()
+        .filter(|entry| entry.id == startup_id)
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err(format!(
+            "startup entry ID must resolve to exactly one startup-folder entry, found {}",
+            matches.len()
+        ));
+    }
+    let entry = matches[0].clone();
+    if entry.name != expected_name
+        || entry.command != expected_command
+        || entry.source != expected_source
+        || entry.registry_view.is_some()
+    {
+        return Err("startup folder entry changed since approval; mutation refused".into());
+    }
+    let Some(folder) = entry.source.strip_prefix("startup-folder:") else {
+        return Err("startup entry source is not a startup folder".into());
+    };
+    let command_path = std::path::Path::new(&entry.command);
+    if !command_path.is_absolute() {
+        return Err("startup folder command must be an absolute file path".into());
+    }
+    let parent = command_path
+        .parent()
+        .map(|parent| wcleaner_core::normalize_path(&parent.to_string_lossy()))
+        .unwrap_or_default();
+    if parent != wcleaner_core::normalize_path(folder) {
+        return Err("startup folder command escaped the approved startup folder".into());
+    }
+    if command_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_none_or(str::is_empty)
+    {
+        return Err("startup folder command must name a file".into());
+    }
+    Ok(entry)
+}
+
 pub fn apply_startup_state_target(
     target: &StartupStateTarget,
     enabled: bool,
