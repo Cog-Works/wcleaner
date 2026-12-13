@@ -408,6 +408,8 @@ enum HistoryCommand {
         format: ExportFormat,
         #[arg(long)]
         output: PathBuf,
+        #[arg(long)]
+        vault: Option<PathBuf>,
         #[arg(long, default_value_t = 100)]
         limit: usize,
         #[arg(long)]
@@ -713,6 +715,9 @@ struct HistoryExportOperation {
     state: String,
     created_epoch_seconds: u64,
     updated_epoch_seconds: u64,
+    file_backup_ids: Vec<String>,
+    registry_backup_ids: Vec<String>,
+    reclaimed_bytes: u64,
     items: Vec<HistoryExportItem>,
 }
 
@@ -729,6 +734,9 @@ fn export_history(
             state: operation.state.clone(),
             created_epoch_seconds: operation.created_epoch_seconds,
             updated_epoch_seconds: operation.updated_epoch_seconds,
+            file_backup_ids: Vec::new(),
+            registry_backup_ids: Vec::new(),
+            reclaimed_bytes: 0,
             items: operation
                 .items
                 .iter()
@@ -745,6 +753,41 @@ fn export_history(
         .collect()
 }
 
+fn attach_backup_links(
+    operations: &mut [HistoryExportOperation],
+    vault: &std::path::Path,
+) -> Result<(), anyhow::Error> {
+    let file_catalog = wcleaner_backup::list_file_backups(vault)?;
+    let registry_catalog = wcleaner_backup::registry::list_registry_backups(vault)?;
+    for operation in operations {
+        for manifest in file_catalog
+            .backups
+            .iter()
+            .filter(|manifest| manifest.operation_id == operation.operation_id)
+        {
+            operation.file_backup_ids.push(manifest.backup_id.clone());
+            operation.reclaimed_bytes = operation.reclaimed_bytes.saturating_add(
+                manifest
+                    .entries
+                    .iter()
+                    .filter(|entry| !entry.is_directory)
+                    .map(|entry| entry.size_bytes)
+                    .sum::<u64>(),
+            );
+        }
+        operation.registry_backup_ids.extend(
+            registry_catalog
+                .backups
+                .iter()
+                .filter(|manifest| manifest.operation_id == operation.operation_id)
+                .map(|manifest| manifest.backup_id.clone()),
+        );
+        operation.file_backup_ids.sort();
+        operation.registry_backup_ids.sort();
+    }
+    Ok(())
+}
+
 fn history_text(operations: &[HistoryExportOperation]) -> String {
     let mut output = String::new();
     for operation in operations {
@@ -758,6 +801,15 @@ fn history_text(operations: &[HistoryExportOperation]) -> String {
             operation.created_epoch_seconds,
             operation.updated_epoch_seconds,
         ));
+        if !operation.file_backup_ids.is_empty() || !operation.registry_backup_ids.is_empty() {
+            output.push_str(&format!(
+                "  file_backups={} registry_backups={} reclaimed_bytes={}
+",
+                escape_text(&operation.file_backup_ids.join(",")),
+                escape_text(&operation.registry_backup_ids.join(",")),
+                operation.reclaimed_bytes,
+            ));
+        }
         for item in &operation.items {
             output.push_str(&format!(
                 "  item={} state={} updated={}
@@ -2253,13 +2305,17 @@ fn main() -> anyhow::Result<()> {
                     database,
                     format,
                     output,
+                    vault,
                     limit,
                     include_targets,
                 },
         } => {
             let store = wcleaner_storage::Store::open(&database)?;
             let history = store.operation_history(limit)?;
-            let export = export_history(&history, include_targets);
+            let mut export = export_history(&history, include_targets);
+            if let Some(vault) = vault {
+                attach_backup_links(&mut export, &vault)?;
+            }
             match format {
                 ExportFormat::Json => {
                     std::fs::write(&output, serde_json::to_string_pretty(&export)?)?;
@@ -2363,6 +2419,51 @@ mod tests {
             }
             _ => false,
         }));
+    }
+
+    #[test]
+    fn history_export_links_backup_ids_and_reclaimed_bytes() {
+        struct AllowSpace;
+        impl wcleaner_backup::DiskSpaceProbe for AllowSpace {
+            fn ensure_free_space(
+                &self,
+                _vault: &std::path::Path,
+                _required: u64,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("reclaimed.txt");
+        std::fs::write(&source, "12345").unwrap();
+        let vault = temp.path().join("vault");
+        let target = wcleaner_core::CleanupTarget::File {
+            path: source.display().to_string(),
+        };
+        let manifest = wcleaner_backup::quarantine_path(
+            &source,
+            &vault,
+            "op-linked",
+            &target,
+            10,
+            &AllowSpace,
+        )
+        .unwrap();
+        let mut export = vec![HistoryExportOperation {
+            operation_id: "op-linked".into(),
+            module: "JunkFiles".into(),
+            account_scope: "CurrentUser".into(),
+            state: "completed".into(),
+            created_epoch_seconds: 1,
+            updated_epoch_seconds: 2,
+            file_backup_ids: Vec::new(),
+            registry_backup_ids: Vec::new(),
+            reclaimed_bytes: 0,
+            items: Vec::new(),
+        }];
+        attach_backup_links(&mut export, &vault).unwrap();
+        assert_eq!(export[0].file_backup_ids, vec![manifest.backup_id]);
+        assert_eq!(export[0].reclaimed_bytes, 5);
     }
 
     #[test]
