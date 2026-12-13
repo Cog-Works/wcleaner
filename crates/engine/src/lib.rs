@@ -297,7 +297,7 @@ fn execute_vendor_uninstall_stage_with_mode(
             &plan.id,
             target,
             OperationItemState::InProgress,
-            &serde_json::json!({"stage":"vendor_uninstall"}),
+            &serde_json::json!({"stage":"vendor_uninstall","forced_msi":forced_msi}),
             now_epoch_seconds + 1,
         )?;
         let CleanupTarget::InstallEntry { stable_id, .. } = target else {
@@ -606,6 +606,180 @@ pub fn execute_plan(
         &plan.id,
         OperationState::Completed,
         &serde_json::json!({"completed_items": report.completed_items}),
+        now_epoch_seconds + 3,
+    )?;
+    Ok(report)
+}
+
+pub fn resume_vendor_uninstall_operation(
+    store: &mut Store,
+    operation_id: &str,
+    approval: &Approval,
+    executor: &mut dyn VendorUninstallExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+) -> Result<ExecutionReport, EngineError> {
+    let plan = store
+        .operation_plan(operation_id)?
+        .ok_or_else(|| EngineError::MissingOperation(operation_id.into()))?;
+    let state = store
+        .operation_state(operation_id)?
+        .unwrap_or_else(|| "missing".into());
+    if state != "interrupted" && state != "pending_restart" {
+        return Err(EngineError::InvalidResumeState(state));
+    }
+    if !plan
+        .targets
+        .iter()
+        .all(|target| matches!(target, CleanupTarget::InstallEntry { .. }))
+    {
+        return Err(EngineError::InvalidResumeState(
+            "vendor resume requires only install entry targets".into(),
+        ));
+    }
+    approval
+        .validate(&plan, &plan.requested_by_sid, now_epoch_seconds)
+        .map_err(EngineError::Approval)?;
+    let operation_items = store.all_operation_items(operation_id)?;
+    if state == "pending_restart" {
+        validate_pending_restart_booted(&operation_items)?;
+    }
+    if operation_items
+        .iter()
+        .any(|item| item.state == "in_progress" || item.state == "failed")
+    {
+        return Err(EngineError::InvalidResumeState(
+            "vendor uninstall outcome is unknown or failed; manual review required".into(),
+        ));
+    }
+    let mut forced_votes = operation_items
+        .iter()
+        .filter_map(|item| {
+            serde_json::from_str::<serde_json::Value>(&item.payload_json)
+                .ok()?
+                .get("forced_msi")?
+                .as_bool()
+        })
+        .collect::<Vec<_>>();
+    forced_votes.dedup();
+    let forced_msi = match forced_votes.as_slice() {
+        [forced] => *forced,
+        [] if operation_id.contains("forced-msi") => true,
+        [] if operation_id.contains("vendor-uninstall") => false,
+        _ => {
+            return Err(EngineError::InvalidResumeState(
+                "vendor uninstall mode is unknown; manual review required".into(),
+            ));
+        }
+    };
+    let completed_keys = operation_items
+        .into_iter()
+        .filter(|item| item.state == "completed")
+        .map(|item| item.item_key)
+        .collect::<std::collections::BTreeSet<_>>();
+    store.update_operation_state(
+        operation_id,
+        OperationState::Running,
+        &serde_json::json!({"reason":"approved vendor batch resume"}),
+        now_epoch_seconds,
+    )?;
+    let mut report = ExecutionReport {
+        operation_id: operation_id.into(),
+        completed_items: 0,
+        failed_items: 0,
+        cancelled: false,
+        pending_restart: false,
+    };
+    for target in &plan.targets {
+        let item_key = wcleaner_storage::operation_item_key(target)?;
+        if completed_keys.contains(&item_key) {
+            continue;
+        }
+        if should_cancel() {
+            store.update_operation_state(
+                operation_id,
+                OperationState::Cancelled,
+                &serde_json::json!({"reason":"cancelled before resumed vendor target"}),
+                now_epoch_seconds + 1,
+            )?;
+            report.cancelled = true;
+            return Ok(report);
+        }
+        store.record_item_checkpoint(
+            operation_id,
+            target,
+            OperationItemState::InProgress,
+            &serde_json::json!({"resumed": true,"stage":"vendor_uninstall","forced_msi":forced_msi}),
+            now_epoch_seconds + 1,
+        )?;
+        let CleanupTarget::InstallEntry { stable_id, .. } = target else {
+            return Err(EngineError::InvalidResumeState(
+                "vendor uninstall target changed shape after validation".into(),
+            ));
+        };
+        let execution = if forced_msi {
+            executor.run_forced_msi_uninstaller(stable_id)
+        } else {
+            executor.run_vendor_uninstaller(stable_id)
+        };
+        match execution {
+            Ok(result) => {
+                let mut result = result;
+                result["forced_msi"] = serde_json::json!(forced_msi);
+                let reboot_required = json_contains_reboot_required(&result);
+                if reboot_required
+                    && let Some(object) = result
+                        .get_mut("result")
+                        .and_then(serde_json::Value::as_object_mut)
+                {
+                    object.insert(
+                        "boot_time_epoch_seconds".into(),
+                        serde_json::json!(wcleaner_windows::approximate_boot_time_epoch_seconds()),
+                    );
+                }
+                store.record_item_checkpoint(
+                    operation_id,
+                    target,
+                    OperationItemState::Completed,
+                    &result,
+                    now_epoch_seconds + 2,
+                )?;
+                report.completed_items += 1;
+                if reboot_required {
+                    store.update_operation_state(
+                        operation_id,
+                        OperationState::PendingRestart,
+                        &serde_json::json!({"reason":"vendor uninstaller requires reboot"}),
+                        now_epoch_seconds + 3,
+                    )?;
+                    report.pending_restart = true;
+                    return Ok(report);
+                }
+            }
+            Err(error) => {
+                store.record_item_checkpoint(
+                    operation_id,
+                    target,
+                    OperationItemState::Failed,
+                    &serde_json::json!({"error": error, "resumed": true, "forced_msi": forced_msi}),
+                    now_epoch_seconds + 2,
+                )?;
+                report.failed_items += 1;
+            }
+        }
+    }
+    let final_state = if report.failed_items == 0 {
+        OperationState::Completed
+    } else {
+        OperationState::Failed
+    };
+    store.update_operation_state(
+        operation_id,
+        final_state,
+        &serde_json::json!({
+            "resumed_vendor_completed_items": report.completed_items,
+            "failed_items": report.failed_items,
+        }),
         now_epoch_seconds + 3,
     )?;
     Ok(report)
@@ -1121,6 +1295,68 @@ mod tests {
         assert_eq!(
             store.operation_state("op-cancel").unwrap().as_deref(),
             Some("cancelled")
+        );
+    }
+
+    #[test]
+    fn vendor_batch_reboot_resume_only_runs_unstarted_items() {
+        let mut store = Store::in_memory().unwrap();
+        let mut plan = vendor_plan("cli-vendor-uninstall-resume-fixture");
+        plan.targets.push(CleanupTarget::InstallEntry {
+            stable_id: "second-fixture".into(),
+            expected_identity_sha256: "second-identity".into(),
+        });
+        let mut executor = RecordingVendorExecutor {
+            calls: 0,
+            stable_ids: Vec::new(),
+            fail: false,
+            fail_on: None,
+            reboot_required: true,
+        };
+        let initial = execute_vendor_uninstall_stage(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert!(initial.pending_restart);
+        assert_eq!(executor.stable_ids, vec!["stable-fixture".to_string()]);
+
+        executor.reboot_required = false;
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &plan.targets[0],
+                OperationItemState::Completed,
+                &serde_json::json!({
+                    "forced_msi": false,
+                    "result": {"boot_time_epoch_seconds": 0}
+                }),
+                4,
+            )
+            .unwrap();
+        let resumed = resume_vendor_uninstall_operation(
+            &mut store,
+            &plan.id,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(resumed.completed_items, 1);
+        assert_eq!(resumed.failed_items, 0);
+        assert!(!resumed.pending_restart);
+        assert_eq!(
+            executor.stable_ids,
+            vec!["stable-fixture".to_string(), "second-fixture".to_string()]
+        );
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("completed")
         );
     }
 

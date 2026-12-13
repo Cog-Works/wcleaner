@@ -1613,7 +1613,12 @@ fn execute_vendor_uninstall_batch(
         .as_secs();
     let plan = wcleaner_core::OperationPlan {
         id: format!(
-            "cli-vendor-uninstall-{}",
+            "cli-{}-{}",
+            if forced_msi {
+                "forced-msi-uninstall"
+            } else {
+                "vendor-uninstall"
+            },
             wcleaner_core::stable_hex_digest(
                 format!("{}|{now}|{user_sid}", stable_id.join(";")).as_bytes()
             )
@@ -3935,14 +3940,29 @@ fn run() -> anyhow::Result<()> {
             };
             let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let cancellation = cli_cancellation_token()?;
-            let report = wcleaner_engine::resume_interrupted_operation(
-                &mut store,
-                &operation_id,
-                &approval,
-                &mut executor,
-                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
-                now,
-            )?;
+            let vendor_batch = plan
+                .targets
+                .iter()
+                .all(|target| matches!(target, wcleaner_core::CleanupTarget::InstallEntry { .. }));
+            let report = if vendor_batch {
+                wcleaner_engine::resume_vendor_uninstall_operation(
+                    &mut store,
+                    &operation_id,
+                    &approval,
+                    &mut executor,
+                    &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                    now,
+                )?
+            } else {
+                wcleaner_engine::resume_interrupted_operation(
+                    &mut store,
+                    &operation_id,
+                    &approval,
+                    &mut executor,
+                    &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                    now,
+                )?
+            };
             print_operation_output(&report)?;
         }
         Command::SecureDelete {
