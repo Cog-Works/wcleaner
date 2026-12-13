@@ -37,6 +37,64 @@ fn file_target_for_path(path: &str) -> CleanupTarget {
     }
 }
 
+struct JobProcessObservation {
+    handle: windows::Win32::Foundation::HANDLE,
+    active_processes: Option<u32>,
+    mode: &'static str,
+}
+
+impl Drop for JobProcessObservation {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+fn job_observation_for_child(pid: u32) -> Option<JobProcessObservation> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid).ok();
+        let Some(process) = process else {
+            let _ = windows::Win32::Foundation::CloseHandle(job);
+            return None;
+        };
+        let assigned = AssignProcessToJobObject(job, process).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(HANDLE(process.0));
+        assigned.then_some(JobProcessObservation {
+            handle: job,
+            active_processes: None,
+            mode: "job-object",
+        })
+    }
+}
+
+impl JobProcessObservation {
+    fn refresh_active_processes(&mut self) {
+        use windows::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let result = unsafe {
+            QueryInformationJobObject(
+                Some(self.handle),
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                None,
+            )
+        };
+        self.active_processes = result.ok().map(|_| info.ActiveProcesses);
+    }
+}
+
 fn run_vendor_invocation(
     invocation: &wcleaner_windows::VendorUninstallInvocation,
 ) -> Result<serde_json::Value, String> {
@@ -44,17 +102,28 @@ fn run_vendor_invocation(
         .args(&invocation.arguments)
         .spawn()
         .map_err(|error| format!("failed to start vendor uninstaller: {error}"))?;
+    let mut job = job_observation_for_child(child.id());
     for _ in 0..3600 {
+        if let Some(job) = &mut job {
+            job.refresh_active_processes();
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
-                return Ok(serde_json::json!({
-                    "stable_id": invocation.stable_id,
-                    "display_name": invocation.display_name,
-                    "exit_code": status.code(),
-                    "success": status.success(),
-                    "windows_installer": invocation.windows_installer,
-                    "quiet_command": invocation.quiet_command
-                }));
+                let active_processes = job.as_ref().and_then(|job| job.active_processes);
+                if active_processes == Some(0) || active_processes.is_none() {
+                    return Ok(serde_json::json!({
+                        "stable_id": invocation.stable_id,
+                        "display_name": invocation.display_name,
+                        "exit_code": status.code(),
+                        "success": status.success(),
+                        "windows_installer": invocation.windows_installer,
+                        "quiet_command": invocation.quiet_command,
+                        "process_tree_observation": job.as_ref().map(|job| job.mode).unwrap_or("unavailable"),
+                        "active_processes_remaining": active_processes
+                    }));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(500)),
             Err(error) => return Err(format!("failed while waiting for uninstaller: {error}")),
@@ -62,7 +131,7 @@ fn run_vendor_invocation(
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err("vendor uninstaller timed out after 30 minutes".into())
+    Err("vendor uninstaller process tree timed out after 30 minutes".into())
 }
 
 fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
