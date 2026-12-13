@@ -643,6 +643,8 @@ enum UninstallCommand {
     ForcedScan {
         #[arg(long)]
         exact_name: Option<String>,
+        #[arg(long, value_enum)]
+        bitness: Option<RegistryViewChoice>,
         #[arg(long)]
         path: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = ScanLevel::Moderate)]
@@ -657,6 +659,8 @@ enum UninstallCommand {
     ForcedClean {
         #[arg(long)]
         exact_name: Option<String>,
+        #[arg(long, value_enum)]
+        bitness: Option<RegistryViewChoice>,
         #[arg(long)]
         path: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = ScanLevel::Moderate)]
@@ -1188,6 +1192,32 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn exact_install_matches<'a>(
+    entries: &'a [wcleaner_core::InstallEntry],
+    exact_name: &str,
+    bitness: Option<wcleaner_core::RegistryView>,
+) -> Vec<&'a wcleaner_core::InstallEntry> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.display_name.eq_ignore_ascii_case(exact_name)
+                && bitness
+                    .as_ref()
+                    .is_none_or(|view| entry.registry_view.as_ref() == Some(view))
+        })
+        .collect()
+}
+
+struct ForcedScanOptions<'a> {
+    bitness: Option<wcleaner_core::RegistryView>,
+    path: Option<PathBuf>,
+    intensity: wcleaner_core::ScanIntensity,
+    max_depth: usize,
+    max_entries: usize,
+    exclusions: &'a [String],
+    cancel_requested: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
 struct ForcedScanOutcome {
     target_kind: &'static str,
     target_identity: serde_json::Value,
@@ -1199,13 +1229,17 @@ struct ForcedScanOutcome {
 
 fn scan_forced_removal_target(
     exact_name: Option<&str>,
-    path: Option<PathBuf>,
-    intensity: wcleaner_core::ScanIntensity,
-    max_depth: usize,
-    max_entries: usize,
-    exclusions: &[String],
-    cancel_requested: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    options: ForcedScanOptions<'_>,
 ) -> anyhow::Result<ForcedScanOutcome> {
+    let ForcedScanOptions {
+        bitness,
+        path,
+        intensity,
+        max_depth,
+        max_entries,
+        exclusions,
+        cancel_requested,
+    } = options;
     if exact_name.is_some() == path.is_some() {
         return Err(target_invalid(
             "forced scan requires exactly one of --exact-name or --path",
@@ -1215,10 +1249,7 @@ fn scan_forced_removal_target(
     let (target_kind, target_identity, account_scope, file_roots) =
         if let Some(exact_name) = exact_name {
             let entries = wcleaner_windows::discover_desktop_installs()?;
-            let matches = entries
-                .iter()
-                .filter(|entry| entry.display_name.eq_ignore_ascii_case(exact_name))
-                .collect::<Vec<_>>();
+            let matches = exact_install_matches(&entries, exact_name, bitness);
             if matches.len() != 1 {
                 return Err(target_invalid(format!(
                     "exact install name must resolve to exactly one entry, found {}",
@@ -1232,6 +1263,7 @@ fn scan_forced_removal_target(
                 serde_json::json!({
                     "display_name": entry.display_name,
                     "stable_id": entry.stable_id,
+                    "registry_view": entry.registry_view,
                 }),
                 entry.account_scope.clone(),
                 wcleaner_windows::file_scan_roots_for_install(entry),
@@ -1713,6 +1745,7 @@ fn run() -> anyhow::Result<()> {
             command:
                 UninstallCommand::ForcedClean {
                     exact_name,
+                    bitness,
                     path,
                     intensity,
                     max_depth,
@@ -1733,12 +1766,15 @@ fn run() -> anyhow::Result<()> {
             let cancel_requested = cli_cancellation_token()?;
             let outcome = scan_forced_removal_target(
                 exact_name.as_deref(),
-                path,
-                scan_level.clone(),
-                max_depth,
-                max_entries,
-                &exclusions,
-                Some(cancel_requested),
+                ForcedScanOptions {
+                    bitness: bitness.map(wcleaner_core::RegistryView::from),
+                    path,
+                    intensity: scan_level.clone(),
+                    max_depth,
+                    max_entries,
+                    exclusions: &exclusions,
+                    cancel_requested: Some(cancel_requested),
+                },
             )?;
             if outcome.file_report.cancelled || outcome.registry_report.cancelled {
                 return Err(operation_cancelled(
@@ -1808,6 +1844,7 @@ fn run() -> anyhow::Result<()> {
             command:
                 UninstallCommand::ForcedScan {
                     exact_name,
+                    bitness,
                     path,
                     intensity,
                     max_depth,
@@ -1819,12 +1856,15 @@ fn run() -> anyhow::Result<()> {
             let cancel_requested = cli_cancellation_token()?;
             let outcome = scan_forced_removal_target(
                 exact_name.as_deref(),
-                path,
-                scan_level,
-                max_depth,
-                max_entries,
-                &exclusions,
-                Some(cancel_requested),
+                ForcedScanOptions {
+                    bitness: bitness.map(wcleaner_core::RegistryView::from),
+                    path,
+                    intensity: scan_level,
+                    max_depth,
+                    max_entries,
+                    exclusions: &exclusions,
+                    cancel_requested: Some(cancel_requested),
+                },
             )?;
             let file_report = &outcome.file_report;
             let registry_report = &outcome.registry_report;
@@ -3701,6 +3741,44 @@ fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_install_matching_can_require_registry_bitness() {
+        let entry =
+            |stable_id: &str, view: wcleaner_core::RegistryView| wcleaner_core::InstallEntry {
+                stable_id: stable_id.into(),
+                display_name: "Fixture App".into(),
+                version: None,
+                publisher: None,
+                install_location: None,
+                uninstall_command: None,
+                quiet_uninstall_command: None,
+                registry_key: None,
+                product_id: None,
+                owner_sid: None,
+                registry_view: Some(view),
+                account_scope: wcleaner_core::AccountScope::Machine,
+                kind: wcleaner_core::InstallKind::Exe,
+                size_bytes: None,
+                system_component: false,
+                hidden: false,
+            };
+        let entries = vec![
+            entry("x64", wcleaner_core::RegistryView::X64),
+            entry("x86", wcleaner_core::RegistryView::X86),
+        ];
+        assert_eq!(
+            exact_install_matches(&entries, "fixture app", None).len(),
+            2
+        );
+        let x86 = exact_install_matches(
+            &entries,
+            "fixture app",
+            Some(wcleaner_core::RegistryView::X86),
+        );
+        assert_eq!(x86.len(), 1);
+        assert_eq!(x86[0].stable_id, "x86");
+    }
 
     #[test]
     fn hunter_resolution_rejects_ambiguous_or_changed_targets() {
