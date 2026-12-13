@@ -151,6 +151,23 @@ fn worker_treats_already_absent_registry_key_as_noop() {
     assert!(output.contains("already_absent"), "{output}");
 }
 
+#[test]
+fn worker_treats_already_absent_individual_registry_key_as_noop() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut request = missing_registry_request();
+    request.operation = PrivilegedOperation::DeleteRegistryKey {
+        operation_id: request.plan.id.clone(),
+        key_path: r"HKCU\Software\WCleanerMissingFixtureForIdempotence".into(),
+        view: RegistryView::X64,
+    };
+    let input = serde_json::to_string(&request).unwrap()
+        + "
+";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"completed""#), "{output}");
+    assert!(output.contains("already_absent"), "{output}");
+}
+
 fn wait_for_port(secret_path: &std::path::Path) -> u16 {
     for _ in 0..80 {
         if let Ok(contents) = std::fs::read_to_string(secret_path)

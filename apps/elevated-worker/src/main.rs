@@ -271,45 +271,68 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             operation_id,
             key_path,
             view,
-        } => {
-            let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
-            wcleaner_backup::registry::backup_registry_key(
-                &registry_io,
-                &vault,
-                operation_id,
-                view,
-                key_path,
-                request.now_epoch_seconds,
-            )
-            .map_err(|error| error.to_string())
-            .and_then(|manifest| {
-                wcleaner_windows::delete_registry_key(view, key_path)
-                    .map(|()| serde_json::json!({"registry_backup_id": manifest.backup_id}))
-                    .map_err(|error| error.to_string())
-            })
-        }
+        } => match wcleaner_windows::registry_key_exists(view, key_path) {
+            Ok(false) => Ok(serde_json::json!({
+                "registry_delete": {
+                    "status": "already_absent",
+                    "key_path": key_path,
+                }
+            })),
+            Err(error) => Err(format!(
+                "registry target revalidation failed before mutation: {error}"
+            )),
+            Ok(true) => {
+                let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+                wcleaner_backup::registry::backup_registry_key(
+                    &registry_io,
+                    &vault,
+                    operation_id,
+                    view,
+                    key_path,
+                    request.now_epoch_seconds,
+                )
+                .map_err(|error| error.to_string())
+                .and_then(|manifest| {
+                    wcleaner_windows::delete_registry_key(view, key_path)
+                        .map(|()| serde_json::json!({"registry_backup_id": manifest.backup_id}))
+                        .map_err(|error| error.to_string())
+                })
+            }
+        },
         PrivilegedOperation::DeleteRegistryValue {
             operation_id,
             key_path,
             value_name,
             view,
-        } => {
-            let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
-            wcleaner_backup::registry::backup_registry_key(
-                &registry_io,
-                &vault,
-                operation_id,
-                view,
-                key_path,
-                request.now_epoch_seconds,
-            )
-            .map_err(|error| error.to_string())
-            .and_then(|manifest| {
-                wcleaner_windows::delete_registry_value(view, key_path, value_name)
-                    .map(|()| serde_json::json!({"registry_backup_id": manifest.backup_id}))
-                    .map_err(|error| error.to_string())
-            })
-        }
+        } => match wcleaner_windows::registry_key_exists(view, key_path) {
+            Ok(false) => Ok(serde_json::json!({
+                "registry_delete": {
+                    "status": "already_absent",
+                    "key_path": key_path,
+                    "value_name": value_name,
+                }
+            })),
+            Err(error) => Err(format!(
+                "registry target revalidation failed before mutation: {error}"
+            )),
+            Ok(true) => {
+                let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+                wcleaner_backup::registry::backup_registry_key(
+                    &registry_io,
+                    &vault,
+                    operation_id,
+                    view,
+                    key_path,
+                    request.now_epoch_seconds,
+                )
+                .map_err(|error| error.to_string())
+                .and_then(|manifest| {
+                    wcleaner_windows::delete_registry_value(view, key_path, value_name)
+                        .map(|()| serde_json::json!({"registry_backup_id": manifest.backup_id}))
+                        .map_err(|error| error.to_string())
+                })
+            }
+        },
         PrivilegedOperation::DeleteApprovedTargets { operation_id } => {
             if request
                 .plan
