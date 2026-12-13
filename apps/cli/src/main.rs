@@ -3617,7 +3617,8 @@ fn run() -> anyhow::Result<()> {
                     include_targets,
                 },
         } => {
-            let store = wcleaner_storage::Store::open(&database)?;
+            let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             let history = store.operation_history(limit)?;
             let mut export = export_history(&history, include_targets);
             if let Some(vault) = vault {
