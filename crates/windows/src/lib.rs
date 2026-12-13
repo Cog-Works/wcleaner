@@ -104,12 +104,50 @@ pub fn disk_free_space(path: &std::path::Path) -> Result<DiskSpace, WindowsAdapt
     })
 }
 
+fn push_unique_path(paths: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+    if !paths.iter().any(|existing| existing == &path) {
+        paths.push(path);
+    }
+}
+
+fn program_data_shortcut_locations(program_data: &std::path::Path) -> Vec<std::path::PathBuf> {
+    vec![program_data.join(r"Microsoft\Windows\Start Menu\Programs")]
+}
+
+fn user_profile_shortcut_locations(profile_root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    vec![
+        profile_root.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs"),
+        profile_root.join("Desktop"),
+    ]
+}
+
 pub fn default_profile_search_locations() -> Vec<std::path::PathBuf> {
-    ["APPDATA", "LOCALAPPDATA", "PROGRAMDATA"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .map(std::path::PathBuf::from)
-        .collect()
+    let mut locations = Vec::new();
+    for variable in ["APPDATA", "LOCALAPPDATA", "PROGRAMDATA"] {
+        if let Some(value) = std::env::var_os(variable) {
+            push_unique_path(&mut locations, std::path::PathBuf::from(value));
+        }
+    }
+    if let Some(value) = std::env::var_os("APPDATA") {
+        let app_data = std::path::PathBuf::from(value);
+        if let Some(profile_root) = app_data.parent().and_then(|path| path.parent()) {
+            for path in user_profile_shortcut_locations(profile_root) {
+                push_unique_path(&mut locations, path);
+            }
+        }
+    }
+    if let Some(value) = std::env::var_os("PROGRAMDATA") {
+        for path in program_data_shortcut_locations(&std::path::PathBuf::from(value)) {
+            push_unique_path(&mut locations, path);
+        }
+    }
+    if let Some(value) = std::env::var_os("PUBLIC") {
+        push_unique_path(
+            &mut locations,
+            std::path::PathBuf::from(value).join("Desktop"),
+        );
+    }
+    locations
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -143,7 +181,11 @@ pub fn profile_search_locations_from_roots(
     let mut report = ProfileSearchLocationReport::default();
     let mut candidates = Vec::new();
     if let Some(program_data) = program_data {
-        candidates.push(program_data);
+        candidates.push(program_data.clone());
+        candidates.extend(program_data_shortcut_locations(&program_data));
+    }
+    if let Some(public) = std::env::var_os("PUBLIC") {
+        candidates.push(std::path::PathBuf::from(public).join("Desktop"));
     }
     for root in profile_roots {
         if users_profile_name(root).is_none() {
@@ -155,6 +197,7 @@ pub fn profile_search_locations_from_roots(
         }
         candidates.push(root.join(r"AppData\Roaming"));
         candidates.push(root.join(r"AppData\Local"));
+        candidates.extend(user_profile_shortcut_locations(root));
     }
     let mut seen = std::collections::HashSet::new();
     for path in candidates {
@@ -1400,6 +1443,28 @@ mod tests {
                 .filter(|root| root.shared_key && root.key_path.starts_with("HKLM"))
                 .count()
                 >= 4
+        );
+    }
+
+    #[test]
+    fn shortcut_search_locations_cover_start_menu_and_desktop() {
+        let profile = std::path::Path::new(r"C:\Users\Alice");
+        let user_locations = user_profile_shortcut_locations(profile);
+        assert!(
+            user_locations
+                .iter()
+                .any(|path| path.ends_with(std::path::Path::new(
+                    r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs"
+                )))
+        );
+        assert!(
+            user_locations
+                .iter()
+                .any(|path| path == &profile.join("Desktop"))
+        );
+        assert_eq!(
+            program_data_shortcut_locations(std::path::Path::new(r"C:\ProgramData"))[0],
+            std::path::Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs")
         );
     }
 
