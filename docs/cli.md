@@ -78,3 +78,5 @@ The same machine-readable failure classification now applies to secure erasure, 
 `inventory rename --stable-id <id> --new-name <name> --approve` renames only the registry listing DisplayName after identity revalidation, selective backup, and post-write verification; it never modifies the program.
 
 `inventory change`/`inventory repair --stable-id <id> [--launch]` resolve vendor modify/repair commands read-only and only spawn the unelevated vendor flow after explicit `--launch` consent.
+
+`uninstall execute-vendor --prefer-quiet --interactive-fallback` retries only failed batch items interactively in a separate journaled operation; reboot-pending or cancelled batches are never retried.

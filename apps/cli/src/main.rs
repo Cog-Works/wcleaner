@@ -919,6 +919,8 @@ enum UninstallCommand {
         #[arg(long)]
         prefer_quiet: bool,
         #[arg(long)]
+        interactive_fallback: bool,
+        #[arg(long)]
         allow_restore_point_unavailable: bool,
     },
     PlanVendorBatch {
@@ -2078,15 +2080,46 @@ fn resolve_vendor_batch_entries(
     Ok(selected_entries)
 }
 
+fn failed_install_stable_ids(
+    store: &wcleaner_storage::Store,
+    operation_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    Ok(store
+        .all_operation_items(operation_id)?
+        .iter()
+        .filter(|item| item.state == "failed")
+        .filter_map(|item| serde_json::from_str::<serde_json::Value>(&item.target_json).ok())
+        .filter_map(|target| {
+            target
+                .get("InstallEntry")?
+                .get("stable_id")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect())
+}
+
+#[derive(Clone, Copy)]
+struct VendorBatchOptions {
+    forced_msi: bool,
+    prefer_quiet: bool,
+    interactive_fallback: bool,
+    allow_restore_point_unavailable: bool,
+}
+
 fn execute_vendor_uninstall_batch(
     entries: &[wcleaner_core::InstallEntry],
     stable_id: &[String],
     database: &std::path::Path,
     approve: bool,
-    forced_msi: bool,
-    prefer_quiet: bool,
-    allow_restore_point_unavailable: bool,
+    options: VendorBatchOptions,
 ) -> anyhow::Result<serde_json::Value> {
+    let VendorBatchOptions {
+        forced_msi,
+        prefer_quiet,
+        interactive_fallback,
+        allow_restore_point_unavailable,
+    } = options;
     if !approve {
         return Err(approval_required(
             "vendor uninstall execution requires --approve after reviewing the exact target",
@@ -2179,12 +2212,42 @@ fn execute_vendor_uninstall_batch(
             )?
         }
     };
+    let mut fallback_output = serde_json::Value::Null;
+    if prefer_quiet
+        && interactive_fallback
+        && report.failed_items > 0
+        && !report.cancelled
+        && !report.pending_restart
+    {
+        let failed_stable_ids = failed_install_stable_ids(&store, &plan.id)?;
+        if !failed_stable_ids.is_empty() {
+            let fallback = execute_vendor_uninstall_batch(
+                entries,
+                &failed_stable_ids,
+                database,
+                true,
+                VendorBatchOptions {
+                    forced_msi: false,
+                    prefer_quiet: false,
+                    interactive_fallback: false,
+                    allow_restore_point_unavailable,
+                },
+            )?;
+            fallback_output = serde_json::json!({
+                "attempted": true,
+                "failed_stable_ids_retried": failed_stable_ids,
+                "result": fallback,
+                "note": "interactive fallback reruns vendor uninstallers without quiet flags; cancellation-like quiet failures are retried as well because the operator explicitly requested fallback",
+            });
+        }
+    }
     Ok(serde_json::json!({
         "restore_point": restore_point,
         "forced_msi": forced_msi,
         "prefer_quiet": prefer_quiet,
         "stable_ids": stable_id,
         "vendor": report,
+        "interactive_fallback": fallback_output,
     }))
 }
 
@@ -2415,6 +2478,7 @@ fn run() -> anyhow::Result<()> {
                     approve,
                     forced_msi,
                     prefer_quiet,
+                    interactive_fallback,
                     allow_restore_point_unavailable,
                 },
         } => {
@@ -2424,9 +2488,12 @@ fn run() -> anyhow::Result<()> {
                 &stable_id,
                 &database,
                 approve,
-                forced_msi,
-                prefer_quiet,
-                allow_restore_point_unavailable,
+                VendorBatchOptions {
+                    forced_msi,
+                    prefer_quiet,
+                    interactive_fallback,
+                    allow_restore_point_unavailable,
+                },
             )?;
             print_operation_output(&output)?;
         }
@@ -2898,9 +2965,12 @@ fn run() -> anyhow::Result<()> {
                 std::slice::from_ref(&stable_id),
                 &database,
                 approve,
-                forced_msi,
-                false,
-                allow_restore_point_unavailable,
+                VendorBatchOptions {
+                    forced_msi,
+                    prefer_quiet: false,
+                    interactive_fallback: false,
+                    allow_restore_point_unavailable,
+                },
             )?;
             println!(
                 "{}",
@@ -5901,6 +5971,53 @@ mod tests {
         attach_backup_links(&mut export, &vault).unwrap();
         assert_eq!(export[0].file_backup_ids, vec![manifest.backup_id]);
         assert_eq!(export[0].reclaimed_bytes, 5);
+    }
+
+    #[test]
+    fn failed_install_stable_ids_extracts_only_failed_install_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = wcleaner_storage::Store::open(temp.path().join("history.db")).unwrap();
+        let target = wcleaner_core::CleanupTarget::InstallEntry {
+            stable_id: "failed-app".into(),
+            expected_identity_sha256: "hash".into(),
+        };
+        let other = wcleaner_core::CleanupTarget::File {
+            path: r"C:\Fixture\file.tmp".into(),
+        };
+        let plan = wcleaner_core::OperationPlan {
+            id: "op-fallback".into(),
+            module: wcleaner_core::Module::DesktopUninstall,
+            account_scope: wcleaner_core::AccountScope::Machine,
+            scan_intensity: None,
+            targets: vec![target.clone(), other.clone()],
+            requested_by_sid: "S-1-5-18".into(),
+            created_epoch_seconds: 1,
+        };
+        store
+            .record_operation(&plan, wcleaner_storage::OperationState::Running, 1)
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &target,
+                wcleaner_storage::OperationItemState::Failed,
+                &serde_json::json!({"error":"quiet failure"}),
+                2,
+            )
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &other,
+                wcleaner_storage::OperationItemState::Failed,
+                &serde_json::json!({"error":"unrelated"}),
+                3,
+            )
+            .unwrap();
+        assert_eq!(
+            failed_install_stable_ids(&store, &plan.id).unwrap(),
+            vec!["failed-app"]
+        );
     }
 
     #[test]
