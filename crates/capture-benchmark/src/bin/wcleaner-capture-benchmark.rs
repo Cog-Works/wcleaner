@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
     CaptureBenchmarkError, CaptureComparisonInput, ProcessRole, TraceCompleteness,
     capture_kernel_file_events, compare_snapshot_with_events, measure_wall_clock,
-    synthetic_ground_truth, synthetic_paths,
+    synthetic_ground_truth_with_bulk, synthetic_paths,
 };
 
 #[derive(Parser)]
@@ -22,6 +22,8 @@ enum Command {
         root: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        bulk_files: usize,
     },
     #[command(hide = true)]
     HelperWrite {
@@ -37,7 +39,11 @@ enum Command {
 fn main() -> Result<(), CaptureBenchmarkError> {
     let cli = Cli::parse();
     match cli.command {
-        Command::RunSynthetic { root, output } => run_synthetic(&root, &output),
+        Command::RunSynthetic {
+            root,
+            output,
+            bulk_files,
+        } => run_synthetic(&root, &output, bulk_files),
         Command::HelperWrite {
             path,
             contents,
@@ -46,7 +52,11 @@ fn main() -> Result<(), CaptureBenchmarkError> {
     }
 }
 
-fn run_synthetic(root: &Path, output: &Path) -> Result<(), CaptureBenchmarkError> {
+fn run_synthetic(
+    root: &Path,
+    output: &Path,
+    bulk_files: usize,
+) -> Result<(), CaptureBenchmarkError> {
     if root.exists() && std::fs::read_dir(root)?.next().is_some() {
         return Err(CaptureBenchmarkError::InvalidInput(
             "synthetic capture root must be absent or empty".into(),
@@ -59,8 +69,9 @@ fn run_synthetic(root: &Path, output: &Path) -> Result<(), CaptureBenchmarkError
     std::fs::create_dir_all(&captured_target)?;
     std::fs::create_dir_all(&trace_dir)?;
 
-    let (baseline_ms, baseline_result) =
-        measure_wall_clock(|| perform_synthetic_operations(&baseline_target).map(|_| ()));
+    let (baseline_ms, baseline_result) = measure_wall_clock(|| {
+        perform_synthetic_operations(&baseline_target, bulk_files).map(|_| ())
+    });
     baseline_result?;
 
     let (etl_path, xml_path) = synthetic_paths(&trace_dir);
@@ -68,7 +79,7 @@ fn run_synthetic(root: &Path, output: &Path) -> Result<(), CaptureBenchmarkError
     let mut captured_ms = 0u128;
     let (roles, trace) = capture_kernel_file_events(&session_name, &etl_path, &xml_path, || {
         let (elapsed, result) =
-            measure_wall_clock(|| perform_synthetic_operations(&captured_target));
+            measure_wall_clock(|| perform_synthetic_operations(&captured_target, bulk_files));
         captured_ms = elapsed;
         result
     })?;
@@ -81,7 +92,7 @@ fn run_synthetic(root: &Path, output: &Path) -> Result<(), CaptureBenchmarkError
     } else {
         TraceCompleteness::EventsDropped { dropped_events }
     };
-    let ground_truth = synthetic_ground_truth();
+    let ground_truth = synthetic_ground_truth_with_bulk(bulk_files);
     let report = compare_snapshot_with_events(CaptureComparisonInput {
         root: &captured_target,
         ground_truth: &ground_truth,
@@ -112,10 +123,21 @@ fn run_synthetic(root: &Path, output: &Path) -> Result<(), CaptureBenchmarkError
 
 fn perform_synthetic_operations(
     root: &Path,
+    bulk_files: usize,
 ) -> Result<BTreeMap<u32, ProcessRole>, CaptureBenchmarkError> {
     std::fs::create_dir_all(root.join("app"))?;
     std::fs::write(root.join("app").join("app.exe"), b"synthetic-app")?;
     std::fs::write(root.join("app").join("config.ini"), b"synthetic-config")?;
+    if bulk_files > 0 {
+        let bulk_dir = root.join("bulk");
+        std::fs::create_dir_all(&bulk_dir)?;
+        for index in 0..bulk_files {
+            std::fs::write(
+                bulk_dir.join(format!("bulk-{index:03}.dat")),
+                format!("bulk-payload-{index}"),
+            )?;
+        }
+    }
 
     let child = spawn_helper(
         &root.join("app").join("child-state.dat"),

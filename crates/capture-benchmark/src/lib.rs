@@ -516,6 +516,27 @@ pub fn synthetic_ground_truth() -> Vec<KnownInstallOperation> {
     .collect()
 }
 
+pub fn synthetic_ground_truth_with_bulk(bulk_files: usize) -> Vec<KnownInstallOperation> {
+    let mut operations = synthetic_ground_truth();
+    if bulk_files > 0 {
+        operations.push(KnownInstallOperation {
+            operation_id: "installer-create-bulk-dir".into(),
+            target_kind: CaptureTargetKind::File,
+            relative_path: r"bulk".into(),
+            operation: CaptureOperation::Create,
+            process_role: ProcessRole::Installer,
+        });
+        operations.extend((0..bulk_files).map(|index| KnownInstallOperation {
+            operation_id: format!("installer-write-bulk-{index:03}"),
+            target_kind: CaptureTargetKind::File,
+            relative_path: format!(r"bulk\bulk-{index:03}.dat"),
+            operation: CaptureOperation::Create,
+            process_role: ProcessRole::Installer,
+        }));
+    }
+    operations
+}
+
 pub struct CaptureComparisonInput<'a> {
     pub root: &'a Path,
     pub ground_truth: &'a [KnownInstallOperation],
@@ -824,6 +845,17 @@ mod tests {
         let parsed = parse_tracerpt_xml_detailed(xml).unwrap();
         assert_eq!(parsed.events_lost, 2);
         assert_eq!(parsed.buffers_lost, 1);
+    }
+
+    #[test]
+    fn bulk_ground_truth_includes_directory_and_each_file() {
+        let truth = synthetic_ground_truth_with_bulk(2);
+        assert_eq!(truth.len(), 10);
+        assert!(
+            truth
+                .iter()
+                .any(|operation| operation.relative_path == r"bulk\bulk-001.dat")
+        );
     }
 
     #[test]
