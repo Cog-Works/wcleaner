@@ -28,8 +28,8 @@ pub enum BackupError {
     OverlappingVault,
     #[error("backup verification failed for {path}")]
     VerificationFailed { path: String },
-    #[error("restore target already exists: {0}")]
-    RestoreTargetExists(String),
+    #[error("restore target(s) already exist: {}", .0.join("; "))]
+    RestoreTargetExists(Vec<String>),
     #[error("backup manifest is invalid or unsupported")]
     InvalidManifest,
     #[error("backup id is invalid")]
@@ -456,12 +456,13 @@ pub fn restore_backup_selective_with_security(
             && allow_existing_directory
             && selections.is_some();
         if !acceptable_existing_directory {
-            return Err(BackupError::RestoreTargetExists(
+            return Err(BackupError::RestoreTargetExists(vec![
                 destination.display().to_string(),
-            ));
+            ]));
         }
     }
 
+    let mut conflicts = Vec::new();
     for entry in manifest
         .entries
         .iter()
@@ -473,14 +474,13 @@ pub fn restore_backup_selective_with_security(
             destination.clone()
         };
         match fs::symlink_metadata(&target) {
-            Ok(_) => {
-                return Err(BackupError::RestoreTargetExists(
-                    target.display().to_string(),
-                ));
-            }
+            Ok(_) => conflicts.push(target.display().to_string()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+    }
+    if !conflicts.is_empty() {
+        return Err(BackupError::RestoreTargetExists(conflicts));
     }
 
     if manifest.original_is_directory {
@@ -1488,20 +1488,31 @@ mod tests {
         .unwrap();
 
         fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("one.txt"), "newer").unwrap();
-        assert!(matches!(
-            restore_backup_selective_with_security(
-                &vault,
-                &manifest.backup_id,
-                None,
-                None,
-                Some(&["one.txt".into(), "two.txt".into()]),
-                true,
-            ),
-            Err(BackupError::RestoreTargetExists(_))
-        ));
-        assert_eq!(fs::read_to_string(source.join("one.txt")).unwrap(), "newer");
-        assert!(!source.join("two.txt").exists());
+        fs::write(source.join("one.txt"), "newer-one").unwrap();
+        fs::write(source.join("two.txt"), "newer-two").unwrap();
+        let error = restore_backup_selective_with_security(
+            &vault,
+            &manifest.backup_id,
+            None,
+            None,
+            Some(&["one.txt".into(), "two.txt".into()]),
+            true,
+        )
+        .unwrap_err();
+        let BackupError::RestoreTargetExists(conflicts) = error else {
+            panic!("expected restore conflict list");
+        };
+        assert_eq!(conflicts.len(), 2);
+        assert!(conflicts.iter().any(|path| path.ends_with("one.txt")));
+        assert!(conflicts.iter().any(|path| path.ends_with("two.txt")));
+        assert_eq!(
+            fs::read_to_string(source.join("one.txt")).unwrap(),
+            "newer-one"
+        );
+        assert_eq!(
+            fs::read_to_string(source.join("two.txt")).unwrap(),
+            "newer-two"
+        );
     }
 
     #[test]

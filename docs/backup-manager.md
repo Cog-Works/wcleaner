@@ -4,7 +4,7 @@ Implemented:
 
 - File and registry backup catalogs enumerate verified manifests separately from corrupt backup IDs. Catalog entries are sorted deterministically.
 - File backups support selective restore by vault-relative path. A subset can be restored first and disjoint remainder later; unknown selections fail before any restore output is created.
-- Existing root directories are accepted only for explicit selective directory restores. Existing root files and nested target files/links conflict before any selected payload is copied, are never replaced, and surface through the CLI's structured target/error output.
+- Existing root directories are accepted only for explicit selective directory restores. Existing root files and nested target files/links conflict before any selected payload is copied, are never replaced, and all detected file conflicts are returned together through the CLI's structured target/error output rather than stopping at the first conflict.
 - Manual purge is typed by validated backup ID and requires explicit CLI confirmation.
 - CLI surface: `backup list-files`, `backup list-registry`, `backup verify-file`, `backup verify-registry`, `backup restore-file`, `backup restore-registry`, `backup purge-file`, `backup purge-registry`, and `backup purge-older-than`.
 - Registry restoration continues to verify snapshot hash, machine identity, and typed values before mutation.
