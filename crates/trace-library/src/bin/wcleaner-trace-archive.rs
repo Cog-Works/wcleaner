@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use sha2::Digest as _;
 use wcleaner_core::{Confidence, RegistryView};
-use wcleaner_trace_library::{TRACE_LOG_SCHEMA_VERSION, TraceLibrary, TraceLog, decode_trace_log};
+use wcleaner_trace_library::{
+    TRACE_LOG_SCHEMA_VERSION, TraceIconFormat, TraceLibrary, TraceLog, TraceLogIcon,
+    decode_trace_log, decode_zip_trace_log,
+};
 use wcleaner_tracing::{
     NormalizedOperation, NormalizedTarget, NormalizedTrace, NormalizedTraceRecord,
     ReplayDisposition, ReplaySummary, TRACE_SCHEMA_VERSION, TraceArchitecture, TraceBeforeState,
@@ -38,6 +41,24 @@ enum Command {
     Import {
         #[arg(long)]
         library: PathBuf,
+        #[arg(long)]
+        archive: PathBuf,
+    },
+    ExportZip {
+        #[arg(long)]
+        library: PathBuf,
+        #[arg(long)]
+        log_id: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    ImportZip {
+        #[arg(long)]
+        library: PathBuf,
+        #[arg(long)]
+        archive: PathBuf,
+    },
+    InspectZip {
         #[arg(long)]
         archive: PathBuf,
     },
@@ -79,6 +100,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 summary.log_id, summary.record_count
             );
         }
+        Command::ExportZip {
+            library,
+            log_id,
+            output,
+        } => {
+            let bytes = TraceLibrary::new(library).export_zip_archive(&log_id)?;
+            std::fs::write(&output, bytes)?;
+            println!("exported zip archive {log_id} to {}", output.display());
+        }
+        Command::ImportZip { library, archive } => {
+            let bytes = std::fs::read(archive)?;
+            let summary = TraceLibrary::new(library).import_zip_archive(&bytes)?;
+            println!(
+                "imported zip archive {} with {} records",
+                summary.log_id, summary.record_count
+            );
+        }
+        Command::InspectZip { archive } => {
+            let bytes = std::fs::read(archive)?;
+            let log = decode_zip_trace_log(&bytes)?;
+            println!(
+                "log={} records={} icon={} sha256={}",
+                log.log_id,
+                log.normalized_trace.records.len(),
+                log.icon.is_some(),
+                hex_encode(&sha2::Sha256::digest(&bytes))
+            );
+        }
         Command::Inspect { archive } => {
             let bytes = std::fs::read(archive)?;
             let log = decode_trace_log(&bytes)?;
@@ -101,7 +150,10 @@ fn fixture_log(log_id: &str, display_name: &str) -> TraceLog {
         product_id: Some("fixture-exchange".into()),
         version: Some("1.0".into()),
         created_epoch_seconds: 100,
-        icon: None,
+        icon: Some(TraceLogIcon {
+            format: TraceIconFormat::Png,
+            data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==".into(),
+        }),
         normalized_trace: NormalizedTrace {
             schema_version: TRACE_SCHEMA_VERSION,
             trace_id: format!("trace-{log_id}"),

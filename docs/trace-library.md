@@ -1,6 +1,6 @@
 # Traced programs library and exchange format
 
-`wcleaner-trace-library` implements the data and exchange layer for WC-52. It stores validated WC-51 normalized traces as self-contained `.wctrace.json` archives and provides local library operations without executing imported data.
+`wcleaner-trace-library` implements the data and exchange layer for WC-52. It stores validated WC-51 normalized traces as self-contained `.wctrace.json` archives and can exchange the same validated data as zip-compatible `.wctrace.zip` archives, without executing imported data.
 
 ## Implemented
 
@@ -17,6 +17,7 @@
   - portable registry roots limited to `HKCU`, `HKLM`, or user-SID-redacted `HKU` forms;
   - conservative rejection of unredacted user-profile paths, user SIDs, and credential-like assignments.
 - Optional embedded PNG or ICO metadata, base64-encoded inside the JSON archive, limited to 256 KiB and validated by image magic bytes.
+- Zip-compatible multi-file archives with a schema-versioned `manifest.json`, canonical `trace.json`, and optional separate `icon.png` or `icon.ico`. Exported zip entries are deflate-compressed, and stored or deflate-compressed input can be decoded. Zip import rejects missing/mismatched manifest data, duplicate or unexpected entries, path-like entry names, oversized compressed or uncompressed content, embedded duplicate icons, and invalid icon bytes before applying the same trace-log validation as JSON import.
 - Local library operations: import, install, list, search, rename, set/clear icon, delete, and export.
 - Immutable import behavior: an existing log id cannot be replaced by different content; reimporting identical content is idempotent.
 - Text export and escaped HTML export.
@@ -41,6 +42,9 @@ wcleaner-trace-archive create-fixture --library <LIBRARY_DIR> --log-id fixture-e
 wcleaner-trace-archive export --library <LIBRARY_DIR> --log-id fixture-exchange-1 --output trace-export.wctrace.json
 wcleaner-trace-archive import --library <OTHER_LIBRARY_DIR> --archive trace-export.wctrace.json
 wcleaner-trace-archive inspect --archive trace-export.wctrace.json
+wcleaner-trace-archive export-zip --library <LIBRARY_DIR> --log-id fixture-exchange-1 --output trace-export.wctrace.zip
+wcleaner-trace-archive import-zip --library <OTHER_LIBRARY_DIR> --archive trace-export.wctrace.zip
+wcleaner-trace-archive inspect-zip --archive trace-export.wctrace.zip
 ```
 
 The fixture is synthetic and contains no machine inventory or private user data.
@@ -50,5 +54,5 @@ The fixture is synthetic and contains no machine inventory or private user data.
 - No monitored-setup launch workflow, zgx UI, Explorer command, or CLI integration exists yet.
 - Icon selection/change UI is not implemented; the archive/library metadata primitive is implemented.
 - The acceptance round-trip across two real VMs with different profile roots has not been performed; current evidence is a byte-identical archive round trip between separate local library roots plus portable-library tests.
-- No zip-compatible multi-file archive exists. The current exchange artifact is intentionally a single self-contained JSON archive.
+- Zip-compatible multi-file archive primitives and operator exchange commands now exist, including icon extraction/reconstruction, but they are not exposed through product UI/CLI workflows.
 - Imported logs are not yet connected to complete/advanced/custom traced uninstall workflows.

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -15,6 +16,7 @@ pub const MAX_TRACE_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_TRACE_RECORDS: usize = 100_000;
 pub const TRACE_LOG_EXTENSION: &str = "wctrace.json";
 pub const MAX_TRACE_ICON_BYTES: usize = 256 * 1024;
+pub const TRACE_ZIP_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -27,6 +29,13 @@ pub enum TraceIconFormat {
 pub struct TraceLogIcon {
     pub format: TraceIconFormat,
     pub data_base64: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct TraceZipManifest {
+    schema_version: u32,
+    trace_file: String,
+    icon_file: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -73,6 +82,8 @@ pub enum TraceLibraryError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Zip(#[from] zip::result::ZipError),
 }
 
 impl TraceLibrary {
@@ -202,6 +213,16 @@ impl TraceLibrary {
         encode_trace_log(&self.read_log(log_id)?)
     }
 
+    pub fn export_zip_archive(&self, log_id: &str) -> Result<Vec<u8>, TraceLibraryError> {
+        encode_zip_trace_log(&self.read_log(log_id)?)
+    }
+
+    pub fn import_zip_archive(&self, bytes: &[u8]) -> Result<TraceLogSummary, TraceLibraryError> {
+        let log = decode_zip_trace_log(bytes)?;
+        let canonical = encode_trace_log(&log)?;
+        self.import_archive(&canonical)
+    }
+
     pub fn export_text(&self, log_id: &str) -> Result<String, TraceLibraryError> {
         let log = self.read_log(log_id)?;
         let mut output = format!(
@@ -280,6 +301,160 @@ pub fn decode_trace_log(bytes: &[u8]) -> Result<TraceLog, TraceLibraryError> {
         )));
     }
     let log: TraceLog = serde_json::from_slice(bytes)?;
+    validate_trace_log(&log)?;
+    Ok(log)
+}
+
+pub fn encode_zip_trace_log(log: &TraceLog) -> Result<Vec<u8>, TraceLibraryError> {
+    validate_trace_log(log)?;
+    let mut zip_log = log.clone();
+    let icon = zip_log.icon.take();
+    let trace_json = serde_json::to_vec_pretty(&zip_log)?;
+    let icon_file = icon.as_ref().map(|icon| match icon.format {
+        TraceIconFormat::Png => "icon.png",
+        TraceIconFormat::Ico => "icon.ico",
+    });
+    let icon_bytes = icon
+        .as_ref()
+        .map(|icon| {
+            base64::engine::general_purpose::STANDARD
+                .decode(&icon.data_base64)
+                .map_err(|_| {
+                    TraceLibraryError::InvalidArchive("trace icon is not valid base64".into())
+                })
+        })
+        .transpose()?;
+    let manifest = serde_json::to_vec_pretty(&TraceZipManifest {
+        schema_version: TRACE_ZIP_SCHEMA_VERSION,
+        trace_file: "trace.json".into(),
+        icon_file: icon_file.map(str::to_string),
+    })?;
+    let uncompressed_size = manifest.len() as u64
+        + trace_json.len() as u64
+        + icon_bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
+    if uncompressed_size > MAX_TRACE_ARCHIVE_BYTES {
+        return Err(TraceLibraryError::InvalidArchive(format!(
+            "zip archive uncompressed content exceeds {} bytes",
+            MAX_TRACE_ARCHIVE_BYTES
+        )));
+    }
+
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("manifest.json", options)?;
+    writer.write_all(&manifest)?;
+    writer.start_file("trace.json", options)?;
+    writer.write_all(&trace_json)?;
+    if let (Some(icon_file), Some(icon_bytes)) = (icon_file, icon_bytes) {
+        writer.start_file(icon_file, options)?;
+        writer.write_all(&icon_bytes)?;
+    }
+    let bytes = writer.finish()?.into_inner();
+    if bytes.len() as u64 > MAX_TRACE_ARCHIVE_BYTES {
+        return Err(TraceLibraryError::InvalidArchive(format!(
+            "zip archive exceeds {} bytes",
+            MAX_TRACE_ARCHIVE_BYTES
+        )));
+    }
+    Ok(bytes)
+}
+
+pub fn decode_zip_trace_log(bytes: &[u8]) -> Result<TraceLog, TraceLibraryError> {
+    if bytes.len() as u64 > MAX_TRACE_ARCHIVE_BYTES {
+        return Err(TraceLibraryError::InvalidArchive(format!(
+            "zip archive exceeds {} bytes",
+            MAX_TRACE_ARCHIVE_BYTES
+        )));
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    if archive.len() > 3 {
+        return Err(TraceLibraryError::InvalidArchive(
+            "zip archive contains too many files".into(),
+        ));
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    let mut uncompressed_size = 0u64;
+    let mut actual_uncompressed_size = 0u64;
+    for index in 0..archive.len() {
+        let file = archive.by_index(index)?;
+        let name = file.name()?.to_string();
+        if !matches!(
+            name.as_str(),
+            "manifest.json" | "trace.json" | "icon.png" | "icon.ico"
+        ) {
+            return Err(TraceLibraryError::InvalidArchive(
+                "zip archive contains an unexpected file".into(),
+            ));
+        }
+        uncompressed_size = uncompressed_size.saturating_add(file.size());
+        if uncompressed_size > MAX_TRACE_ARCHIVE_BYTES {
+            return Err(TraceLibraryError::InvalidArchive(format!(
+                "zip archive uncompressed content exceeds {} bytes",
+                MAX_TRACE_ARCHIVE_BYTES
+            )));
+        }
+        let mut contents = Vec::new();
+        file.take(MAX_TRACE_ARCHIVE_BYTES + 1)
+            .read_to_end(&mut contents)?;
+        actual_uncompressed_size = actual_uncompressed_size.saturating_add(contents.len() as u64);
+        if actual_uncompressed_size > MAX_TRACE_ARCHIVE_BYTES {
+            return Err(TraceLibraryError::InvalidArchive(format!(
+                "zip archive uncompressed content exceeds {} bytes",
+                MAX_TRACE_ARCHIVE_BYTES
+            )));
+        }
+        if entries.insert(name, contents).is_some() {
+            return Err(TraceLibraryError::InvalidArchive(
+                "zip archive contains duplicate files".into(),
+            ));
+        }
+    }
+    let manifest_bytes = entries.remove("manifest.json").ok_or_else(|| {
+        TraceLibraryError::InvalidArchive("zip archive is missing manifest.json".into())
+    })?;
+    let trace_bytes = entries.remove("trace.json").ok_or_else(|| {
+        TraceLibraryError::InvalidArchive("zip archive is missing trace.json".into())
+    })?;
+    let manifest: TraceZipManifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.schema_version != TRACE_ZIP_SCHEMA_VERSION || manifest.trace_file != "trace.json" {
+        return Err(TraceLibraryError::InvalidArchive(
+            "unsupported zip trace archive manifest".into(),
+        ));
+    }
+    let expected_entries = usize::from(manifest.icon_file.is_some());
+    if entries.len() != expected_entries {
+        return Err(TraceLibraryError::InvalidArchive(
+            "zip archive files do not match its manifest".into(),
+        ));
+    }
+    let mut log = decode_trace_log(&trace_bytes)?;
+    if log.icon.is_some() {
+        return Err(TraceLibraryError::InvalidArchive(
+            "zip trace.json must not embed an icon".into(),
+        ));
+    }
+    if let Some(icon_file) = manifest.icon_file {
+        let format = match icon_file.as_str() {
+            "icon.png" => TraceIconFormat::Png,
+            "icon.ico" => TraceIconFormat::Ico,
+            _ => {
+                return Err(TraceLibraryError::InvalidArchive(
+                    "zip archive uses an unsupported icon file".into(),
+                ));
+            }
+        };
+        let icon_bytes = entries.remove(&icon_file).ok_or_else(|| {
+            TraceLibraryError::InvalidArchive(
+                "zip archive is missing its manifest icon file".into(),
+            )
+        })?;
+        validate_icon_bytes(format, &icon_bytes)?;
+        log.icon = Some(TraceLogIcon {
+            format,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(icon_bytes),
+        });
+    }
     validate_trace_log(&log)?;
     Ok(log)
 }
@@ -696,5 +871,49 @@ mod tests {
             data_base64: "not base64".into(),
         });
         assert!(encode_trace_log(&malformed).is_err());
+    }
+
+    #[test]
+    fn zip_archive_round_trips_icons_across_library_roots() {
+        let png = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 1];
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        let first_library = TraceLibrary::new(first.path());
+        let second_library = TraceLibrary::new(second.path());
+        first_library.install_log(&log()).unwrap();
+        first_library
+            .set_icon("contoso-widget-1", TraceIconFormat::Png, &png)
+            .unwrap();
+        let zip_archive = first_library
+            .export_zip_archive("contoso-widget-1")
+            .unwrap();
+        assert!(zip_archive.starts_with(b"PK"));
+        let decoded = decode_zip_trace_log(&zip_archive).unwrap();
+        assert!(decoded.icon.is_some());
+        second_library.import_zip_archive(&zip_archive).unwrap();
+        assert_eq!(
+            first_library.export_archive("contoso-widget-1").unwrap(),
+            second_library.export_archive("contoso-widget-1").unwrap()
+        );
+    }
+
+    #[test]
+    fn malformed_and_unexpected_zip_archives_are_rejected() {
+        assert!(decode_zip_trace_log(b"not a zip").is_err());
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("manifest.json", options).unwrap();
+        writer
+            .write_all(br#"{"schema_version":1,"trace_file":"trace.json","icon_file":null}"#)
+            .unwrap();
+        writer.start_file("trace.json", options).unwrap();
+        writer
+            .write_all(&encode_trace_log(&log()).unwrap())
+            .unwrap();
+        writer.start_file("../evil.txt", options).unwrap();
+        writer.write_all(b"evil").unwrap();
+        let malicious = writer.finish().unwrap().into_inner();
+        assert!(decode_zip_trace_log(&malicious).is_err());
     }
 }
