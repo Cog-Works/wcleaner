@@ -3845,6 +3845,143 @@ fn service_config(
     Some((command, config.dwStartType.0))
 }
 
+pub const SERVICE_START_TYPE_AUTOMATIC: u32 = 2;
+pub const SERVICE_START_TYPE_MANUAL: u32 = 3;
+pub const SERVICE_START_TYPE_DISABLED: u32 = 4;
+
+pub fn valid_service_control_start_type(start_type: u32) -> bool {
+    matches!(
+        start_type,
+        SERVICE_START_TYPE_AUTOMATIC | SERVICE_START_TYPE_MANUAL | SERVICE_START_TYPE_DISABLED
+    )
+}
+
+pub fn valid_service_name(service_name: &str) -> bool {
+    !service_name.is_empty()
+        && service_name.len() <= 256
+        && !service_name
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+}
+
+pub trait ServiceConfigIo {
+    fn query_start_type(&mut self, service_name: &str) -> Result<u32, String>;
+    fn set_start_type(&mut self, service_name: &str, start_type: u32) -> Result<(), String>;
+}
+
+pub fn change_service_start_type(
+    io: &mut dyn ServiceConfigIo,
+    service_name: &str,
+    desired_start_type: u32,
+) -> Result<serde_json::Value, String> {
+    if !valid_service_name(service_name) {
+        return Err(
+            "service name is empty, too long, or contains control/separator characters".into(),
+        );
+    }
+    if !valid_service_control_start_type(desired_start_type) {
+        return Err(format!(
+            "start type {desired_start_type} is not user-controllable; only automatic, manual, or disabled are allowed"
+        ));
+    }
+    if let Some(reason) = service_protection_reason(service_name) {
+        return Err(format!(
+            "service {service_name} is protected as {reason}; start type changes are refused"
+        ));
+    }
+    let original_start_type = io.query_start_type(service_name)?;
+    if original_start_type == desired_start_type {
+        return Ok(serde_json::json!({
+            "service_name": service_name,
+            "original_start_type": original_start_type,
+            "desired_start_type": desired_start_type,
+            "verified_start_type": desired_start_type,
+            "changed": false,
+            "status": "already_in_desired_state",
+        }));
+    }
+    io.set_start_type(service_name, desired_start_type)?;
+    let verified_start_type = io.query_start_type(service_name)?;
+    if verified_start_type != desired_start_type {
+        return Err(format!(
+            "service {service_name} start type verification failed: expected {desired_start_type}, observed {verified_start_type}; original was {original_start_type}"
+        ));
+    }
+    Ok(serde_json::json!({
+        "service_name": service_name,
+        "original_start_type": original_start_type,
+        "desired_start_type": desired_start_type,
+        "verified_start_type": verified_start_type,
+        "changed": true,
+        "status": "changed",
+        "reversal": format!("restore start type {original_start_type} to reverse this change"),
+    }))
+}
+
+pub struct WindowsServiceConfigIo;
+
+impl ServiceConfigIo for WindowsServiceConfigIo {
+    fn query_start_type(&mut self, service_name: &str) -> Result<u32, String> {
+        use windows::Win32::System::Services::{OpenSCManagerW, SC_MANAGER_CONNECT};
+        use windows::core::PCWSTR;
+
+        let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+            .map_err(|error| format!("service control manager unavailable: {error}"))?;
+        service_config(manager, service_name)
+            .map(|(_, start_type)| start_type)
+            .ok_or_else(|| format!("service {service_name} start type query failed"))
+    }
+
+    fn set_start_type(&mut self, service_name: &str, start_type: u32) -> Result<(), String> {
+        use windows::Win32::System::Services::{
+            ChangeServiceConfigW, ENUM_SERVICE_TYPE, OpenSCManagerW, OpenServiceW,
+            SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_ERROR, SERVICE_NO_CHANGE,
+            SERVICE_START_TYPE,
+        };
+        use windows::core::PCWSTR;
+
+        let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+            .map_err(|error| format!("service control manager unavailable: {error}"))?;
+        let service_name_wide: Vec<u16> = service_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `service_name_wide` is a valid null-terminated UTF-16 buffer that
+        // outlives the call; the returned service handle is closed before returning.
+        let service = unsafe {
+            OpenServiceW(
+                manager,
+                PCWSTR(service_name_wide.as_ptr()),
+                SERVICE_CHANGE_CONFIG | windows::Win32::System::Services::SERVICE_QUERY_CONFIG,
+            )
+        }
+        .map_err(|error| format!("service {service_name} open for change failed: {error}"))?;
+        // SAFETY: all unchanged fields use SERVICE_NO_CHANGE sentinels or null pointers
+        // per the ChangeServiceConfigW contract; `service` is a valid handle.
+        let changed = unsafe {
+            ChangeServiceConfigW(
+                service,
+                ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                SERVICE_START_TYPE(start_type),
+                SERVICE_ERROR(SERVICE_NO_CHANGE),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+        };
+        unsafe {
+            let _ = windows::Win32::System::Services::CloseServiceHandle(service);
+        }
+        changed
+            .map_err(|error| format!("service {service_name} start type change failed: {error}"))?;
+        Ok(())
+    }
+}
+
 fn scheduled_task_startup_entries() -> Vec<StartupEntry> {
     let root = std::path::PathBuf::from(r"C:\Windows\System32\Tasks");
     let mut entries = Vec::new();
@@ -5922,6 +6059,130 @@ mod registry_encoding_tests {
         let vault = temp.path().join("vault");
         ensure_protected_backup_vault(&vault).unwrap();
         assert!(vault.is_dir());
+    }
+
+    struct MemoryServiceConfig {
+        start_types: std::collections::BTreeMap<String, u32>,
+        set_calls: Vec<(String, u32)>,
+        corrupt_after_set: bool,
+    }
+
+    impl ServiceConfigIo for MemoryServiceConfig {
+        fn query_start_type(&mut self, service_name: &str) -> Result<u32, String> {
+            if self.corrupt_after_set && !self.set_calls.is_empty() {
+                return Ok(99);
+            }
+            self.start_types
+                .get(service_name)
+                .copied()
+                .ok_or_else(|| "service not found".into())
+        }
+
+        fn set_start_type(&mut self, service_name: &str, start_type: u32) -> Result<(), String> {
+            if !self.start_types.contains_key(service_name) {
+                return Err("service not found".into());
+            }
+            self.set_calls.push((service_name.into(), start_type));
+            if !self.corrupt_after_set {
+                self.start_types.insert(service_name.into(), start_type);
+            }
+            Ok(())
+        }
+    }
+
+    fn memory_service(start_type: u32) -> MemoryServiceConfig {
+        MemoryServiceConfig {
+            start_types: [("FixtureSvc".to_string(), start_type)]
+                .into_iter()
+                .collect(),
+            set_calls: vec![],
+            corrupt_after_set: false,
+        }
+    }
+
+    #[test]
+    fn service_start_type_change_round_trips_and_records_original() {
+        let mut io = memory_service(crate::SERVICE_START_TYPE_AUTOMATIC);
+        let result = crate::change_service_start_type(
+            &mut io,
+            "FixtureSvc",
+            crate::SERVICE_START_TYPE_DISABLED,
+        )
+        .unwrap();
+        assert_eq!(result["changed"], serde_json::json!(true));
+        assert_eq!(
+            result["original_start_type"],
+            serde_json::json!(crate::SERVICE_START_TYPE_AUTOMATIC)
+        );
+        assert_eq!(
+            io.set_calls,
+            vec![("FixtureSvc".into(), crate::SERVICE_START_TYPE_DISABLED)]
+        );
+    }
+
+    #[test]
+    fn service_start_type_noop_when_already_desired() {
+        let mut io = memory_service(crate::SERVICE_START_TYPE_MANUAL);
+        let result = crate::change_service_start_type(
+            &mut io,
+            "FixtureSvc",
+            crate::SERVICE_START_TYPE_MANUAL,
+        )
+        .unwrap();
+        assert_eq!(
+            result["status"],
+            serde_json::json!("already_in_desired_state")
+        );
+        assert!(io.set_calls.is_empty());
+    }
+
+    #[test]
+    fn protected_service_start_type_change_is_refused_before_query() {
+        let mut io = memory_service(crate::SERVICE_START_TYPE_AUTOMATIC);
+        io.start_types
+            .insert("EventLog".into(), crate::SERVICE_START_TYPE_AUTOMATIC);
+        let error = crate::change_service_start_type(
+            &mut io,
+            "EventLog",
+            crate::SERVICE_START_TYPE_DISABLED,
+        )
+        .unwrap_err();
+        assert!(error.contains("protected"));
+        assert!(io.set_calls.is_empty());
+    }
+
+    #[test]
+    fn boot_and_system_start_types_are_not_user_controllable() {
+        let mut io = memory_service(crate::SERVICE_START_TYPE_AUTOMATIC);
+        for start_type in [0, 1, 99] {
+            assert!(crate::change_service_start_type(&mut io, "FixtureSvc", start_type).is_err());
+        }
+        assert!(io.set_calls.is_empty());
+    }
+
+    #[test]
+    fn service_start_type_verification_failure_is_reported() {
+        let mut io = memory_service(crate::SERVICE_START_TYPE_AUTOMATIC);
+        io.corrupt_after_set = true;
+        let error = crate::change_service_start_type(
+            &mut io,
+            "FixtureSvc",
+            crate::SERVICE_START_TYPE_DISABLED,
+        )
+        .unwrap_err();
+        assert!(error.contains("verification failed"));
+    }
+
+    #[test]
+    fn service_names_reject_separators_and_control_characters() {
+        assert!(valid_service_name("FixtureSvc"));
+        assert!(!valid_service_name(""));
+        assert!(!valid_service_name("bad/name"));
+        assert!(!valid_service_name("bad\name"));
+        assert!(!valid_service_name(
+            "bad
+name"
+        ));
     }
 
     #[test]

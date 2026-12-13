@@ -195,6 +195,33 @@ enum AutorunsCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
+    ServiceSetStartType {
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_enum)]
+        start_type: ServiceStartTypeArg,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum ServiceStartTypeArg {
+    Automatic,
+    Manual,
+    Disabled,
+}
+
+impl ServiceStartTypeArg {
+    fn as_u32(&self) -> u32 {
+        match self {
+            Self::Automatic => wcleaner_windows::SERVICE_START_TYPE_AUTOMATIC,
+            Self::Manual => wcleaner_windows::SERVICE_START_TYPE_MANUAL,
+            Self::Disabled => wcleaner_windows::SERVICE_START_TYPE_DISABLED,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -4054,6 +4081,58 @@ fn run() -> anyhow::Result<()> {
             print_operation_output(&serde_json::json!({
                 "startup_id": startup_id,
                 "added": true,
+                "execution": report,
+            }))?;
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::ServiceSetStartType {
+                    name,
+                    start_type,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "service start type changes require --approve after reviewing the exact service and desired start type",
+                ));
+            }
+            if let Some(reason) = wcleaner_windows::service_protection_reason(&name) {
+                return Err(target_invalid(format!(
+                    "service {name} is protected as {reason}; start type changes are refused"
+                )));
+            }
+            let desired_start_type = start_type.as_u32();
+            let service_entry = wcleaner_windows::enumerate_startup_entries()
+                .into_iter()
+                .find(|entry| {
+                    entry
+                        .source
+                        .eq_ignore_ascii_case(&format!("service:{name}"))
+                })
+                .ok_or_else(|| {
+                    target_invalid(format!(
+                        "service {name} was not found in the service inventory"
+                    ))
+                })?;
+            let target = wcleaner_core::CleanupTarget::ServiceStartType {
+                service_name: name.clone(),
+                desired_start_type,
+            };
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![target],
+                &database,
+                "service-start-type",
+                wcleaner_core::AccountScope::Machine,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "service_name": name,
+                "display_name": service_entry.name,
+                "prior_enabled": service_entry.enabled,
+                "prior_state_detail": service_entry.enabled_detail,
+                "desired_start_type": desired_start_type,
                 "execution": report,
             }))?;
         }

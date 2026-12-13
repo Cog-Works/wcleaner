@@ -146,6 +146,10 @@ pub enum CleanupTarget {
         source: String,
         expected_enabled: bool,
     },
+    ServiceStartType {
+        service_name: String,
+        desired_start_type: u32,
+    },
     BrowserProfileCategoryCleanup {
         browser: String,
         profile_id: String,
@@ -319,6 +323,11 @@ pub enum PrivilegedOperation {
         source: String,
         expected_enabled: bool,
     },
+    SetServiceStartType {
+        operation_id: OperationId,
+        service_name: String,
+        desired_start_type: u32,
+    },
     CleanBrowserProfileCategory {
         operation_id: OperationId,
         browser: String,
@@ -376,6 +385,7 @@ impl PrivilegedOperation {
             | Self::AddStartupEntry { operation_id, .. }
             | Self::RemoveStartupEntry { operation_id, .. }
             | Self::RemoveStartupFolderEntry { operation_id, .. }
+            | Self::SetServiceStartType { operation_id, .. }
             | Self::CleanBrowserProfileCategory { operation_id, .. }
             | Self::SecurelyDeletePath { operation_id, .. }
             | Self::TerminateProcess { operation_id, .. }
@@ -473,6 +483,34 @@ pub fn validate_privileged_request(
                         if approved_key.eq_ignore_ascii_case(key_path)
                             && approved_value == value_name
                             && approved_view == view
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::SetServiceStartType {
+            service_name,
+            desired_start_type,
+            ..
+        } => {
+            if service_name.is_empty()
+                || service_name.len() > 256
+                || service_name
+                    .chars()
+                    .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+                || !matches!(desired_start_type, 2..=4)
+            {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::ServiceStartType {
+                        service_name: approved_name,
+                        desired_start_type: approved_type
+                    } if approved_name.eq_ignore_ascii_case(service_name)
+                        && approved_type == desired_start_type
                 )
             });
             if !approved {
@@ -1142,6 +1180,56 @@ mod tests {
         );
         assert_eq!(
             validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn service_start_type_operation_requires_exact_approved_user_controllable_target() {
+        let mut plan = plan(AccountScope::Machine);
+        plan.module = Module::Autoruns;
+        plan.targets = vec![CleanupTarget::ServiceStartType {
+            service_name: "FixtureSvc".into(),
+            desired_start_type: 4,
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::SetServiceStartType {
+                operation_id: plan.id.clone(),
+                service_name: "fixturesvc".into(),
+                desired_start_type: 4,
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+
+        for start_type in [0u32, 1, 5, 99] {
+            let invalid = request_for(
+                &plan,
+                PrivilegedOperation::SetServiceStartType {
+                    operation_id: plan.id.clone(),
+                    service_name: "FixtureSvc".into(),
+                    desired_start_type: start_type,
+                },
+                100,
+            );
+            assert_eq!(
+                validate_privileged_request(&invalid),
+                Err(PrivilegedRequestError::TargetOutsidePlan)
+            );
+        }
+
+        let wrong_service = request_for(
+            &plan,
+            PrivilegedOperation::SetServiceStartType {
+                operation_id: plan.id.clone(),
+                service_name: "OtherSvc".into(),
+                desired_start_type: 4,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&wrong_service),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
     }

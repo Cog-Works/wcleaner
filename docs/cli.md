@@ -68,3 +68,5 @@ Inventory wildcard matching is Unicode-character based and case-insensitive. `*`
 The same machine-readable failure classification now applies to secure erasure, startup add/enable/disable/remove, browser/Windows/Office/junk cleanup, and recovery-resume execution reports. A read-only disposable junk scan was rerun after the change and still exited `0` with one automatic candidate.
 
 `history export --format html|xls` produces escaped spreadsheet/HTML tables using the same formula and HTML escaping as inventory export.
+
+`autoruns service-set-start-type --name <service> --start-type automatic|manual|disabled --approve` changes a non-protected service start type through the typed elevated worker with original-state capture and post-change verification.

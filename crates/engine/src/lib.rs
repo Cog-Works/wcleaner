@@ -502,6 +502,14 @@ fn privileged_delete_operation_for_target(
             registry_view: registry_view.clone(),
             expected_enabled: *expected_enabled,
         }),
+        CleanupTarget::ServiceStartType {
+            service_name,
+            desired_start_type,
+        } => Ok(PrivilegedOperation::SetServiceStartType {
+            operation_id: operation_id.into(),
+            service_name: service_name.clone(),
+            desired_start_type: *desired_start_type,
+        }),
         CleanupTarget::StartupFolderEntryRemoval {
             startup_id,
             name,

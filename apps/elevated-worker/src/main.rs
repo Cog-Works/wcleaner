@@ -592,6 +592,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::StartupEntryAddition { .. }
                     | CleanupTarget::StartupEntryRemoval { .. }
                     | CleanupTarget::StartupFolderEntryRemoval { .. }
+                    | CleanupTarget::ServiceStartType { .. }
                     | CleanupTarget::BrowserProfileCategoryCleanup { .. }
                     | CleanupTarget::SecureErasure { .. } => {
                         Err("startup entries require typed startup state operations".into())
@@ -1059,6 +1060,15 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     expected_identity_sha256,
                 )
             })
+        }
+        PrivilegedOperation::SetServiceStartType {
+            service_name,
+            desired_start_type,
+            ..
+        } => {
+            let mut io = wcleaner_windows::WindowsServiceConfigIo;
+            wcleaner_windows::change_service_start_type(&mut io, service_name, *desired_start_type)
+                .map(|result| serde_json::json!({"service_start_type": result}))
         }
         PrivilegedOperation::RunVendorUninstaller { stable_id, .. }
         | PrivilegedOperation::RunForcedMsiUninstaller { stable_id, .. } => {
