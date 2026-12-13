@@ -216,7 +216,18 @@ pub fn execute_vendor_uninstall_stage(
         )?;
         match executor.run_vendor_uninstaller() {
             Ok(result) => {
+                let mut result = result;
                 let reboot_required = json_contains_reboot_required(&result);
+                if reboot_required
+                    && let Some(object) = result
+                        .get_mut("result")
+                        .and_then(serde_json::Value::as_object_mut)
+                {
+                    object.insert(
+                        "boot_time_epoch_seconds".into(),
+                        serde_json::json!(wcleaner_windows::approximate_boot_time_epoch_seconds()),
+                    );
+                }
                 store.record_item_checkpoint(
                     &plan.id,
                     target,
@@ -402,6 +413,31 @@ pub fn execute_plan(
     Ok(report)
 }
 
+fn validate_pending_restart_booted(
+    items: &[wcleaner_storage::OperationItemRecord],
+) -> Result<(), EngineError> {
+    let recorded_boot = items.iter().find_map(|item| {
+        serde_json::from_str::<serde_json::Value>(&item.payload_json)
+            .ok()?
+            .get("result")?
+            .get("boot_time_epoch_seconds")
+            .and_then(serde_json::Value::as_u64)
+    });
+    let Some(recorded_boot) = recorded_boot else {
+        return Err(EngineError::InvalidResumeState(
+            "pending restart is missing boot-time evidence".into(),
+        ));
+    };
+    let current_boot = wcleaner_windows::approximate_boot_time_epoch_seconds()
+        .ok_or_else(|| EngineError::InvalidResumeState("boot time is unavailable".into()))?;
+    if current_boot.abs_diff(recorded_boot) <= 5 {
+        return Err(EngineError::InvalidResumeState(
+            "vendor uninstaller requires a system restart before cleanup resumes".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn resume_interrupted_operation(
     store: &mut Store,
     operation_id: &str,
@@ -422,8 +458,11 @@ pub fn resume_interrupted_operation(
     approval
         .validate(&plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
-    let completed_keys = store
-        .all_operation_items(operation_id)?
+    let operation_items = store.all_operation_items(operation_id)?;
+    if state == "pending_restart" {
+        validate_pending_restart_booted(&operation_items)?;
+    }
+    let completed_keys = operation_items
         .into_iter()
         .filter(|item| item.state == "completed")
         .map(|item| item.item_key)
@@ -692,6 +731,27 @@ mod tests {
         .unwrap();
         assert!(report.pending_restart);
         assert_eq!(report.completed_items, 1);
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("pending_restart")
+        );
+        let items = store.all_operation_items(&plan.id).unwrap();
+        assert!(items[0].payload_json.contains("boot_time_epoch_seconds"));
+        let mut executor = RecordingExecutor {
+            executed: vec![],
+            fail_on: None,
+        };
+        let error = resume_interrupted_operation(
+            &mut store,
+            &plan.id,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            8,
+        )
+        .unwrap_err();
+        assert!(matches!(error, EngineError::InvalidResumeState(_)));
+        assert!(executor.executed.is_empty());
         assert_eq!(
             store.operation_state(&plan.id).unwrap().as_deref(),
             Some("pending_restart")

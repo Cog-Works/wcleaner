@@ -634,6 +634,15 @@ fn wide_string(value: &[u16]) -> Option<String> {
     Some(String::from_utf16_lossy(&value[..len]))
 }
 
+pub fn approximate_boot_time_epoch_seconds() -> Option<u64> {
+    let uptime_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    now.checked_sub(uptime_ms / 1000)
+}
+
 pub fn current_user_sid() -> Option<String> {
     unsafe {
         // SAFETY: the process token handle is opened, queried, and closed in
