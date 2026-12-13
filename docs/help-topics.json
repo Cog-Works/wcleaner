@@ -21,15 +21,17 @@
       "module": "uninstaller",
       "title": "Standard uninstall wizard",
       "summary": "Start a vendor uninstaller only after identity revalidation, preview, approval, and recovery preflight.",
-      "document": "docs/vendor-uninstall.md",
+      "document": "docs/help/standard-uninstall.md",
       "keywords": [
         "uninstall",
         "vendor wizard",
-        "remove program"
+        "remove program",
+        "preview",
+        "approval"
       ],
       "destructive": true,
       "requires_elevation": true,
-      "cli_command": null
+      "cli_command": "wcleaner-cli uninstall plan --stable-id <STABLE_ID>"
     },
     {
       "topic_id": "file-leftovers",
@@ -283,15 +285,16 @@
       "module": "browser",
       "title": "Browser history cleanup",
       "summary": "Clean per-profile browser history only after understanding privacy and profile scope.",
-      "document": "docs/browser-history.md",
+      "document": "docs/help/browser-privacy-cleanup.md",
       "keywords": [
         "browser history",
         "privacy",
-        "profiles"
+        "profiles",
+        "approval fingerprint"
       ],
       "destructive": true,
       "requires_elevation": false,
-      "cli_command": null
+      "cli_command": "wcleaner-cli browser history-scan"
     },
     {
       "topic_id": "privacy-history",
