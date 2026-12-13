@@ -34,6 +34,8 @@ A scale run with `--bulk-files 500` produced 509 expected logical operations: 50
 
 A separate read-only kernel-registry probe used `Microsoft-Windows-Kernel-Registry` while running `reg query` against an existing HKLM value. The exported tracerpt XML parsed successfully as 1,453 events, including 1,230 registry-provider events, with no lost events or buffers. The scoped mutation count was zero as expected because no registry mutation was performed. This validates the real tracerpt registry-event shape only; it is not evidence of registry mutation recall.
 
+The synthetic runner can now include the kernel-registry provider explicitly with `--include-registry`. In one paired 100-file run on the same Windows Server 2022 x64 VM, file/process-only tracing produced 2,365 parsed events and a 434,176-byte ETL; adding registry tracing produced 3,516 parsed events (1,236 registry events) and a 630,784-byte ETL. Both runs matched 109/109 file operations and retained child/first-launch attribution with no lost events or buffers. Wall-clock overhead was 72–73 ms in both runs, so this single small pair does not isolate registry CPU cost; it does show the added system-wide event volume and trace size. No registry mutation was performed.
+
 ## Interpretation and capture decision
 
 Snapshot diffing is simple and had complete recall in this controlled scenario, but it cannot distinguish installer, child process, first launch, or unrelated concurrent writes. Every snapshot observation was unattributed.
@@ -55,13 +57,14 @@ Chosen direction for WC-50 design: use ETW as the primary monitored-install capt
 ```powershell
 wcleaner-capture-benchmark run-synthetic --root <EMPTY_DIR> --output <REPORT_JSON>
 wcleaner-capture-benchmark run-synthetic --root <EMPTY_DIR> --output <REPORT_JSON> --bulk-files 500
+wcleaner-capture-benchmark run-synthetic --root <EMPTY_DIR> --output <REPORT_JSON> --include-registry
 ```
 
 The first form defaults to 100 installer bulk files. The root must be absent or empty. The runner creates only fixed synthetic directories beneath it. It starts and stops a uniquely named ETW session, writes a capture session-state JSON marker beside the ETL output, and makes a best-effort session cleanup. ETL/XML output can contain file paths from unrelated system activity because kernel tracing is system-wide; treat those files as sensitive diagnostics and do not commit them.
 
 ## Remaining WC-06 gaps
 
-- Registry mutation capture is not integrated into the synthetic benchmark runner and has no mutation-recall measurement. The parser is conservative: mutation events with unresolved/empty `KeyName`, missing status, failed status, relative paths without a resolvable base, or opened-existing-key dispositions are skipped. Real registry mutation evidence requires a disposable VM because registry mutations must not be tested on this developer machine.
+- Registry mutation capture has no mutation-recall measurement and registry observations are not yet part of benchmark ground truth/reports. The parser is conservative: mutation events with unresolved/empty `KeyName`, missing status, failed status, relative paths without a resolvable base, or opened-existing-key dispositions are skipped. Real registry mutation evidence requires a disposable VM because registry mutations must not be tested on this developer machine.
 - No real nested installer, reboot/power-loss boundary, large installer workload, or high-load dropped-event run has been measured. The recovery marker logic is implemented and smoke-tested, but it is prototype state rather than a production crash-durable journal.
 - Wall-clock overhead now has a synthetic 500-file data point but still needs a real installer fixture corpus and repeated runs before it can guide production limits.
 - Event correlation uses kernel process-start parentage and image-path containment for the synthetic first launch, but does not yet distinguish install-phase execution from post-install first launch or handle process-id reuse, elevated broker boundaries, or script interpreters.

@@ -116,6 +116,7 @@ pub struct CaptureOverhead {
     pub added_wall_clock_millis: u128,
     pub trace_bytes: u64,
     pub parsed_events: usize,
+    pub registry_events: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -667,11 +668,56 @@ where
     capture_kernel_file_events_with_state(session_name, etl_path, xml_path, &state_path, operation)
 }
 
+pub fn capture_kernel_file_and_registry_events<T, F>(
+    session_name: &str,
+    etl_path: &Path,
+    xml_path: &Path,
+    operation: F,
+) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
+where
+    F: FnOnce() -> Result<T, CaptureBenchmarkError>,
+{
+    let state_path = capture_session_state_path(etl_path);
+    capture_kernel_events_with_state(
+        session_name,
+        etl_path,
+        xml_path,
+        &state_path,
+        &[
+            KERNEL_FILE_PROVIDER,
+            KERNEL_PROCESS_PROVIDER,
+            KERNEL_REGISTRY_PROVIDER,
+        ],
+        operation,
+    )
+}
+
 pub fn capture_kernel_file_events_with_state<T, F>(
     session_name: &str,
     etl_path: &Path,
     xml_path: &Path,
     state_path: &Path,
+    operation: F,
+) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
+where
+    F: FnOnce() -> Result<T, CaptureBenchmarkError>,
+{
+    capture_kernel_events_with_state(
+        session_name,
+        etl_path,
+        xml_path,
+        state_path,
+        &[KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER],
+        operation,
+    )
+}
+
+fn capture_kernel_events_with_state<T, F>(
+    session_name: &str,
+    etl_path: &Path,
+    xml_path: &Path,
+    state_path: &Path,
+    providers: &[&str],
     operation: F,
 ) -> Result<(T, ParsedKernelTrace), CaptureBenchmarkError>
 where
@@ -700,7 +746,10 @@ where
     let providers_path = etl_path.with_extension("providers.txt");
     std::fs::write(
         &providers_path,
-        format!("{KERNEL_FILE_PROVIDER}\n{KERNEL_PROCESS_PROVIDER}\n"),
+        providers
+            .iter()
+            .map(|provider| format!("{provider}\n"))
+            .collect::<String>(),
     )?;
     let create_result = run_command(
         "logman",
@@ -867,6 +916,11 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
                 .saturating_sub(input.baseline_wall_clock_millis),
             trace_bytes: input.trace_bytes,
             parsed_events: input.events.len(),
+            registry_events: input
+                .events
+                .iter()
+                .filter(|event| event.provider == KERNEL_REGISTRY_PROVIDER)
+                .count(),
         },
         completeness: input.completeness,
         fallback: incomplete_trace_fallback(input.completeness),
@@ -927,8 +981,8 @@ fn relative_event_path(path: &str, root_identity: &str) -> Option<String> {
 
 fn normalize_path_identity(path: &str) -> String {
     let mut normalized = path.replace('/', "\\").to_ascii_lowercase();
-    while normalized.starts_with("\\\\?\\") {
-        normalized = normalized.trim_start_matches('\\').into();
+    if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
+        normalized = rest.to_string();
     }
     if normalized.starts_with("\\device\\harddiskvolume") {
         let components = normalized
@@ -1294,6 +1348,18 @@ mod tests {
                 && observation.operation == CaptureOperation::Delete
                 && observation.observed_path == "newkey\\obsoletevalue"
         }));
+    }
+
+    #[test]
+    fn file_path_identity_handles_canonical_extended_and_device_paths() {
+        assert_eq!(
+            normalize_path_identity(r"\\?\C:\Users\Administrator\Fixture"),
+            r"users\administrator\fixture"
+        );
+        assert_eq!(
+            normalize_path_identity(r"\Device\HarddiskVolume3\Users\Administrator\Fixture"),
+            r"users\administrator\fixture"
+        );
     }
 
     #[test]

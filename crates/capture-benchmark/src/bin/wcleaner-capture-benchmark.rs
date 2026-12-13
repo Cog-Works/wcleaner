@@ -5,7 +5,8 @@ use std::process::Command as ProcessCommand;
 use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
     CaptureBenchmarkError, CaptureComparisonInput, CaptureSessionRecovery,
-    KERNEL_REGISTRY_PROVIDER, ProcessRole, TraceCompleteness, capture_kernel_file_events,
+    KERNEL_REGISTRY_PROVIDER, ProcessRole, TraceCompleteness,
+    capture_kernel_file_and_registry_events, capture_kernel_file_events,
     capture_session_state_path, compare_snapshot_with_events, inspect_capture_session_state,
     kernel_registry_observations, measure_wall_clock, parse_tracerpt_xml_detailed,
     synthetic_ground_truth_with_bulk, synthetic_paths,
@@ -26,6 +27,8 @@ enum Command {
         output: PathBuf,
         #[arg(long, default_value_t = 100)]
         bulk_files: usize,
+        #[arg(long)]
+        include_registry: bool,
     },
     #[command(hide = true)]
     InspectTraceXml {
@@ -52,7 +55,8 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             root,
             output,
             bulk_files,
-        } => run_synthetic(&root, &output, bulk_files),
+            include_registry,
+        } => run_synthetic(&root, &output, bulk_files, include_registry),
         Command::InspectTraceXml { xml, registry_root } => {
             let parsed = parse_tracerpt_xml_detailed(&std::fs::read_to_string(xml)?)?;
             let registry_events = parsed
@@ -87,12 +91,18 @@ fn run_synthetic(
     root: &Path,
     output: &Path,
     bulk_files: usize,
+    include_registry: bool,
 ) -> Result<(), CaptureBenchmarkError> {
     if root.exists() && std::fs::read_dir(root)?.next().is_some() {
         return Err(CaptureBenchmarkError::InvalidInput(
             "synthetic capture root must be absent or empty".into(),
         ));
     }
+    std::fs::create_dir_all(root)?;
+    let canonical_root = std::fs::canonicalize(root)?;
+    let root_text = canonical_root.display().to_string();
+    let root_path = PathBuf::from(root_text.strip_prefix(r"\\?\").unwrap_or(&root_text));
+    let root = root_path.as_path();
     let baseline_target = root.join("baseline-target");
     let captured_target = root.join("captured-target");
     let trace_dir = root.join("trace");
@@ -108,12 +118,15 @@ fn run_synthetic(
     let (etl_path, xml_path) = synthetic_paths(&trace_dir);
     let session_name = format!("wc-capture-{}", std::process::id());
     let mut captured_ms = 0u128;
-    let (roles, trace) = capture_kernel_file_events(&session_name, &etl_path, &xml_path, || {
-        let (elapsed, result) =
-            measure_wall_clock(|| perform_synthetic_operations(&captured_target, bulk_files));
-        captured_ms = elapsed;
-        result
-    })?;
+    let (roles, trace) = if include_registry {
+        capture_kernel_file_and_registry_events(&session_name, &etl_path, &xml_path, || {
+            timed_synthetic_operations(&captured_target, bulk_files, &mut captured_ms)
+        })?
+    } else {
+        capture_kernel_file_events(&session_name, &etl_path, &xml_path, || {
+            timed_synthetic_operations(&captured_target, bulk_files, &mut captured_ms)
+        })?
+    };
     let trace_bytes = std::fs::metadata(&etl_path)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
@@ -160,6 +173,16 @@ fn run_synthetic(
         report.event_tracing.evaluation.child_process_expected,
     );
     Ok(())
+}
+
+fn timed_synthetic_operations(
+    root: &Path,
+    bulk_files: usize,
+    captured_ms: &mut u128,
+) -> Result<BTreeMap<u32, ProcessRole>, CaptureBenchmarkError> {
+    let (elapsed, result) = measure_wall_clock(|| perform_synthetic_operations(root, bulk_files));
+    *captured_ms = elapsed;
+    result
 }
 
 fn perform_synthetic_operations(
