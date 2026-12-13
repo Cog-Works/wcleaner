@@ -32,3 +32,10 @@ Vendor exit codes 1641 and 3010 are now mapped to `reboot_required`; the engine 
 Vendor execution paths now attempt typed restore-point creation before the vendor uninstaller starts. Failure stops before database mutation or uninstall unless the caller explicitly passes `--allow-restore-point-unavailable`; bypassed protection is reported as absent rather than implied. Real restore-point success/disabled-platform behavior remains unverified on disposable Windows targets.
 
 A vendor reboot-required outcome now records approximate boot-time evidence in the completed checkpoint. `pending_restart` resume validates that the machine boot time changed before allowing cleanup to continue; attempting to resume on the same boot fails closed without mutation. This is approximate (`GetTickCount64`-derived) and still needs disposable VM reboot-cycle validation.
+
+## Forced-removal scan foundation
+
+`wcleaner-cli uninstall forced-scan` is a read-only scan-only foundation for WC-30. It requires exactly one target form: `--exact-name` for a registered install display name or `--path` for an exact executable/folder path, including paths that have no registered uninstaller. Exact-name resolution is case-insensitive and exits 4 when zero or multiple registered entries match. Exact-path scans use low-confidence ownership evidence, so files remain manual-review candidates rather than automatic cleanup selections. Output includes file/registry preview counts, exact automatic target count, truncation/cancellation state, `scan_only: true`, and `mutation_enabled: false`.
+
+Disposable-path evidence on Windows Server 2022 x64: a synthetic orphan folder containing an executable and temporary data scanned successfully with 4 candidates, 11 reclaimable bytes, zero automatic cleanup targets, manual-review dispositions, and exit 0; omitting both target forms exited 4 before scanning. Mutation, ambiguous orphan identity resolution beyond exact registered names, catalog log lookup, and unrelated similarly named negative-control validation remain unimplemented.
+

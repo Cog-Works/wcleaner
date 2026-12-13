@@ -565,6 +565,20 @@ enum UninstallCommand {
         #[arg(long = "exclude")]
         exclusions: Vec<String>,
     },
+    ForcedScan {
+        #[arg(long)]
+        exact_name: Option<String>,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = ScanLevel::Moderate)]
+        intensity: ScanLevel,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 10_000)]
+        max_entries: usize,
+        #[arg(long = "exclude")]
+        exclusions: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1259,6 +1273,127 @@ fn run() -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "restore_point": restore_point,
                     "vendor": report,
+                }))?
+            );
+        }
+        Command::Uninstall {
+            command:
+                UninstallCommand::ForcedScan {
+                    exact_name,
+                    path,
+                    intensity,
+                    max_depth,
+                    max_entries,
+                    exclusions,
+                },
+        } => {
+            if exact_name.is_some() == path.is_some() {
+                return Err(target_invalid(
+                    "forced scan requires exactly one of --exact-name or --path",
+                ));
+            }
+            let scan_level: wcleaner_core::ScanIntensity = intensity.into();
+            let mut registry_roots = Vec::new();
+            let (target_kind, target_identity, file_roots) = if let Some(exact_name) = exact_name {
+                let entries = wcleaner_windows::discover_desktop_installs()?;
+                let matches = entries
+                    .iter()
+                    .filter(|entry| entry.display_name.eq_ignore_ascii_case(&exact_name))
+                    .collect::<Vec<_>>();
+                if matches.len() != 1 {
+                    return Err(target_invalid(format!(
+                        "exact install name must resolve to exactly one entry, found {}",
+                        matches.len()
+                    )));
+                }
+                let entry = matches[0];
+                registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
+                (
+                    "registered-install",
+                    serde_json::json!({
+                        "display_name": entry.display_name,
+                        "stable_id": entry.stable_id,
+                    }),
+                    wcleaner_windows::file_scan_roots_for_install(entry),
+                )
+            } else {
+                let path = path.expect("exactly one forced target validated");
+                if !path.exists() {
+                    return Err(target_invalid(format!(
+                        "forced scan path does not exist: {}",
+                        path.display()
+                    )));
+                }
+                (
+                    "exact-path",
+                    serde_json::json!({"path": path}),
+                    vec![wcleaner_scanner::FileScanRoot {
+                        path,
+                        evidence: vec![wcleaner_core::OwnershipEvidence {
+                            kind: wcleaner_core::EvidenceKind::InstallPath,
+                            detail: "exact user-supplied forced-removal scan path".into(),
+                            confidence: wcleaner_core::Confidence::Low,
+                        }],
+                        similar_name_only: false,
+                        shared_dependency: false,
+                    }],
+                )
+            };
+            let file_report =
+                wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                    roots: file_roots,
+                    intensity: scan_level.clone(),
+                    custom_exclusions: exclusions.clone(),
+                    max_depth,
+                    max_entries,
+                    cancel_after_entries: None,
+                    cancel_requested: None,
+                });
+            let registry_report = if registry_roots.is_empty() {
+                wcleaner_scanner::RegistryScanReport::default()
+            } else {
+                wcleaner_scanner::scan_registry_roots(
+                    &wcleaner_windows::WindowsRegistryProvider,
+                    &wcleaner_scanner::RegistryScanOptions {
+                        roots: registry_roots,
+                        intensity: scan_level,
+                        custom_exclusions: exclusions.clone(),
+                        max_depth,
+                        max_entries,
+                        cancel_after_entries: None,
+                    },
+                )
+            };
+            let automatic_cleanup_targets =
+                wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "scan_only": true,
+                    "mutation_enabled": false,
+                    "target_kind": target_kind,
+                    "target": target_identity,
+                    "file_scan": {
+                        "candidates": file_report.candidates.len(),
+                        "issues": file_report.issues.len(),
+                        "truncated": file_report.truncated,
+                        "cancelled": file_report.cancelled,
+                        "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&file_report),
+                        "preview": file_report.candidates.iter().take(100).collect::<Vec<_>>(),
+                        "issue_preview": file_report.issues.iter().take(20).collect::<Vec<_>>(),
+                    },
+                    "registry_scan": {
+                        "candidates": registry_report.candidates.len(),
+                        "issues": registry_report.issues.len(),
+                        "truncated": registry_report.truncated,
+                        "cancelled": registry_report.cancelled,
+                        "preview": registry_report.candidates.iter().take(100).collect::<Vec<_>>(),
+                        "issue_preview": registry_report.issues.iter().take(20).collect::<Vec<_>>(),
+                    },
+                    "automatic_cleanup": {
+                        "candidate_count": automatic_cleanup_targets.len(),
+                        "targets": automatic_cleanup_targets,
+                    }
                 }))?
             );
         }
