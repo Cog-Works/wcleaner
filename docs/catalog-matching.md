@@ -4,7 +4,8 @@ WC-56 adds `wcleaner-catalog-matching`, a local-only matcher over the validated 
 
 ## Implemented
 
-- Local catalog search/filtering by text, version, locale, and architecture.
+- Local catalog search/filtering by text, version, locale, and architecture. Multi-word text search is token-based across record ID, product ID, display name, version, and locale, so a query such as `fixture 2` can match the name plus version without requiring one contiguous phrase.
+- Unicode-aware display-name normalization. Unicode alphanumeric letters remain significant during exact identity comparison rather than being discarded, preventing names such as `Fixture App` and `Fixture Appé` from collapsing into the same identity. Unicode normalization is still conservative: it does not claim canonical-equivalence folding beyond lowercase alphanumeric preservation.
 - Product matching from installed-product identity (`product_id`, display name, version, locale, architecture) to catalog records.
 - Conservative deterministic outcomes:
   - `Exact`: display identity matches exactly, version/locale/architecture are present and exact, and any supplied product ID also matches; fuzzy containment can never become exact.

@@ -358,31 +358,30 @@ fn text_matches(text: Option<&str>, record: &CatalogRecord) -> bool {
         return true;
     };
     let needle = normalize_text(text);
-    [
+    let fields = [
         &record.record_id,
         &record.product_id,
         &record.display_name,
         &record.version,
         &record.locale,
-    ]
-    .iter()
-    .any(|value| normalize_text(value).contains(&needle))
+    ];
+    needle.split_whitespace().all(|token| {
+        fields
+            .iter()
+            .any(|value| normalize_text(value).contains(token))
+    })
 }
 
 fn normalize_text(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character.to_ascii_lowercase()
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut normalized = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_alphanumeric() {
+            normalized.extend(character.to_lowercase());
+        } else {
+            normalized.push(' ');
+        }
+    }
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn token_overlap_score(query: &str, candidate: &str) -> u32 {
@@ -493,6 +492,23 @@ mod tests {
         let report = matcher.match_program(&query(Some("1.0.0")));
         assert!(matches!(report.outcome, CatalogMatchOutcome::Exact { .. }));
         assert_eq!(report.recommendation, MatchRecommendation::UseCatalogTrace);
+    }
+
+    #[test]
+    fn unicode_letters_are_significant_in_exact_identity() {
+        let mut localized = record("fixture-unicode", "1.0.0");
+        localized.display_name = "Fixture Appé".into();
+        let matcher = matcher(vec![localized], vec![], CatalogFreshness::Fresh);
+        let mut localized_query = query(Some("1.0.0"));
+        localized_query.display_name = "Fixture Appé".into();
+        let exact = matcher.match_program(&localized_query);
+        assert!(matches!(exact.outcome, CatalogMatchOutcome::Exact { .. }));
+
+        let mut ascii_stem_query = query(Some("1.0.0"));
+        ascii_stem_query.display_name = "Fixture App".into();
+        let report = matcher.match_program(&ascii_stem_query);
+        assert!(!matches!(report.outcome, CatalogMatchOutcome::Exact { .. }));
+        assert_ne!(report.recommendation, MatchRecommendation::UseCatalogTrace);
     }
 
     #[test]
@@ -637,6 +653,21 @@ mod tests {
             version: Some("2.0.0".into()),
             locale: Some("en-US".into()),
             architecture: Some(TraceArchitecture::X64),
+        });
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].record_id, "fixture-2");
+    }
+
+    #[test]
+    fn search_tokens_can_match_across_name_and_version_fields() {
+        let matcher = matcher(
+            vec![record("fixture-1", "1.0.0"), record("fixture-2", "2.0.0")],
+            vec![],
+            CatalogFreshness::Fresh,
+        );
+        let results = matcher.search(&CatalogFilter {
+            text: Some("fixture 2".into()),
+            ..CatalogFilter::default()
         });
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].record_id, "fixture-2");
