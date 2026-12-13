@@ -10,6 +10,7 @@ pub enum InventoryExportFormat {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct InventoryExportRow {
+    pub stable_id: String,
     pub display_name: String,
     pub version: String,
     pub publisher: String,
@@ -27,6 +28,7 @@ pub struct InventoryExportRow {
 impl From<&InstallEntry> for InventoryExportRow {
     fn from(entry: &InstallEntry) -> Self {
         Self {
+            stable_id: entry.stable_id.clone(),
             display_name: entry.display_name.clone(),
             version: entry.version.clone().unwrap_or_default(),
             publisher: entry.publisher.clone().unwrap_or_default(),
@@ -79,7 +81,8 @@ pub fn export_inventory(rows: &[InventoryExportRow], format: InventoryExportForm
     }
 }
 
-const HEADERS: [&str; 12] = [
+const HEADERS: [&str; 13] = [
+    "Stable ID",
     "Display Name",
     "Version",
     "Publisher",
@@ -96,6 +99,7 @@ const HEADERS: [&str; 12] = [
 
 fn row_values(row: &InventoryExportRow) -> Vec<String> {
     vec![
+        row.stable_id.clone(),
         row.display_name.clone(),
         row.version.clone(),
         row.publisher.clone(),
@@ -217,6 +221,7 @@ mod tests {
     #[test]
     fn exports_escape_html_controls_and_spreadsheet_formulas() {
         let row = InventoryExportRow {
+            stable_id: "stable-test".into(),
             display_name: "=cmd()\n<unicode-ー>".into(),
             version: "1.0".into(),
             publisher: "A&B".into(),

@@ -293,6 +293,10 @@ enum InventoryCommand {
         include_hidden: bool,
         #[arg(long = "match")]
         match_patterns: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        limit: Option<usize>,
     },
     Export {
         #[arg(long, value_enum, default_value_t = InventoryOutputFormat::Json)]
@@ -301,6 +305,10 @@ enum InventoryCommand {
         output: PathBuf,
         #[arg(long = "match")]
         match_patterns: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        limit: Option<usize>,
     },
 }
 
@@ -591,6 +599,8 @@ fn main() -> anyhow::Result<()> {
                 InventoryCommand::List {
                     include_hidden,
                     match_patterns,
+                    offset,
+                    limit,
                 },
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?;
@@ -598,9 +608,12 @@ fn main() -> anyhow::Result<()> {
                 .iter()
                 .filter(|entry| include_hidden || !entry.hidden)
                 .filter(|entry| inventory_matches(entry, &match_patterns))
+                .skip(offset)
+                .take(limit.unwrap_or(usize::MAX))
             {
                 println!(
-                    "{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}",
+                    entry.stable_id,
                     entry.display_name,
                     entry.version.as_deref().unwrap_or(""),
                     entry.publisher.as_deref().unwrap_or("")
@@ -613,11 +626,15 @@ fn main() -> anyhow::Result<()> {
                     format,
                     output,
                     match_patterns,
+                    offset,
+                    limit,
                 },
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?
                 .into_iter()
                 .filter(|entry| inventory_matches(entry, &match_patterns))
+                .skip(offset)
+                .take(limit.unwrap_or(usize::MAX))
                 .collect::<Vec<_>>();
             let rows = wcleaner_exporters::inventory_rows(&entries);
             let contents = match format {

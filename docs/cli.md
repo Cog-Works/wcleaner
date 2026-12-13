@@ -20,3 +20,5 @@ Explicit gaps:
 `wcleaner-cli uninstall plan --stable-id <id>` performs a read-only standard-uninstall preview. It resolves exactly one inventory entry, validates the vendor command conservatively, creates an approval fingerprint containing the install identity hash, and summarizes bounded file/registry scan roots without deleting anything. It also derives automatic cleanup target candidates only from policy-approved evidence, suppressing descendants already covered by selected parent directories/keys and counting manual-review items separately. Inventory list output now starts with the stable ID required by this command.
 
 Execution remains unavailable in the CLI until guided recovery selection, review, journaling, and interactive cancellation are complete.
+
+Inventory list/export now support `--offset` and `--limit` paging and include stable IDs in text/HTML/XLS exports. Locally verified: listing with `--limit 2` returned two rows, and a limited TXT export included the `Stable ID` header. Wildcard matching remains available through repeated `--match` patterns.
