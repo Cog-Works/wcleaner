@@ -390,6 +390,9 @@ impl<T: StaticTransport> CatalogDownloader<T> {
                 self.max_bundle_bytes,
                 resume_from,
                 &mut |chunk| {
+                    if should_cancel() {
+                        return Err(TransportError::Cancelled);
+                    }
                     total_bytes = total_bytes.saturating_add(chunk.len() as u64);
                     if total_bytes > descriptor.bytes {
                         return Err(TransportError::ResponseTooLarge {
@@ -739,6 +742,80 @@ mod tests {
                 response_bytes,
             })
         }
+    }
+
+    struct ChunkedCancellationTransport {
+        index_bytes: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
+        cancel_flag: Arc<AtomicBool>,
+    }
+
+    impl StaticTransport for ChunkedCancellationTransport {
+        fn download(
+            &self,
+            url: &str,
+            _max_bytes: u64,
+            resume_from: u64,
+            sink: &mut dyn FnMut(&[u8]) -> Result<(), TransportError>,
+        ) -> Result<DownloadOutcome, TransportError> {
+            assert_eq!(resume_from, 0);
+            if url.ends_with("/index.json") {
+                sink(&self.index_bytes)?;
+                return Ok(DownloadOutcome {
+                    resumed: false,
+                    response_bytes: self.index_bytes.len() as u64,
+                });
+            }
+            let mut response_bytes = 0;
+            for (index, chunk) in self.chunks.iter().enumerate() {
+                sink(chunk)?;
+                response_bytes += chunk.len() as u64;
+                if index == 0 {
+                    self.cancel_flag.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(DownloadOutcome {
+                resumed: false,
+                response_bytes,
+            })
+        }
+    }
+
+    #[test]
+    fn cancellation_during_bundle_chunks_preserves_resumable_partial() {
+        let first = vec![1u8; 4096];
+        let second = vec![2u8; 4096];
+        let mut complete = first.clone();
+        complete.extend_from_slice(&second);
+        let descriptor = BundleDescriptor {
+            bundle_id: "chunked-cancel".into(),
+            sha256: encode_hex(&sha2::Sha256::digest(&complete)),
+            bytes: complete.len() as u64,
+            record_count: 1,
+            compression: wcleaner_catalog::BundleCompression::None,
+        };
+        let index = signed_index(&descriptor, 400);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let transport = ChunkedCancellationTransport {
+            index_bytes: serde_json::to_vec(&index).unwrap(),
+            chunks: vec![first.clone(), second],
+            cancel_flag: cancel_flag.clone(),
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let result = CatalogDownloader::new(transport).download_and_install_with_cancellation(
+            "http://catalog.test",
+            &cache,
+            &trusted_keys(),
+            150,
+            || cancel_flag.load(Ordering::SeqCst),
+        );
+        assert!(matches!(result, Err(TransportError::Cancelled)));
+        assert_eq!(
+            std::fs::read(cache.partial_bundle_path(&descriptor)).unwrap(),
+            first
+        );
+        assert!(!temp.path().join("indexes").exists());
     }
 
     #[test]
