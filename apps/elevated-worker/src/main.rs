@@ -593,6 +593,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::StartupEntryRemoval { .. }
                     | CleanupTarget::StartupFolderEntryRemoval { .. }
                     | CleanupTarget::ServiceStartType { .. }
+                    | CleanupTarget::ScheduledTaskState { .. }
                     | CleanupTarget::BrowserProfileCategoryCleanup { .. }
                     | CleanupTarget::SecureErasure { .. } => {
                         Err("startup entries require typed startup state operations".into())
@@ -1060,6 +1061,21 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     expected_identity_sha256,
                 )
             })
+        }
+        PrivilegedOperation::SetScheduledTaskEnabled {
+            task_path,
+            task_name,
+            desired_enabled,
+            ..
+        } => {
+            let mut io = wcleaner_windows::WindowsScheduledTaskIo;
+            wcleaner_windows::change_scheduled_task_enabled(
+                &mut io,
+                task_path,
+                task_name,
+                *desired_enabled,
+            )
+            .map(|result| serde_json::json!({"scheduled_task_state": result}))
         }
         PrivilegedOperation::SetServiceStartType {
             service_name,

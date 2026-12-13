@@ -3918,6 +3918,137 @@ pub fn change_service_start_type(
     }))
 }
 
+pub fn valid_scheduled_task_identity(task_path: &str, task_name: &str) -> bool {
+    !task_name.is_empty()
+        && task_name.len() <= 512
+        && !task_path.is_empty()
+        && task_path.len() <= 512
+        && !task_name.chars().any(|character| character.is_control())
+        && !task_path.chars().any(|character| character.is_control())
+        && !task_name.contains(['/', '\\'])
+}
+
+pub trait ScheduledTaskIo {
+    fn query_task_state(&mut self, task_path: &str, task_name: &str) -> Result<String, String>;
+    fn set_task_enabled(
+        &mut self,
+        task_path: &str,
+        task_name: &str,
+        enabled: bool,
+    ) -> Result<(), String>;
+}
+
+pub fn change_scheduled_task_enabled(
+    io: &mut dyn ScheduledTaskIo,
+    task_path: &str,
+    task_name: &str,
+    desired_enabled: bool,
+) -> Result<serde_json::Value, String> {
+    if !valid_scheduled_task_identity(task_path, task_name) {
+        return Err(
+            "scheduled task path/name is empty, too long, or contains control or separator characters"
+                .into(),
+        );
+    }
+    if let Some(reason) = scheduled_task_protection_reason(task_path, task_name) {
+        return Err(format!(
+            "scheduled task {task_path}{task_name} is protected as {reason}; state changes are refused"
+        ));
+    }
+    let original_state = io.query_task_state(task_path, task_name)?;
+    let currently_enabled = !original_state.eq_ignore_ascii_case("disabled");
+    if currently_enabled == desired_enabled {
+        return Ok(serde_json::json!({
+            "task_path": task_path,
+            "task_name": task_name,
+            "original_state": original_state,
+            "desired_enabled": desired_enabled,
+            "verified_state": original_state,
+            "changed": false,
+            "status": "already_in_desired_state",
+        }));
+    }
+    io.set_task_enabled(task_path, task_name, desired_enabled)?;
+    let verified_state = io.query_task_state(task_path, task_name)?;
+    let verified_enabled = !verified_state.eq_ignore_ascii_case("disabled");
+    if verified_enabled != desired_enabled {
+        return Err(format!(
+            "scheduled task {task_path}{task_name} verification failed: desired enabled={desired_enabled}, observed state {verified_state}; original state was {original_state}"
+        ));
+    }
+    Ok(serde_json::json!({
+        "task_path": task_path,
+        "task_name": task_name,
+        "original_state": original_state,
+        "desired_enabled": desired_enabled,
+        "verified_state": verified_state,
+        "changed": true,
+        "status": "changed",
+        "reversal": format!("restore previous state {original_state} to reverse this change"),
+    }))
+}
+
+pub struct WindowsScheduledTaskIo;
+
+fn run_scheduled_task_powershell(
+    script: &str,
+    task_path: &str,
+    task_name: &str,
+    error_context: &str,
+) -> Result<std::process::Output, String> {
+    let output =
+        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("WCLEANER_TASK_PATH", task_path)
+            .env("WCLEANER_TASK_NAME", task_name)
+            .output()
+            .map_err(|error| format!("failed to start PowerShell {error_context}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "PowerShell {error_context} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(output)
+}
+
+impl ScheduledTaskIo for WindowsScheduledTaskIo {
+    fn query_task_state(&mut self, task_path: &str, task_name: &str) -> Result<String, String> {
+        let output = run_scheduled_task_powershell(
+            "$task = Get-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -ErrorAction Stop; if (@($task).Count -ne 1) { Write-Error 'task identity is not unique'; exit 3 }; Write-Output $task.State.ToString()",
+            task_path,
+            task_name,
+            "scheduled task query",
+        )?;
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if state.is_empty() {
+            return Err(format!(
+                "scheduled task {task_path}{task_name} state query returned no state"
+            ));
+        }
+        Ok(state)
+    }
+
+    fn set_task_enabled(
+        &mut self,
+        task_path: &str,
+        task_name: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let verb = if enabled { "Enable" } else { "Disable" };
+        let script = format!(
+            "{verb}-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -ErrorAction Stop | Out-Null"
+        );
+        run_scheduled_task_powershell(
+            &script,
+            task_path,
+            task_name,
+            "scheduled task state change",
+        )?;
+        Ok(())
+    }
+}
+
 pub struct WindowsServiceConfigIo;
 
 impl ServiceConfigIo for WindowsServiceConfigIo {
@@ -6183,6 +6314,100 @@ mod registry_encoding_tests {
             "bad
 name"
         ));
+    }
+
+    struct MemoryScheduledTasks {
+        states: std::collections::BTreeMap<(String, String), String>,
+        set_calls: Vec<(String, String, bool)>,
+    }
+
+    impl ScheduledTaskIo for MemoryScheduledTasks {
+        fn query_task_state(&mut self, task_path: &str, task_name: &str) -> Result<String, String> {
+            self.states
+                .get(&(task_path.into(), task_name.into()))
+                .cloned()
+                .ok_or_else(|| "task not found".into())
+        }
+
+        fn set_task_enabled(
+            &mut self,
+            task_path: &str,
+            task_name: &str,
+            enabled: bool,
+        ) -> Result<(), String> {
+            let key = (task_path.into(), task_name.into());
+            if !self.states.contains_key(&key) {
+                return Err("task not found".into());
+            }
+            self.set_calls
+                .push((task_path.into(), task_name.into(), enabled));
+            self.states
+                .insert(key, if enabled { "Ready" } else { "Disabled" }.into());
+            Ok(())
+        }
+    }
+
+    fn memory_task(state: &str) -> MemoryScheduledTasks {
+        MemoryScheduledTasks {
+            states: [((r"\Fixture\".into(), "FixtureTask".into()), state.into())]
+                .into_iter()
+                .collect(),
+            set_calls: vec![],
+        }
+    }
+
+    #[test]
+    fn scheduled_task_disable_round_trips_and_records_original_state() {
+        let mut io = memory_task("Ready");
+        let result =
+            crate::change_scheduled_task_enabled(&mut io, r"\Fixture\", "FixtureTask", false)
+                .unwrap();
+        assert_eq!(result["changed"], serde_json::json!(true));
+        assert_eq!(result["original_state"], serde_json::json!("Ready"));
+        assert_eq!(result["verified_state"], serde_json::json!("Disabled"));
+        assert_eq!(
+            io.set_calls,
+            vec![(r"\Fixture\".into(), "FixtureTask".into(), false)]
+        );
+    }
+
+    #[test]
+    fn scheduled_task_noop_when_already_in_desired_state() {
+        let mut io = memory_task("Disabled");
+        let result =
+            crate::change_scheduled_task_enabled(&mut io, r"\Fixture\", "FixtureTask", false)
+                .unwrap();
+        assert_eq!(
+            result["status"],
+            serde_json::json!("already_in_desired_state")
+        );
+        assert!(io.set_calls.is_empty());
+    }
+
+    #[test]
+    fn protected_scheduled_task_state_change_is_refused_before_query() {
+        let mut io = memory_task("Ready");
+        io.states.insert(
+            (r"\Microsoft\Windows\Defender\".into(), "Scan".into()),
+            "Ready".into(),
+        );
+        let error = crate::change_scheduled_task_enabled(
+            &mut io,
+            r"\Microsoft\Windows\Defender\",
+            "Scan",
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("protected"));
+        assert!(io.set_calls.is_empty());
+    }
+
+    #[test]
+    fn scheduled_task_identities_reject_control_and_separator_names() {
+        assert!(valid_scheduled_task_identity(r"\Fixture\", "Fixture Task"));
+        assert!(!valid_scheduled_task_identity(r"\Fixture\", ""));
+        assert!(!valid_scheduled_task_identity("", "Fixture"));
+        assert!(!valid_scheduled_task_identity(r"\Fixture\", "bad/name"));
     }
 
     #[test]

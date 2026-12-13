@@ -150,6 +150,11 @@ pub enum CleanupTarget {
         service_name: String,
         desired_start_type: u32,
     },
+    ScheduledTaskState {
+        task_path: String,
+        task_name: String,
+        desired_enabled: bool,
+    },
     BrowserProfileCategoryCleanup {
         browser: String,
         profile_id: String,
@@ -328,6 +333,12 @@ pub enum PrivilegedOperation {
         service_name: String,
         desired_start_type: u32,
     },
+    SetScheduledTaskEnabled {
+        operation_id: OperationId,
+        task_path: String,
+        task_name: String,
+        desired_enabled: bool,
+    },
     CleanBrowserProfileCategory {
         operation_id: OperationId,
         browser: String,
@@ -386,6 +397,7 @@ impl PrivilegedOperation {
             | Self::RemoveStartupEntry { operation_id, .. }
             | Self::RemoveStartupFolderEntry { operation_id, .. }
             | Self::SetServiceStartType { operation_id, .. }
+            | Self::SetScheduledTaskEnabled { operation_id, .. }
             | Self::CleanBrowserProfileCategory { operation_id, .. }
             | Self::SecurelyDeletePath { operation_id, .. }
             | Self::TerminateProcess { operation_id, .. }
@@ -483,6 +495,38 @@ pub fn validate_privileged_request(
                         if approved_key.eq_ignore_ascii_case(key_path)
                             && approved_value == value_name
                             && approved_view == view
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::SetScheduledTaskEnabled {
+            task_path,
+            task_name,
+            desired_enabled,
+            ..
+        } => {
+            if task_path.is_empty()
+                || task_name.is_empty()
+                || task_path.len() > 512
+                || task_name.len() > 512
+                || task_path.chars().any(|character| character.is_control())
+                || task_name.chars().any(|character| character.is_control())
+                || task_name.contains(['/', '\\'])
+            {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::ScheduledTaskState {
+                        task_path: approved_path,
+                        task_name: approved_name,
+                        desired_enabled: approved_enabled
+                    } if approved_path.eq_ignore_ascii_case(task_path)
+                        && approved_name == task_name
+                        && approved_enabled == desired_enabled
                 )
             });
             if !approved {
@@ -1180,6 +1224,58 @@ mod tests {
         );
         assert_eq!(
             validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn scheduled_task_operation_requires_exact_approved_task() {
+        let mut plan = plan(AccountScope::Machine);
+        plan.module = Module::Autoruns;
+        plan.targets = vec![CleanupTarget::ScheduledTaskState {
+            task_path: r"\Fixture\".into(),
+            task_name: "FixtureTask".into(),
+            desired_enabled: false,
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::SetScheduledTaskEnabled {
+                operation_id: plan.id.clone(),
+                task_path: r"\Fixture\".into(),
+                task_name: "FixtureTask".into(),
+                desired_enabled: false,
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+
+        let wrong_state = request_for(
+            &plan,
+            PrivilegedOperation::SetScheduledTaskEnabled {
+                operation_id: plan.id.clone(),
+                task_path: r"\Fixture\".into(),
+                task_name: "FixtureTask".into(),
+                desired_enabled: true,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&wrong_state),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+
+        let invalid_name = request_for(
+            &plan,
+            PrivilegedOperation::SetScheduledTaskEnabled {
+                operation_id: plan.id.clone(),
+                task_path: r"\Fixture\".into(),
+                task_name: "bad/name".into(),
+                desired_enabled: false,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&invalid_name),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
     }

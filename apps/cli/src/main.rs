@@ -205,6 +205,20 @@ enum AutorunsCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
+    TaskSetEnabled {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, required_unless_present = "disable", conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -4081,6 +4095,55 @@ fn run() -> anyhow::Result<()> {
             print_operation_output(&serde_json::json!({
                 "startup_id": startup_id,
                 "added": true,
+                "execution": report,
+            }))?;
+        }
+        Command::Autoruns {
+            command:
+                AutorunsCommand::TaskSetEnabled {
+                    path,
+                    name,
+                    enable,
+                    disable: _,
+                    approve,
+                    database,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "scheduled task state changes require --approve after reviewing the exact task path, name, and desired state",
+                ));
+            }
+            if let Some(reason) = wcleaner_windows::scheduled_task_protection_reason(&path, &name) {
+                return Err(target_invalid(format!(
+                    "scheduled task {path}{name} is protected as {reason}; state changes are refused"
+                )));
+            }
+            let task_file = std::path::Path::new(r"C:\Windows\System32\Tasks")
+                .join(path.trim_matches('\\'))
+                .join(&name);
+            if !task_file.is_file() {
+                return Err(target_invalid(format!(
+                    "scheduled task definition was not found at {}",
+                    task_file.display()
+                )));
+            }
+            let desired_enabled = enable;
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::Autoruns,
+                vec![wcleaner_core::CleanupTarget::ScheduledTaskState {
+                    task_path: path.clone(),
+                    task_name: name.clone(),
+                    desired_enabled,
+                }],
+                &database,
+                "scheduled-task-state",
+                wcleaner_core::AccountScope::Machine,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "task_path": path,
+                "task_name": name,
+                "desired_enabled": desired_enabled,
                 "execution": report,
             }))?;
         }

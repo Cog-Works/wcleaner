@@ -70,3 +70,5 @@ The same machine-readable failure classification now applies to secure erasure, 
 `history export --format html|xls` produces escaped spreadsheet/HTML tables using the same formula and HTML escaping as inventory export.
 
 `autoruns service-set-start-type --name <service> --start-type automatic|manual|disabled --approve` changes a non-protected service start type through the typed elevated worker with original-state capture and post-change verification.
+
+`autoruns task-set-enabled --path <path> --name <name> --enable|--disable --approve` enables or disables a non-protected scheduled task through the typed elevated worker with original-state capture and post-change verification.

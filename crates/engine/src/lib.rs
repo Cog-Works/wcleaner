@@ -502,6 +502,16 @@ fn privileged_delete_operation_for_target(
             registry_view: registry_view.clone(),
             expected_enabled: *expected_enabled,
         }),
+        CleanupTarget::ScheduledTaskState {
+            task_path,
+            task_name,
+            desired_enabled,
+        } => Ok(PrivilegedOperation::SetScheduledTaskEnabled {
+            operation_id: operation_id.into(),
+            task_path: task_path.clone(),
+            task_name: task_name.clone(),
+            desired_enabled: *desired_enabled,
+        }),
         CleanupTarget::ServiceStartType {
             service_name,
             desired_start_type,
