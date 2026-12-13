@@ -60,3 +60,22 @@ Batch vendor execution now journals each package independently and continues to 
 
 
 Quick Uninstall interactive fallback: `uninstall execute-vendor --prefer-quiet --interactive-fallback` first runs documented quiet vendor commands; if any item fails (without cancellation of the batch or a reboot-required stop), the failed install entries are extracted from the journaled operation and re-run in a separate journaled operation without quiet flags so the vendor's interactive flow can complete. Fallback never retries reboot-pending or operator-cancelled batches, runs only entries that actually failed, and is journaled as its own operation with its own restore-point preflight. Worker failure detail carries the vendor exit code, so cancellation-like exits (1602 operator-cancelled, 1223 user-cancelled) are excluded from fallback retry even when `--interactive-fallback` is set. Adapter evidence covers exact failed-stable-ID extraction excluding unrelated non-install targets. Real vendor fallback behavior requires disposable VM fixtures.
+
+
+## End-to-end live evidence (Windows Server 2022 x64, elevated, synthetic application)
+
+A complete Revo-style pipeline was executed against a synthetic application on this platform. Setup: a synthetic uninstaller executable (compiled for the test, records a marker file when run and exits 0), a registered HKCU uninstall entry `WCleanerFxApp` with uninstall/quiet-uninstall strings, and an install directory with two owned files.
+
+Pipeline evidence (`uninstall execute --approve --approve-automatic-cleanup --intensity advanced`):
+
+1. Vendor stage completed 1 item through the real elevated worker; the marker file proved the synthetic uninstaller process actually executed.
+2. The sloppy-vendor case was exercised: the synthetic uninstaller deliberately did not remove its own registry entry, so post-uninstall scanning had real leftovers to find.
+3. Post-uninstall scan reported 3 file candidates and 1 registry candidate; automatic selection chose exactly 2 targets: the install directory and the orphaned uninstall registry key.
+4. Cleanup completed 2 items with journaled backup-before-delete for both targets.
+5. Post-state verified independently: uninstall registry key absent, install directory absent, inventory no longer listing the application.
+6. Negative controls survived byte-exact: the uninstaller executable, its pdb, and the marker file adjacent to (outside) the install directory were untouched.
+7. Restore round-trip: `backup restore-file` restored the install directory with both files byte-identical; `backup restore-registry` restored the HKCU uninstall key with `DisplayName` verified via PowerShell.
+
+Restore point preflight honestly reported `unavailable` because this Windows Server host lacks the System Restore module (os error 126); the run proceeded only because `--allow-restore-point-unavailable` was explicit. This is correct honest behavior, not a pass.
+
+Still unverified: real vendor uninstallers (MSI/InstallShield/Inno), restart-pending mid-batch resume on a real reboot, standard-user UAC prompt/denial paths, cancellation mid-vendor-run.
