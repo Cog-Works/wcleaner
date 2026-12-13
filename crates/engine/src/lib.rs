@@ -45,13 +45,14 @@ impl ItemExecutor for QuarantineExecutor<'_> {
             CleanupTarget::File { path } | CleanupTarget::Directory { path } => path,
             _ => return Err("quarantine executor supports file and directory targets only".into()),
         };
-        let manifest = wcleaner_backup::quarantine_path(
+        let manifest = wcleaner_backup::quarantine_path_with_security(
             std::path::Path::new(path),
             self.vault,
             self.operation_id,
             target,
             self.now_epoch_seconds,
             &WindowsDiskSpaceProbe,
+            Some(&wcleaner_windows::WindowsSecurityMetadataIo),
         )
         .map_err(|error| error.to_string())?;
         serde_json::to_value(&manifest).map_err(|error| error.to_string())
@@ -355,7 +356,13 @@ mod tests {
         assert!(!source.exists());
         let backup_id = result["backup_id"].as_str().unwrap();
         wcleaner_backup::verify_backup(&vault, backup_id).unwrap();
-        wcleaner_backup::restore_backup(&vault, backup_id, None).unwrap();
+        wcleaner_backup::restore_backup_with_security(
+            &vault,
+            backup_id,
+            None,
+            Some(&wcleaner_windows::WindowsSecurityMetadataIo),
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "fixture");
     }
 }

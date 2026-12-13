@@ -50,6 +50,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             "detail": format!("backup vault protection failed: {error}")
         });
     }
+    let security_io = wcleaner_windows::WindowsSecurityMetadataIo;
     let result = match &request.operation {
         PrivilegedOperation::CreateRestorePoint { operation_id } => {
             wcleaner_windows::create_uninstall_restore_point(&format!(
@@ -106,13 +107,14 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
         }
         PrivilegedOperation::QuarantineFile { operation_id, path } => {
             let target = file_target_for_path(path);
-            wcleaner_backup::quarantine_path(
+            wcleaner_backup::quarantine_path_with_security(
                 std::path::Path::new(path),
                 &vault,
                 operation_id,
                 &target,
                 request.now_epoch_seconds,
                 &WorkerDiskSpaceProbe,
+                Some(&security_io),
             )
             .map(|manifest| serde_json::json!({"file_backup": manifest}))
             .map_err(|error| error.to_string())
@@ -131,9 +133,14 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     }
                 });
             verification.and_then(|()| {
-                wcleaner_backup::restore_backup(&vault, backup_id, None)
-                    .map(|manifest| serde_json::json!({"restored_file_backup": manifest.backup_id}))
-                    .map_err(|error| error.to_string())
+                wcleaner_backup::restore_backup_with_security(
+                    &vault,
+                    backup_id,
+                    None,
+                    Some(&security_io),
+                )
+                .map(|manifest| serde_json::json!({"restored_file_backup": manifest.backup_id}))
+                .map_err(|error| error.to_string())
             })
         }
         _ => {

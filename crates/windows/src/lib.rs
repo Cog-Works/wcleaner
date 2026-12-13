@@ -1813,6 +1813,163 @@ fn ipc_random_hex(byte_count: usize) -> Result<String, ElevatedIpcError> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+pub struct WindowsSecurityMetadataIo;
+
+impl wcleaner_backup::SecurityMetadataIo for WindowsSecurityMetadataIo {
+    fn capture_security_descriptor(&self, path: &std::path::Path) -> Result<String, String> {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            SE_FILE_OBJECT,
+        };
+        use windows::Win32::Security::{
+            DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR,
+        };
+        use windows::core::{PCWSTR, PWSTR};
+
+        let security_information =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let path_wide = registry_wide(&path.to_string_lossy());
+        let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        // SAFETY: `path_wide` is null-terminated UTF-16 and outlives the call.
+        // `descriptor` is a valid output pointer. On success the descriptor is
+        // a LocalAlloc allocation released below.
+        let result = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(path_wide.as_ptr()),
+                SE_FILE_OBJECT,
+                security_information,
+                None,
+                None,
+                None,
+                None,
+                &mut descriptor,
+            )
+        };
+        if result.0 != 0 {
+            return Err(std::io::Error::from_raw_os_error(result.0 as i32).to_string());
+        }
+        let mut sddl = PWSTR(std::ptr::null_mut());
+        // SAFETY: `descriptor` is valid until it is freed. `sddl` is a valid
+        // output pointer for another LocalAlloc allocation.
+        let conversion = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                1,
+                security_information,
+                &mut sddl,
+                None,
+            )
+        };
+        if let Err(error) = conversion {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            }
+            return Err(error.to_string());
+        }
+        // SAFETY: `sddl` points to a null-terminated UTF-16 string allocated by
+        // the conversion API. It is copied into an owned Rust string before the
+        // allocation is released.
+        let value = unsafe { sddl.to_string() }.map_err(|error| error.to_string())?;
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sddl.0.cast())));
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        Ok(value)
+    }
+
+    fn apply_security_descriptor(&self, path: &std::path::Path, sddl: &str) -> Result<(), String> {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT,
+            SetNamedSecurityInfoW,
+        };
+        use windows::Win32::Security::{
+            ACL, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+            GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID,
+        };
+        use windows::core::BOOL;
+        use windows::core::PCWSTR;
+
+        let sddl_wide = registry_wide(sddl);
+        let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        // SAFETY: `sddl_wide` is null-terminated UTF-16 and outlives the call.
+        // `descriptor` is a valid output pointer whose LocalAlloc allocation is
+        // released after the component pointers it owns are no longer needed.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .map_err(|error| error.to_string())?;
+
+        let mut owner = PSID(std::ptr::null_mut());
+        let mut owner_defaulted = BOOL(0);
+        let mut group = PSID(std::ptr::null_mut());
+        let mut group_defaulted = BOOL(0);
+        let mut dacl_present = BOOL(0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted = BOOL(0);
+        // SAFETY: `descriptor` is valid and each output pointer references a
+        // distinct valid variable. Returned owner/group/DACL pointers borrow
+        // memory owned by `descriptor`, which remains alive until after
+        // SetNamedSecurityInfoW returns.
+        let component_result = unsafe {
+            GetSecurityDescriptorOwner(descriptor, &mut owner, &mut owner_defaulted)
+                .and_then(|_| {
+                    GetSecurityDescriptorGroup(descriptor, &mut group, &mut group_defaulted)
+                })
+                .and_then(|_| {
+                    GetSecurityDescriptorDacl(
+                        descriptor,
+                        &mut dacl_present,
+                        &mut dacl,
+                        &mut dacl_defaulted,
+                    )
+                })
+        };
+        if let Err(error) = component_result {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            }
+            return Err(error.to_string());
+        }
+
+        let path_wide = registry_wide(&path.to_string_lossy());
+        // SAFETY: `path_wide` is null-terminated UTF-16 and owner/group/DACL
+        // pointers borrow the still-live converted security descriptor. A null
+        // DACL with dacl_present false is passed as None; otherwise the valid
+        // ACL pointer is passed.
+        let result = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR(path_wide.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(owner),
+                Some(group),
+                if dacl_present.0 != 0 {
+                    Some(dacl.cast_const())
+                } else {
+                    None
+                },
+                None,
+            )
+        };
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        if result.0 != 0 {
+            return Err(std::io::Error::from_raw_os_error(result.0 as i32).to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum VaultSecurityError {
     #[error("failed to create backup vault: {0}")]
@@ -1923,6 +2080,7 @@ fn restrict_directory_to_system_and_administrators(
 #[cfg(test)]
 mod registry_encoding_tests {
     use super::*;
+    use wcleaner_backup::SecurityMetadataIo;
 
     #[test]
     fn string_encoding_has_one_terminator_and_multi_string_has_two() {
@@ -1976,6 +2134,66 @@ mod registry_encoding_tests {
         assert_eq!(first.len(), 64);
         assert_ne!(first, second);
         assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn security_metadata_round_trips_owner_group_and_dacl_sddl() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("metadata.txt");
+        std::fs::write(&file, "data").unwrap();
+        let io = WindowsSecurityMetadataIo;
+        let sddl = io.capture_security_descriptor(&file).unwrap();
+        assert!(sddl.starts_with("O:"));
+        assert!(sddl.contains("D:"));
+        io.apply_security_descriptor(&file, &sddl).unwrap();
+        let applied = io.capture_security_descriptor(&file).unwrap();
+        io.apply_security_descriptor(&file, &applied).unwrap();
+        assert_eq!(io.capture_security_descriptor(&file).unwrap(), applied);
+    }
+
+    #[test]
+    fn windows_file_backup_round_trips_security_metadata_on_disposable_fixture() {
+        struct AllowSpace;
+        impl wcleaner_backup::DiskSpaceProbe for AllowSpace {
+            fn ensure_free_space(
+                &self,
+                _vault: &std::path::Path,
+                _required_bytes: u64,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("secured-fixture.txt");
+        std::fs::write(&source, "sensitive synthetic data").unwrap();
+        let vault = temp.path().join("vault");
+        let target = wcleaner_core::CleanupTarget::File {
+            path: source.display().to_string(),
+        };
+        let manifest = wcleaner_backup::quarantine_path_with_security(
+            &source,
+            &vault,
+            "op-security-fixture",
+            &target,
+            10,
+            &AllowSpace,
+            Some(&WindowsSecurityMetadataIo),
+        )
+        .unwrap();
+        assert!(manifest.root_security_descriptor_sddl.is_some());
+        assert!(!source.exists());
+        wcleaner_backup::restore_backup_with_security(
+            &vault,
+            &manifest.backup_id,
+            None,
+            Some(&WindowsSecurityMetadataIo),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "sensitive synthetic data"
+        );
     }
 
     #[test]

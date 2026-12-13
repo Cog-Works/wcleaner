@@ -2,7 +2,6 @@ pub mod registry;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -41,6 +40,8 @@ pub enum BackupError {
     MissingBackup,
     #[error("insufficient backup space: {0}")]
     InsufficientSpace(String),
+    #[error("security metadata backup failed: {0}")]
+    SecurityMetadata(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -50,6 +51,8 @@ pub struct BackupEntry {
     pub size_bytes: u64,
     pub sha256: Option<String>,
     pub readonly: bool,
+    #[serde(default)]
+    pub security_descriptor_sddl: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -61,6 +64,8 @@ pub struct BackupManifest {
     pub original_path: String,
     pub original_is_directory: bool,
     pub entries: Vec<BackupEntry>,
+    #[serde(default)]
+    pub root_security_descriptor_sddl: Option<String>,
     pub created_epoch_seconds: u64,
 }
 
@@ -84,6 +89,23 @@ pub trait DiskSpaceProbe {
     fn ensure_free_space(&self, vault: &Path, required_bytes: u64) -> Result<(), String>;
 }
 
+pub trait SecurityMetadataIo {
+    fn capture_security_descriptor(&self, path: &Path) -> Result<String, String>;
+    fn apply_security_descriptor(&self, path: &Path, sddl: &str) -> Result<(), String>;
+}
+
+fn capture_security_descriptor(
+    security_io: Option<&dyn SecurityMetadataIo>,
+    path: &Path,
+) -> Result<Option<String>, BackupError> {
+    security_io
+        .map(|io| {
+            io.capture_security_descriptor(path)
+                .map_err(BackupError::SecurityMetadata)
+        })
+        .transpose()
+}
+
 pub fn quarantine_path(
     source: &Path,
     vault: &Path,
@@ -91,6 +113,26 @@ pub fn quarantine_path(
     item_key_seed: &wcleaner_core::CleanupTarget,
     now_epoch_seconds: u64,
     disk_space_probe: &dyn DiskSpaceProbe,
+) -> Result<BackupManifest, BackupError> {
+    quarantine_path_with_security(
+        source,
+        vault,
+        operation_id,
+        item_key_seed,
+        now_epoch_seconds,
+        disk_space_probe,
+        None,
+    )
+}
+
+pub fn quarantine_path_with_security(
+    source: &Path,
+    vault: &Path,
+    operation_id: &str,
+    item_key_seed: &wcleaner_core::CleanupTarget,
+    now_epoch_seconds: u64,
+    disk_space_probe: &dyn DiskSpaceProbe,
+    security_io: Option<&dyn SecurityMetadataIo>,
 ) -> Result<BackupManifest, BackupError> {
     let item_key = operation_item_key(item_key_seed)?;
     let backup_id = stable_hex_digest(format!("{operation_id}:{item_key}").as_bytes());
@@ -118,11 +160,18 @@ pub fn quarantine_path(
     }
     fs::create_dir_all(&staging)?;
 
+    let root_security_descriptor_sddl = capture_security_descriptor(security_io, source)?;
     let mut entries = Vec::new();
     if source_meta.is_dir() {
-        copy_directory_verified(source, &staging.join("content"), &mut entries)?;
+        copy_directory_verified(source, &staging.join("content"), &mut entries, security_io)?;
     } else if source_meta.is_file() {
-        copy_file_verified(source, &staging.join("content"), "content", &mut entries)?;
+        copy_file_verified(
+            source,
+            &staging.join("content"),
+            "content",
+            &mut entries,
+            security_io,
+        )?;
     } else {
         return Err(BackupError::LinkNotSupported(source.display().to_string()));
     }
@@ -135,6 +184,7 @@ pub fn quarantine_path(
         original_path: source.display().to_string(),
         original_is_directory: source_meta.is_dir(),
         entries,
+        root_security_descriptor_sddl,
         created_epoch_seconds: now_epoch_seconds,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
@@ -162,6 +212,15 @@ pub fn restore_backup(
     backup_id: &str,
     restore_destination: Option<&Path>,
 ) -> Result<BackupManifest, BackupError> {
+    restore_backup_with_security(vault, backup_id, restore_destination, None)
+}
+
+pub fn restore_backup_with_security(
+    vault: &Path,
+    backup_id: &str,
+    restore_destination: Option<&Path>,
+    security_io: Option<&dyn SecurityMetadataIo>,
+) -> Result<BackupManifest, BackupError> {
     let manifest = BackupManifest::load(vault, backup_id)?;
     let root = backup_root(vault, backup_id);
     verify_backup_entries(&root, &manifest.entries)?;
@@ -180,15 +239,19 @@ pub fn restore_backup(
         fs::create_dir_all(parent)?;
     }
 
-    let mut directories = BTreeSet::new();
+    let mut directories = Vec::new();
     for entry in &manifest.entries {
         if entry.is_directory {
-            directories.insert(entry.relative_path.clone());
+            directories.push((
+                entry.relative_path.clone(),
+                entry.security_descriptor_sddl.clone(),
+            ));
         }
     }
-    for relative in directories {
-        fs::create_dir_all(destination.join(Path::new(&relative)))?;
+    for (relative, _) in &directories {
+        fs::create_dir_all(destination.join(Path::new(relative)))?;
     }
+    let mut security_restores = Vec::new();
     for entry in manifest.entries.iter().filter(|entry| !entry.is_directory) {
         let source = if entry.relative_path == "content" {
             root.join("content")
@@ -214,6 +277,24 @@ pub fn restore_backup(
             let mut permissions = fs::metadata(&target)?.permissions();
             permissions.set_readonly(true);
             fs::set_permissions(&target, permissions)?;
+        }
+        if let Some(sddl) = &entry.security_descriptor_sddl {
+            security_restores.push((target, sddl.clone()));
+        }
+    }
+    for (relative, sddl) in directories {
+        if let Some(sddl) = sddl {
+            security_restores.push((destination.join(Path::new(&relative)), sddl));
+        }
+    }
+    if let Some(sddl) = &manifest.root_security_descriptor_sddl {
+        security_restores.push((destination.clone(), sddl.clone()));
+    }
+    if let Some(io) = security_io {
+        security_restores.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+        for (path, sddl) in security_restores {
+            io.apply_security_descriptor(&path, &sddl)
+                .map_err(BackupError::SecurityMetadata)?;
         }
     }
     Ok(manifest)
@@ -271,6 +352,7 @@ fn copy_directory_verified(
     source: &Path,
     destination: &Path,
     entries: &mut Vec<BackupEntry>,
+    security_io: Option<&dyn SecurityMetadataIo>,
 ) -> Result<(), BackupError> {
     fs::create_dir_all(destination)?;
     for item in WalkDir::new(source).follow_links(false) {
@@ -296,6 +378,7 @@ fn copy_directory_verified(
         if metadata.is_dir() {
             fs::create_dir_all(destination.join(&relative))?;
             entries.push(BackupEntry {
+                security_descriptor_sddl: capture_security_descriptor(security_io, item.path())?,
                 relative_path: relative,
                 is_directory: true,
                 size_bytes: 0,
@@ -308,6 +391,7 @@ fn copy_directory_verified(
                 &destination.join(&relative),
                 &relative,
                 entries,
+                security_io,
             )?;
         }
     }
@@ -319,6 +403,7 @@ fn copy_file_verified(
     destination: &Path,
     relative: &str,
     entries: &mut Vec<BackupEntry>,
+    security_io: Option<&dyn SecurityMetadataIo>,
 ) -> Result<(), BackupError> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
@@ -333,6 +418,7 @@ fn copy_file_verified(
     }
     let metadata = fs::metadata(source)?;
     entries.push(BackupEntry {
+        security_descriptor_sddl: capture_security_descriptor(security_io, source)?,
         relative_path: relative.into(),
         is_directory: false,
         size_bytes: metadata.len(),
@@ -435,10 +521,61 @@ mod tests {
         }
     }
 
+    struct RecordingSecurityIo {
+        applied: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl SecurityMetadataIo for RecordingSecurityIo {
+        fn capture_security_descriptor(&self, path: &Path) -> Result<String, String> {
+            Ok(format!("D:(A;;FA;;;WD)::{}", path.display()))
+        }
+
+        fn apply_security_descriptor(&self, path: &Path, sddl: &str) -> Result<(), String> {
+            self.applied
+                .lock()
+                .unwrap()
+                .push((path.display().to_string(), sddl.into()));
+            Ok(())
+        }
+    }
+
     fn target(path: &Path) -> CleanupTarget {
         CleanupTarget::File {
             path: path.display().to_string(),
         }
+    }
+
+    #[test]
+    fn quarantine_manifest_records_and_restores_security_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("secured.txt");
+        fs::write(&source, "sensitive").unwrap();
+        let vault = temp.path().join("vault");
+        let security_io = RecordingSecurityIo {
+            applied: std::sync::Mutex::new(Vec::new()),
+        };
+        let manifest = quarantine_path_with_security(
+            &source,
+            &vault,
+            "op-secure",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+            Some(&security_io),
+        )
+        .unwrap();
+        assert!(manifest.root_security_descriptor_sddl.is_some());
+        assert_eq!(
+            manifest.entries[0].security_descriptor_sddl,
+            manifest.root_security_descriptor_sddl
+        );
+        restore_backup_with_security(&vault, &manifest.backup_id, None, Some(&security_io))
+            .unwrap();
+        let applied = security_io.applied.lock().unwrap();
+        assert_eq!(applied.len(), 2);
+        assert!(applied.iter().all(|(path, sddl)| {
+            path == &source.display().to_string() && sddl.contains("D:(A;;FA;;;WD)")
+        }));
     }
 
     #[test]
