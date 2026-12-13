@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -147,6 +148,8 @@ pub enum CatalogError {
     ImmutableConflict(String),
     #[error("no usable signed catalog index is cached")]
     NoUsableIndex,
+    #[error("catalog signing key generation failed")]
+    KeyGeneration,
 }
 
 impl TrustedKeys {
@@ -196,6 +199,14 @@ pub fn trusted_key_from_hex(
         valid_from_epoch_seconds,
         valid_until_epoch_seconds,
     })
+}
+
+pub fn generate_signing_seed() -> Result<[u8; 32], CatalogError> {
+    let mut seed = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| CatalogError::KeyGeneration)?;
+    Ok(seed)
 }
 
 pub fn signing_key_from_seed_hex(seed_hex: &str) -> Result<CatalogSigningKey, CatalogError> {

@@ -14,7 +14,10 @@ WC-54 adds `wcleaner-catalog-pipeline`, plus the checked-in target selection in 
 - Static publishing into `index.json` plus immutable `bundles/<sha256>.json` objects. Publishing sorts records deterministically, validates the resulting WC-55 bundle, carries signed `revoked_record_ids`, signs the index with an offline Ed25519 key, and writes through sibling temporary files.
 - CLI tools:
   - `wcleaner-catalog-target-matrix --matrix catalog/target-matrix.json`
+  - `wcleaner-catalog-keygen --key-id catalog-YYYY --seed-out offline-seed.hex --public-out catalog-public-key.txt`
   - `wcleaner-catalog-publisher --manifest production.json --output static-catalog --signing-key-file offline-seed.hex --key-id catalog-YYYY`
+
+`wcleaner-catalog-keygen` generates a random 32-byte Ed25519 seed locally, writes it in the publisher-compatible hex format, refuses to overwrite existing key files, and writes a `key-id=verifying-key-hex` public line suitable for controlled trust distribution. The seed is private signing material and must remain offline.
 
 `pinned-at-capture` in the target matrix is a capture-slot placeholder, not a claim that an application was captured. A production manifest must replace it with the exact captured version and evidence hashes.
 
