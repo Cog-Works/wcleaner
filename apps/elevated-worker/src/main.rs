@@ -1,6 +1,6 @@
 use anyhow::Context;
 use std::io::{BufRead, Write};
-use wcleaner_core::PrivilegedOperation;
+use wcleaner_core::{PrivilegedRequest, validate_privileged_request};
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -16,15 +16,21 @@ fn main() -> anyhow::Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<PrivilegedOperation>(&line) {
-            Ok(operation) => serde_json::json!({
-                "status": "unsupported",
-                "operation": operation,
-                "detail": "operation execution is not implemented yet"
-            }),
+        let response = match serde_json::from_str::<PrivilegedRequest>(&line) {
+            Ok(request) => match validate_privileged_request(&request) {
+                Ok(()) => serde_json::json!({
+                    "status": "unsupported",
+                    "operation": request.operation,
+                    "detail": "operation execution is not implemented yet"
+                }),
+                Err(error) => serde_json::json!({
+                    "status": "rejected",
+                    "detail": format!("privileged request failed validation: {error:?}")
+                }),
+            },
             Err(error) => serde_json::json!({
                 "status": "rejected",
-                "detail": format!("invalid typed operation: {error}")
+                "detail": format!("invalid typed privileged request: {error}")
             }),
         };
         writeln!(stdout, "{response}").context("failed to write worker response")?;

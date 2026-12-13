@@ -49,7 +49,7 @@ WCleaner separates discovery, preview, approval, execution, and recovery. GUI an
 
 ## Worker boundary
 
-The elevated worker is a short-lived process bound to one requesting user and one approved operation. Its input is a typed `PrivilegedOperation` such as `CreateRestorePoint`, `BackupRegistryKey`, `QuarantineFile`, or `DeleteApprovedTargets`. It has no representation for a command shell and therefore cannot become a generic elevated execution service.
+The elevated worker is a short-lived process bound to one requesting user and one approved operation. Its input is a typed `PrivilegedRequest` containing the canonical plan, approval, executing-user SID, and a typed `PrivilegedOperation` such as `CreateRestorePoint`, `BackupRegistryKey`, `QuarantineFile`, or `DeleteApprovedTargets`. Every operation carries the approved operation ID; validation rejects expired approvals, wrong users, changed plans, operation-ID mismatches, and file/registry targets outside the approved target set. It has no representation for a command shell and therefore cannot become a generic elevated execution service.
 
 Worker requests must fail closed when:
 
