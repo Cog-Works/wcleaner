@@ -1334,15 +1334,24 @@ fn validate_registry_delete_path(key_path: &str) -> Result<(), RegistryDeleteErr
 
 pub fn delete_registry_key(view: &RegistryView, key_path: &str) -> Result<(), RegistryDeleteError> {
     validate_registry_delete_path(key_path)?;
+    match open_registry_path_raw(view, key_path, false) {
+        Ok(_) => {}
+        Err(error) if registry_error_is_not_found(&error) => return Ok(()),
+        Err(error) => return Err(RegistryDeleteError::Delete(error.to_string())),
+    }
     let normalized = key_path.replace('/', "\\").trim_matches('\\').to_string();
     let Some((parent_path, leaf)) = normalized.rsplit_once('\\') else {
         return Err(RegistryDeleteError::UnsafePath(key_path.into()));
     };
     let parent =
         open_registry_path_write(view, parent_path).map_err(RegistryDeleteError::Delete)?;
-    parent
-        .remove_tree(leaf)
-        .map_err(|error| RegistryDeleteError::Delete(error.to_string()))
+    parent.remove_tree(leaf).map_err(|error| {
+        if registry_error_is_not_found(&error) {
+            RegistryDeleteError::Delete("registry key disappeared before deletion".into())
+        } else {
+            RegistryDeleteError::Delete(error.to_string())
+        }
+    })
 }
 
 pub fn delete_registry_value(
@@ -1351,27 +1360,62 @@ pub fn delete_registry_value(
     value_name: &str,
 ) -> Result<(), RegistryDeleteError> {
     validate_registry_delete_path(key_path)?;
+    let readable = match open_registry_path_raw(view, key_path, false) {
+        Ok(key) => key,
+        Err(error) if registry_error_is_not_found(&error) => return Ok(()),
+        Err(error) => return Err(RegistryDeleteError::Delete(error.to_string())),
+    };
+    let mut values = readable
+        .values()
+        .map_err(|error| RegistryDeleteError::Delete(error.to_string()))?;
+    if !values.any(|(name, _)| name.eq_ignore_ascii_case(value_name)) {
+        return Ok(());
+    }
     let key = open_registry_path_write(view, key_path).map_err(RegistryDeleteError::Delete)?;
-    key.remove_value(value_name)
-        .map_err(|error| RegistryDeleteError::Delete(error.to_string()))
+    key.remove_value(value_name).map_err(|error| {
+        if registry_error_is_not_found(&error) {
+            RegistryDeleteError::Delete("registry value disappeared before deletion".into())
+        } else {
+            RegistryDeleteError::Delete(error.to_string())
+        }
+    })
+}
+
+fn registry_error_is_not_found(error: &windows_result::Error) -> bool {
+    // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND=2) and ERROR_PATH_NOT_FOUND=3.
+    matches!(error.code().0, -2147024894 | -2147024893)
 }
 
 fn open_registry_path_write(view: &RegistryView, key_path: &str) -> Result<Key, String> {
+    open_registry_path_raw(view, key_path, true).map_err(|error| error.to_string())
+}
+
+fn open_registry_path_raw(
+    view: &RegistryView,
+    key_path: &str,
+    write: bool,
+) -> windows_registry::Result<Key> {
     let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
     let (root, relative) = if let Some(relative) = normalized.strip_prefix("hklm\\") {
         (LOCAL_MACHINE, relative)
     } else if let Some(relative) = normalized.strip_prefix("hkcu\\") {
         (CURRENT_USER, relative)
     } else {
-        return Err("registry path must start with HKLM or HKCU".into());
+        return Err(windows_result::Error::new(
+            windows_result::HRESULT(-2147024809),
+            "registry path must start with HKLM or HKCU",
+        ));
     };
     let mut options = root.options();
-    options.read().write();
+    options.read();
+    if write {
+        options.write();
+    }
     match view {
         RegistryView::X64 => options.wow64_64(),
         RegistryView::X86 => options.wow64_32(),
     };
-    options.open(relative).map_err(|error| error.to_string())
+    options.open(relative)
 }
 
 fn registry_root_parts(key_path: &str) -> Result<(&'static windows_registry::Key, String), String> {
