@@ -41,3 +41,16 @@ Scheduled task enable/disable is implemented as a typed privileged operation: `a
 ## Service and scheduled task removal
 
 `autoruns service-remove --name <name> --approve` deletes a non-protected service through the approval/journal pipeline after capturing its binary path command and start type into the journaled result for recovery; services still stopping are honestly reported as `marked_for_deletion` rather than fully deleted. `autoruns task-remove --path <path> --name <name> --approve` exports the exact task definition XML into the journaled result before running fixed-script `Unregister-ScheduledTask` (identity passed only through environment variables) and verifies absence afterwards. Both re-check target existence and protection before mutation, refuse protected services, and require exact approved identities. Reversal for services is recreation from the captured configuration; reversal for tasks is re-registration from the journaled XML. Real removal round-trips require a disposable VM because both are machine startup changes.
+
+
+## Live round-trip evidence (Windows Server 2022 x64, elevated, synthetic entry)
+
+A synthetic `WCleanerFxTest` startup entry pointing at fixture-lab data completed the full real-registry lifecycle through the elevated worker:
+
+- `autoruns add` completed 1 item; the value was verified present in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with the exact fixture command.
+- `autoruns set-enabled --disable` completed 1 item; inventory then reported `enabled: false` with `disabled in StartupApproved` detail.
+- `autoruns set-enabled --enable` completed 1 item.
+- `autoruns remove` completed 1 item; the Run value verified absent afterwards, and the synthetic `StartupApproved` state entry was also gone — exact reversal, no residue.
+- Negative control evidence for these commands (missing approval exit 3, protected/unknown targets exit 4) was collected separately.
+
+Two real bugs were found and fixed through this evidence: repeated Ctrl-C handler registration failed any multi-scan CLI operation, and `write_registry_startup_entry` opened keys write-only but then enumerated values, which requires read access (`options.read().write()`). Elevated execution ran without an interactive UAC prompt because the shell itself was already elevated; standard-user UAC behavior remains separate evidence.

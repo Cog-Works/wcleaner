@@ -3640,7 +3640,7 @@ pub fn write_registry_startup_entry(
         return Err("startup key must start with HKLM or HKCU".into());
     };
     let mut options = root.options();
-    options.write().create();
+    options.read().write().create();
     match view {
         RegistryView::X64 => options.wow64_64(),
         RegistryView::X86 => options.wow64_32(),
