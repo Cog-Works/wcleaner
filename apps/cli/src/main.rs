@@ -1570,12 +1570,13 @@ fn run() -> anyhow::Result<()> {
                 }
             };
             let mut store = wcleaner_storage::Store::open(&database)?;
+            let cancellation = cli_cancellation_token()?;
             let vendor_report = wcleaner_engine::execute_vendor_uninstall_stage(
                 &mut store,
                 &vendor_plan,
                 &vendor_approval,
                 &mut vendor_executor,
-                &mut || false,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )?;
             if vendor_report.failed_items > 0
@@ -1602,7 +1603,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     cancel_after_entries: None,
-                    cancel_requested: None,
+                    cancel_requested: Some(cancellation.clone()),
                 });
             let registry_report = wcleaner_scanner::scan_registry_roots(
                 &wcleaner_windows::WindowsRegistryProvider,
@@ -1615,6 +1616,20 @@ fn run() -> anyhow::Result<()> {
                     cancel_after_entries: None,
                 },
             );
+            if file_report.cancelled || registry_report.cancelled {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "vendor": vendor_report,
+                        "cleanup": serde_json::Value::Null,
+                        "cleanup_skipped": true,
+                        "cancelled_before_cleanup": true,
+                    }))?
+                );
+                return Err(operation_cancelled(
+                    "post-uninstall scan was cancelled; cleanup mutation was not started",
+                ));
+            }
             let cleanup_targets =
                 wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
             let cleanup_target_count = cleanup_targets.len();
@@ -1652,7 +1667,7 @@ fn run() -> anyhow::Result<()> {
                     &cleanup_plan,
                     &cleanup_approval,
                     &mut cleanup_executor,
-                    &mut || false,
+                    &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                     cleanup_now,
                 )?)
             };
@@ -2289,12 +2304,13 @@ fn run() -> anyhow::Result<()> {
                 ));
             }
             let mut store = wcleaner_storage::Store::open(&database)?;
+            let cancellation = cli_cancellation_token()?;
             let report = wcleaner_engine::execute_plan(
                 &mut store,
                 &plan,
                 &approval,
                 &mut executor,
-                &mut || false,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3068,12 +3084,13 @@ fn run() -> anyhow::Result<()> {
             };
             let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let mut store = wcleaner_storage::Store::open(&database)?;
+            let cancellation = cli_cancellation_token()?;
             let report = wcleaner_engine::execute_plan(
                 &mut store,
                 &plan,
                 &approval,
                 &mut executor,
-                &mut || false,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3537,12 +3554,13 @@ fn run() -> anyhow::Result<()> {
                 expires_epoch_seconds: now + approval_seconds,
             };
             let mut executor = connect_elevated_executor(&plan, &approval, now)?;
+            let cancellation = cli_cancellation_token()?;
             let report = wcleaner_engine::resume_interrupted_operation(
                 &mut store,
                 &operation_id,
                 &approval,
                 &mut executor,
-                &mut || false,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
