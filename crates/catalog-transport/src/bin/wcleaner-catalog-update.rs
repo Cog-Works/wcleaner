@@ -1,0 +1,65 @@
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::Parser;
+use wcleaner_catalog::{CatalogCache, TrustedKey, TrustedKeys, trusted_key_from_hex};
+use wcleaner_catalog_transport::{
+    CatalogDownloader, DEFAULT_MAX_BUNDLE_BYTES, DEFAULT_MAX_INDEX_BYTES, UreqTransport,
+};
+
+#[derive(Parser)]
+#[command(about = "Download a signed static catalog into the validated offline cache")]
+struct Cli {
+    #[arg(long)]
+    base_url: String,
+    #[arg(long)]
+    cache_dir: PathBuf,
+    #[arg(long = "trusted-key", required = true)]
+    trusted_keys: Vec<String>,
+    #[arg(long)]
+    now_epoch_seconds: Option<u64>,
+    #[arg(long, default_value_t = DEFAULT_MAX_INDEX_BYTES)]
+    max_index_bytes: u64,
+    #[arg(long, default_value_t = DEFAULT_MAX_BUNDLE_BYTES)]
+    max_bundle_bytes: u64,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let keys = cli
+        .trusted_keys
+        .iter()
+        .map(|value| parse_trusted_key(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    let keys = TrustedKeys::new(keys);
+    let now = cli.now_epoch_seconds.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default()
+    });
+    let downloader = CatalogDownloader::new(UreqTransport::default())
+        .with_limits(cli.max_index_bytes, cli.max_bundle_bytes);
+    let report = downloader.download_and_install(
+        &cli.base_url,
+        &CatalogCache::new(cli.cache_dir),
+        &keys,
+        now,
+    )?;
+    println!(
+        "catalog index {} installed: {} bundles, {} index bytes, {} bundle bytes",
+        report.index_version,
+        report.bundles_installed,
+        report.index_bytes,
+        report.bundle_bytes_downloaded
+    );
+    println!("index path: {}", report.index_path.display());
+    Ok(())
+}
+
+fn parse_trusted_key(value: &str) -> Result<TrustedKey, Box<dyn std::error::Error>> {
+    let (key_id, verifying_key_hex) = value
+        .split_once('=')
+        .ok_or("trusted key must use key-id=hex format")?;
+    Ok(trusted_key_from_hex(key_id, verifying_key_hex, 0, None)?)
+}

@@ -1,6 +1,6 @@
 # Static catalog transport
 
-`wcleaner-catalog-transport` downloads signed static catalogs into the validated WC-55 offline cache. It is a library only; no CLI, desktop, planner, scheduler, or account integration exists yet.
+`wcleaner-catalog-transport` downloads signed static catalogs into the validated WC-55 offline cache. It provides a library plus an operator update command; no desktop, planner, scheduler, or account integration exists yet.
 
 ## Implemented
 
@@ -13,6 +13,21 @@
 - Update ordering that preserves offline usability: the signed index is validated first, every referenced bundle is downloaded and validated into immutable cache storage, and only then is the signed index installed. A failed bundle download therefore cannot replace the last-known-good index.
 - Rollback protection remains enforced by `CatalogCache::install_signed_index`; disconnected startup continues through `load_last_known_good` with stale data explicitly marked.
 
+## Operator update command
+
+`wcleaner-catalog-update` downloads and installs a signed static catalog:
+
+```powershell
+wcleaner-catalog-update `
+  --base-url https://example.invalid/catalog `
+  --cache-dir <CATALOG_CACHE> `
+  --trusted-key <key-id>=<ed25519-verifying-key-hex>
+```
+
+Optional limits are `--max-index-bytes`, `--max-bundle-bytes`, and deterministic-test `--now-epoch-seconds`. The command prints the installed index version, bundle count/bytes, and cache index path.
+
+Passing trusted keys on the command line is an operator/testing convenience. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
+
 ## Trust boundaries
 
 - Transport bytes are untrusted until signature, freshness, key validity, size, digest, bundle-shape, and record validation pass.
@@ -22,6 +37,6 @@
 
 ## Current gaps
 
-- No update scheduler, CDN configuration, mirror selection, cancellation, resumable downloads, bandwidth policy, or CLI/desktop integration exists yet.
+- No update scheduler, CDN configuration, mirror selection, cancellation, resumable downloads, bandwidth policy, production key distribution, or desktop/app-CLI integration exists yet.
 - Static base URLs are simple HTTP/HTTPS prefixes; no URL-signing, authentication, or private bucket support exists. Private distribution should be a separate decision because catalog authenticity is already signature-based.
 - Tests use loopback HTTP fixtures, not a real CDN or production catalog.
