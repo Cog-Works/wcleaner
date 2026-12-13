@@ -539,7 +539,7 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
     let mut rows = Vec::new();
     for tool in filtered {
         let launch_id = tool.spec.id;
-        let can_launch = tool.available && !tool.spec.changes_system_state;
+        let can_launch = tool.available;
         rows.push(
             row()
                 .w_full()
@@ -566,14 +566,16 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
                         .py(5.)
                         .disabled(!can_launch)
                         .child(text(if can_launch {
-                            "Launch"
-                        } else if !tool.available {
-                            "Unavailable"
+                            if tool.spec.changes_system_state {
+                                "Confirm + Launch"
+                            } else {
+                                "Launch"
+                            }
                         } else {
-                            "Manual confirmation required"
+                            "Unavailable"
                         }))
                         .on_click(move || {
-                            let _ = wcleaner_windows::launch_windows_tool(launch_id);
+                            let _ = wcleaner_windows::confirm_and_launch_windows_tool(launch_id);
                         }),
                 ),
         );

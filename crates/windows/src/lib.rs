@@ -3310,6 +3310,52 @@ fn is_windows_server() -> bool {
         .unwrap_or(false)
 }
 
+pub fn confirm_and_launch_windows_tool(id: &str) -> Result<WindowsToolStatus, String> {
+    let status = windows_tools_status()
+        .into_iter()
+        .find(|status| status.spec.id == id)
+        .ok_or_else(|| "unknown Windows tool id".to_string())?;
+    if !status.available {
+        return Err(status.availability_detail);
+    }
+    if !status.spec.changes_system_state {
+        return launch_windows_tool(id);
+    }
+
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    };
+    let message = format!(
+        "{} can change system state.
+
+Side effect: {}
+
+Launch only starts the Windows tool; it does not mean a repair completed. Continue?",
+        status.spec.name, status.spec.side_effect
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect::<Vec<_>>();
+    let caption = format!("WCleaner - {}", status.spec.name)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: both pointers reference valid null-terminated UTF-16 buffers that
+    // outlive the synchronous MessageBoxW call, and a null owner is valid here.
+    let response = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    if response != IDYES {
+        return Err("state-changing tool launch cancelled".into());
+    }
+    launch_windows_tool(id)
+}
+
 pub fn launch_windows_tool(id: &str) -> Result<WindowsToolStatus, String> {
     let status = windows_tools_status()
         .into_iter()
@@ -3986,6 +4032,22 @@ mod registry_encoding_tests {
         let vault = temp.path().join("vault");
         ensure_protected_backup_vault(&vault).unwrap();
         assert!(vault.is_dir());
+    }
+
+    #[test]
+    fn windows_tool_catalog_ids_are_unique_and_side_effects_are_explicit() {
+        let tools = windows_tools_catalog();
+        assert_eq!(tools.len(), 22);
+        let mut ids = tools.iter().map(|tool| tool.id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), tools.len());
+        assert!(tools.iter().all(|tool| !tool.side_effect.trim().is_empty()));
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool.changes_system_state && tool.requires_elevation)
+        );
     }
 
     #[test]
