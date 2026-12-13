@@ -1540,6 +1540,53 @@ mod tests {
         assert!(created_delta < std::time::Duration::from_millis(1));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_file_fails_quarantine_before_source_mutation() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("locked.txt");
+        std::fs::write(&source, b"locked-content").unwrap();
+        let wide = source
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        // SAFETY: `wide` is null-terminated UTF-16. The handle deliberately
+        // uses no sharing to simulate a locked file and is closed exactly once.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        let result = quarantine_path(
+            &source,
+            &temp.path().join("vault"),
+            "op-locked",
+            &target(&source),
+            1,
+            &AllowSpaceProbe,
+        );
+        // SAFETY: `handle` is valid and closed exactly once here.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        assert!(result.is_err(), "locked file unexpectedly quarantined");
+        assert_eq!(std::fs::read(&source).unwrap(), b"locked-content");
+    }
+
     #[test]
     fn directory_round_trips_nested_unicode_files() {
         let temp = tempfile::tempdir().unwrap();
