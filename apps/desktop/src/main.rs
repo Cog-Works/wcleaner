@@ -1070,7 +1070,7 @@ fn load_operation_history() -> Vec<wcleaner_storage::OperationHistoryRecord> {
     if !path.exists() {
         return Vec::new();
     }
-    wcleaner_storage::Store::open(path)
+    wcleaner_storage::ReadOnlyStore::open_existing(path)
         .and_then(|store| store.operation_history(200))
         .unwrap_or_default()
 }
