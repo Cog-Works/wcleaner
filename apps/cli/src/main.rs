@@ -2237,7 +2237,7 @@ fn execute_vendor_uninstall_batch(
                 "attempted": true,
                 "failed_stable_ids_retried": failed_stable_ids,
                 "result": fallback,
-                "note": "interactive fallback reruns vendor uninstallers without quiet flags; cancellation-like quiet failures are retried as well because the operator explicitly requested fallback",
+                "note": "interactive fallback reruns failed vendor uninstallers without quiet flags; cancellation-like exit codes 1602/1223 are never retried",
             });
         }
     }

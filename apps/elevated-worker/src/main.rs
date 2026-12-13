@@ -1282,11 +1282,16 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                         .get("success")
                         .and_then(serde_json::Value::as_bool)
                         == Some(false);
+                    let failing_exit_code = result.get("exit_code").cloned();
                     results.push(result);
                     if failed {
                         return Err(format!(
-                            "vendor uninstaller reported a failing exit status after {} completed item(s)",
-                            results.len()
+                            "vendor uninstaller failed with exit code {} after {} completed item(s)",
+                            failing_exit_code
+                                .as_ref()
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "unavailable".into()),
+                            results.len().saturating_sub(1)
                         ));
                     }
                 }
