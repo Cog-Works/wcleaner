@@ -543,6 +543,9 @@ fn normalize_target(target: &TraceTarget, capture: &TraceCapture) -> (Normalized
 
 fn scoped_file_path(path: &str, mappings: &[PathScopeMapping]) -> (ScopedPath, bool) {
     let normalized_path = normalize_path_text(path);
+    if has_dot_path_components(&normalized_path) {
+        return unmapped_scoped_path(normalized_path);
+    }
     let mut mappings = mappings.iter().collect::<Vec<_>>();
     mappings.sort_by_key(|mapping| std::cmp::Reverse(normalize_path_text(&mapping.root).len()));
     for mapping in mappings {
@@ -575,6 +578,10 @@ fn scoped_file_path(path: &str, mappings: &[PathScopeMapping]) -> (ScopedPath, b
             );
         }
     }
+    unmapped_scoped_path(normalized_path)
+}
+
+fn unmapped_scoped_path(normalized_path: String) -> (ScopedPath, bool) {
     (
         ScopedPath {
             scope: TracePathScope::Unmapped,
@@ -586,6 +593,11 @@ fn scoped_file_path(path: &str, mappings: &[PathScopeMapping]) -> (ScopedPath, b
         },
         true,
     )
+}
+
+fn has_dot_path_components(path: &str) -> bool {
+    path.split('\\')
+        .any(|component| component == "." || component == "..")
 }
 
 fn redact_registry_identity(key_path: &str, user_sid: Option<&str>) -> String {
@@ -659,7 +671,21 @@ fn same_target_kind(left: &TraceTarget, right: &TraceTarget) -> bool {
 }
 
 fn normalize_path_text(path: &str) -> String {
-    path.replace('/', "\\").trim_end_matches('\\').to_string()
+    let replaced = path.replace('/', "\\");
+    let prefix_len = if replaced.starts_with("\\\\") {
+        2
+    } else if replaced.starts_with('\\') {
+        1
+    } else {
+        0
+    };
+    let body = &replaced[prefix_len..];
+    let normalized_body = body
+        .split('\\')
+        .filter(|component| !component.is_empty())
+        .collect::<Vec<_>>()
+        .join("\\");
+    format!("{}{normalized_body}", &replaced[..prefix_len])
 }
 
 fn target_sort_key(target: &TraceTarget) -> String {
@@ -755,6 +781,44 @@ mod tests {
         assert!(!encoded.contains("Ada"));
         assert!(!encoded.contains("command_line"));
         assert!(!encoded.contains("operator_profile"));
+    }
+
+    #[test]
+    fn duplicate_separators_normalize_and_dot_components_fail_closed() {
+        let mut duplicate = file_record(1, TraceOperation::Create, Some(TraceBeforeState::Absent));
+        duplicate.target = TraceTarget::File {
+            path: r"C:\Program Files\\Fixture\new.exe".into(),
+            is_dir: false,
+        };
+        let normalized = normalize_trace(&capture(vec![duplicate])).unwrap();
+        let NormalizedTarget::File { path, .. } = &normalized.records[0].target else {
+            panic!("expected file target");
+        };
+        assert_eq!(path.placeholder, "<ProgramFiles>");
+        assert_eq!(path.relative_path, "Fixture/new.exe");
+        validate_normalized_trace(&normalized, 100_000).unwrap();
+
+        for lexical_path in [
+            r"C:\Program Files\Fixture\..\Outside\evil.dll",
+            r"C:\Program Files\Fixture\.\new.exe",
+        ] {
+            let mut traversal =
+                file_record(1, TraceOperation::Create, Some(TraceBeforeState::Absent));
+            traversal.target = TraceTarget::File {
+                path: lexical_path.into(),
+                is_dir: false,
+            };
+            let normalized = normalize_trace(&capture(vec![traversal])).unwrap();
+            let NormalizedTarget::File { path, .. } = &normalized.records[0].target else {
+                panic!("expected file target");
+            };
+            assert_eq!(path.scope, TracePathScope::Unmapped);
+            assert!(
+                normalized.records[0]
+                    .review_reasons
+                    .contains(&ReviewReason::UnscopedPath)
+            );
+        }
     }
 
     #[test]
