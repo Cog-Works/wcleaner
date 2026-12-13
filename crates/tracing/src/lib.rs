@@ -281,17 +281,17 @@ pub fn validate_normalized_trace(
     let mut automatic = 0usize;
     let mut review = 0usize;
     let mut blocked = 0usize;
-    let mut previous = 0u64;
+    let mut previous = None;
     for record in &trace.records {
         if !sequences.insert(record.sequence) {
             return Err(invalid("duplicate normalized trace sequence"));
         }
-        if record.sequence <= previous {
+        if previous.is_some_and(|prior| record.sequence <= prior) {
             return Err(invalid(
                 "normalized trace records must be sorted by sequence",
             ));
         }
-        previous = record.sequence;
+        previous = Some(record.sequence);
         validate_normalized_operation_target(&record.operation, &record.target)?;
         match record.disposition {
             ReplayDisposition::Automatic => automatic += 1,
@@ -830,6 +830,10 @@ mod tests {
         )]);
         let normalized = normalize_trace(&input).unwrap();
         validate_normalized_trace(&normalized, 100_000).unwrap();
+
+        let mut zero_based = normalized.clone();
+        zero_based.records[0].sequence = 0;
+        validate_normalized_trace(&zero_based, 100_000).unwrap();
 
         let mut invalid_path = normalized.clone();
         let NormalizedTarget::File { path, .. } = &mut invalid_path.records[0].target else {
