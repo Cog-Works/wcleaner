@@ -202,6 +202,12 @@ enum TraceCommand {
         #[arg(long)]
         after: PathBuf,
     },
+    RegistryDiff {
+        #[arg(long)]
+        before: PathBuf,
+        #[arg(long)]
+        after: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1018,6 +1024,16 @@ fn main() -> anyhow::Result<()> {
             let after: wcleaner_scanner::FileSystemSnapshot =
                 serde_json::from_str(&std::fs::read_to_string(&after)?)?;
             let diff = wcleaner_scanner::diff_file_snapshots(&before, &after);
+            println!("{}", serde_json::to_string_pretty(&diff)?);
+        }
+        Command::Trace {
+            command: TraceCommand::RegistryDiff { before, after },
+        } => {
+            let before: wcleaner_backup::registry::RegistryKeySnapshot =
+                serde_json::from_str(&std::fs::read_to_string(&before)?)?;
+            let after: wcleaner_backup::registry::RegistryKeySnapshot =
+                serde_json::from_str(&std::fs::read_to_string(&after)?)?;
+            let diff = wcleaner_backup::registry::diff_registry_snapshots(&before, &after);
             println!("{}", serde_json::to_string_pretty(&diff)?);
         }
         Command::Scan {

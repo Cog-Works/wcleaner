@@ -258,6 +258,79 @@ fn view_name(view: &RegistryView) -> &'static str {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistrySnapshotDiff {
+    pub added_keys: Vec<String>,
+    pub removed_keys: Vec<String>,
+    pub added_values: Vec<String>,
+    pub removed_values: Vec<String>,
+    pub changed_values: Vec<String>,
+}
+
+fn flatten_registry_snapshot(
+    snapshot: &RegistryKeySnapshot,
+    keys: &mut BTreeMap<String, ()>,
+    values: &mut BTreeMap<String, RegistryValueData>,
+) {
+    keys.insert(snapshot.key_path.to_ascii_lowercase(), ());
+    for value in &snapshot.values {
+        values.insert(
+            format!(
+                "{}\\{}",
+                snapshot.key_path.to_ascii_lowercase(),
+                value.name.to_ascii_lowercase()
+            ),
+            value.data.clone(),
+        );
+    }
+    for subkey in snapshot.subkeys.values() {
+        flatten_registry_snapshot(subkey, keys, values);
+    }
+}
+
+pub fn diff_registry_snapshots(
+    before: &RegistryKeySnapshot,
+    after: &RegistryKeySnapshot,
+) -> RegistrySnapshotDiff {
+    let mut before_keys = BTreeMap::new();
+    let mut before_values = BTreeMap::new();
+    let mut after_keys = BTreeMap::new();
+    let mut after_values = BTreeMap::new();
+    flatten_registry_snapshot(before, &mut before_keys, &mut before_values);
+    flatten_registry_snapshot(after, &mut after_keys, &mut after_values);
+    RegistrySnapshotDiff {
+        added_keys: after_keys
+            .keys()
+            .filter(|path| !before_keys.contains_key(*path))
+            .cloned()
+            .collect(),
+        removed_keys: before_keys
+            .keys()
+            .filter(|path| !after_keys.contains_key(*path))
+            .cloned()
+            .collect(),
+        added_values: after_values
+            .keys()
+            .filter(|path| !before_values.contains_key(*path))
+            .cloned()
+            .collect(),
+        removed_values: before_values
+            .keys()
+            .filter(|path| !after_values.contains_key(*path))
+            .cloned()
+            .collect(),
+        changed_values: after_values
+            .iter()
+            .filter(|(path, value)| {
+                before_values
+                    .get(*path)
+                    .is_some_and(|before_value| before_value != *value)
+            })
+            .map(|(path, _)| path.clone())
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +411,62 @@ mod tests {
                 },
             )]),
         }
+    }
+
+    #[test]
+    fn registry_snapshot_diff_reports_key_and_value_changes() {
+        let mut before = RegistryKeySnapshot {
+            key_path: r"HKCU\Software\Fixture".into(),
+            view: wcleaner_core::RegistryView::X64,
+            values: vec![
+                RegistryValueSnapshot {
+                    name: "same".into(),
+                    data: RegistryValueData::String("same".into()),
+                },
+                RegistryValueSnapshot {
+                    name: "changed".into(),
+                    data: RegistryValueData::U32(1),
+                },
+                RegistryValueSnapshot {
+                    name: "removed".into(),
+                    data: RegistryValueData::U32(2),
+                },
+            ],
+            subkeys: Default::default(),
+        };
+        before.subkeys.insert(
+            "old".into(),
+            RegistryKeySnapshot {
+                key_path: r"HKCU\Software\Fixture\Old".into(),
+                view: wcleaner_core::RegistryView::X64,
+                values: vec![],
+                subkeys: Default::default(),
+            },
+        );
+        let mut after = before.clone();
+        after.values.retain(|value| value.name != "removed");
+        after.values[1].data = RegistryValueData::U32(3);
+        after.values.push(RegistryValueSnapshot {
+            name: "added".into(),
+            data: RegistryValueData::U64(4),
+        });
+        after.subkeys.remove("old");
+        after.subkeys.insert(
+            "new".into(),
+            RegistryKeySnapshot {
+                key_path: r"HKCU\Software\Fixture\New".into(),
+                view: wcleaner_core::RegistryView::X64,
+                values: vec![],
+                subkeys: Default::default(),
+            },
+        );
+        let diff = diff_registry_snapshots(&before, &after);
+        assert_eq!(diff.added_keys.len(), 1);
+        assert_eq!(diff.removed_keys.len(), 1);
+        assert_eq!(diff.added_values.len(), 1);
+        assert_eq!(diff.removed_values.len(), 1);
+        assert_eq!(diff.changed_values.len(), 1);
+        assert!(diff.changed_values[0].ends_with("\\changed"));
     }
 
     #[test]
