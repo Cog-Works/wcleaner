@@ -47,3 +47,16 @@ CLI `browser profiles` now emits read-only machine-readable browser/profile iden
 - Profile isolation: only the exact approved profile record and its payload paths are in scope. Other profiles, other extensions, and other browsers are verification-checked or out of scope.
 - Reversal: restore extensions.json from the copy backup and restore quarantined payload files through the backup manager. Firefox Sync or policy reinstalls are explicitly outside the guarantee.
 - Adapter evidence covers exact-removal planning, refusal of system/missing/traversal entries, tamper detection in verification, copy-backup round-trip with idempotency, and tamper detection in stored copies. Real end-to-end removal requires a disposable VM with a Firefox fixture.
+
+
+## Live removal evidence (Windows Server 2022 x64, synthetic Firefox profile)
+
+A synthetic Firefox profile (`fxtest.default-release`) was fabricated under the real per-user Firefox profiles root with two extensions (target + control) and one theme, each with payload files under `extensions/`. Live execution through the real elevated worker:
+
+- Inventory discovered exactly the two extensions (theme correctly excluded by type).
+- `browser extension-remove` on the target completed 1 item: the target entry was removed from `extensions.json`, the control extension and theme entries remained byte-meaningfully intact, the target payload xpi was quarantined into the backup vault, and the control payload survived untouched.
+- Fail-closed negative evidence: before the hash-contract fix below, both validation failure (`TargetOutsidePlan`) and content-mismatch failure (`extensions.json changed since approval`) left the profile completely unmodified — no partial mutation on any failure path.
+
+Two real bugs were found and fixed through this evidence: the CLI approval hash and the worker revalidation hash both used the 16-character FNV identity digest instead of the 64-character SHA-256 approval fingerprint, so removal could never pass its own tamper-evidence contract. Both now use `approval_fingerprint`.
+
+Still unverified: real Mozilla-signed Firefox with Sync-reinstall behavior, and any Chromium-family removal (Secure Preferences is HMAC-signed; direct editing remains refused by design).

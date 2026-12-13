@@ -3697,7 +3697,7 @@ fn run() -> anyhow::Result<()> {
                 &extension.extension_id,
             )
             .map_err(target_invalid)?;
-            let expected_hash = wcleaner_core::stable_hex_digest(current_text.as_bytes());
+            let expected_hash = wcleaner_core::approval_fingerprint(current_text.as_bytes());
             let target = wcleaner_core::CleanupTarget::FirefoxExtensionRemoval {
                 browser: "firefox".into(),
                 profile_id: extension.profile_id.clone(),

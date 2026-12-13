@@ -1317,7 +1317,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             let extensions_json_path = root.join("extensions.json");
             let current_text = std::fs::read_to_string(&extensions_json_path)
                 .map_err(|error| format!("extensions.json unreadable before mutation: {error}"))?;
-            let current_hash = wcleaner_core::stable_hex_digest(current_text.as_bytes());
+            let current_hash = wcleaner_core::approval_fingerprint(current_text.as_bytes());
             if current_hash != *expected_extensions_json_sha256 {
                 return Err(
                     "extensions.json changed since approval; removal refused without new review"
