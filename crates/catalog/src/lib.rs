@@ -454,6 +454,15 @@ pub fn validate_index(
             "index expiration must be after its generation time".into(),
         ));
     }
+    if payload
+        .revoked_record_ids
+        .iter()
+        .any(|record_id| !valid_catalog_record_id(record_id))
+    {
+        return Err(CatalogError::InvalidCatalogIndex(
+            "revoked record ids must be safe catalog record identifiers".into(),
+        ));
+    }
     let key = keys.for_index(&index.key_id, payload.generated_epoch_seconds)?;
     let signature_bytes = decode_hex(&index.signature_hex, "signature")?;
     let signature_bytes: [u8; 64] =
@@ -691,11 +700,18 @@ impl CatalogCache {
 
         let mut records = Vec::new();
         let mut revoked_records = Vec::new();
+        let mut seen_record_ids = BTreeSet::new();
         let mut issues = Vec::new();
         for descriptor in &index.payload.bundles {
             match self.load_validated_bundle(descriptor) {
                 Ok(bundle) => {
                     for record in bundle.records {
+                        if !seen_record_ids.insert(record.record_id.clone()) {
+                            return Err(CatalogError::InvalidCatalogIndex(format!(
+                                "duplicate catalog record id across bundles: {}",
+                                record.record_id
+                            )));
+                        }
                         if index.payload.revoked_record_ids.contains(&record.record_id) {
                             revoked_records.push(record);
                         } else {
@@ -937,11 +953,23 @@ fn validate_bundle_shape(
     Ok(())
 }
 
+fn valid_catalog_record_id(record_id: &str) -> bool {
+    !record_id.trim().is_empty()
+        && record_id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+}
+
 fn validate_catalog_record(record: &CatalogRecord) -> Result<(), CatalogError> {
     let invalid = |detail: &str| CatalogError::InvalidCatalogRecord {
         record_id: record.record_id.clone(),
         detail: detail.to_string(),
     };
+    if !valid_catalog_record_id(&record.record_id) {
+        return Err(invalid(
+            "record id must use ASCII alphanumeric, dash, underscore, or dot characters",
+        ));
+    }
     if record.product_id.trim().is_empty()
         || record.display_name.trim().is_empty()
         || record.version.trim().is_empty()
@@ -1414,6 +1442,64 @@ mod tests {
         assert!(matches!(
             descriptor_for_bundle_bytes("bundle-fixture", &bytes),
             Err(CatalogError::InvalidCatalogRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn catalog_record_and_revoked_ids_must_be_safe_identifiers() {
+        let mut invalid = record("record bad");
+        invalid.display_name = "Fixture App".into();
+        let bytes = encode_bundle(&bundle(vec![invalid])).unwrap();
+        assert!(matches!(
+            descriptor_for_bundle_bytes("bundle-fixture", &bytes),
+            Err(CatalogError::InvalidCatalogRecord { .. })
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let descriptor = cache
+            .install_bundle(&bundle(vec![record("record-a")]))
+            .unwrap();
+        let index = signed_index(
+            1,
+            200,
+            vec![descriptor],
+            BTreeSet::from(["revoked bad".to_string()]),
+        );
+        assert!(matches!(
+            cache.install_signed_index(&index, &trusted_keys(), 150),
+            Err(CatalogError::InvalidCatalogIndex(_))
+        ));
+    }
+
+    #[test]
+    fn duplicate_record_ids_across_bundles_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let mut first_bundle = bundle(vec![record("record-shared")]);
+        first_bundle.bundle_id = "bundle-first".into();
+        let first_descriptor = cache.install_bundle(&first_bundle).unwrap();
+        let mut duplicate = record("record-shared");
+        duplicate.display_name = "Conflicting Fixture App".into();
+        let mut second_bundle = bundle(vec![duplicate]);
+        second_bundle.bundle_id = "bundle-second".into();
+        let second_descriptor = cache.install_bundle(&second_bundle).unwrap();
+        cache
+            .install_signed_index(
+                &signed_index(
+                    1,
+                    200,
+                    vec![first_descriptor, second_descriptor],
+                    BTreeSet::new(),
+                ),
+                &trusted_keys(),
+                150,
+            )
+            .unwrap();
+        assert!(matches!(
+            cache.load_last_known_good(&trusted_keys(), 150),
+            Err(CatalogError::InvalidCatalogIndex(message))
+                if message.contains("duplicate catalog record id")
         ));
     }
 

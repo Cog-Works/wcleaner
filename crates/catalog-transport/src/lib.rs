@@ -385,25 +385,23 @@ impl<T: StaticTransport> CatalogDownloader<T> {
                 .create(true)
                 .append(true)
                 .open(&partial_path)?;
-            let result = self.transport.download(
-                &bundle_url,
-                self.max_bundle_bytes,
-                resume_from,
-                &mut |chunk| {
-                    if should_cancel() {
-                        return Err(TransportError::Cancelled);
-                    }
-                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-                    if total_bytes > descriptor.bytes {
-                        return Err(TransportError::ResponseTooLarge {
-                            url: bundle_url.clone(),
-                            max_bytes: descriptor.bytes,
-                        });
-                    }
-                    file.write_all(chunk)?;
-                    Ok(())
-                },
-            );
+            let remaining_bytes = descriptor.bytes.saturating_sub(resume_from);
+            let result =
+                self.transport
+                    .download(&bundle_url, remaining_bytes, resume_from, &mut |chunk| {
+                        if should_cancel() {
+                            return Err(TransportError::Cancelled);
+                        }
+                        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                        if total_bytes > descriptor.bytes {
+                            return Err(TransportError::ResponseTooLarge {
+                                url: bundle_url.clone(),
+                                max_bytes: descriptor.bytes,
+                            });
+                        }
+                        file.write_all(chunk)?;
+                        Ok(())
+                    });
             let outcome = match result {
                 Err(TransportError::RangeRequestIgnored { .. })
                     if resume_from != 0 && !restarted =>
@@ -705,7 +703,7 @@ mod tests {
             self.calls.lock().unwrap().push(if resume_from == 0 {
                 url.into()
             } else {
-                format!("{url}#range={resume_from}")
+                format!("{url}#range={resume_from}:max={max_bytes}")
             });
             let mut bytes =
                 self.responses
@@ -999,7 +997,7 @@ mod tests {
         assert!(!partial_path.exists());
         assert_eq!(
             calls.lock().unwrap().last().unwrap(),
-            &format!("{bundle_url}#range={split}")
+            &format!("{bundle_url}#range={split}:max={}", bytes.len() - split)
         );
     }
 
