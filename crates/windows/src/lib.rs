@@ -1,5 +1,18 @@
 use thiserror::Error;
 use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView, stable_hex_digest};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HLOCAL, LocalFree,
+};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::System::ApplicationInstallationAndServicing::{
+    INSTALLPROPERTY_INSTALLLOCATION, INSTALLPROPERTY_PRODUCTNAME, INSTALLPROPERTY_PUBLISHER,
+    INSTALLPROPERTY_VERSIONSTRING, MSIINSTALLCONTEXT, MSIINSTALLCONTEXT_MACHINE,
+    MSIINSTALLCONTEXT_USERMANAGED, MSIINSTALLCONTEXT_USERUNMANAGED, MsiEnumProductsExW,
+    MsiGetProductInfoExW,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -12,13 +25,17 @@ pub enum WindowsAdapterError {
 
 pub fn discover_desktop_installs() -> Result<Vec<InstallEntry>, WindowsAdapterError> {
     let mut entries = Vec::new();
+    let current_user_sid = current_user_sid();
     for root in [RegistryRoot::CurrentUser, RegistryRoot::LocalMachine] {
         for view in [RegistryView::X64, RegistryView::X86] {
-            if let Err(error) = scan_uninstall_view(root, &view, &mut entries) {
+            if let Err(error) =
+                scan_uninstall_view(root, &view, current_user_sid.as_deref(), &mut entries)
+            {
                 tracing::debug!(?error, ?root, ?view, "uninstall registry view unavailable");
             }
         }
     }
+    scan_msi_products(&mut entries);
     dedupe_entries(&mut entries);
     entries.sort_by(|left, right| {
         left.display_name
@@ -38,6 +55,7 @@ enum RegistryRoot {
 fn scan_uninstall_view(
     root: RegistryRoot,
     view: &RegistryView,
+    current_user_sid: Option<&str>,
     entries: &mut Vec<InstallEntry>,
 ) -> Result<(), WindowsAdapterError> {
     let parent = match root {
@@ -59,7 +77,7 @@ fn scan_uninstall_view(
                 continue;
             }
         };
-        if let Some(entry) = read_entry(root, view.clone(), &child_name, &child) {
+        if let Some(entry) = read_entry(root, view.clone(), current_user_sid, &child_name, &child) {
             entries.push(entry);
         }
     }
@@ -69,6 +87,7 @@ fn scan_uninstall_view(
 fn read_entry(
     root: RegistryRoot,
     view: RegistryView,
+    current_user_sid: Option<&str>,
     child_name: &str,
     key: &Key,
 ) -> Option<InstallEntry> {
@@ -111,15 +130,15 @@ fn read_entry(
     } else {
         InstallKind::Unknown
     };
-    let stable_id = stable_hex_digest(
-        format!(
-            "{}|{}|{:?}|{}",
-            registry_path,
-            display_name,
-            view,
-            product_id.as_deref().unwrap_or("")
-        )
-        .as_bytes(),
+    let owner_sid = match root {
+        RegistryRoot::CurrentUser => current_user_sid.map(str::to_string),
+        RegistryRoot::LocalMachine => None,
+    };
+    let stable_id = stable_install_id(
+        product_id.as_deref(),
+        owner_sid.as_deref(),
+        &scope,
+        &format!("{}|{}|{:?}", registry_path, display_name, view),
     );
     Some(InstallEntry {
         stable_id,
@@ -131,6 +150,7 @@ fn read_entry(
         quiet_uninstall_command: optional_string(key, "QuietUninstallString"),
         registry_key: Some(registry_path),
         product_id,
+        owner_sid,
         registry_view: Some(view),
         account_scope: scope,
         kind,
@@ -143,6 +163,242 @@ fn read_entry(
     })
 }
 
+fn stable_install_id(
+    product_id: Option<&str>,
+    owner_sid: Option<&str>,
+    scope: &AccountScope,
+    fallback: &str,
+) -> String {
+    let identity = if let Some(product_id) = product_id {
+        format!(
+            "msi|{:?}|{}|{}",
+            scope,
+            owner_sid.unwrap_or("machine"),
+            product_id.to_ascii_uppercase()
+        )
+    } else {
+        format!("registry|{fallback}")
+    };
+    stable_hex_digest(identity.as_bytes())
+}
+
+fn scan_msi_products(entries: &mut Vec<InstallEntry>) {
+    scan_msi_context(MSIINSTALLCONTEXT_MACHINE, None, entries);
+    let all_users = w!("s-1-1-0");
+    let mut scanned_user_context = false;
+    for context in [
+        MSIINSTALLCONTEXT_USERMANAGED,
+        MSIINSTALLCONTEXT_USERUNMANAGED,
+    ] {
+        scanned_user_context |= scan_msi_context(context, Some(all_users), entries);
+    }
+    if !scanned_user_context {
+        for context in [
+            MSIINSTALLCONTEXT_USERMANAGED,
+            MSIINSTALLCONTEXT_USERUNMANAGED,
+        ] {
+            scan_msi_context(context, None, entries);
+        }
+    }
+}
+
+fn scan_msi_context(
+    context: MSIINSTALLCONTEXT,
+    user_sid: Option<PCWSTR>,
+    entries: &mut Vec<InstallEntry>,
+) -> bool {
+    let mut found = false;
+    for index in 0u32.. {
+        let mut product = [0u16; 39];
+        let mut installed_context = MSIINSTALLCONTEXT(0);
+        let mut sid_buffer = [0u16; 256];
+        let mut sid_len = u32::try_from(sid_buffer.len()).unwrap_or(u32::MAX);
+        let status = unsafe {
+            // SAFETY: all output buffers are owned, fixed-size, null-terminated
+            // writable memory for the duration of the call. `user_sid` is either
+            // null or points to a static null-terminated wide string.
+            MsiEnumProductsExW(
+                PCWSTR::null(),
+                user_sid.unwrap_or_default(),
+                context.0 as u32,
+                index,
+                Some(&mut product),
+                Some(&mut installed_context),
+                Some(PWSTR::from_raw(sid_buffer.as_mut_ptr())),
+                Some(&mut sid_len),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS.0 {
+            break;
+        }
+        if status != ERROR_SUCCESS.0 {
+            tracing::debug!(
+                status,
+                context = installed_context.0,
+                "MSI enumeration unavailable"
+            );
+            break;
+        }
+        found = true;
+        if let Some(entry) = read_msi_entry(&product, installed_context, &sid_buffer) {
+            entries.push(entry);
+        }
+    }
+    found
+}
+
+fn read_msi_entry(
+    product: &[u16; 39],
+    context: MSIINSTALLCONTEXT,
+    sid_buffer: &[u16; 256],
+) -> Option<InstallEntry> {
+    let product_id = wide_string(product)?;
+    let owner_sid = wide_string(sid_buffer).filter(|sid| sid != "s-1-1-0");
+    let owner_wide = owner_sid.as_deref().map(wide_null);
+    let owner_pcwstr = owner_wide
+        .as_ref()
+        .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr()));
+    let display_name = msi_property(product, owner_pcwstr, context, INSTALLPROPERTY_PRODUCTNAME)?;
+    if display_name.trim().is_empty() {
+        return None;
+    }
+    let scope = if context == MSIINSTALLCONTEXT_MACHINE {
+        AccountScope::Machine
+    } else {
+        AccountScope::CurrentUser
+    };
+    let version = msi_property(
+        product,
+        owner_pcwstr,
+        context,
+        INSTALLPROPERTY_VERSIONSTRING,
+    );
+    let publisher = msi_property(product, owner_pcwstr, context, INSTALLPROPERTY_PUBLISHER);
+    let install_location = msi_property(
+        product,
+        owner_pcwstr,
+        context,
+        INSTALLPROPERTY_INSTALLLOCATION,
+    );
+    let stable_id = stable_install_id(
+        Some(&product_id),
+        owner_sid.as_deref(),
+        &scope,
+        &format!("msi|{}|{}", product_id, display_name),
+    );
+    Some(InstallEntry {
+        stable_id,
+        display_name: display_name.trim().to_string(),
+        version,
+        publisher,
+        install_location,
+        uninstall_command: Some(format!("msiexec.exe /x{product_id}")),
+        quiet_uninstall_command: Some(format!("msiexec.exe /qn /x{product_id}")),
+        registry_key: None,
+        product_id: Some(product_id),
+        owner_sid,
+        registry_view: None,
+        account_scope: scope,
+        kind: InstallKind::Msi,
+        size_bytes: None,
+        system_component: false,
+        hidden: false,
+    })
+}
+
+fn msi_property(
+    product: &[u16; 39],
+    owner_sid: PCWSTR,
+    context: MSIINSTALLCONTEXT,
+    property: PCWSTR,
+) -> Option<String> {
+    let mut len = 0u32;
+    let product_ptr = PCWSTR(product.as_ptr());
+    let first = unsafe {
+        // SAFETY: `product` is a fixed 39-character product buffer returned by
+        // MSI and remains valid for the call. No output buffer is passed; MSI
+        // only writes the required length through `len`.
+        MsiGetProductInfoExW(
+            product_ptr,
+            owner_sid,
+            context,
+            property,
+            None,
+            Some(&mut len),
+        )
+    };
+    if first != ERROR_SUCCESS.0 && first != ERROR_MORE_DATA.0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; len as usize + 1];
+    let mut actual = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+    let status = unsafe {
+        // SAFETY: `buffer` is writable for `actual` UTF-16 code units including
+        // its terminator and outlives the call. Inputs remain valid and constant.
+        MsiGetProductInfoExW(
+            product_ptr,
+            owner_sid,
+            context,
+            property,
+            Some(PWSTR::from_raw(buffer.as_mut_ptr())),
+            Some(&mut actual),
+        )
+    };
+    if status != ERROR_SUCCESS.0 {
+        return None;
+    }
+    wide_string(&buffer).filter(|value| !value.trim().is_empty())
+}
+
+fn wide_null(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_string(value: &[u16]) -> Option<String> {
+    let len = value
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(value.len());
+    if len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&value[..len]))
+}
+
+fn current_user_sid() -> Option<String> {
+    unsafe {
+        // SAFETY: the process token handle is opened, queried, and closed in
+        // this scope. The token information buffer is sized from the first
+        // expected-failure query before being interpreted as TOKEN_USER.
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buffer = vec![0u64; needed as usize / 8 + 1];
+        let query_result = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        query_result.ok()?;
+        let token_user = &*(buffer.as_ptr().cast::<TOKEN_USER>());
+        let mut string_sid = PWSTR::null();
+        ConvertSidToStringSidW(token_user.User.Sid, &mut string_sid).ok()?;
+        let result = string_sid.to_string().ok();
+        // SAFETY: ConvertSidToStringSidW allocates `string_sid` with LocalAlloc;
+        // it is non-null after success and is freed exactly once here.
+        let _ = LocalFree(Some(HLOCAL(string_sid.as_ptr().cast())));
+        result
+    }
+}
+
 fn optional_string(key: &Key, name: &str) -> Option<String> {
     key.get_string(name)
         .ok()
@@ -153,20 +409,67 @@ fn optional_string(key: &Key, name: &str) -> Option<String> {
 fn dedupe_entries(entries: &mut Vec<InstallEntry>) {
     let mut unique = Vec::<InstallEntry>::new();
     for entry in entries.drain(..) {
-        let duplicate = unique.iter().any(|existing| {
-            existing
-                .display_name
-                .eq_ignore_ascii_case(&entry.display_name)
-                && existing.version == entry.version
-                && existing.product_id == entry.product_id
-                && existing.account_scope == entry.account_scope
-                && existing.install_location == entry.install_location
-        });
-        if !duplicate {
+        if let Some(index) = unique
+            .iter()
+            .position(|existing| same_install_record(existing, &entry))
+        {
+            merge_install_record(&mut unique[index], entry);
+        } else {
             unique.push(entry);
         }
     }
     *entries = unique;
+}
+
+fn same_install_record(left: &InstallEntry, right: &InstallEntry) -> bool {
+    let same_product = match (&left.product_id, &right.product_id) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
+    };
+    if same_product {
+        return left.owner_sid == right.owner_sid && left.account_scope == right.account_scope;
+    }
+    left.display_name.eq_ignore_ascii_case(&right.display_name)
+        && left.version == right.version
+        && left.product_id == right.product_id
+        && left.owner_sid == right.owner_sid
+        && left.account_scope == right.account_scope
+        && left.install_location == right.install_location
+}
+
+fn merge_install_record(existing: &mut InstallEntry, incoming: InstallEntry) {
+    fn fill<T>(target: &mut Option<T>, incoming: Option<T>) {
+        if target.is_none() {
+            *target = incoming;
+        }
+    }
+
+    fill(&mut existing.version, incoming.version);
+    fill(&mut existing.publisher, incoming.publisher);
+    fill(&mut existing.install_location, incoming.install_location);
+    fill(&mut existing.uninstall_command, incoming.uninstall_command);
+    fill(
+        &mut existing.quiet_uninstall_command,
+        incoming.quiet_uninstall_command,
+    );
+    fill(&mut existing.registry_key, incoming.registry_key);
+    fill(&mut existing.product_id, incoming.product_id);
+    fill(&mut existing.owner_sid, incoming.owner_sid);
+    fill(&mut existing.registry_view, incoming.registry_view);
+    fill(&mut existing.size_bytes, incoming.size_bytes);
+    if existing.kind == InstallKind::Unknown {
+        existing.kind = incoming.kind;
+    }
+    existing.system_component |= incoming.system_component;
+    existing.hidden |= incoming.hidden;
+    if let Some(product_id) = existing.product_id.as_deref() {
+        existing.stable_id = stable_install_id(
+            Some(product_id),
+            existing.owner_sid.as_deref(),
+            &existing.account_scope,
+            &existing.stable_id,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +488,7 @@ mod tests {
             quiet_uninstall_command: None,
             registry_key: None,
             product_id: None,
+            owner_sid: None,
             registry_view: Some(RegistryView::X64),
             account_scope: AccountScope::Machine,
             kind: InstallKind::Exe,
@@ -195,6 +499,73 @@ mod tests {
         let mut newer = base.clone();
         newer.version = Some("2.0".into());
         let mut entries = vec![base, newer];
+        dedupe_entries(&mut entries);
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn merge_combines_registry_and_msi_product_metadata() {
+        let mut registry = InstallEntry {
+            stable_id: "registry".into(),
+            display_name: "Fixture".into(),
+            version: Some("1.0".into()),
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some("msiexec.exe /x{PRODUCT}".into()),
+            quiet_uninstall_command: None,
+            registry_key: Some(r"HKLM\Software\Fixture".into()),
+            product_id: Some("{PRODUCT}".into()),
+            owner_sid: None,
+            registry_view: Some(RegistryView::X64),
+            account_scope: AccountScope::Machine,
+            kind: InstallKind::Msi,
+            size_bytes: Some(1024),
+            system_component: false,
+            hidden: false,
+        };
+        let mut msi = registry.clone();
+        msi.stable_id = "msi".into();
+        msi.publisher = Some("Fixture Publisher".into());
+        msi.install_location = Some(r"C:\Program Files\Fixture".into());
+        msi.registry_key = None;
+        msi.registry_view = None;
+        msi.size_bytes = None;
+        let mut entries = vec![registry.clone(), msi];
+        dedupe_entries(&mut entries);
+        assert_eq!(entries.len(), 1);
+        registry.publisher = Some("Fixture Publisher".into());
+        assert_eq!(entries[0].publisher, registry.publisher);
+        assert_eq!(
+            entries[0].install_location.as_deref(),
+            Some(r"C:\Program Files\Fixture")
+        );
+        assert_eq!(entries[0].registry_key, registry.registry_key);
+        assert_eq!(entries[0].size_bytes, Some(1024));
+    }
+
+    #[test]
+    fn same_product_in_different_user_contexts_stays_separate() {
+        let base = InstallEntry {
+            stable_id: "one".into(),
+            display_name: "Fixture".into(),
+            version: Some("1.0".into()),
+            publisher: None,
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: Some("{PRODUCT}".into()),
+            owner_sid: Some("S-1-5-user-one".into()),
+            registry_view: None,
+            account_scope: AccountScope::CurrentUser,
+            kind: InstallKind::Msi,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let mut other_user = base.clone();
+        other_user.owner_sid = Some("S-1-5-user-two".into());
+        let mut entries = vec![base, other_user];
         dedupe_entries(&mut entries);
         assert_eq!(entries.len(), 2);
     }
@@ -211,6 +582,7 @@ mod tests {
             quiet_uninstall_command: None,
             registry_key: None,
             product_id: Some("{A}".into()),
+            owner_sid: None,
             registry_view: Some(RegistryView::X64),
             account_scope: AccountScope::Machine,
             kind: InstallKind::Msi,

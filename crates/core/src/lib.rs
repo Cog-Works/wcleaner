@@ -35,6 +35,7 @@ pub struct InstallEntry {
     pub quiet_uninstall_command: Option<String>,
     pub registry_key: Option<String>,
     pub product_id: Option<String>,
+    pub owner_sid: Option<String>,
     pub registry_view: Option<RegistryView>,
     pub account_scope: AccountScope,
     pub kind: InstallKind,

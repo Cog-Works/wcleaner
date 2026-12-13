@@ -3964,6 +3964,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wcleaner-core",
+ "windows",
  "windows-registry",
  "windows-result 0.101.0",
 ]

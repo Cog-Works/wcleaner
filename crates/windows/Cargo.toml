@@ -12,3 +12,10 @@ thiserror.workspace = true
 tracing.workspace = true
 windows-registry = "0.101.0"
 windows-result = "0.101.0"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Threading",
+] }
