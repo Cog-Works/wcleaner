@@ -21,6 +21,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Validate parity matrix
         run: python scripts/check_parity_matrix.py
+      - name: Check source control bytes
+        run: python scripts/check_source_control_chars.py
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

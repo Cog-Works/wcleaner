@@ -3234,7 +3234,7 @@ pub fn remove_store_app_package(
     validate_store_app_removable(current)?;
 
     let output = std::process::Command::new(
-        r"C:\Windows\System32\WindowsPowerShell1.0\powershell.exe",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
     )
     .args([
         "-NoProfile",

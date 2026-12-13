@@ -675,7 +675,7 @@ mod tests {
         let files = FileScanReport {
             candidates: vec![
                 FileCandidate {
-                    path: r"c:ixture".into(),
+                    path: r"c:\fixture".into(),
                     is_directory: true,
                     is_link: false,
                     logical_bytes: 0,
@@ -683,7 +683,7 @@ mod tests {
                     assessment: assessment(CandidateDisposition::Candidate),
                 },
                 FileCandidate {
-                    path: r"c:ixture\child.exe".into(),
+                    path: r"c:\fixture\child.exe".into(),
                     is_directory: false,
                     is_link: false,
                     logical_bytes: 1,
@@ -691,7 +691,7 @@ mod tests {
                     assessment: assessment(CandidateDisposition::Candidate),
                 },
                 FileCandidate {
-                    path: r"c:ixture\shared.dll".into(),
+                    path: r"c:\fixture\shared.dll".into(),
                     is_directory: false,
                     is_link: false,
                     logical_bytes: 1,
