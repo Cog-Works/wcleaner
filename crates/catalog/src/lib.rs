@@ -13,11 +13,13 @@ use sha2::Digest as _;
 use thiserror::Error;
 use wcleaner_tracing::{
     NormalizedTrace, ReplayDisposition, TRACE_SCHEMA_VERSION, TraceArchitecture,
+    validate_normalized_trace,
 };
 
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
 pub const TRUSTED_KEY_STORE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_DECOMPRESSED_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CATALOG_TRACE_RECORDS: usize = 100_000;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogRecord {
@@ -949,6 +951,8 @@ fn validate_catalog_record(record: &CatalogRecord) -> Result<(), CatalogError> {
     if trace.trace_id.trim().is_empty() || trace.records.is_empty() {
         return Err(invalid("normalized trace is empty"));
     }
+    validate_normalized_trace(trace, MAX_CATALOG_TRACE_RECORDS)
+        .map_err(|error| invalid(&error.to_string()))?;
     if trace
         .records
         .iter()
@@ -1056,7 +1060,7 @@ mod tests {
                         path: ScopedPath {
                             scope: TracePathScope::ProgramFiles,
                             placeholder: "<ProgramFiles>".into(),
-                            relative_path: r"Fixture\app.exe".into(),
+                            relative_path: "Fixture/app.exe".into(),
                         },
                         is_dir: false,
                     },
@@ -1351,6 +1355,12 @@ mod tests {
     fn incomplete_or_empty_trace_records_are_not_publishable() {
         let mut invalid = record("record-incomplete");
         invalid.normalized_trace.records[0].disposition = ReplayDisposition::Blocked;
+        invalid.normalized_trace.replay = ReplaySummary {
+            automatic: 0,
+            requires_review: 0,
+            blocked: 1,
+            can_auto_apply: false,
+        };
         let bytes = encode_bundle(&bundle(vec![invalid])).unwrap();
         assert!(matches!(
             descriptor_for_bundle_bytes("bundle-fixture", &bytes),
@@ -1360,6 +1370,40 @@ mod tests {
         let mut empty = record("record-empty");
         empty.normalized_trace.records.clear();
         let bytes = encode_bundle(&bundle(vec![empty])).unwrap();
+        assert!(matches!(
+            descriptor_for_bundle_bytes("bundle-fixture", &bytes),
+            Err(CatalogError::InvalidCatalogRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn normalized_trace_contract_is_enforced_for_catalog_records() {
+        let mut invalid_path = record("record-invalid-path");
+        let NormalizedTarget::File { path, .. } =
+            &mut invalid_path.normalized_trace.records[0].target
+        else {
+            panic!("fixture target must be a file");
+        };
+        path.relative_path = r"Fixture\app.exe".into();
+        let bytes = encode_bundle(&bundle(vec![invalid_path])).unwrap();
+        assert!(matches!(
+            descriptor_for_bundle_bytes("bundle-fixture", &bytes),
+            Err(CatalogError::InvalidCatalogRecord { .. })
+        ));
+
+        let mut invalid_summary = record("record-invalid-summary");
+        invalid_summary.normalized_trace.replay.automatic = 0;
+        let bytes = encode_bundle(&bundle(vec![invalid_summary])).unwrap();
+        assert!(matches!(
+            descriptor_for_bundle_bytes("bundle-fixture", &bytes),
+            Err(CatalogError::InvalidCatalogRecord { .. })
+        ));
+
+        let mut unredacted = record("record-unredacted");
+        unredacted.normalized_trace.records[0]
+            .metadata
+            .insert("profile".into(), "C:/Users/FixtureUser/AppData".into());
+        let bytes = encode_bundle(&bundle(vec![unredacted])).unwrap();
         assert!(matches!(
             descriptor_for_bundle_bytes("bundle-fixture", &bytes),
             Err(CatalogError::InvalidCatalogRecord { .. })

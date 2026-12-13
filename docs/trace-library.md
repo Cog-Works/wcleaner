@@ -5,7 +5,7 @@
 ## Implemented
 
 - Schema-versioned trace-log archives containing log metadata plus a complete normalized trace.
-- Archive validation before import:
+- Archive validation before import, using the shared WC-51 normalized-trace contract validator:
   - maximum archive size of 16 MiB;
   - maximum of 100,000 records;
   - supported trace-log and normalized-trace schema versions;

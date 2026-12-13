@@ -205,6 +205,8 @@ pub enum TraceValidationError {
     EmptyTraceId,
     #[error("duplicate trace record sequence {0}")]
     DuplicateSequence(u64),
+    #[error("invalid normalized trace: {0}")]
+    InvalidNormalizedTrace(String),
 }
 
 pub fn parse_trace_capture(json: &str) -> Result<TraceCapture, serde_json::Error> {
@@ -259,6 +261,166 @@ pub fn normalize_trace(capture: &TraceCapture) -> Result<NormalizedTrace, TraceV
         records,
         replay,
     })
+}
+
+pub fn validate_normalized_trace(
+    trace: &NormalizedTrace,
+    max_records: usize,
+) -> Result<(), TraceValidationError> {
+    let invalid = |detail: &str| TraceValidationError::InvalidNormalizedTrace(detail.into());
+    if trace.schema_version != TRACE_SCHEMA_VERSION {
+        return Err(invalid("unsupported normalized trace schema"));
+    }
+    if trace.trace_id.trim().is_empty() || trace.records.is_empty() {
+        return Err(invalid("normalized trace id and records must be non-empty"));
+    }
+    if trace.records.len() > max_records {
+        return Err(invalid("normalized trace contains too many records"));
+    }
+    let mut sequences = BTreeSet::new();
+    let mut automatic = 0usize;
+    let mut review = 0usize;
+    let mut blocked = 0usize;
+    let mut previous = 0u64;
+    for record in &trace.records {
+        if !sequences.insert(record.sequence) {
+            return Err(invalid("duplicate normalized trace sequence"));
+        }
+        if record.sequence <= previous {
+            return Err(invalid(
+                "normalized trace records must be sorted by sequence",
+            ));
+        }
+        previous = record.sequence;
+        validate_normalized_operation_target(&record.operation, &record.target)?;
+        match record.disposition {
+            ReplayDisposition::Automatic => automatic += 1,
+            ReplayDisposition::RequiresReview => review += 1,
+            ReplayDisposition::Blocked => blocked += 1,
+        }
+    }
+    if trace.replay.automatic != automatic
+        || trace.replay.requires_review != review
+        || trace.replay.blocked != blocked
+        || trace.replay.can_auto_apply != (review == 0 && blocked == 0)
+    {
+        return Err(invalid("normalized replay summary does not match records"));
+    }
+    let value = serde_json::to_value(trace)
+        .map_err(|_| invalid("normalized trace could not be inspected as JSON"))?;
+    if contains_unredacted_identity(&value) {
+        return Err(invalid(
+            "normalized trace contains potential unredacted user or machine identity",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_normalized_operation_target(
+    operation: &NormalizedOperation,
+    target: &NormalizedTarget,
+) -> Result<(), TraceValidationError> {
+    validate_normalized_target(target)?;
+    if let NormalizedOperation::Rename { to } = operation {
+        validate_normalized_target(to)?;
+    }
+    Ok(())
+}
+
+fn validate_normalized_target(target: &NormalizedTarget) -> Result<(), TraceValidationError> {
+    match target {
+        NormalizedTarget::File { path, .. } => validate_scoped_path(path),
+        NormalizedTarget::RegistryKey { key_path, .. } => validate_registry_key(key_path),
+        NormalizedTarget::RegistryValue {
+            key_path,
+            value_name,
+            ..
+        } => {
+            validate_registry_key(key_path)?;
+            if value_name.len() > 512 {
+                return Err(TraceValidationError::InvalidNormalizedTrace(
+                    "registry value name is too long".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn valid_path_placeholder(placeholder: &str) -> bool {
+    let Some(inner) = placeholder
+        .strip_prefix('<')
+        .and_then(|value| value.strip_suffix('>'))
+    else {
+        return false;
+    };
+    placeholder.len() <= 128
+        && !inner.is_empty()
+        && inner.chars().all(|character| {
+            !character.is_control() && !matches!(character, '/' | '\\' | '<' | '>' | ':')
+        })
+}
+
+fn validate_scoped_path(path: &ScopedPath) -> Result<(), TraceValidationError> {
+    let invalid = || {
+        TraceValidationError::InvalidNormalizedTrace(
+            "file trace target is unmapped or outside the scoped portable path format".into(),
+        )
+    };
+    let is_root = path.relative_path == ".";
+    if !valid_path_placeholder(&path.placeholder)
+        || matches!(path.scope, TracePathScope::Unmapped)
+        || path.relative_path.trim().is_empty()
+        || path.relative_path.starts_with('/')
+        || path.relative_path.contains('\\')
+        || (!is_root
+            && path
+                .relative_path
+                .split('/')
+                .any(|component| component.is_empty() || component == "." || component == ".."))
+        || path.relative_path.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_registry_key(key_path: &str) -> Result<(), TraceValidationError> {
+    let normalized = key_path.replace('/', "\\").to_uppercase();
+    let valid_root = [
+        "HKCU\\",
+        "HKLM\\",
+        "HKEY_CURRENT_USER\\",
+        "HKEY_LOCAL_MACHINE\\",
+        "HKU\\<USERSID>\\",
+        "HKEY_USERS\\<USERSID>\\",
+    ]
+    .iter()
+    .any(|prefix| normalized.starts_with(prefix));
+    if !valid_root || normalized.split('\\').any(|component| component == "..") {
+        return Err(TraceValidationError::InvalidNormalizedTrace(
+            "registry trace target is outside supported portable registry roots".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn contains_unredacted_identity(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            let lower = text.replace('/', "\\").to_lowercase();
+            lower.contains("c:\\users\\")
+                || lower.contains("s-1-5-21-")
+                || lower.contains("token=")
+                || lower.contains("password=")
+        }
+        serde_json::Value::Array(values) => values.iter().any(contains_unredacted_identity),
+        serde_json::Value::Object(values) => values.iter().any(|(key, value)| {
+            contains_unredacted_identity(&serde_json::Value::String(key.clone()))
+                || contains_unredacted_identity(value)
+        }),
+        _ => false,
+    }
 }
 
 fn normalize_record(capture: &TraceCapture, record: &TraceRecord) -> NormalizedTraceRecord {
@@ -593,6 +755,43 @@ mod tests {
         assert!(!encoded.contains("Ada"));
         assert!(!encoded.contains("command_line"));
         assert!(!encoded.contains("operator_profile"));
+    }
+
+    #[test]
+    fn shared_validation_accepts_normalized_output_and_rejects_contract_violations() {
+        let input = capture(vec![file_record(
+            1,
+            TraceOperation::Create,
+            Some(TraceBeforeState::Absent),
+        )]);
+        let normalized = normalize_trace(&input).unwrap();
+        validate_normalized_trace(&normalized, 100_000).unwrap();
+
+        let mut invalid_path = normalized.clone();
+        let NormalizedTarget::File { path, .. } = &mut invalid_path.records[0].target else {
+            panic!("fixture target must be a file");
+        };
+        path.relative_path = r"Fixture\config.ini".into();
+        assert!(matches!(
+            validate_normalized_trace(&invalid_path, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut invalid_summary = normalized.clone();
+        invalid_summary.replay.automatic = 0;
+        assert!(matches!(
+            validate_normalized_trace(&invalid_summary, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut unredacted = normalized;
+        unredacted.records[0]
+            .metadata
+            .insert("profile".into(), "C:/Users/Ada/AppData".into());
+        assert!(matches!(
+            validate_normalized_trace(&unredacted, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
     }
 
     #[test]

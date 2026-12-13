@@ -436,7 +436,7 @@ mod tests {
                         path: ScopedPath {
                             scope: TracePathScope::ProgramFiles,
                             placeholder: "<ProgramFiles>".into(),
-                            relative_path: r"Fixture\app.exe".into(),
+                            relative_path: "Fixture/app.exe".into(),
                         },
                         is_dir: false,
                     },

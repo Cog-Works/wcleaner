@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -6,10 +5,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-use wcleaner_tracing::{
-    NormalizedOperation, NormalizedTarget, NormalizedTrace, ReplayDisposition, ScopedPath,
-    TRACE_SCHEMA_VERSION, TracePathScope,
-};
+use wcleaner_tracing::{NormalizedTrace, ReplayDisposition, validate_normalized_trace};
 
 pub const TRACE_LOG_SCHEMA_VERSION: u32 = 1;
 pub const MAX_TRACE_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
@@ -471,44 +467,8 @@ pub fn validate_trace_log(log: &TraceLog) -> Result<(), TraceLibraryError> {
         ));
     }
     let trace = &log.normalized_trace;
-    if trace.schema_version != TRACE_SCHEMA_VERSION {
-        return Err(invalid("unsupported normalized trace schema"));
-    }
-    if trace.trace_id.trim().is_empty() || trace.records.is_empty() {
-        return Err(invalid("normalized trace id and records must be non-empty"));
-    }
-    if trace.records.len() > MAX_TRACE_RECORDS {
-        return Err(invalid("archive contains too many trace records"));
-    }
-    let mut sequences = BTreeSet::new();
-    let mut automatic = 0usize;
-    let mut review = 0usize;
-    let mut blocked = 0usize;
-    let mut previous = 0u64;
-    for record in &trace.records {
-        if !sequences.insert(record.sequence) {
-            return Err(invalid("duplicate normalized trace sequence"));
-        }
-        if record.sequence <= previous {
-            return Err(invalid(
-                "normalized trace records must be sorted by sequence",
-            ));
-        }
-        previous = record.sequence;
-        validate_operation_target(&record.operation, &record.target)?;
-        match record.disposition {
-            ReplayDisposition::Automatic => automatic += 1,
-            ReplayDisposition::RequiresReview => review += 1,
-            ReplayDisposition::Blocked => blocked += 1,
-        }
-    }
-    if trace.replay.automatic != automatic
-        || trace.replay.requires_review != review
-        || trace.replay.blocked != blocked
-        || trace.replay.can_auto_apply != (review == 0 && blocked == 0)
-    {
-        return Err(invalid("normalized replay summary does not match records"));
-    }
+    validate_normalized_trace(trace, MAX_TRACE_RECORDS)
+        .map_err(|error| invalid(&error.to_string()))?;
     if let Some(icon) = &log.icon {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&icon.data_base64)
@@ -552,99 +512,10 @@ fn validate_log_id(log_id: &str) -> Result<(), TraceLibraryError> {
     Ok(())
 }
 
-fn validate_operation_target(
-    operation: &NormalizedOperation,
-    target: &NormalizedTarget,
-) -> Result<(), TraceLibraryError> {
-    validate_target(target)?;
-    if let NormalizedOperation::Rename { to } = operation {
-        validate_target(to)?;
-    }
-    Ok(())
-}
-
-fn validate_target(target: &NormalizedTarget) -> Result<(), TraceLibraryError> {
-    match target {
-        NormalizedTarget::File { path, .. } => validate_scoped_path(path),
-        NormalizedTarget::RegistryKey { key_path, .. } => validate_registry_key(key_path),
-        NormalizedTarget::RegistryValue {
-            key_path,
-            value_name,
-            ..
-        } => {
-            validate_registry_key(key_path)?;
-            if value_name.len() > 512 {
-                return Err(TraceLibraryError::InvalidArchive(
-                    "registry value name is too long".into(),
-                ));
-            }
-            Ok(())
-        }
-    }
-}
-
-fn valid_path_placeholder(placeholder: &str) -> bool {
-    let Some(inner) = placeholder
-        .strip_prefix('<')
-        .and_then(|value| value.strip_suffix('>'))
-    else {
-        return false;
-    };
-    placeholder.len() <= 128
-        && !inner.is_empty()
-        && inner.chars().all(|character| {
-            !character.is_control() && !matches!(character, '/' | '\\' | '<' | '>' | ':')
-        })
-}
-
-fn validate_scoped_path(path: &ScopedPath) -> Result<(), TraceLibraryError> {
-    let invalid = || {
-        TraceLibraryError::InvalidArchive(
-            "file trace target is unmapped or outside the scoped portable path format".into(),
-        )
-    };
-    let is_root = path.relative_path == ".";
-    if !valid_path_placeholder(&path.placeholder)
-        || matches!(path.scope, TracePathScope::Unmapped)
-        || path.relative_path.trim().is_empty()
-        || path.relative_path.starts_with('/')
-        || path.relative_path.contains('\\')
-        || (!is_root
-            && path
-                .relative_path
-                .split('/')
-                .any(|component| component.is_empty() || component == "." || component == ".."))
-        || path.relative_path.as_bytes().get(1) == Some(&b':')
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-fn validate_registry_key(key_path: &str) -> Result<(), TraceLibraryError> {
-    let normalized = key_path.replace('/', "\\").to_uppercase();
-    let valid_root = [
-        "HKCU\\",
-        "HKLM\\",
-        "HKEY_CURRENT_USER\\",
-        "HKEY_LOCAL_MACHINE\\",
-        "HKU\\<USERSID>\\",
-        "HKEY_USERS\\<USERSID>\\",
-    ]
-    .iter()
-    .any(|prefix| normalized.starts_with(prefix));
-    if !valid_root || normalized.split('\\').any(|component| component == "..") {
-        return Err(TraceLibraryError::InvalidArchive(
-            "registry trace target is outside supported portable registry roots".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn contains_unredacted_identity(value: &Value) -> bool {
     match value {
         Value::String(text) => {
-            let lower = text.to_lowercase();
+            let lower = text.replace('/', "\\").to_lowercase();
             lower.contains("c:\\users\\")
                 || lower.contains("s-1-5-21-")
                 || lower.contains("token=")
@@ -748,8 +619,9 @@ mod tests {
     use wcleaner_core::{Confidence, RegistryView};
     use wcleaner_tracing::{
         CaptureCompleteness, NormalizedOperation, NormalizedTarget, NormalizedTraceRecord,
-        PathScopeMapping, ReplaySummary, TraceArchitecture, TraceBeforeState, TraceCapture,
-        TraceOperation, TraceOs, TraceRecord, TraceTarget,
+        PathScopeMapping, ReplaySummary, ScopedPath, TRACE_SCHEMA_VERSION, TraceArchitecture,
+        TraceBeforeState, TraceCapture, TraceOperation, TraceOs, TracePathScope, TraceRecord,
+        TraceTarget,
     };
 
     use super::*;
