@@ -9,7 +9,7 @@ use wcleaner_capture_benchmark::{
     capture_kernel_file_and_registry_events_with_buffering,
     capture_kernel_file_events_with_buffering, capture_session_state_path,
     compare_snapshot_with_events, inspect_capture_session_state, kernel_registry_observations,
-    measure_wall_clock, parse_tracerpt_xml_detailed, synthetic_ground_truth_with_bulk,
+    measure_wall_clock, parse_tracerpt_xml_detailed, synthetic_ground_truth_with_bulk_mode,
     synthetic_paths, validate_kernel_capture_buffering,
 };
 
@@ -36,6 +36,8 @@ enum Command {
         etw_minimum_buffers: Option<u32>,
         #[arg(long)]
         etw_maximum_buffers: Option<u32>,
+        #[arg(long)]
+        script_first_launch: bool,
     },
     #[command(hide = true)]
     InspectTraceXml {
@@ -66,11 +68,13 @@ fn main() -> Result<(), CaptureBenchmarkError> {
             etw_buffer_size_kb,
             etw_minimum_buffers,
             etw_maximum_buffers,
+            script_first_launch,
         } => run_synthetic(
             &root,
             &output,
             bulk_files,
             include_registry,
+            script_first_launch,
             KernelCaptureBuffering {
                 buffer_size_kb: etw_buffer_size_kb,
                 minimum_buffers: etw_minimum_buffers,
@@ -112,6 +116,7 @@ fn run_synthetic(
     output: &Path,
     bulk_files: usize,
     include_registry: bool,
+    script_first_launch: bool,
     buffering: KernelCaptureBuffering,
 ) -> Result<(), CaptureBenchmarkError> {
     if root.exists() && std::fs::read_dir(root)?.next().is_some() {
@@ -133,7 +138,7 @@ fn run_synthetic(
     std::fs::create_dir_all(&trace_dir)?;
 
     let (baseline_ms, baseline_result) = measure_wall_clock(|| {
-        perform_synthetic_operations(&baseline_target, bulk_files).map(|_| ())
+        perform_synthetic_operations(&baseline_target, bulk_files, script_first_launch).map(|_| ())
     });
     baseline_result?;
 
@@ -146,7 +151,14 @@ fn run_synthetic(
             &etl_path,
             &xml_path,
             buffering,
-            || timed_synthetic_operations(&captured_target, bulk_files, &mut captured_ms),
+            || {
+                timed_synthetic_operations(
+                    &captured_target,
+                    bulk_files,
+                    script_first_launch,
+                    &mut captured_ms,
+                )
+            },
         )?
     } else {
         capture_kernel_file_events_with_buffering(
@@ -154,7 +166,14 @@ fn run_synthetic(
             &etl_path,
             &xml_path,
             buffering,
-            || timed_synthetic_operations(&captured_target, bulk_files, &mut captured_ms),
+            || {
+                timed_synthetic_operations(
+                    &captured_target,
+                    bulk_files,
+                    script_first_launch,
+                    &mut captured_ms,
+                )
+            },
         )?
     };
     let trace_bytes = std::fs::metadata(&etl_path)
@@ -169,14 +188,16 @@ fn run_synthetic(
         }
         CaptureSessionRecovery::CancelledDiscard => TraceCompleteness::Cancelled,
         CaptureSessionRecovery::Finalized => {
-            if dropped_events == 0 {
-                TraceCompleteness::Complete
-            } else {
+            if dropped_events != 0 {
                 TraceCompleteness::EventsDropped { dropped_events }
+            } else if script_first_launch {
+                TraceCompleteness::AttributionAmbiguous
+            } else {
+                TraceCompleteness::Complete
             }
         }
     };
-    let ground_truth = synthetic_ground_truth_with_bulk(bulk_files);
+    let ground_truth = synthetic_ground_truth_with_bulk_mode(bulk_files, script_first_launch);
     let report = compare_snapshot_with_events(CaptureComparisonInput {
         root: &captured_target,
         ground_truth: &ground_truth,
@@ -208,9 +229,11 @@ fn run_synthetic(
 fn timed_synthetic_operations(
     root: &Path,
     bulk_files: usize,
+    script_first_launch: bool,
     captured_ms: &mut u128,
 ) -> Result<BTreeMap<u32, ProcessRole>, CaptureBenchmarkError> {
-    let (elapsed, result) = measure_wall_clock(|| perform_synthetic_operations(root, bulk_files));
+    let (elapsed, result) =
+        measure_wall_clock(|| perform_synthetic_operations(root, bulk_files, script_first_launch));
     *captured_ms = elapsed;
     result
 }
@@ -218,6 +241,7 @@ fn timed_synthetic_operations(
 fn perform_synthetic_operations(
     root: &Path,
     bulk_files: usize,
+    script_first_launch: bool,
 ) -> Result<BTreeMap<u32, ProcessRole>, CaptureBenchmarkError> {
     std::fs::create_dir_all(root.join("app"))?;
     std::fs::write(root.join("app").join("app.exe"), b"synthetic-app")?;
@@ -238,14 +262,33 @@ fn perform_synthetic_operations(
         "child-state",
         true,
     )?;
-    let first_launch_exe = root.join("app").join("first-run.exe");
-    std::fs::copy(std::env::current_exe()?, &first_launch_exe)?;
-    let first = spawn_helper_with_exe(
-        &first_launch_exe,
-        &root.join("user").join("first-run.dat"),
-        "first-run",
-        false,
-    )?;
+    let first = if script_first_launch {
+        let script_path = root.join("app").join("first-run.cmd");
+        let user_file = root.join("user").join("first-run.dat");
+        std::fs::write(
+            &script_path,
+            format!(
+                "@echo off\r\nmkdir \"{}\" 2>nul\r\necho first-run>\"{}\"\r\n",
+                root.join("user").display(),
+                user_file.display()
+            ),
+        )?;
+        ProcessCommand::new("cmd.exe")
+            .arg("/c")
+            .arg(&script_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?
+    } else {
+        let first_launch_exe = root.join("app").join("first-run.exe");
+        std::fs::copy(std::env::current_exe()?, &first_launch_exe)?;
+        spawn_helper_with_exe(
+            &first_launch_exe,
+            &root.join("user").join("first-run.dat"),
+            "first-run",
+            false,
+        )?
+    };
     let noise = spawn_helper(
         &root.join("noise").join("background.tmp"),
         "background-noise",

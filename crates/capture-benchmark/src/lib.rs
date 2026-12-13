@@ -72,6 +72,7 @@ pub enum TraceCompleteness {
     Complete,
     EventsDropped { dropped_events: u64 },
     RestartBoundaryMissing,
+    AttributionAmbiguous,
     Cancelled,
 }
 
@@ -210,6 +211,7 @@ pub fn incomplete_trace_fallback(completeness: TraceCompleteness) -> IncompleteT
         TraceCompleteness::EventsDropped { .. } | TraceCompleteness::RestartBoundaryMissing => {
             IncompleteTraceFallback::RequireSnapshotReconciliation
         }
+        TraceCompleteness::AttributionAmbiguous => IncompleteTraceFallback::BlockAutomaticReplay,
         TraceCompleteness::Cancelled => IncompleteTraceFallback::DiscardCapture,
     }
 }
@@ -558,6 +560,13 @@ pub fn infer_process_roles(
                 .as_deref()
                 .and_then(|image| relative_event_path(image, &root_identity))
                 .is_some_and(|relative| !relative.is_empty());
+            if event
+                .image_name
+                .as_deref()
+                .is_some_and(is_script_interpreter_image)
+            {
+                continue;
+            }
             let inferred = if image_is_installed {
                 Some(ProcessRole::FirstLaunch)
             } else {
@@ -577,6 +586,19 @@ pub fn infer_process_roles(
         }
     }
     roles
+}
+
+fn is_script_interpreter_image(image_name: &str) -> bool {
+    let file_name = image_name
+        .replace('/', "\\")
+        .rsplit('\\')
+        .next()
+        .unwrap_or(image_name)
+        .to_ascii_lowercase();
+    matches!(
+        file_name.as_str(),
+        "cmd.exe" | "powershell.exe" | "pwsh.exe" | "wscript.exe" | "cscript.exe" | "mshta.exe"
+    )
 }
 
 pub fn parse_tracerpt_xml(xml: &str) -> Result<Vec<KernelFileEvent>, CaptureBenchmarkError> {
@@ -1015,7 +1037,22 @@ pub fn synthetic_ground_truth() -> Vec<KnownInstallOperation> {
 }
 
 pub fn synthetic_ground_truth_with_bulk(bulk_files: usize) -> Vec<KnownInstallOperation> {
+    synthetic_ground_truth_with_bulk_mode(bulk_files, false)
+}
+
+pub fn synthetic_ground_truth_with_bulk_mode(
+    bulk_files: usize,
+    script_first_launch: bool,
+) -> Vec<KnownInstallOperation> {
     let mut operations = synthetic_ground_truth();
+    if script_first_launch {
+        for operation in &mut operations {
+            if operation.relative_path == r"app\first-run.exe" {
+                operation.operation_id = "installer-create-first-run-script".into();
+                operation.relative_path = r"app\first-run.cmd".into();
+            }
+        }
+    }
     if bulk_files > 0 {
         operations.push(KnownInstallOperation {
             operation_id: "installer-create-bulk-dir".into(),
@@ -1278,6 +1315,21 @@ mod tests {
     }
 
     #[test]
+    fn script_ground_truth_uses_script_first_launch_path() {
+        let truth = synthetic_ground_truth_with_bulk_mode(1, true);
+        assert!(
+            truth
+                .iter()
+                .any(|operation| operation.relative_path == r"app\first-run.cmd")
+        );
+        assert!(
+            !truth
+                .iter()
+                .any(|operation| operation.relative_path == r"app\first-run.exe")
+        );
+    }
+
+    #[test]
     fn capture_buffering_validation_requires_paired_nonzero_counts() {
         validate_kernel_capture_buffering(&KernelCaptureBuffering::default()).unwrap();
         validate_kernel_capture_buffering(&KernelCaptureBuffering {
@@ -1323,6 +1375,10 @@ mod tests {
         assert_eq!(
             incomplete_trace_fallback(TraceCompleteness::RestartBoundaryMissing),
             IncompleteTraceFallback::RequireSnapshotReconciliation
+        );
+        assert_eq!(
+            incomplete_trace_fallback(TraceCompleteness::AttributionAmbiguous),
+            IncompleteTraceFallback::BlockAutomaticReplay
         );
         assert_eq!(
             incomplete_trace_fallback(TraceCompleteness::Cancelled),
@@ -1433,6 +1489,35 @@ mod tests {
         );
         assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
         assert_eq!(roles.get(&44), Some(&ProcessRole::FirstLaunch));
+    }
+
+    #[test]
+    fn script_interpreters_do_not_inherit_process_roles() {
+        let events = vec![
+            KernelFileEvent {
+                provider: KERNEL_PROCESS_PROVIDER.into(),
+                event_id: 1,
+                subject_process_id: Some(42),
+                parent_process_id: Some(1),
+                image_name: Some(r"\Device\HarddiskVolume3\Windows\System32\cmd.exe".into()),
+                ..KernelFileEvent::default()
+            },
+            KernelFileEvent {
+                provider: KERNEL_PROCESS_PROVIDER.into(),
+                event_id: 1,
+                subject_process_id: Some(43),
+                parent_process_id: Some(42),
+                image_name: Some(r"\Device\HarddiskVolume3\Windows\helper.exe".into()),
+                ..KernelFileEvent::default()
+            },
+        ];
+        let roles = infer_process_roles(
+            &events,
+            &BTreeMap::from([(1, ProcessRole::Installer)]),
+            Path::new("C:/Fixture"),
+        );
+        assert!(!roles.contains_key(&42));
+        assert!(!roles.contains_key(&43));
     }
 
     #[test]
