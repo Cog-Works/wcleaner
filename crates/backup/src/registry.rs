@@ -155,6 +155,60 @@ pub fn verify_registry_backup(
     Ok(manifest)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct RegistryBackupCatalog {
+    pub backups: Vec<RegistryBackupManifest>,
+    pub corrupt_backup_ids: Vec<String>,
+}
+
+pub fn list_registry_backups(vault: &Path) -> Result<RegistryBackupCatalog, RegistryBackupError> {
+    let root = vault.join("registry-backups");
+    if !root.exists() {
+        return Ok(RegistryBackupCatalog {
+            backups: Vec::new(),
+            corrupt_backup_ids: Vec::new(),
+        });
+    }
+    let mut backups = Vec::new();
+    let mut corrupt_backup_ids = Vec::new();
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let backup_id = entry.file_name().to_string_lossy().into_owned();
+        match verify_registry_backup(vault, &backup_id) {
+            Ok(manifest) => backups.push(manifest),
+            Err(_) => corrupt_backup_ids.push(backup_id),
+        }
+    }
+    backups.sort_by_key(|manifest| {
+        (
+            manifest.created_epoch_seconds,
+            manifest.operation_id.clone(),
+            manifest.backup_id.clone(),
+        )
+    });
+    corrupt_backup_ids.sort();
+    Ok(RegistryBackupCatalog {
+        backups,
+        corrupt_backup_ids,
+    })
+}
+
+pub fn purge_registry_backup(vault: &Path, backup_id: &str) -> Result<bool, RegistryBackupError> {
+    validate_backup_id(backup_id).map_err(|_| RegistryBackupError::InvalidBackupId)?;
+    let root = registry_backup_root(vault, backup_id);
+    if !root.exists() {
+        return Ok(false);
+    }
+    if !root.is_dir() {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(true)
+}
+
 fn verify_registry_backup_at(
     root: &Path,
 ) -> Result<(RegistryBackupManifest, RegistryKeySnapshot), RegistryBackupError> {

@@ -23,6 +23,10 @@ enum Command {
         #[command(subcommand)]
         command: BrowserCommand,
     },
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommand,
+    },
     Fixture {
         #[command(subcommand)]
         command: FixtureCommand,
@@ -39,6 +43,54 @@ enum Command {
         #[command(subcommand)]
         command: HistoryCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum BackupCommand {
+    ListFiles {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    ListRegistry {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    RestoreFile {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+        #[arg(long)]
+        select: Vec<String>,
+    },
+    RestoreRegistry {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+    },
+    PurgeFile {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    PurgeRegistry {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+fn default_backup_vault() -> PathBuf {
+    std::path::Path::new(r"C:\ProgramData")
+        .join("WCleaner")
+        .join("BackupVault")
 }
 
 #[derive(Subcommand)]
@@ -301,6 +353,85 @@ fn main() -> anyhow::Result<()> {
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
             let report = wcleaner_browser::inventory_browser_profiles(&roots);
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Backup {
+            command: BackupCommand::ListFiles { vault },
+        } => {
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&wcleaner_backup::list_file_backups(&vault)?)?
+            );
+        }
+        Command::Backup {
+            command: BackupCommand::ListRegistry { vault },
+        } => {
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&wcleaner_backup::registry::list_registry_backups(
+                    &vault
+                )?)?
+            );
+        }
+        Command::Backup {
+            command:
+                BackupCommand::RestoreFile {
+                    vault,
+                    backup_id,
+                    select,
+                },
+        } => {
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            let selection = (!select.is_empty()).then_some(select.as_slice());
+            let manifest = wcleaner_backup::restore_backup_selective_with_security(
+                &vault,
+                &backup_id,
+                None,
+                Some(&wcleaner_windows::WindowsSecurityMetadataIo),
+                selection,
+                selection.is_some(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+        }
+        Command::Backup {
+            command: BackupCommand::RestoreRegistry { vault, backup_id },
+        } => {
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            let mut io = wcleaner_windows::WindowsRegistryBackupIo::default();
+            let snapshot =
+                wcleaner_backup::registry::restore_registry_backup(&mut io, &vault, &backup_id)?;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        }
+        Command::Backup {
+            command:
+                BackupCommand::PurgeFile {
+                    vault,
+                    backup_id,
+                    confirm,
+                },
+        } => {
+            if !confirm {
+                anyhow::bail!("purging a backup requires --confirm");
+            }
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            let purged = wcleaner_backup::purge_file_backup(&vault, &backup_id)?;
+            println!("{}", serde_json::to_string_pretty(&purged)?);
+        }
+        Command::Backup {
+            command:
+                BackupCommand::PurgeRegistry {
+                    vault,
+                    backup_id,
+                    confirm,
+                },
+        } => {
+            if !confirm {
+                anyhow::bail!("purging a backup requires --confirm");
+            }
+            let vault = vault.unwrap_or_else(default_backup_vault);
+            let purged = wcleaner_backup::registry::purge_registry_backup(&vault, &backup_id)?;
+            println!("{}", serde_json::to_string_pretty(&purged)?);
         }
         Command::Scan {
             command:

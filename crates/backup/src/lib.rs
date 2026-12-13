@@ -42,6 +42,8 @@ pub enum BackupError {
     InsufficientSpace(String),
     #[error("security metadata backup failed: {0}")]
     SecurityMetadata(String),
+    #[error("restore selection matched no backup entries")]
+    EmptySelection,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -221,16 +223,78 @@ pub fn restore_backup_with_security(
     restore_destination: Option<&Path>,
     security_io: Option<&dyn SecurityMetadataIo>,
 ) -> Result<BackupManifest, BackupError> {
+    restore_backup_selective_with_security(
+        vault,
+        backup_id,
+        restore_destination,
+        security_io,
+        None,
+        false,
+    )
+}
+
+pub fn restore_backup_selective_with_security(
+    vault: &Path,
+    backup_id: &str,
+    restore_destination: Option<&Path>,
+    security_io: Option<&dyn SecurityMetadataIo>,
+    selected_relative_paths: Option<&[String]>,
+    allow_existing_directory: bool,
+) -> Result<BackupManifest, BackupError> {
+    let selections = selected_relative_paths
+        .map(|paths| {
+            paths
+                .iter()
+                .map(|path| {
+                    validate_relative_path(path)?;
+                    Ok(path.replace('\\', "/"))
+                })
+                .collect::<Result<Vec<_>, BackupError>>()
+        })
+        .transpose()?;
+    let entry_selected = |relative_path: &str| {
+        selections.as_ref().is_none_or(|selected| {
+            selected.iter().any(|selection| {
+                relative_path == selection
+                    || relative_path.starts_with(&format!("{selection}/"))
+                    || selection.starts_with(&format!("{relative_path}/"))
+            })
+        })
+    };
     let manifest = BackupManifest::load(vault, backup_id)?;
     let root = backup_root(vault, backup_id);
     verify_backup_entries(&root, &manifest.entries)?;
     let destination = restore_destination
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(&manifest.original_path));
+    let mut directories = Vec::new();
+    for entry in &manifest.entries {
+        if entry.is_directory && entry_selected(&entry.relative_path) {
+            directories.push((
+                entry.relative_path.clone(),
+                entry.security_descriptor_sddl.clone(),
+            ));
+        }
+    }
+    let selected_file_count = manifest
+        .entries
+        .iter()
+        .filter(|entry| !entry.is_directory && entry_selected(&entry.relative_path))
+        .count();
+    if selections.is_some() && selected_file_count == 0 && directories.is_empty() {
+        return Err(BackupError::EmptySelection);
+    }
+
     if destination.exists() {
-        return Err(BackupError::RestoreTargetExists(
-            destination.display().to_string(),
-        ));
+        let acceptable_existing_directory = manifest.original_is_directory
+            && destination.is_dir()
+            && allow_existing_directory
+            && selections.is_some();
+        if !acceptable_existing_directory {
+            return Err(BackupError::RestoreTargetExists(
+                destination.display().to_string(),
+            ));
+        }
     }
 
     if manifest.original_is_directory {
@@ -239,20 +303,12 @@ pub fn restore_backup_with_security(
         fs::create_dir_all(parent)?;
     }
 
-    let mut directories = Vec::new();
-    for entry in &manifest.entries {
-        if entry.is_directory {
-            directories.push((
-                entry.relative_path.clone(),
-                entry.security_descriptor_sddl.clone(),
-            ));
-        }
-    }
-    for (relative, _) in &directories {
-        fs::create_dir_all(destination.join(Path::new(relative)))?;
-    }
     let mut security_restores = Vec::new();
-    for entry in manifest.entries.iter().filter(|entry| !entry.is_directory) {
+    for entry in manifest
+        .entries
+        .iter()
+        .filter(|entry| !entry.is_directory && entry_selected(&entry.relative_path))
+    {
         let source = if entry.relative_path == "content" {
             root.join("content")
         } else {
@@ -298,6 +354,62 @@ pub fn restore_backup_with_security(
         }
     }
     Ok(manifest)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct BackupCatalog {
+    pub backups: Vec<BackupManifest>,
+    pub corrupt_backup_ids: Vec<String>,
+}
+
+pub fn list_file_backups(vault: &Path) -> Result<BackupCatalog, BackupError> {
+    let root = vault.join("backups");
+    if !root.exists() {
+        return Ok(BackupCatalog {
+            backups: Vec::new(),
+            corrupt_backup_ids: Vec::new(),
+        });
+    }
+    let mut backups = Vec::new();
+    let mut corrupt_backup_ids = Vec::new();
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let backup_id = entry.file_name().to_string_lossy().into_owned();
+        match BackupManifest::load(vault, &backup_id)
+            .and_then(|manifest| verify_backup(vault, &backup_id).map(|_| manifest))
+        {
+            Ok(manifest) => backups.push(manifest),
+            Err(_) => corrupt_backup_ids.push(backup_id),
+        }
+    }
+    backups.sort_by_key(|manifest| {
+        (
+            manifest.created_epoch_seconds,
+            manifest.operation_id.clone(),
+            manifest.backup_id.clone(),
+        )
+    });
+    corrupt_backup_ids.sort();
+    Ok(BackupCatalog {
+        backups,
+        corrupt_backup_ids,
+    })
+}
+
+pub fn purge_file_backup(vault: &Path, backup_id: &str) -> Result<bool, BackupError> {
+    validate_backup_id(backup_id)?;
+    let root = backup_root(vault, backup_id);
+    if !root.exists() {
+        return Ok(false);
+    }
+    if !root.is_dir() {
+        return Err(BackupError::MissingBackup);
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(true)
 }
 
 pub fn verify_backup(vault: &Path, backup_id: &str) -> Result<BackupManifest, BackupError> {
@@ -597,6 +709,102 @@ mod tests {
         verify_backup(&vault, &manifest.backup_id).unwrap();
         restore_backup(&vault, &manifest.backup_id, None).unwrap();
         assert_eq!(fs::read_to_string(&source).unwrap(), "important fixture");
+    }
+
+    #[test]
+    fn backup_catalog_lists_verified_backups_and_purge_removes_only_requested_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("catalog.txt");
+        fs::write(&source, "catalog").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-catalog",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+        let catalog = list_file_backups(&vault).unwrap();
+        assert_eq!(catalog.backups.len(), 1);
+        assert!(catalog.corrupt_backup_ids.is_empty());
+        assert!(!purge_file_backup(&vault, "missing-valid-id").unwrap());
+        assert!(purge_file_backup(&vault, &manifest.backup_id).unwrap());
+        assert!(list_file_backups(&vault).unwrap().backups.is_empty());
+    }
+
+    #[test]
+    fn selective_restore_can_restore_subset_then_remainder() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Fixture Dir");
+        let nested = source.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(source.join("one.txt"), "one").unwrap();
+        fs::write(nested.join("two.txt"), "two").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-selective",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+
+        restore_backup_selective_with_security(
+            &vault,
+            &manifest.backup_id,
+            None,
+            None,
+            Some(&["one.txt".into()]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(source.join("one.txt")).unwrap(), "one");
+        assert!(!nested.join("two.txt").exists());
+
+        restore_backup_selective_with_security(
+            &vault,
+            &manifest.backup_id,
+            None,
+            None,
+            Some(&["nested".into()]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(nested.join("two.txt")).unwrap(), "two");
+    }
+
+    #[test]
+    fn selective_restore_rejects_unknown_paths_before_copying() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Fixture Dir");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("one.txt"), "one").unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = quarantine_path(
+            &source,
+            &vault,
+            "op-selective",
+            &target(&source),
+            10,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+        assert!(matches!(
+            restore_backup_selective_with_security(
+                &vault,
+                &manifest.backup_id,
+                None,
+                None,
+                Some(&["missing.txt".into()]),
+                true,
+            ),
+            Err(BackupError::EmptySelection)
+        ));
+        assert!(!source.exists());
     }
 
     #[test]

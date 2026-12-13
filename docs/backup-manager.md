@@ -1,0 +1,18 @@
+# Backup Manager foundation
+
+Implemented:
+
+- File and registry backup catalogs enumerate verified manifests separately from corrupt backup IDs. Catalog entries are sorted deterministically.
+- File backups support selective restore by vault-relative path. A subset can be restored first and disjoint remainder later; unknown selections fail before any restore output is created.
+- Existing root directories are accepted only for explicit selective directory restores. Existing files still conflict and are never replaced.
+- Manual purge is typed by validated backup ID and requires explicit CLI confirmation.
+- CLI surface: `backup list-files`, `backup list-registry`, `backup restore-file`, `backup restore-registry`, `backup purge-file`, and `backup purge-registry`.
+- Registry restoration continues to verify snapshot hash, machine identity, and typed values before mutation.
+
+Explicit gaps:
+
+- No zgx Backup Manager screen, retention policy, storage settings UI, or operation-journal linking exists yet.
+- Registry backups restore whole keys only; selective registry value rollback is not implemented.
+- Vendor uninstaller changes remain separate and are not represented as reversible backup entries.
+- CLI restore runs in the invoking security context. Production rollback should route through the authenticated elevated worker when elevated ownership or ACL restoration is required.
+- Active recovery-set protection, expiry behavior, shell Recycle Bin integration, alternate streams, timestamps, and offline recovery media guidance remain incomplete.

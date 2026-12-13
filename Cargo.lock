@@ -3995,6 +3995,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing-subscriber",
+ "wcleaner-backup",
  "wcleaner-browser",
  "wcleaner-core",
  "wcleaner-engine",
