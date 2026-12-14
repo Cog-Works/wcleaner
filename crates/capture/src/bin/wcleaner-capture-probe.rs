@@ -35,6 +35,8 @@ struct Args {
     process_scope: bool,
     #[arg(long)]
     registry: bool,
+    #[arg(long)]
+    hardlink: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -96,6 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.monitor_exclusions,
         args.process_scope,
         args.registry,
+        args.hardlink,
     ]
     .into_iter()
     .filter(|enabled| *enabled)
@@ -160,6 +163,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !included_status.success() {
             return Err(format!("included probe child failed with {included_status}").into());
         }
+    } else if args.hardlink {
+        run_hardlink_operations(&args.root)?;
     } else if args.registry {
         run_registry_operations(
             registry_root
@@ -348,6 +353,21 @@ fn run_pause_child_operations(
     std::fs::write(signal_root.join("during-ready"), b"ready")?;
     wait_for_probe_file(&signal_root.join("resume-now"))?;
     std::fs::write(root.join("probe-after-resume.txt"), b"after-resume")?;
+    Ok(())
+}
+
+fn run_hardlink_operations(root: &std::path::Path) -> std::io::Result<()> {
+    let source = root.join("hardlink-source.txt");
+    let link = root.join("hardlink-link.txt");
+    std::fs::write(&source, b"source-v1")?;
+    std::fs::hard_link(&source, &link)?;
+    use std::io::Write as _;
+    let mut linked = std::fs::OpenOptions::new().append(true).open(&link)?;
+    linked.write_all(b"-through-link")?;
+    drop(linked);
+    std::fs::remove_file(&link)?;
+    let mut source_file = std::fs::OpenOptions::new().append(true).open(&source)?;
+    source_file.write_all(b"-after-unlink")?;
     Ok(())
 }
 

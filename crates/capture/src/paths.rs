@@ -25,6 +25,64 @@ pub fn canonicalize_path_for_identity(path: &std::path::Path) -> std::path::Path
     }
 }
 
+/// Normalize a captured file path for identity comparison. Unlike scope-root
+/// canonicalization this expands 8.3 short names without resolving the final
+/// path through symbolic links: capture records must identify the namespace
+/// path that was mutated, not a symlink target the capture did not mutate.
+pub fn canonical_file_identity(path: &str) -> String {
+    let normalized = normalize_path_identity(path);
+    long_path_for_identity(&normalized)
+}
+
+fn long_path_for_identity(path: &str) -> String {
+    let mut missing = Vec::new();
+    let mut cursor = std::path::PathBuf::from(path);
+    loop {
+        if let Some(mut long) = get_long_path(&cursor) {
+            for component in missing.iter().rev() {
+                long.push(component);
+            }
+            return normalize_path_identity(&long.display().to_string());
+        }
+        let Some(component) = cursor.file_name().map(|name| name.to_os_string()) else {
+            return normalize_path_identity(path);
+        };
+        missing.push(component);
+        if !cursor.pop() {
+            return normalize_path_identity(path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn get_long_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+    let input = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<u16>>();
+    let mut output = vec![0u16; 32768];
+    // SAFETY: both strings are valid null-terminated UTF-16 buffers for the
+    // duration of the call, and `output` has the supplied element capacity.
+    let length =
+        unsafe { GetLongPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) };
+    if length == 0 || length as usize >= output.len() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+        &output[..length as usize],
+    )))
+}
+
+#[cfg(not(windows))]
+fn get_long_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    path.exists().then(|| path.to_path_buf())
+}
+
 pub fn normalize_path_identity(path: &str) -> String {
     let mut normalized = path.replace('/', "\\").to_ascii_lowercase();
     if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
@@ -230,6 +288,50 @@ mod tests {
         assert_eq!(
             relative_path_identity(r"C:\Fixture2\app.exe", r"c:\fixture"),
             None
+        );
+    }
+
+    #[cfg(windows)]
+    fn short_path(path: &std::path::Path) -> Option<String> {
+        use std::os::windows::ffi::OsStrExt;
+
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let input = path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>();
+        let mut output = vec![0u16; 32768];
+        // SAFETY: both strings are valid null-terminated UTF-16 buffers for
+        // the duration of the call, and output has the supplied capacity.
+        let length =
+            unsafe { GetShortPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) };
+        if length == 0 || length as usize >= output.len() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&output[..length as usize]))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_file_identity_expands_short_names_in_existing_ancestors() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let long_dir = root.path().join("very-long-capture-directory");
+        std::fs::create_dir(&long_dir).expect("long directory");
+        let Some(short_dir) = short_path(&long_dir) else {
+            return;
+        };
+        if short_dir == long_dir.display().to_string() {
+            // 8.3 name generation can be disabled per volume; there is no
+            // short-name fixture to validate on such systems.
+            return;
+        }
+        let short_missing = format!("{short_dir}\\missing-file.txt");
+        let long_missing = long_dir.join("missing-file.txt");
+        assert_eq!(
+            canonical_file_identity(&short_missing),
+            canonical_file_identity(&long_missing.display().to_string())
         );
     }
 

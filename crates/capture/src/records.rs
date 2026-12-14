@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::paths::{
-    canonicalize_path_for_identity, normalize_path_identity, registry_path_identity,
-    registry_scope_identity, relative_path_identity, strip_registry_root,
+    canonical_file_identity, canonicalize_path_for_identity, normalize_path_identity,
+    registry_path_identity, registry_scope_identity, relative_path_identity, strip_registry_root,
 };
 use crate::processes::ProcessInstanceTable;
 use crate::time::normalized_capture_system_time;
@@ -185,7 +185,10 @@ fn captured_change_records_with_process_instances(
                 names_by_file_object.insert(file_object.clone(), file_name.clone());
             }
             if let (Some(file_key), Some(file_name)) = (&event.file_key, &event.file_name) {
-                if event.task == "NameDelete" {
+                if matches!(
+                    event.task.as_str(),
+                    "NameDelete" | "Delete" | "DeleteFile" | "DeletePath"
+                ) {
                     if let Some(names) = names_by_file_key.get_mut(file_key) {
                         names.remove(file_name);
                         if names.is_empty() {
@@ -209,10 +212,11 @@ fn captured_change_records_with_process_instances(
             let Some(file_name) = event.file_name.as_deref().or(write_name.as_deref()) else {
                 continue;
             };
-            let normalized_path = normalize_path_identity(file_name);
+            let normalized_path = canonical_file_identity(file_name);
             let scoped_relative_path = match &file_root_identity {
                 Some(root_identity) => {
-                    let Some(relative) = relative_path_identity(file_name, root_identity) else {
+                    let Some(relative) = relative_path_identity(&normalized_path, root_identity)
+                    else {
                         continue;
                     };
                     Some(relative)
@@ -232,7 +236,7 @@ fn captured_change_records_with_process_instances(
                     .system_time
                     .as_deref()
                     .and_then(normalized_capture_system_time),
-                source_normalized_path: rename_source.as_deref().map(normalize_path_identity),
+                source_normalized_path: rename_source.as_deref().map(canonical_file_identity),
                 attribution: process_instances.attribution(event),
                 metadata: BTreeMap::new(),
             });
@@ -373,6 +377,7 @@ fn correlated_kernel_file_name(
 fn file_operation(event: &CaptureEvent) -> Option<CaptureOperation> {
     match (event.event_id, event.task.as_str()) {
         (_, "Rename") | (_, "RenamePath") => Some(CaptureOperation::Rename),
+        (_, "SetLinkPath") => Some(CaptureOperation::Create),
         (_, "Delete") | (_, "DeleteFile") | (_, "DeletePath") => Some(CaptureOperation::Delete),
         (30, _) => Some(CaptureOperation::Create),
         (16, _) | (17, _) => Some(CaptureOperation::Modify),
@@ -799,6 +804,80 @@ mod tests {
             records[0].target,
             CapturedTarget::File {
                 normalized_path: r"c:\fixture\hardlink-a.txt".into(),
+                scoped_relative_path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn hardlink_lifecycle_uses_handle_identity_until_link_delete() {
+        let source = r"C:\Fixture\hardlink-source.txt";
+        let link = r"C:\Fixture\hardlink-link.txt";
+        let event = |event_id: u32,
+                     task: &str,
+                     file_name: Option<&str>,
+                     file_key: Option<&str>,
+                     file_object: Option<&str>| CaptureEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id,
+            task: task.into(),
+            file_name: file_name.map(str::to_string),
+            file_key: file_key.map(str::to_string),
+            file_object: file_object.map(str::to_string),
+            ..CaptureEvent::default()
+        };
+        let events = vec![
+            event(10, "NameCreate", Some(source), Some("key"), None),
+            event(12, "Create", Some(source), None, Some("source-object")),
+            event(
+                28,
+                "SetLinkPath",
+                Some(link),
+                Some("key"),
+                Some("source-object"),
+            ),
+            event(12, "Create", Some(link), None, Some("link-object")),
+            event(16, "Write", None, Some("key"), Some("link-object")),
+            event(
+                26,
+                "DeletePath",
+                Some(link),
+                Some("key"),
+                Some("link-object"),
+            ),
+            event(
+                12,
+                "Create",
+                Some(source),
+                None,
+                Some("source-again-object"),
+            ),
+            event(16, "Write", None, Some("key"), Some("source-again-object")),
+        ];
+        let records = captured_change_records(&events, &CaptureRecordScope::default());
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].operation, CaptureOperation::Create);
+        assert_eq!(
+            records[0].target,
+            CapturedTarget::File {
+                normalized_path: r"c:\fixture\hardlink-link.txt".into(),
+                scoped_relative_path: None,
+            }
+        );
+        assert_eq!(records[1].operation, CaptureOperation::Modify);
+        assert_eq!(
+            records[1].target,
+            CapturedTarget::File {
+                normalized_path: r"c:\fixture\hardlink-link.txt".into(),
+                scoped_relative_path: None,
+            }
+        );
+        assert_eq!(records[2].operation, CaptureOperation::Delete);
+        assert_eq!(records[3].operation, CaptureOperation::Modify);
+        assert_eq!(
+            records[3].target,
+            CapturedTarget::File {
+                normalized_path: r"c:\fixture\hardlink-source.txt".into(),
                 scoped_relative_path: None,
             }
         );
