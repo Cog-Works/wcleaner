@@ -6,6 +6,7 @@ pub enum InventoryExportFormat {
     Txt,
     Html,
     Xls,
+    Csv,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -118,6 +119,7 @@ pub fn export_table(
         InventoryExportFormat::Txt => table_txt(headers, rows),
         InventoryExportFormat::Html => table_html(headers, rows),
         InventoryExportFormat::Xls => table_xls(headers, rows),
+        InventoryExportFormat::Csv => table_csv(headers, rows),
     }
 }
 
@@ -155,6 +157,36 @@ fn row_values(row: &InventoryExportRow) -> Vec<String> {
         row.hidden.to_string(),
         row.system_component.to_string(),
     ]
+}
+
+fn csv_field(value: &str) -> String {
+    // RFC 4180 minimal quoting: quote when the field carries a comma, quote,
+    // or line break; embedded quotes double.
+    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn table_csv(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut out = headers
+        .iter()
+        .map(|h| csv_field(h))
+        .collect::<Vec<_>>()
+        .join(",")
+        + "
+";
+    for row in rows {
+        out += &row
+            .iter()
+            .map(|v| csv_field(v))
+            .collect::<Vec<_>>()
+            .join(",");
+        out += "
+";
+    }
+    out
 }
 
 fn table_txt(headers: &[&str], rows: &[Vec<String>]) -> String {

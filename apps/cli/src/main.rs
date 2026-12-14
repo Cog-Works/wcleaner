@@ -1858,6 +1858,7 @@ enum InventoryOutputFormat {
     Txt,
     Html,
     Xls,
+    Csv,
 }
 
 fn cleanup_targets_for_path(
@@ -6513,6 +6514,10 @@ fn run() -> anyhow::Result<()> {
                             &rows,
                             wcleaner_exporters::InventoryExportFormat::Xls,
                         ),
+                        InventoryOutputFormat::Csv => wcleaner_exporters::export_inventory(
+                            &rows,
+                            wcleaner_exporters::InventoryExportFormat::Csv,
+                        ),
                         InventoryOutputFormat::Json => unreachable!(),
                     };
                     println!("{contents}");
@@ -6562,6 +6567,10 @@ fn run() -> anyhow::Result<()> {
                 InventoryOutputFormat::Xls => wcleaner_exporters::export_inventory(
                     &rows,
                     wcleaner_exporters::InventoryExportFormat::Xls,
+                ),
+                InventoryOutputFormat::Csv => wcleaner_exporters::export_inventory(
+                    &rows,
+                    wcleaner_exporters::InventoryExportFormat::Csv,
                 ),
             };
             std::fs::write(&output, contents)
@@ -7342,7 +7351,8 @@ fn run() -> anyhow::Result<()> {
                 InventoryOutputFormat::Json => serde_json::to_string_pretty(&entries)?,
                 InventoryOutputFormat::Txt
                 | InventoryOutputFormat::Html
-                | InventoryOutputFormat::Xls => {
+                | InventoryOutputFormat::Xls
+                | InventoryOutputFormat::Csv => {
                     let rows = entries.iter().map(store_app_export_row).collect::<Vec<_>>();
                     let export_format = match format {
                         InventoryOutputFormat::Txt => {
@@ -7353,6 +7363,9 @@ fn run() -> anyhow::Result<()> {
                         }
                         InventoryOutputFormat::Xls => {
                             wcleaner_exporters::InventoryExportFormat::Xls
+                        }
+                        InventoryOutputFormat::Csv => {
+                            wcleaner_exporters::InventoryExportFormat::Csv
                         }
                         InventoryOutputFormat::Json => unreachable!(),
                     };
