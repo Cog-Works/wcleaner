@@ -3482,63 +3482,25 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         .map_err(|error| operational_trace_error(format!("update journal corrupt: {error}")))?;
     // Concurrent recovery executions must never interleave: two processes
     // copying the same snapshot and deleting the same journal race on every
-    // mutation. An atomically-created lock file admits exactly one recovery;
-    // the loser fails closed with an honest operational error. The guard
-    // releases the lock on every exit path, and a stale lock from a crashed
-    // process is reclaimed by deleting it only when its process is gone.
-    let lock_path = journal_path.with_file_name("update-recovery.lock");
-    struct RecoveryLock(std::path::PathBuf);
-    impl Drop for RecoveryLock {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let try_create_lock = || {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-    };
-    let _recovery_lock = match try_create_lock() {
-        Ok(mut file) => {
-            use std::io::Write as _;
-            let _ = write!(file, "{}", std::process::id());
-            RecoveryLock(lock_path.clone())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Stale-lock reclamation: the lock carries the holder pid. A live
-            // holder means a genuine concurrent recovery — refuse. A dead
-            // holder means a crashed process left the lock behind; reclaiming
-            // it is safe because that process can never write again.
-            let holder_pid = std::fs::read_to_string(&lock_path)
-                .ok()
-                .and_then(|text| text.trim().parse::<u32>().ok());
-            let holder_alive = holder_pid.is_some_and(wcleaner_windows::process_is_alive);
-            if holder_alive {
+    // mutation. A kernel-owned named mutex admits exactly one recovery:
+    // ownership is atomic at creation, and the kernel releases the mutex when
+    // the holder process dies for any reason — there is no stale state to
+    // reclaim, no pid file to race, and no window where a contender can
+    // misread ownership.
+    let _recovery_mutex =
+        match wcleaner_windows::RecoveryMutex::try_acquire("Local\\WCleanerUpdateRecovery") {
+            Ok(Some(mutex)) => mutex,
+            Ok(None) => {
                 return Err(operational_trace_error(
                     "another update recovery is already in progress; retry after it completes",
                 ));
             }
-            let _ = std::fs::remove_file(&lock_path);
-            match try_create_lock() {
-                Ok(mut file) => {
-                    use std::io::Write as _;
-                    let _ = write!(file, "{}", std::process::id());
-                    RecoveryLock(lock_path.clone())
-                }
-                Err(error) => {
-                    return Err(operational_trace_error(format!(
-                        "recovery lock acquisition failed after stale reclaim: {error}",
-                    )));
-                }
+            Err(error) => {
+                return Err(operational_trace_error(format!(
+                    "recovery mutex acquisition failed: {error}",
+                )));
             }
-        }
-        Err(error) => {
-            return Err(operational_trace_error(format!(
-                "recovery lock acquisition failed: {error}",
-            )));
-        }
-    };
+        };
     let target_version = journal
         .get("version")
         .and_then(|v| v.as_str())
@@ -4532,19 +4494,18 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             // degradation record is appended to a recovery audit log first.
             if let Some(parent) = std::path::Path::new(snapshot).parent() {
                 let audit = serde_json::json!({
-                        "epoch_seconds": std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0),
-                        "target_version": target_version,
-                        "outcome": typed_outcome,
-                        "acl_uncaptured": acl_uncaptured,
-                        "acl_malformed": acl_malformed,
-                        "time_malformed": time_malformed,
-                "time_mismatch": time_mismatch,
-                        "time_mismatch": time_mismatch,
-                        "files_restored": restored,
-                    });
+                    "epoch_seconds": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    "target_version": target_version,
+                    "outcome": typed_outcome,
+                    "acl_uncaptured": acl_uncaptured,
+                    "acl_malformed": acl_malformed,
+                    "time_malformed": time_malformed,
+                    "time_mismatch": time_mismatch,
+                    "files_restored": restored,
+                });
                 // Fail-closed: an audit that cannot be written means the
                 // degradation record would vanish with the journal. Refuse
                 // before deletion so the journal survives for retry.
@@ -4619,6 +4580,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             "acl_uncaptured": acl_uncaptured,
             "acl_malformed": acl_malformed,
             "time_malformed": time_malformed,
+            "time_mismatch": time_mismatch,
             "acl_warning": acl_note,
             "files_restored": restored,
             "introduced_files_removed": removed_new,
