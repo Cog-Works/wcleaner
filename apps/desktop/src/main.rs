@@ -1278,9 +1278,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let desktop_data = cx.ui.signal(DesktopData::empty());
 
+            let update_notice = wcleaner_core::update::update_recovery_notice(
+                &wcleaner_core::update::update_journal_path_for(&std::path::PathBuf::from(
+                    std::env::var_os("LOCALAPPDATA")
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )),
+            );
+            let startup_text = match &update_notice {
+                Some(wcleaner_core::update::UpdateRecoveryNotice::InterruptedUpgrade { version }) => {
+                    format!(
+                        "An interrupted upgrade to {version} was detected. Run `wcleaner-cli update recover --restore --confirm` to restore the previous installation."
+                    )
+                }
+                Some(wcleaner_core::update::UpdateRecoveryNotice::RestartPending { boot_scheduled, .. }) => {
+                    if *boot_scheduled {
+                        "Update rollback is partially complete; the locked running image is scheduled for replacement at next boot.".to_string()
+                    } else {
+                        "Update rollback is partially complete; run `wcleaner-cli update recover --restore --confirm` after closing other instances.".to_string()
+                    }
+                }
+                None => "Loading local inventories in the background...".to_string(),
+            };
             let inventory_status = cx
                 .ui
-                .signal("Loading local inventories in the background...".to_string());
+                .signal(startup_text);
             let settings_status = cx.ui.signal(String::new());
 
             let scan_running = cx.ui.signal(false);

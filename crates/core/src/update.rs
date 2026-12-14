@@ -467,3 +467,47 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
 fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+/// Desktop/CLI shared startup notice for interrupted upgrade recovery.
+/// Pure logic: reads the update journal and classifies what the operator
+/// must be told. Returns None when no recovery state exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRecoveryNotice {
+    /// An interrupted upgrade was detected but no restore has run yet.
+    InterruptedUpgrade { version: String },
+    /// Restore ran but a locked file (typically the running image) is
+    /// outstanding; replacement is scheduled at boot.
+    RestartPending {
+        version: String,
+        boot_scheduled: bool,
+    },
+}
+
+pub fn update_journal_path_for(base: &std::path::Path) -> std::path::PathBuf {
+    base.join("WCleaner").join("update-journal.json")
+}
+
+pub fn update_recovery_notice(journal_path: &std::path::Path) -> Option<UpdateRecoveryNotice> {
+    let text = std::fs::read_to_string(journal_path).ok()?;
+    let journal: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let version = journal
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    match journal.get("state").and_then(|v| v.as_str()) {
+        Some("restore_deferred") => {
+            let boot_scheduled = journal
+                .get("pending_boot_replacements")
+                .and_then(|v| v.as_array())
+                .map(|arr| !arr.is_empty())
+                .unwrap_or(false);
+            Some(UpdateRecoveryNotice::RestartPending {
+                version,
+                boot_scheduled,
+            })
+        }
+        Some(_) => Some(UpdateRecoveryNotice::InterruptedUpgrade { version }),
+        None => None,
+    }
+}
