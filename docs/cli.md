@@ -12,8 +12,9 @@ Explicit gaps:
 
 - Traced-program exports exist through `trace export` (ZIP and HTML); the remaining export gap is format breadth beyond those two.
 - Wildcard matching covers the installed-inventory string metadata listed above, but not numeric/size fields or traced-program metadata.
-- Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package.
-- Paging exists. Machine-readable exit codes are implemented for the categories below but do not yet cover every command-specific failure. Destructive CLI operations and parity comparison against the reference manual remain incomplete.
+- Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package; direct writing has no Microsoft Excel dependency, but real Excel compatibility is untested.
+- Paging exists through `--offset`/`--limit`, not an interactive `/p` pager. Machine-readable exit codes are implemented for the categories below but do not yet cover every command-specific failure. Destructive CLI operations remain incomplete.
+- The public-manual field comparison and missing-Excel evidence are in [cli-field-coverage.md](cli-field-coverage.md). Exact "all details/properties" parity remains unproven because the manual does not publish an export column schema and no licensed reference export sample exists.
 
 ## Standard uninstall planning
 
