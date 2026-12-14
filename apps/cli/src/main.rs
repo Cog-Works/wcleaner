@@ -1178,6 +1178,13 @@ enum TraceCommand {
         /// Include unambiguous descendant processes of --scope-process-pid.
         #[arg(long)]
         scope_include_descendants: bool,
+
+        /// Scope converted records to the installer process this command
+        /// launches (pid known only after launch, unlike --scope-process-pid
+        /// which targets an already-running process). Fail-closed if the
+        /// installer start was not captured.
+        #[arg(long)]
+        scope_to_installer: bool,
         #[arg(long, num_args = 1.., required = true)]
         installer: Vec<String>,
     },
@@ -5945,6 +5952,7 @@ fn run() -> anyhow::Result<()> {
                     exclude_process_name,
                     scope_process_pid,
                     scope_include_descendants,
+                    scope_to_installer,
                     installer,
                 },
         } => {
@@ -6028,8 +6036,18 @@ fn run() -> anyhow::Result<()> {
             };
             // Exclusions and process scoping are conversion-time filtering
             // only; the raw capture artifacts remain system-wide.
+            if scope_to_installer && scope_process_pid.is_some() {
+                return Err(target_invalid(
+                    "--scope-to-installer and --scope-process-pid are mutually exclusive",
+                ));
+            }
+            let effective_scope_pid = if scope_to_installer {
+                Some(installer_pid)
+            } else {
+                scope_process_pid
+            };
             let process_scope =
-                scope_process_pid.map(|pid| wcleaner_capture::CaptureRecordProcessScope {
+                effective_scope_pid.map(|pid| wcleaner_capture::CaptureRecordProcessScope {
                     root_process_id: pid,
                     include_descendants: scope_include_descendants,
                 });
