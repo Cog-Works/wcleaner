@@ -22,7 +22,15 @@ if ($cert -and $signtool) {
 } else {
     Write-Output "WARNING: no code-signing certificate or signtool; package will be unsigned"
 }
-wix build -arch x64 "$PSScriptRoot\wcleaner.wxs" -o "$PSScriptRoot\wcleaner.msi"
+# Reproducible versioning: the MSI package version always derives from the
+# workspace crate version, never a hand-edited constant, so the installed
+# payload and the update-completion contract can never silently drift apart.
+$crateVersion = (Select-String -Path "$repo\Cargo.toml" -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+$stamped = Get-Content "$PSScriptRoot\wcleaner.wxs" -Raw
+$stamped = $stamped -replace 'Version="0\.1\.0"', "Version=`"$crateVersion`""
+Set-Content "$PSScriptRoot\wcleaner.stamped.wxs" $stamped -NoNewline
+wix build -arch x64 "$PSScriptRoot\wcleaner.stamped.wxs" -o "$PSScriptRoot\wcleaner.msi"
+Remove-Item "$PSScriptRoot\wcleaner.stamped.wxs" -ErrorAction SilentlyContinue
 if ($cert -and $signtool) {
     & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint "$PSScriptRoot\wcleaner.msi" | Out-Null
 }

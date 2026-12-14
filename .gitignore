@@ -7,3 +7,4 @@ Cargo.lock.bak
 installer/bin/
 installer/*.msi
 installer/*.wixpdb
+installer/*.stamped.wxs
