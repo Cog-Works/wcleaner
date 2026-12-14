@@ -1,6 +1,6 @@
 # Installation capture attribution benchmark
 
-`wcleaner-capture-benchmark` is the WC-06 measurement prototype. It compares file-system snapshot differences with Windows kernel file event tracing against deterministic synthetic install operations. It is measurement infrastructure only; it is not connected to monitored setup, uninstall planning, the product CLI, or workflow execution.
+`wcleaner-capture-benchmark` is the WC-06 measurement prototype. It compares file-system snapshot differences with Windows kernel file event tracing against deterministic synthetic install operations. It is measurement infrastructure only; it is not connected to monitored setup, uninstall planning, the product CLI, or workflow execution. The production-independent capture/session/data crate is documented separately in `docs/capture.md`.
 
 ## Implemented
 

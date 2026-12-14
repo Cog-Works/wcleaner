@@ -7,6 +7,7 @@ members = [
     "crates/catalog-benchmark",
     "crates/catalog-pipeline",
     "crates/catalog-transport",
+    "crates/capture",
     "crates/capture-benchmark",
     "crates/diagnostics",
     "crates/engine",

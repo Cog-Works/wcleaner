@@ -1,0 +1,280 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::paths::normalize_path_identity;
+use crate::time::normalized_capture_system_time;
+use crate::types::{
+    CaptureAttribution, CaptureEvent, CaptureInstanceCorrelation, KERNEL_PROCESS_PROVIDER,
+    ProcessInstanceEvidence,
+};
+
+#[derive(Clone, Debug)]
+struct ProcessInstance {
+    process_id: u32,
+    sequence_number: Option<u64>,
+    started_system_time: String,
+    ended_system_time: Option<String>,
+    image_path: Option<String>,
+    parent_process_id: Option<u32>,
+    parent_sequence_number: Option<u64>,
+}
+
+pub(crate) struct ProcessInstanceTable {
+    instances: Vec<ProcessInstance>,
+}
+
+impl ProcessInstanceTable {
+    pub(crate) fn from_events(events: &[CaptureEvent]) -> Self {
+        let mut starts = Vec::new();
+        let mut stops = BTreeMap::new();
+        let mut seen_start_instances = BTreeSet::new();
+        for (event_index, event) in events.iter().enumerate() {
+            if event.provider != KERNEL_PROCESS_PROVIDER || !matches!(event.event_id, 1 | 2) {
+                continue;
+            }
+            let Some(process_id) = event.subject_process_id else {
+                continue;
+            };
+            let exact_process_time = match event.event_id {
+                1 => event
+                    .process_create_time
+                    .as_deref()
+                    .and_then(normalized_capture_system_time),
+                2 => event
+                    .process_exit_time
+                    .as_deref()
+                    .and_then(normalized_capture_system_time),
+                _ => None,
+            };
+            let Some(system_time) = exact_process_time.or_else(|| {
+                event
+                    .system_time
+                    .as_deref()
+                    .and_then(normalized_capture_system_time)
+            }) else {
+                continue;
+            };
+            if event.event_id == 1 {
+                if event
+                    .process_sequence_number
+                    .is_some_and(|sequence| !seen_start_instances.insert((process_id, sequence)))
+                {
+                    continue;
+                }
+                starts.push((event_index, process_id, system_time, event));
+            } else if let Some(sequence) = event.process_sequence_number {
+                stops.entry((process_id, sequence)).or_insert(system_time);
+            }
+        }
+        starts.sort_by_key(|(event_index, process_id, system_time, _)| {
+            (*process_id, system_time.clone(), *event_index)
+        });
+        let mut instances = Vec::new();
+        for (index, (_, process_id, started_system_time, event)) in starts.iter().enumerate() {
+            let next_start = starts[index + 1..]
+                .iter()
+                .find(|(_, next_process_id, _, _)| next_process_id == process_id)
+                .map(|(_, _, next_started, _)| next_started);
+            let stopped = event
+                .process_sequence_number
+                .and_then(|sequence| stops.get(&(*process_id, sequence)));
+            let ended_system_time = match (stopped, next_start) {
+                (Some(stopped), Some(next_started)) => Some(stopped.min(next_started)),
+                (Some(stopped), None) => Some(stopped),
+                (None, Some(next_started)) => Some(next_started),
+                (None, None) => None,
+            };
+            if ended_system_time.is_some_and(|ended| ended < started_system_time) {
+                continue;
+            }
+            instances.push(ProcessInstance {
+                process_id: *process_id,
+                sequence_number: event.process_sequence_number,
+                started_system_time: started_system_time.clone(),
+                ended_system_time: ended_system_time.cloned(),
+                image_path: event.image_name.clone(),
+                parent_process_id: event.parent_process_id,
+                parent_sequence_number: event.parent_process_sequence_number,
+            });
+        }
+        Self { instances }
+    }
+
+    pub(crate) fn attribution(&self, event: &CaptureEvent) -> CaptureAttribution {
+        let Some(process_id) = event.process_id else {
+            return CaptureAttribution {
+                process_id: None,
+                correlation: CaptureInstanceCorrelation::MissingProcessId,
+                process_instance: None,
+            };
+        };
+        let process_instances = self
+            .instances
+            .iter()
+            .filter(|instance| instance.process_id == process_id)
+            .collect::<Vec<_>>();
+        if process_instances.is_empty() {
+            return CaptureAttribution {
+                process_id: Some(process_id),
+                correlation: CaptureInstanceCorrelation::NoObservedStart,
+                process_instance: None,
+            };
+        }
+        let Some(system_time) = event
+            .system_time
+            .as_deref()
+            .and_then(normalized_capture_system_time)
+        else {
+            return CaptureAttribution {
+                process_id: Some(process_id),
+                correlation: CaptureInstanceCorrelation::MissingEventTimestamp,
+                process_instance: None,
+            };
+        };
+        let matching = process_instances
+            .iter()
+            .filter(|instance| {
+                instance.started_system_time.as_str() <= system_time.as_str()
+                    && instance
+                        .ended_system_time
+                        .as_deref()
+                        .is_none_or(|stopped| system_time.as_str() <= stopped)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        if matching.len() == 1 {
+            let instance = matching[0];
+            CaptureAttribution {
+                process_id: Some(process_id),
+                correlation: CaptureInstanceCorrelation::UniqueProcessInstance,
+                process_instance: Some(ProcessInstanceEvidence {
+                    sequence_number: instance.sequence_number,
+                    image_path: instance.image_path.clone(),
+                    image_identity: instance.image_path.as_deref().map(normalize_path_identity),
+                    started_system_time: instance.started_system_time.clone(),
+                    ended_system_time: instance.ended_system_time.clone(),
+                    parent_process_id: instance.parent_process_id,
+                    parent_sequence_number: instance.parent_sequence_number,
+                }),
+            }
+        } else if matching.is_empty() {
+            CaptureAttribution {
+                process_id: Some(process_id),
+                correlation: CaptureInstanceCorrelation::OutsideObservedLifetimes,
+                process_instance: None,
+            }
+        } else {
+            CaptureAttribution {
+                process_id: Some(process_id),
+                correlation: CaptureInstanceCorrelation::AmbiguousOverlappingLifetimes,
+                process_instance: None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process_event(
+        event_id: u32,
+        process_id: u32,
+        sequence: u64,
+        time: &str,
+        system_time: &str,
+    ) -> CaptureEvent {
+        CaptureEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id,
+            system_time: Some(system_time.into()),
+            subject_process_id: Some(process_id),
+            parent_process_id: Some(7),
+            process_sequence_number: Some(sequence),
+            parent_process_sequence_number: Some(1),
+            process_create_time: (event_id == 1).then(|| time.to_string()),
+            process_exit_time: (event_id == 2).then(|| time.to_string()),
+            image_name: (event_id == 1).then(|| r"C:\Fixture\app.exe".to_string()),
+            ..CaptureEvent::default()
+        }
+    }
+
+    #[test]
+    fn unique_process_instance_exposes_attribution_evidence() {
+        let events = vec![
+            process_event(
+                1,
+                42,
+                9,
+                "2026-12-13T20:30:20.1+00:00",
+                "2026-12-13T20:30:20.2+00:00",
+            ),
+            process_event(
+                2,
+                42,
+                9,
+                "2026-12-13T20:30:30.1+00:00",
+                "2026-12-13T20:30:30.2+00:00",
+            ),
+        ];
+        let table = ProcessInstanceTable::from_events(&events);
+        let file_event = CaptureEvent {
+            process_id: Some(42),
+            system_time: Some("2026-12-13T20:30:25Z".into()),
+            ..CaptureEvent::default()
+        };
+        let attribution = table.attribution(&file_event);
+        assert_eq!(
+            attribution.correlation,
+            CaptureInstanceCorrelation::UniqueProcessInstance
+        );
+        let instance = attribution.process_instance.unwrap();
+        assert_eq!(instance.sequence_number, Some(9));
+        assert_eq!(
+            instance.image_identity.as_deref(),
+            Some(r"c:\fixture\app.exe")
+        );
+        assert_eq!(
+            instance.started_system_time,
+            "2026-12-13T20:30:20.100000000+00:00"
+        );
+    }
+
+    #[test]
+    fn events_outside_reused_pid_lifetimes_do_not_guess_instance() {
+        let events = vec![
+            process_event(
+                1,
+                42,
+                9,
+                "2026-12-13T20:30:20.1+00:00",
+                "2026-12-13T20:30:20.2+00:00",
+            ),
+            process_event(
+                2,
+                42,
+                9,
+                "2026-12-13T20:30:21.1+00:00",
+                "2026-12-13T20:30:21.2+00:00",
+            ),
+            process_event(
+                1,
+                42,
+                10,
+                "2026-12-13T20:30:30.1+00:00",
+                "2026-12-13T20:30:30.2+00:00",
+            ),
+        ];
+        let table = ProcessInstanceTable::from_events(&events);
+        let file_event = CaptureEvent {
+            process_id: Some(42),
+            system_time: Some("2026-12-13T20:30:25Z".into()),
+            ..CaptureEvent::default()
+        };
+        let attribution = table.attribution(&file_event);
+        assert_eq!(
+            attribution.correlation,
+            CaptureInstanceCorrelation::OutsideObservedLifetimes
+        );
+        assert_eq!(attribution.process_instance, None);
+    }
+}

@@ -1,0 +1,227 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub const KERNEL_FILE_PROVIDER: &str = "Microsoft-Windows-Kernel-File";
+pub const KERNEL_PROCESS_PROVIDER: &str = "Microsoft-Windows-Kernel-Process";
+pub const KERNEL_REGISTRY_PROVIDER: &str = "Microsoft-Windows-Kernel-Registry";
+pub const CAPTURE_SESSION_STATE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureOperation {
+    Create,
+    Modify,
+    Rename,
+    Delete,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureEvent {
+    pub provider: String,
+    pub event_id: u32,
+    pub system_time: Option<String>,
+    pub process_id: Option<u32>,
+    pub thread_id: Option<u32>,
+    pub task: String,
+    pub file_name: Option<String>,
+    pub file_key: Option<String>,
+    pub file_object: Option<String>,
+    pub subject_process_id: Option<u32>,
+    pub parent_process_id: Option<u32>,
+    pub process_sequence_number: Option<u64>,
+    pub parent_process_sequence_number: Option<u64>,
+    pub process_create_time: Option<String>,
+    pub process_exit_time: Option<String>,
+    pub process_token_elevation_type: Option<u32>,
+    pub process_token_is_elevated: Option<bool>,
+    pub image_name: Option<String>,
+    pub status: Option<u32>,
+    pub disposition: Option<u32>,
+    pub base_name: Option<String>,
+    pub relative_name: Option<String>,
+    pub key_name: Option<String>,
+    pub value_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ParsedCaptureTrace {
+    pub events: Vec<CaptureEvent>,
+    pub events_lost: u64,
+    pub buffers_lost: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureCompletenessState {
+    Complete,
+    Incomplete,
+    RestartBoundaryMissing,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureCompleteness {
+    pub state: CaptureCompletenessState,
+    pub events_lost: u64,
+    pub buffers_lost: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureBuffering {
+    pub buffer_size_kb: Option<u32>,
+    pub minimum_buffers: Option<u32>,
+    pub maximum_buffers: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureProvider {
+    File,
+    Process,
+    Registry,
+}
+
+impl CaptureProvider {
+    pub fn provider_name(self) -> &'static str {
+        match self {
+            Self::File => KERNEL_FILE_PROVIDER,
+            Self::Process => KERNEL_PROCESS_PROVIDER,
+            Self::Registry => KERNEL_REGISTRY_PROVIDER,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureSessionConfig {
+    pub session_name: String,
+    pub etl_path: PathBuf,
+    pub xml_path: PathBuf,
+    pub providers: Vec<CaptureProvider>,
+    pub buffering: CaptureBuffering,
+}
+
+impl CaptureSessionConfig {
+    pub fn file_system(
+        session_name: impl Into<String>,
+        etl_path: impl Into<PathBuf>,
+        xml_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            session_name: session_name.into(),
+            etl_path: etl_path.into(),
+            xml_path: xml_path.into(),
+            providers: vec![CaptureProvider::File, CaptureProvider::Process],
+            buffering: CaptureBuffering::default(),
+        }
+    }
+
+    pub fn file_system_and_registry(
+        session_name: impl Into<String>,
+        etl_path: impl Into<PathBuf>,
+        xml_path: impl Into<PathBuf>,
+    ) -> Self {
+        let mut config = Self::file_system(session_name, etl_path, xml_path);
+        config.providers.push(CaptureProvider::Registry);
+        config
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureSessionStatus {
+    Active,
+    Finalized,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureSessionState {
+    pub schema_version: u32,
+    pub session_name: String,
+    pub owner_process_id: u32,
+    pub started_epoch_seconds: u64,
+    pub status: CaptureSessionStatus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureSessionRecovery {
+    NoState,
+    Finalized,
+    InterruptedRequiresReconciliation,
+    CancelledDiscard,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRecording {
+    pub trace: ParsedCaptureTrace,
+    pub completeness: CaptureCompleteness,
+    pub session_state: CaptureSessionState,
+    pub trace_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureInstanceCorrelation {
+    MissingProcessId,
+    NoObservedStart,
+    UniqueProcessInstance,
+    MissingEventTimestamp,
+    OutsideObservedLifetimes,
+    AmbiguousOverlappingLifetimes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProcessInstanceEvidence {
+    pub sequence_number: Option<u64>,
+    pub image_path: Option<String>,
+    pub image_identity: Option<String>,
+    pub started_system_time: String,
+    pub ended_system_time: Option<String>,
+    pub parent_process_id: Option<u32>,
+    pub parent_sequence_number: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureAttribution {
+    pub process_id: Option<u32>,
+    pub correlation: CaptureInstanceCorrelation,
+    pub process_instance: Option<ProcessInstanceEvidence>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CapturedTarget {
+    File {
+        normalized_path: String,
+        scoped_relative_path: Option<String>,
+    },
+    RegistryKey {
+        normalized_key_path: String,
+        scoped_relative_path: Option<String>,
+    },
+    RegistryValue {
+        normalized_key_path: String,
+        value_name: String,
+        scoped_relative_path: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CapturedChangeRecord {
+    pub event_index: usize,
+    pub provider_event_id: u32,
+    pub provider_task: String,
+    pub operation: CaptureOperation,
+    pub target: CapturedTarget,
+    pub system_time: Option<String>,
+    pub source_normalized_path: Option<String>,
+    pub attribution: CaptureAttribution,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRecordScope {
+    pub file_root: Option<PathBuf>,
+    pub registry_root: Option<String>,
+}

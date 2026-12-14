@@ -1,0 +1,32 @@
+//! Production-independent Windows installation-capture primitives.
+//!
+//! Captured changes are data records containing normalized file/registry identities
+//! and process-attribution evidence. The crate deliberately has no dependency on
+//! cleanup planning, approval, or privileged-operation workflow types.
+
+mod error;
+mod paths;
+mod processes;
+mod records;
+mod session;
+mod time;
+mod tracerpt;
+mod types;
+
+pub use error::CaptureError;
+pub use paths::{normalize_path_identity, registry_path_identity};
+pub use records::captured_change_records;
+pub use session::{
+    CaptureSession, cancel_capture_session_state, capture_session_state_path,
+    inspect_capture_session_state,
+};
+pub use time::normalized_capture_system_time;
+pub use tracerpt::{parse_tracerpt_xml, parse_tracerpt_xml_detailed};
+pub use types::{
+    CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureAttribution, CaptureBuffering,
+    CaptureCompleteness, CaptureCompletenessState, CaptureEvent, CaptureInstanceCorrelation,
+    CaptureOperation, CaptureProvider, CaptureRecordScope, CaptureRecording, CaptureSessionConfig,
+    CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus, CapturedChangeRecord,
+    CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER, KERNEL_REGISTRY_PROVIDER,
+    ParsedCaptureTrace, ProcessInstanceEvidence,
+};
