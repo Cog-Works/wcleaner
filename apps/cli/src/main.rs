@@ -2988,6 +2988,25 @@ fn apply_staged_update(
                             } else if path.is_file() {
                                 match std::fs::copy(&path, &target) {
                                     Ok(_) => {
+                                        // Metadata fidelity: CopyFile-derived copies do not
+                                        // carry exact timestamps; preserve them so a restore
+                                        // replicates the pre-upgrade state byte-and-time exact.
+                                        if let Ok(meta) = std::fs::metadata(&path) {
+                                            let times = std::fs::FileTimes::new();
+                                            let times = times
+                                                .set_accessed(
+                                                    meta.accessed()
+                                                        .unwrap_or(std::time::SystemTime::now()),
+                                                )
+                                                .set_modified(
+                                                    meta.modified()
+                                                        .unwrap_or(std::time::SystemTime::now()),
+                                                );
+                                            let _ = std::fs::File::options()
+                                                .write(true)
+                                                .open(&target)
+                                                .and_then(|file| file.set_times(times));
+                                        }
                                         snapshot_files += 1;
                                         // Integrity record: relative path +
                                         // sha256, verified before restore so
@@ -3313,6 +3332,19 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 } else if path.is_file() {
                     match std::fs::copy(&path, &target) {
                         Ok(_) => {
+                            if let Ok(meta) = std::fs::metadata(&path) {
+                                let times = std::fs::FileTimes::new()
+                                    .set_accessed(
+                                        meta.accessed().unwrap_or(std::time::SystemTime::now()),
+                                    )
+                                    .set_modified(
+                                        meta.modified().unwrap_or(std::time::SystemTime::now()),
+                                    );
+                                let _ = std::fs::File::options()
+                                    .write(true)
+                                    .open(&target)
+                                    .and_then(|file| file.set_times(times));
+                            }
                             restored += 1;
                             deferred.retain(|d| d != &target.display().to_string());
                         }
