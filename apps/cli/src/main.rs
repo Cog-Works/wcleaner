@@ -340,6 +340,19 @@ enum UpdateCommand {
         #[arg(long)]
         signer_thumbprint: String,
     },
+
+    /// Download the selected update package into the local staging directory
+    /// and verify size and SHA-256 before it can ever be applied. Verification
+    /// failure deletes the staged bytes; nothing is executed.
+    Download {
+        /// Manifest source: a local file path or an https URL.
+        #[arg(long)]
+        manifest: String,
+
+        /// Expected signer certificate thumbprint (40 hex chars).
+        #[arg(long)]
+        signer_thumbprint: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2320,8 +2333,171 @@ fn cli_error_class(code: u8) -> &'static str {
     }
 }
 
+fn fetch_update_manifest_text(source: &str) -> anyhow::Result<String> {
+    if source.starts_with("https://") {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .build()
+            .new_agent();
+        let mut response = agent.get(source).call().map_err(|error| {
+            operational_trace_error(format!("update manifest fetch failed: {error}"))
+        })?;
+        Ok(response
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024 + 16)
+            .read_to_string()
+            .map_err(|error| {
+                operational_trace_error(format!("update manifest read failed: {error}"))
+            })?)
+    } else if source.starts_with("http://") {
+        Err(target_invalid("update manifest url must use https"))
+    } else {
+        std::fs::read_to_string(source)
+            .map_err(|error| target_invalid(format!("update manifest file unreadable: {error}")))
+    }
+}
+
+fn select_update_package(
+    source: &str,
+    signer_thumbprint: &str,
+) -> anyhow::Result<(
+    wcleaner_core::update::UpdateManifest,
+    wcleaner_core::update::UpdatePackage,
+)> {
+    if signer_thumbprint.len() != 40
+        || !signer_thumbprint
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(target_invalid(
+            "--signer-thumbprint must be a 40-character hex sha1 thumbprint",
+        ));
+    }
+    let text = fetch_update_manifest_text(source)?;
+    let parsed = wcleaner_core::update::parse_update_manifest(&text)
+        .map_err(|error| target_invalid(format!("update manifest rejected: {error}")))?;
+    let architecture = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let signer = signer_thumbprint.to_ascii_lowercase();
+    let current = wcleaner_core::update::parse_version(env!("CARGO_PKG_VERSION"))
+        .ok_or_else(|| operational_trace_error("running version is not numeric dotted form"))?;
+    let os_build = wcleaner_windows::os_build_number().unwrap_or(0);
+    let mut best: Option<(wcleaner_core::update::UpdatePackage, Vec<u64>)> = None;
+    for package in &parsed.packages {
+        if package.architecture != architecture
+            || package.signer_thumbprint.to_ascii_lowercase() != signer
+            || package.minimum_os_build > os_build
+        {
+            continue;
+        }
+        let Some(version) = wcleaner_core::update::parse_version(&package.version) else {
+            continue;
+        };
+        if wcleaner_core::update::compare_versions(&version, &current)
+            != std::cmp::Ordering::Greater
+        {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((_, best_version)) => {
+                wcleaner_core::update::compare_versions(&version, best_version)
+                    == std::cmp::Ordering::Greater
+            }
+        };
+        if replace {
+            best = Some((package.clone(), version));
+        }
+    }
+    best.map(|(package, _)| (parsed, package)).ok_or_else(|| {
+        target_invalid("no suitable update package for this architecture, signer, and OS build")
+    })
+}
+
+fn stage_update_package(
+    source: &str,
+    signer_thumbprint: &str,
+) -> anyhow::Result<serde_json::Value> {
+    use sha2::Digest;
+    let (_manifest, package) = select_update_package(source, signer_thumbprint)?;
+    let staging_root = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("WCleaner")
+        .join("UpdateStaging");
+    std::fs::create_dir_all(&staging_root).map_err(|error| {
+        operational_trace_error(format!("update staging directory failed: {error}"))
+    })?;
+    let staged_path = staging_root.join(format!("wcleaner-update-{}.bin", package.version));
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(120)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .new_agent();
+    let mut response = agent.get(&package.url).call().map_err(|error| {
+        operational_trace_error(format!("update package download failed: {error}"))
+    })?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(package.size_bytes + 16)
+        .read_to_vec()
+        .map_err(|error| operational_trace_error(format!("update package read failed: {error}")))?;
+    if bytes.len() as u64 != package.size_bytes {
+        return Err(operational_trace_error(format!(
+            "update package verification failed: size mismatch: expected {} bytes, got {}",
+            package.size_bytes,
+            bytes.len()
+        )));
+    }
+    let digest = sha2::Sha256::digest(&bytes);
+    let hex = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if hex != package.sha256 {
+        return Err(operational_trace_error(
+            "update package verification failed: sha256 mismatch; package never persisted",
+        ));
+    }
+    // Verification passed before any bytes are persisted.
+    std::fs::write(&staged_path, &bytes).map_err(|error| {
+        operational_trace_error(format!("update package staging write failed: {error}"))
+    })?;
+    Ok(serde_json::json!({
+        "outcome": "staged_and_verified",
+        "version": package.version,
+        "size_bytes": package.size_bytes,
+        "sha256": package.sha256,
+        "staged_path": staged_path.display().to_string(),
+        "note": "bytes verified before persistence; nothing executed; application and rollback are later slices",
+    }))
+}
+
 fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
     match command {
+        UpdateCommand::Download {
+            manifest,
+            signer_thumbprint,
+        } => {
+            let staged = stage_update_package(&manifest, &signer_thumbprint)?;
+            println!("{}", serde_json::to_string_pretty(&staged)?);
+        }
         UpdateCommand::Check {
             manifest,
             signer_thumbprint,
