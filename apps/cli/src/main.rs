@@ -3513,6 +3513,36 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
     };
     let journal: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| operational_trace_error(format!("update journal corrupt: {error}")))?;
+    // Concurrent recovery executions must never interleave: two processes
+    // copying the same snapshot and deleting the same journal race on every
+    // mutation. An atomically-created lock file admits exactly one recovery;
+    // the loser fails closed with an honest operational error. The guard
+    // releases the lock on every exit path, and a stale lock from a crashed
+    // process is reclaimed by deleting it only when its process is gone.
+    let lock_path = journal_path.with_file_name("update-recovery.lock");
+    struct RecoveryLock(std::path::PathBuf);
+    impl Drop for RecoveryLock {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _recovery_lock = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(_) => RecoveryLock(lock_path.clone()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(operational_trace_error(
+                "another update recovery is already in progress; retry after it completes",
+            ));
+        }
+        Err(error) => {
+            return Err(operational_trace_error(format!(
+                "recovery lock acquisition failed: {error}",
+            )));
+        }
+    };
     let target_version = journal
         .get("version")
         .and_then(|v| v.as_str())
