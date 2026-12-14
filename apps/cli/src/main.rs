@@ -913,25 +913,6 @@ fn portable_registry_hive_form(identity: &str) -> String {
     }
 }
 
-fn capture_registry_scope_form(scope: &str) -> String {
-    // Kernel capture identities use hkusers<sid> forms; HKCU must be
-    // translated through the current user SID or scoped filtering can never
-    // match.
-    let trimmed = scope.trim().trim_end_matches('\\');
-    let lower = trimmed.to_lowercase();
-    if lower.starts_with("hkcu\\")
-        && let Some(sid) = wcleaner_windows::current_user_sid()
-    {
-        return format!(
-            "hkusers\\{}{}",
-            sid.to_lowercase(),
-            trimmed[4..].to_lowercase()
-        )
-        .replace('/', "\\");
-    }
-    trimmed.replace('/', "\\").to_lowercase()
-}
-
 fn convert_captured_records(
     records: &[wcleaner_capture::CapturedChangeRecord],
     scope_root: &std::path::Path,
@@ -6815,7 +6796,7 @@ fn run() -> anyhow::Result<()> {
             };
             let registry_root = registry_scope
                 .first()
-                .map(|scope| capture_registry_scope_form(scope));
+                .map(|scope| wcleaner_capture::registry_scope_identity(scope));
             if registry_scope.len() > 1 {
                 // The capture crate scopes one registry root per conversion;
                 // additional roots are applied by post-filtering below.
