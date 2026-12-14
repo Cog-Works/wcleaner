@@ -268,12 +268,14 @@ impl CaptureSession {
         let xml_arg = self.config.xml_path.display().to_string();
         let mut tracerpt_args = etl_args.iter().map(String::as_str).collect::<Vec<_>>();
         tracerpt_args.extend(["-o", &xml_arg, "-of", "XML", "-lr", "-y"]);
-        if let Err(error) = run_command_with_working_set_limit(
+        if let Err(error) = run_command_with_conversion_output_limit(
             "tracerpt",
             &tracerpt_args,
             self.config
                 .resource_limits
                 .maximum_conversion_working_set_bytes,
+            &self.config.xml_path,
+            self.config.resource_limits.maximum_xml_bytes,
         ) {
             cancel_state_for_resource_limit(&self.state_path, &error);
             return Err(error);
@@ -1116,12 +1118,29 @@ fn run_command(program: &str, args: &[&str]) -> Result<(), CaptureError> {
     })
 }
 
+#[cfg(test)]
 fn run_command_with_working_set_limit(
     program: &str,
     args: &[&str],
     maximum_working_set_bytes: u64,
 ) -> Result<(), CaptureError> {
-    run_command_with_working_set_limit_inner(program, args, maximum_working_set_bytes, &[])
+    run_command_with_working_set_limit_inner(program, args, maximum_working_set_bytes, &[], None)
+}
+
+fn run_command_with_conversion_output_limit(
+    program: &str,
+    args: &[&str],
+    maximum_working_set_bytes: u64,
+    output_path: &Path,
+    maximum_output_bytes: u64,
+) -> Result<(), CaptureError> {
+    run_command_with_working_set_limit_inner(
+        program,
+        args,
+        maximum_working_set_bytes,
+        &[],
+        Some((output_path, maximum_output_bytes)),
+    )
 }
 
 fn run_command_with_working_set_limit_inner(
@@ -1129,6 +1148,7 @@ fn run_command_with_working_set_limit_inner(
     args: &[&str],
     maximum_working_set_bytes: u64,
     environment: &[(&str, &str)],
+    output_limit: Option<(&Path, u64)>,
 ) -> Result<(), CaptureError> {
     #[cfg(windows)]
     let conversion_job = ConversionWorkingSetJob::create(maximum_working_set_bytes)?;
@@ -1189,6 +1209,29 @@ fn run_command_with_working_set_limit_inner(
             return Err(CaptureError::ResourceLimit(format!(
                 "{command} exceeded the OS-enforced conversion memory limit of {maximum_working_set_bytes} bytes"
             )));
+        }
+        if let Some((output_path, maximum_output_bytes)) = output_limit {
+            match std::fs::metadata(output_path) {
+                Ok(metadata) if metadata.len() > maximum_output_bytes => {
+                    let output_bytes = metadata.len();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(CaptureError::ResourceLimit(format!(
+                        "{command} produced {output_bytes} bytes of conversion output, exceeding the configured XML limit of {maximum_output_bytes} bytes"
+                    )));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(error.into());
+                }
+            }
         }
         if let Some(status) = child.try_wait()? {
             #[cfg(windows)]
@@ -1902,6 +1945,53 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn conversion_output_writer_helper() {
+        let Some(output_path) = std::env::var_os("WCLEANER_CONVERSION_OUTPUT_WRITER") else {
+            return;
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(output_path)
+            .unwrap();
+        use std::io::Write as _;
+        for _ in 0..64 {
+            file.write_all(&[7u8; 1024]).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conversion_output_growth_is_stopped_during_conversion() {
+        let temporary = tempfile::tempdir().unwrap();
+        let output_path = temporary.path().join("conversion.xml");
+        let executable = std::env::current_exe().unwrap();
+        let program = executable.to_str().unwrap();
+        let output_path_text = output_path.to_str().unwrap().to_string();
+        let error = run_command_with_working_set_limit_inner(
+            program,
+            &[
+                "session::tests::conversion_output_writer_helper",
+                "--exact",
+                "--nocapture",
+            ],
+            u64::MAX,
+            &[("WCLEANER_CONVERSION_OUTPUT_WRITER", &output_path_text)],
+            Some((&output_path, 4096)),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, CaptureError::ResourceLimit(message) if message.contains("conversion output")),
+            "unexpected error: {error:?}"
+        );
+        let final_len = std::fs::metadata(&output_path).unwrap().len();
+        assert!(final_len > 4096);
+        assert!(final_len < 20 * 1024);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn conversion_job_object_reports_hard_memory_limit() {
         let executable = std::env::current_exe().unwrap();
         let program = executable.to_str().unwrap();
@@ -1914,6 +2004,7 @@ mod tests {
             ],
             16 * 1024 * 1024,
             &[("WCLEANER_CONVERSION_MEMORY_EATER", "1")],
+            None,
         )
         .unwrap_err();
         assert!(

@@ -32,6 +32,8 @@ struct Args {
     #[arg(long)]
     maximum_conversion_working_set_bytes: Option<u64>,
     #[arg(long)]
+    maximum_xml_bytes: Option<u64>,
+    #[arg(long)]
     pause_resume: bool,
     #[arg(long)]
     monitor_exclusions: bool,
@@ -152,6 +154,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(maximum_working_set_bytes) = args.maximum_conversion_working_set_bytes {
         config.resource_limits.maximum_conversion_working_set_bytes = maximum_working_set_bytes;
+    }
+    if let Some(maximum_xml_bytes) = args.maximum_xml_bytes {
+        config.resource_limits.maximum_xml_bytes = maximum_xml_bytes;
     }
     if args.registry {
         config.providers.push(CaptureProvider::Registry);
