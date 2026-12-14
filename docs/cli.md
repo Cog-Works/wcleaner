@@ -122,10 +122,17 @@ mutation, quarantined recovery data).
 
 Safety semantics:
 
-- Only `Create` records with `Automatic` disposition become deletion candidates.
-  Uninstalling removes what the installer created; `Modify`/`Delete`/`Rename`
+- Uninstalling removes what the installer created. Default `complete` mode
+  executes only `Create` records with `Automatic` disposition; `advanced` and
+  exact per-record `custom` selection may execute reviewable `Create` records
+  after the mode-specific consent rules below. `Modify`/`Delete`/`Rename`
   records describe pre-existing state and are never automatically reverted.
   They are listed as review records for manual inspection.
+- Capture incompleteness is review evidence, not proof that captured records
+  are wrong: lost events mean uninstall coverage may be incomplete, so records
+  from an incomplete capture are `RequiresReview` rather than automatic and
+  are executable only in `advanced`/explicit `custom` review flows. A
+  `RecordIncomplete` record is itself unreliable and remains `Blocked`.
 - `Blocked` and unresolvable-scope records refuse the whole execution (exit 5)
   rather than guessing.
 - Trace records are treated as data, never instructions: scoped paths are
@@ -279,7 +286,11 @@ Conversion honesty rules:
   with explicit reasons in the output rather than attribution guesses, and
   parent-child inference never crosses an observed token privilege boundary.
 - Capture completeness propagates: incomplete/cancelled captures mark every
-  record for review through the normalization pipeline. Pause gaps are explicit:
+  record with `CaptureIncomplete` and `RequiresReview` through the
+  normalization pipeline. This preserves honest coverage semantics while
+  keeping accurately captured creation records available to advanced/custom
+  review execution; complete-mode automatic execution still refuses them.
+  Individually incomplete records remain blocked. Pause gaps are explicit:
   output reports `paused_events_excluded` and conversion notes when pause
   boundaries removed buffered system-wide events.
 - Exclusion flags are conversion-time filters only. They omit matching file,

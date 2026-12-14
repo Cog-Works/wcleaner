@@ -457,12 +457,9 @@ fn validate_replay_disposition(record: &NormalizedTraceRecord) -> Result<(), Tra
     if sorted_reasons != record.review_reasons {
         return Err(invalid());
     }
-    let blocked = record.review_reasons.iter().any(|reason| {
-        matches!(
-            reason,
-            ReviewReason::CaptureIncomplete | ReviewReason::RecordIncomplete
-        )
-    });
+    let blocked = record
+        .review_reasons
+        .contains(&ReviewReason::RecordIncomplete);
     let expected = if blocked {
         ReplayDisposition::Blocked
     } else if record.review_reasons.is_empty() {
@@ -698,12 +695,7 @@ fn normalize_record(capture: &TraceCapture, record: &TraceRecord) -> NormalizedT
     };
     review_reasons.sort();
     review_reasons.dedup();
-    let blocked = review_reasons.iter().any(|reason| {
-        matches!(
-            reason,
-            ReviewReason::CaptureIncomplete | ReviewReason::RecordIncomplete
-        )
-    });
+    let blocked = review_reasons.contains(&ReviewReason::RecordIncomplete);
     let disposition = if blocked {
         ReplayDisposition::Blocked
     } else if review_reasons.is_empty() {
@@ -1067,19 +1059,32 @@ mod tests {
             Err(TraceValidationError::InvalidNormalizedTrace(_))
         ));
 
-        let mut incomplete_not_blocked = normalized.clone();
-        incomplete_not_blocked.records[0].disposition = ReplayDisposition::RequiresReview;
-        incomplete_not_blocked.records[0]
+        let mut incomplete_capture_review = normalized.clone();
+        incomplete_capture_review.records[0].disposition = ReplayDisposition::RequiresReview;
+        incomplete_capture_review.records[0]
             .review_reasons
             .push(ReviewReason::CaptureIncomplete);
-        incomplete_not_blocked.replay = ReplaySummary {
+        incomplete_capture_review.replay = ReplaySummary {
+            automatic: 0,
+            requires_review: 1,
+            blocked: 0,
+            can_auto_apply: false,
+        };
+        validate_normalized_trace(&incomplete_capture_review, 100_000).unwrap();
+
+        let mut incomplete_record_review = normalized.clone();
+        incomplete_record_review.records[0].disposition = ReplayDisposition::RequiresReview;
+        incomplete_record_review.records[0]
+            .review_reasons
+            .push(ReviewReason::RecordIncomplete);
+        incomplete_record_review.replay = ReplaySummary {
             automatic: 0,
             requires_review: 1,
             blocked: 0,
             can_auto_apply: false,
         };
         assert!(matches!(
-            validate_normalized_trace(&incomplete_not_blocked, 100_000),
+            validate_normalized_trace(&incomplete_record_review, 100_000),
             Err(TraceValidationError::InvalidNormalizedTrace(_))
         ));
 
@@ -1308,6 +1313,32 @@ mod tests {
         ] {
             assert!(normalized.records[0].review_reasons.contains(&reason));
         }
+        assert!(!normalized.replay.can_auto_apply);
+    }
+
+    #[test]
+    fn capture_incomplete_records_require_review_but_are_not_blocked() {
+        let mut capture = capture(vec![file_record(
+            1,
+            TraceOperation::Create,
+            Some(TraceBeforeState::Absent),
+        )]);
+        capture.completeness = CaptureCompleteness::DroppedEvents;
+        let normalized = normalize_trace(&capture).unwrap();
+        assert_eq!(
+            normalized.records[0].disposition,
+            ReplayDisposition::RequiresReview
+        );
+        assert!(
+            normalized.records[0]
+                .review_reasons
+                .contains(&ReviewReason::CaptureIncomplete)
+        );
+        assert!(
+            !normalized.records[0]
+                .review_reasons
+                .contains(&ReviewReason::RecordIncomplete)
+        );
         assert!(!normalized.replay.can_auto_apply);
     }
 
