@@ -3221,7 +3221,7 @@ fn apply_staged_update(
     if let Some(parent) = journal_path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(&journal_path, serde_json::to_string_pretty(&journal)?).map_err(|error| {
+    atomic_write_file(&journal_path, &serde_json::to_string_pretty(&journal)?).map_err(|error| {
         operational_trace_error(format!("update journal write failed: {error}"))
     })?;
     // Launch detached so the installer can replace this running binary; the
@@ -3257,6 +3257,22 @@ fn apply_staged_update(
         "journal": journal_path.display().to_string(),
         "note": "installer launched detached; restart may be required; run `update recover` after restart to confirm completion",
     }))
+}
+
+fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    // Crash-safe replacement: write the complete payload to a same-directory
+    // temporary file, then rename over the target. A power loss mid-write can
+    // then only ever leave the old valid file or the new valid file, never a
+    // truncated journal that reads as corrupted state.
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "journal".into()),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)
 }
 
 fn decode_security_descriptor_hex(sd_hex: &str) -> Option<Vec<u8>> {
@@ -4046,7 +4062,14 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             );
             updated["pending_boot_replacements"] = serde_json::json!(boot_scheduled.clone());
             updated["pending_boot_deletions"] = serde_json::json!(boot_deletions_scheduled.clone());
-            let _ = std::fs::write(&journal_path, serde_json::to_string_pretty(&updated)?);
+            atomic_write_file(&journal_path, &serde_json::to_string_pretty(&updated)?).map_err(
+                |error| {
+                    operational_trace_error(format!(
+                        "deferred-state journal write failed for {}: {error}",
+                        journal_path.display()
+                    ))
+                },
+            )?;
         }
         // ACL fidelity degradation must be visible: an uncaptured-descriptor
         // count above zero means the restore is byte-and-attribute exact but
@@ -4487,7 +4510,7 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             // steps are fail-closed: write or delete errors are reported.
             let mut completed = journal.clone();
             completed["state"] = serde_json::json!("upgrade_completed");
-            std::fs::write(&journal_path, serde_json::to_string_pretty(&completed)?).map_err(
+            atomic_write_file(&journal_path, &serde_json::to_string_pretty(&completed)?).map_err(
                 |error| {
                     operational_trace_error(format!(
                         "completion marker write failed for {}: {error}",
