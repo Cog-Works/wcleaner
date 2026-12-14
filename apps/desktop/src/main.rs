@@ -658,6 +658,76 @@ fn execute_single_autoruns_target(
     Ok(plan.id)
 }
 
+/// Vendor-only uninstall execution for one precisely identified install entry.
+/// Conservative desktop policy: a system restore point is required because the
+/// GUI offers no risk-acknowledgement flag; when protection cannot be created
+/// the operation refuses with guidance rather than running unprotected.
+fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String> {
+    if entry.uninstall_command.is_none() && entry.quiet_uninstall_command.is_none() {
+        return Err("entry has no uninstall command; use forced removal analysis instead".into());
+    }
+    let user_sid = wcleaner_windows::current_user_sid()
+        .ok_or_else(|| "current user SID unavailable".to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let target = wcleaner_core::install_entry_cleanup_target(entry);
+    let plan = wcleaner_core::OperationPlan {
+        id: format!(
+            "desktop-vendor-uninstall-{}",
+            wcleaner_core::stable_hex_digest(
+                format!("{}|{now}|{user_sid}", entry.stable_id).as_bytes()
+            )
+        ),
+        module: wcleaner_core::Module::DesktopUninstall,
+        account_scope: entry.account_scope.clone(),
+        scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+        targets: vec![target],
+        requested_by_sid: user_sid.clone(),
+        created_epoch_seconds: now,
+    };
+    let approval = wcleaner_core::Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope: plan.account_scope.clone(),
+        granted_by_sid: user_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let mut executor =
+        wcleaner_engine::ElevatedItemExecutor::connect_with_error(&plan, &approval, now)
+            .map_err(|error| error.to_string())?;
+    if let Err(error) = executor.create_restore_point() {
+        return Err(format!(
+            "system protection unavailable ({error}); the uninstall was not started - use the CLI with --allow-restore-point-unavailable only after reviewing the risks"
+        ));
+    }
+    let mut store = wcleaner_storage::Store::open(desktop_history_database())
+        .map_err(|error| error.to_string())?;
+    let report = wcleaner_engine::execute_plan(
+        &mut store,
+        &plan,
+        &approval,
+        &mut executor,
+        &mut || false,
+        now,
+    )
+    .map_err(|error| error.to_string())?;
+    if report.cancelled {
+        return Err("uninstall was cancelled".into());
+    }
+    if report.failed_items > 0 {
+        return Err(format!(
+            "vendor uninstaller failed ({} failed item(s)); examine the operation journal",
+            report.failed_items
+        ));
+    }
+    Ok(format!(
+        "vendor uninstaller completed for {}; scan leftovers with the CLI uninstall execute flow",
+        entry.display_name
+    ))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -689,6 +759,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .signal("Loading local inventories in the background...".to_string());
 
             let scan_running = cx.ui.signal(false);
+
+            let armed_uninstall = cx.ui.signal(None::<String>);
 
             let cancel_state = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
 
@@ -802,6 +874,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let content_exec = exec_context.clone();
 
+            let content_armed = armed_uninstall.clone();
+
             let view = cx.render(
                 row()
                     .w_full()
@@ -827,6 +901,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &search,
                                     content_offset.clone(),
                                     inventory_status.clone(),
+                                    content_exec.clone(),
+                                    content_armed.clone(),
                                 ),
                             ),
 
@@ -1288,6 +1364,10 @@ fn inventory_list_filtered(
     offset: Signal<f32>,
 
     export_status: Signal<String>,
+
+    exec: Option<Rc<DesktopExec>>,
+
+    armed_uninstall: Signal<Option<String>>,
 ) -> View {
     let filtered = entries
         .iter()
@@ -1382,7 +1462,7 @@ fn inventory_list_filtered(
                 move |_, index, _| {
                     let entry = &list_entries[index];
 
-                    row()
+                    let base = row()
                         .w_full()
                         .h_full()
                         .px(12.)
@@ -1390,7 +1470,55 @@ fn inventory_list_filtered(
                         .gap(12.)
                         .child(text(entry.display_name.clone()).w(320.))
                         .child(text(entry.version.clone().unwrap_or_default()).w(120.))
-                        .child(text(entry.publisher.clone().unwrap_or_default()).w_full())
+                        .child(text(entry.publisher.clone().unwrap_or_default()).w_full());
+                    // Two-click destructive consent: the first click arms the
+                    // exact row, the second click on the armed row executes.
+                    // The click handler re-reads the armed state fresh rather
+                    // than trusting the render-time capture, so the consent
+                    // sequence is correct even if the label re-render lags.
+                    if let Some(exec) = exec.clone() {
+                        let stable_id = entry.stable_id.clone();
+                        let armed_now = armed_uninstall
+                            .with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
+                        let entry_for_click = entry.clone();
+                        let armed_state = armed_uninstall.clone();
+                        let row_id = stable_id.clone();
+                        base.child(
+                            button()
+                                .px(10.)
+                                .py(5.)
+                                .child(
+                                    text(if armed_now {
+                                        "Confirm uninstall"
+                                    } else {
+                                        "Uninstall"
+                                    })
+                                    .text_size(13.),
+                                )
+                                .on_click(move || {
+                                    let row_id_click = row_id.clone();
+                                    let is_armed = armed_state.with_untracked(|armed| {
+                                        armed.as_deref() == Some(row_id_click.as_str())
+                                    });
+                                    if !is_armed {
+                                        armed_state.set(Some(row_id_click));
+                                        return;
+                                    }
+                                    armed_state.set(None);
+                                    let entry_operation = entry_for_click.clone();
+                                    spawn_autoruns_operation(
+                                        &exec,
+                                        format!(
+                                            "Running vendor uninstaller for {}...",
+                                            entry_for_click.display_name
+                                        ),
+                                        move || execute_vendor_uninstall_entry(&entry_operation),
+                                    );
+                                }),
+                        )
+                    } else {
+                        base
+                    }
                 },
             )
             .w_full()
