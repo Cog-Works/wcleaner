@@ -5047,16 +5047,20 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                 .get("rollback_snapshot")
                 .and_then(|v| v.as_str())
                 .map(|root| {
-                    let path = std::path::Path::new(root);
-                    if path.starts_with(
-                        std::env::var_os("PROGRAMDATA")
-                            .map(std::path::PathBuf::from)
-                            .unwrap_or_else(std::env::temp_dir)
-                            .join("WCleaner"),
-                    ) {
-                        std::fs::remove_dir_all(path).is_ok()
-                    } else {
-                        false
+                    // Containment must be evaluated on canonicalized paths:
+                    // lexical starts_with is trivially escaped by `..`
+                    // components, which would let a crafted journal delete
+                    // directories outside the WCleaner namespace. A snapshot
+                    // root that cannot canonicalize is never deleted.
+                    let base = std::env::var_os("PROGRAMDATA")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join("WCleaner");
+                    match (std::fs::canonicalize(root), std::fs::canonicalize(&base)) {
+                        (Ok(path), Ok(base)) => {
+                            path.starts_with(&base) && std::fs::remove_dir_all(&path).is_ok()
+                        }
+                        _ => false,
                     }
                 })
                 .unwrap_or(false);
