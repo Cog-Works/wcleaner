@@ -2936,6 +2936,7 @@ fn apply_staged_update(
     let mut snapshot_files = 0usize;
     let mut snapshot_error: Option<String> = None;
     let mut integrity_manifest_sha256 = String::new();
+    let mut acl_uncaptured = 0usize;
     if let Some(dir) = &install_dir {
         if let Err(error) = std::fs::create_dir_all(&rollback_root) {
             snapshot_error = Some(format!("rollback directory creation failed: {error}"));
@@ -3137,6 +3138,10 @@ fn apply_staged_update(
                         "target_is_dir": target_is_dir,
                     }));
                 }
+                // Honest ACL degradation: count files whose security descriptor
+                // could not be captured. The snapshot is still restorable, but
+                // the operator must know ACL fidelity is partial rather than exact.
+                acl_uncaptured = hashes.iter().filter(|(_, _, _, sd)| sd.is_none()).count();
                 let manifest_bytes = serde_json::to_string_pretty(&manifest).unwrap_or_default();
                 {
                     use sha2::Digest as _;
@@ -3175,6 +3180,7 @@ fn apply_staged_update(
         "previous_version": env!("CARGO_PKG_VERSION"),
         "rollback_snapshot": rollback_root.display().to_string(),
         "rollback_snapshot_files": snapshot_files,
+        "rollback_acl_uncaptured": acl_uncaptured,
         "integrity_manifest_sha256": integrity_manifest_sha256,
         "install_dir": install_dir.map(|d| d.display().to_string()),
         "started_epoch_seconds": std::time::SystemTime::now()
