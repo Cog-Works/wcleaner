@@ -49,12 +49,14 @@ wcleaner-trace-archive import-zip --library <OTHER_LIBRARY_DIR> --archive trace-
 wcleaner-trace-archive inspect-zip --archive trace-export.wctrace.zip
 ```
 
-The fixture is synthetic and contains no machine inventory or private user data.
+The fixture is synthetic and contains no machine inventory or private user data. Its normalized records include a `<UserAppData>`-scoped file and an HKCU registry key specifically so exchange exercises profile-independent portable identity rather than only machine-independent registry text.
+
+Two-VM exchange evidence on Windows Server 2022 x64: a zip archive exported from one Devin VM instance was imported through `import-zip` on a second Devin VM instance into `C:\Users\wc52-target-profile\AppData\Roaming\WCleanerTraceLibrary`, inspected with two records and icon metadata intact, and re-exported byte-identically. Both sides reported sha256 `1f8447731811f635574600756ddb542cb10e27db9b0dffa082764d6c687ec1f6` and 1,003-byte zip equality. The imported trace retained the symbolic `<UserAppData>` scope and contained no unredacted `C:\Users\...` identity. Both VMs happened to report the same actual `USERPROFILE` (`C:\Users\Administrator`), so this is real cross-machine evidence into a different profile-shaped library root, but not yet evidence involving two different logged-on OS user profiles.
 
 ## Remaining WC-52 gaps
 
 - Product CLI integration now exists: `trace capture-run` creates library logs from real captures, trace-library management commands import/export/rename/delete logs, and complete/advanced/custom traced-uninstall workflows consume imported or captured logs. The desktop has a read-only Tracing logs module.
 - No monitored-setup zgx UI or Explorer context-menu launch workflow exists yet.
 - Icon selection/change UI is not implemented; the archive/library metadata primitive is implemented.
-- The acceptance round-trip across two real VMs with different profile roots has not been performed; current evidence is a byte-identical archive round trip between separate local library roots plus portable-library tests.
+- A real cross-VM byte-identical zip exchange now exists, but both VMs used the same actual OS user profile path; a literal two-different-logged-on-profile round trip remains unproven even though the archive format stores scoped placeholders rather than profile-specific roots.
 - Zip-compatible multi-file archive primitives and product CLI export/import commands exist, but desktop import/export and icon workflows are absent.
