@@ -2519,6 +2519,70 @@ pub enum RegistryDeleteError {
 /// Uses ntdll RtlGetVersion because GetVersionExW reports compatibility
 /// version lies (build 9200) for unmanifested processes on modern Windows.
 /// Failure returns None rather than guessing.
+/// Authenticode verification result for a single file, obtained through the
+/// platform Authenticode runtime (PowerShell Get-AuthenticodeSignature is the
+/// supported narrow adapter: it uses WinVerifyTrust with the system trust
+/// policy, so behavior matches Windows Explorer signature validation).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthenticodeSignature {
+    /// True only when the platform reports the signature as Valid: correctly
+    /// signed, chain trusted, not revoked, not tampered.
+    pub valid: bool,
+    /// Raw platform status string (Valid, NotSigned, HashMismatch, ...).
+    pub status: String,
+    /// SHA1 thumbprint of the leaf signer certificate, uppercase hex, when a
+    /// signer certificate exists regardless of trust status.
+    pub signer_thumbprint: Option<String>,
+}
+
+/// Verify the Authenticode signature of a PE/MSI file using the platform
+/// trust runtime. Returns Err only when verification infrastructure itself
+/// is unavailable; an unsigned or tampered file is a successful result with
+/// valid=false, never an error, so callers can make their own policy choice.
+pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSignature, String> {
+    let display = path.to_string_lossy().replace('\'', "''");
+    if display.len() > 1024 || display.contains(['\n', '\r']) {
+        return Err("path is not representable for signature verification".into());
+    }
+    // Single-quoted PowerShell string literal with embedded quotes doubled;
+    // the path can never escape into command position.
+    let script = format!(
+        "$s = Get-AuthenticodeSignature -FilePath '{}'; Write-Output $s.Status.ToString(); if ($s.SignerCertificate) {{ Write-Output $s.SignerCertificate.Thumbprint }} else {{ Write-Output 'NONE' }}",
+        display
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|error| format!("signature verification runtime unavailable: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "signature verification failed to execute: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let status = lines
+        .next()
+        .ok_or_else(|| "signature verification produced no status".to_string())?
+        .to_string();
+    let thumbprint = lines.next().and_then(|line| {
+        if line == "NONE" || line.len() != 40 || !line.bytes().all(|b| b.is_ascii_hexdigit()) {
+            None
+        } else {
+            Some(line.to_ascii_uppercase())
+        }
+    });
+    Ok(AuthenticodeSignature {
+        valid: status == "Valid",
+        status,
+        signer_thumbprint: thumbprint,
+    })
+}
+
 pub fn os_build_number() -> Option<u32> {
     #[repr(C)]
     struct RtlOsVersionInfo {

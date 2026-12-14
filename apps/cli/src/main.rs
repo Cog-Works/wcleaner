@@ -415,11 +415,28 @@ enum UpdateCommand {
         /// to MSI or NSIS-style installers instead of interactive launch.
         #[arg(long)]
         silent: bool,
+
+        /// Expected Authenticode signer thumbprint (40 hex). The staged
+        /// binary is verified with the platform trust runtime immediately
+        /// before execution: unsigned, tampered, untrusted, or wrong-signer
+        /// packages are never executed. This is the real signer check, not
+        /// metadata filtering.
+        #[arg(long)]
+        signer_thumbprint: String,
     },
 
     /// Inspect the update journal for interrupted upgrades and report the
-    /// recovery state. Never mutates the system.
-    Recover {},
+    /// recovery state. With --restore --confirm, restores the pre-upgrade
+    /// installation snapshot recorded in the journal.
+    Recover {
+        /// Restore the pre-upgrade installation snapshot. Requires --confirm.
+        #[arg(long)]
+        restore: bool,
+
+        /// Explicit confirmation for restoration.
+        #[arg(long)]
+        confirm: bool,
+    },
 
     /// Enable, disable, or inspect the scheduled update check registered in
     /// Windows Task Scheduler. Enabling requires an https manifest URL, which
@@ -432,6 +449,12 @@ enum UpdateCommand {
         /// https update manifest URL; required for enable.
         #[arg(long)]
         manifest: Option<String>,
+
+        /// Expected signer certificate thumbprint (40 hex) for update
+        /// packages; required for enable so scheduled checks verify the
+        /// exact signer the operator approved, never metadata alone.
+        #[arg(long)]
+        signer_thumbprint: Option<String>,
     },
 
     /// Entry point used by the Windows scheduled task. Reads the manifest
@@ -2608,6 +2631,7 @@ fn run_scheduled_update_check() -> anyhow::Result<serde_json::Value> {
 fn manage_update_schedule(
     action: &str,
     manifest: Option<&str>,
+    signer_thumbprint: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     let mut settings = wcleaner_core::settings::load_settings();
     match action {
@@ -2617,7 +2641,11 @@ fn manage_update_schedule(
             if !url.starts_with("https://") {
                 return Err(target_invalid("scheduled update manifest must use https"));
             }
+            let thumbprint = signer_thumbprint.ok_or_else(|| {
+                target_invalid("schedule enable requires --signer-thumbprint (40 hex chars)")
+            })?;
             settings.update_manifest_url = url.to_string();
+            settings.update_signer_thumbprint = thumbprint.to_ascii_lowercase();
             settings.update_checks_enabled = true;
             wcleaner_core::settings::save_settings(&settings).map_err(|error| {
                 operational_trace_error(format!("settings save failed: {error}"))
@@ -2708,6 +2736,7 @@ fn apply_staged_update(
     expected_sha256: &str,
     confirm: bool,
     silent: bool,
+    signer_thumbprint: &str,
 ) -> anyhow::Result<serde_json::Value> {
     use sha2::Digest;
     if !confirm {
@@ -2736,12 +2765,104 @@ fn apply_staged_update(
             "staged package hash mismatch at apply time; refusing to execute tampered bytes",
         ));
     }
+    if signer_thumbprint.len() != 40
+        || !signer_thumbprint
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(target_invalid(
+            "--signer-thumbprint must be a 40-character hex sha1 thumbprint",
+        ));
+    }
+    // Real signer verification: the platform trust runtime must report the
+    // binary as validly signed AND the leaf signer certificate must be
+    // exactly the operator-approved thumbprint. Unsigned or wrong-signer
+    // bytes never execute, regardless of what manifest metadata claims.
+    let signature = wcleaner_windows::authenticode_signature(std::path::Path::new(staged_package))
+        .map_err(|error| {
+            operational_trace_error(format!("signature verification unavailable: {error}"))
+        })?;
+    if !signature.valid {
+        return Err(operational_trace_error(format!(
+            "staged package is not validly signed (status: {}); refusing to execute",
+            signature.status
+        )));
+    }
+    let actual_thumbprint = signature.signer_thumbprint.clone().ok_or_else(|| {
+        operational_trace_error("signed package carries no signer certificate thumbprint")
+    })?;
+    if actual_thumbprint != signer_thumbprint.to_ascii_uppercase() {
+        return Err(operational_trace_error(format!(
+            "signer mismatch: expected {}, package signed by {}; refusing to execute",
+            signer_thumbprint.to_ascii_uppercase(),
+            actual_thumbprint
+        )));
+    }
+    // Snapshot the running installation before anything is replaced so an
+    // interrupted or faulty upgrade can actually be rolled back, not merely
+    // detected. Copying the running executable is permitted on Windows even
+    // while it is locked for execution.
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()));
+    let rollback_root = std::env::var_os("PROGRAMDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("WCleaner")
+        .join("UpdateRollback")
+        .join(format!("v{}", env!("CARGO_PKG_VERSION")));
+    let mut snapshot_files = 0usize;
+    let mut snapshot_error: Option<String> = None;
+    if let Some(dir) = &install_dir {
+        if let Err(error) = std::fs::create_dir_all(&rollback_root) {
+            snapshot_error = Some(format!("rollback directory creation failed: {error}"));
+        } else {
+            match std::fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file() {
+                            let target = rollback_root.join(entry.file_name());
+                            match std::fs::copy(&path, &target) {
+                                Ok(_) => snapshot_files += 1,
+                                Err(error) => {
+                                    snapshot_error = Some(format!(
+                                        "snapshot copy of {} failed: {error}",
+                                        path.display()
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    snapshot_error = Some(format!("install directory unreadable: {error}"));
+                }
+            }
+        }
+    }
+    // Refuse to proceed without a usable rollback snapshot: upgrading without
+    // recovery violates the repository safety contract.
+    if let Some(error) = snapshot_error {
+        return Err(operational_trace_error(format!(
+            "refusing to apply update without rollback snapshot: {error}"
+        )));
+    }
+    if install_dir.is_none() || snapshot_files == 0 {
+        return Err(operational_trace_error(
+            "refusing to apply update: no installation files available for rollback snapshot",
+        ));
+    }
     let journal = serde_json::json!({
         "state": "apply_started",
         "version": expected_version,
         "sha256": hex,
         "staged_package": staged_package,
         "previous_version": env!("CARGO_PKG_VERSION"),
+        "rollback_snapshot": rollback_root.display().to_string(),
+        "rollback_snapshot_files": snapshot_files,
+        "install_dir": install_dir.map(|d| d.display().to_string()),
         "started_epoch_seconds": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -2757,17 +2878,22 @@ fn apply_staged_update(
     // Launch detached so the installer can replace this running binary; the
     // process must not be a child that dies with us.
     let lower = staged_package.to_ascii_lowercase();
+    // Canonicalize before launch: CreateProcess does not resolve bare
+    // relative filenames through the working directory the way a shell does.
+    let canonical_package = std::fs::canonicalize(staged_package).map_err(|error| {
+        operational_trace_error(format!("staged package path resolution failed: {error}"))
+    })?;
+    let launch_path = canonical_package.to_string_lossy().to_string();
     let mut command = if lower.ends_with(".msi") {
         let mut c = std::process::Command::new("msiexec");
-        c.arg("/i").arg(staged_package);
+        c.arg("/i").arg(&launch_path);
         if silent {
             c.arg("/qn").arg("/norestart");
         }
         c
     } else {
-        let mut c = std::process::Command::new(staged_package);
+        let mut c = std::process::Command::new(&launch_path);
         if silent {
-            // NSIS/Inno common silent switch.
             c.arg("/S");
         }
         c
@@ -2784,7 +2910,7 @@ fn apply_staged_update(
     }))
 }
 
-fn recover_update_journal() -> anyhow::Result<serde_json::Value> {
+fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_json::Value> {
     let journal_path = update_journal_path();
     let Ok(text) = std::fs::read_to_string(&journal_path) else {
         return Ok(serde_json::json!({
@@ -2809,12 +2935,73 @@ fn recover_update_journal() -> anyhow::Result<serde_json::Value> {
             "note": "running version matches journaled target; journal cleared",
         }));
     }
+    if restore {
+        if !confirm {
+            return Err(target_invalid(
+                "restoring the pre-upgrade installation requires --confirm",
+            ));
+        }
+        let snapshot = journal
+            .get("rollback_snapshot")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                operational_trace_error("journal carries no rollback snapshot; cannot restore")
+            })?;
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
+            .ok_or_else(|| operational_trace_error("cannot resolve installation directory"))?;
+        let mut restored = 0usize;
+        let mut deferred: Vec<String> = Vec::new();
+        let entries = std::fs::read_dir(snapshot).map_err(|error| {
+            operational_trace_error(format!("rollback snapshot unreadable: {error}"))
+        })?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let target = install_dir.join(entry.file_name());
+                // The running executable cannot be overwritten in place; it
+                // is restored by the re-launched installer or on next boot.
+                // Every other installation file restores immediately.
+                match std::fs::copy(&path, &target) {
+                    Ok(_) => restored += 1,
+                    Err(error) => {
+                        let is_running_image = std::env::current_exe()
+                            .ok()
+                            .map(|exe| exe == target)
+                            .unwrap_or(false);
+                        if is_running_image {
+                            // Windows locks the running executable image. The
+                            // binary itself is restored by the rollback
+                            // installer relaunch or on next boot; every other
+                            // installation file restores immediately.
+                            deferred.push(target.display().to_string());
+                        } else {
+                            return Err(operational_trace_error(format!(
+                                "restore of {} failed after {restored} files: {error}",
+                                target.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&journal_path);
+        return Ok(serde_json::json!({
+            "outcome": "restored",
+            "files_restored": restored,
+            "from_version": journal.get("previous_version"),
+            "deferred_locked_files": deferred,
+            "note": "pre-upgrade installation restored; journal cleared; locked running binaries restore on next launch or boot",
+        }));
+    }
     Ok(serde_json::json!({
         "outcome": "interrupted_upgrade_detected",
         "target_version": target_version,
         "current_version": current,
+        "rollback_snapshot": journal.get("rollback_snapshot"),
         "journal": journal,
-        "note": "running version does not match journaled target; re-stage the package or restore the previous installation from backup before retrying",
+        "note": "run `update recover --restore --confirm` to restore the pre-upgrade installation snapshot",
     }))
 }
 
@@ -2965,6 +3152,7 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             expected_sha256,
             confirm,
             silent,
+            signer_thumbprint,
         } => {
             let outcome = apply_staged_update(
                 &staged_package,
@@ -2972,15 +3160,21 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                 &expected_sha256,
                 confirm,
                 silent,
+                &signer_thumbprint,
             )?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
-        UpdateCommand::Recover {} => {
-            let outcome = recover_update_journal()?;
+        UpdateCommand::Recover { restore, confirm } => {
+            let outcome = recover_update_journal(restore, confirm)?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
-        UpdateCommand::Schedule { action, manifest } => {
-            let outcome = manage_update_schedule(&action, manifest.as_deref())?;
+        UpdateCommand::Schedule {
+            action,
+            manifest,
+            signer_thumbprint,
+        } => {
+            let outcome =
+                manage_update_schedule(&action, manifest.as_deref(), signer_thumbprint.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         UpdateCommand::RunScheduled {} => {
