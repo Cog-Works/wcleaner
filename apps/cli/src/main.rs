@@ -4118,7 +4118,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 .get("modified_ns")
                 .and_then(|v| v.as_u64())
                 .or_else(|| {
-                    entry.get("modified_epoch")
+                    entry
+                        .get("modified_epoch")
                         .and_then(|v| v.as_u64())
                         .map(|s| s.saturating_mul(1_000_000_000))
                 })
@@ -4127,7 +4128,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 .get("accessed_ns")
                 .and_then(|v| v.as_u64())
                 .or_else(|| {
-                    entry.get("accessed_epoch")
+                    entry
+                        .get("accessed_epoch")
                         .and_then(|v| v.as_u64())
                         .map(|s| s.saturating_mul(1_000_000_000))
                 })
@@ -4220,42 +4222,6 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         // The journal is cleared ONLY when nothing remains deferred; while a
         // locked file is outstanding, the journal persists so a later
         // invocation can complete the restore.
-        if deferred.is_empty() {
-            // Deterministic staging cleanup: once nothing remains deferred,
-            // the staged boot copies have either been consumed by the boot or
-            // are no longer needed; both cases are terminal.
-            if let Some(root) = std::path::Path::new(snapshot).parent() {
-                let _ = std::fs::remove_dir_all(root.join("boot-staging"));
-            }
-            std::fs::remove_file(&journal_path).map_err(|error| {
-                operational_trace_error(format!(
-                    "restored-update journal deletion failed for {}: {error}",
-                    journal_path.display()
-                ))
-            })?;
-        } else {
-            let mut updated = journal.clone();
-            updated["state"] = serde_json::json!("restore_deferred");
-            updated["deferred_locked_files"] = serde_json::json!(
-                deferred
-                    .iter()
-                    .map(|(path, kind)| serde_json::json!({"path": path, "kind": kind}))
-                    .collect::<Vec<_>>()
-            );
-            updated["pending_boot_replacements"] = serde_json::json!(boot_scheduled.clone());
-            updated["pending_boot_deletions"] = serde_json::json!(boot_deletions_scheduled.clone());
-            atomic_write_file(&journal_path, &serde_json::to_string_pretty(&updated)?).map_err(
-                |error| {
-                    operational_trace_error(format!(
-                        "deferred-state journal write failed for {}: {error}",
-                        journal_path.display()
-                    ))
-                },
-            )?;
-        }
-        // ACL fidelity degradation must be visible: an uncaptured-descriptor
-        // count above zero means the restore is byte-and-attribute exact but
-        // not ACL exact, and reporting plain restored would overstate it.
         // Two distinct degradation classes, never merged: descriptors the
         // snapshot could not capture (uncapturable at snapshot time, a
         // permission/ownership limitation) versus descriptors whose captured
@@ -4316,15 +4282,54 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                         ))
                     })?;
                 use std::io::Write as _;
-                writeln!(file, "{}", serde_json::to_string(&audit).unwrap_or_default()).map_err(
-                    |error| {
-                        operational_trace_error(format!(
-                            "recovery audit append failed: {error}; journal retained",
-                        ))
-                    },
-                )?;
+                writeln!(
+                    file,
+                    "{}",
+                    serde_json::to_string(&audit).unwrap_or_default()
+                )
+                .map_err(|error| {
+                    operational_trace_error(format!(
+                        "recovery audit append failed: {error}; journal retained",
+                    ))
+                })?;
             }
         }
+        if deferred.is_empty() {
+            // Deterministic staging cleanup: once nothing remains deferred,
+            // the staged boot copies have either been consumed by the boot or
+            // are no longer needed; both cases are terminal.
+            if let Some(root) = std::path::Path::new(snapshot).parent() {
+                let _ = std::fs::remove_dir_all(root.join("boot-staging"));
+            }
+            std::fs::remove_file(&journal_path).map_err(|error| {
+                operational_trace_error(format!(
+                    "restored-update journal deletion failed for {}: {error}",
+                    journal_path.display()
+                ))
+            })?;
+        } else {
+            let mut updated = journal.clone();
+            updated["state"] = serde_json::json!("restore_deferred");
+            updated["deferred_locked_files"] = serde_json::json!(
+                deferred
+                    .iter()
+                    .map(|(path, kind)| serde_json::json!({"path": path, "kind": kind}))
+                    .collect::<Vec<_>>()
+            );
+            updated["pending_boot_replacements"] = serde_json::json!(boot_scheduled.clone());
+            updated["pending_boot_deletions"] = serde_json::json!(boot_deletions_scheduled.clone());
+            atomic_write_file(&journal_path, &serde_json::to_string_pretty(&updated)?).map_err(
+                |error| {
+                    operational_trace_error(format!(
+                        "deferred-state journal write failed for {}: {error}",
+                        journal_path.display()
+                    ))
+                },
+            )?;
+        }
+        // ACL fidelity degradation must be visible: an uncaptured-descriptor
+        // count above zero means the restore is byte-and-attribute exact but
+        // not ACL exact, and reporting plain restored would overstate it.
         return Ok(serde_json::json!({
             "outcome": typed_outcome,
             "acl_uncaptured": acl_uncaptured,
