@@ -4291,7 +4291,7 @@ pub fn browser_privacy_category_relative_path(
         | wcleaner_browser::BrowserKind::Edge
         | wcleaner_browser::BrowserKind::Opera => match category {
             "history" => Ok("History"),
-            "cookies" => Ok("Network/Cookies"),
+            "cookies" => Ok(r"Network\Cookies"),
             "cache" => Ok("Cache"),
             "code-cache" => Ok("Code Cache"),
             "local-storage" => Ok("Local Storage"),
@@ -4308,6 +4308,116 @@ pub fn browser_privacy_category_relative_path(
             Err("Internet Explorer privacy cleanup is not implemented".into())
         }
     }
+}
+
+pub fn browser_privacy_category_path(
+    profile: &wcleaner_browser::BrowserProfileRoot,
+    category: &str,
+) -> Result<std::path::PathBuf, String> {
+    let relative = browser_privacy_category_relative_path(&profile.browser, category)?;
+    let uses_cache_root = match profile.browser {
+        wcleaner_browser::BrowserKind::Opera => matches!(category, "cache" | "code-cache"),
+        wcleaner_browser::BrowserKind::Firefox => category == "cache",
+        _ => false,
+    };
+    let base = if uses_cache_root {
+        profile.cache_root.as_ref().ok_or_else(|| {
+            format!(
+                "{:?} cache location is unavailable because LOCALAPPDATA is unset",
+                profile.browser
+            )
+        })?
+    } else {
+        &profile.root
+    };
+    Ok(base.join(relative))
+}
+
+fn sqlite_sidecar_path(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    std::path::PathBuf::from(sidecar)
+}
+
+fn sqlite_wal_sidecar_path(path: &std::path::Path) -> std::path::PathBuf {
+    sqlite_sidecar_path(path, "-wal")
+}
+
+fn sqlite_wal_sidecar_requires_refusal(path: &std::path::Path) -> Result<bool, String> {
+    let sidecar = sqlite_wal_sidecar_path(path);
+    match std::fs::symlink_metadata(&sidecar) {
+        Ok(metadata) => Ok(!metadata.is_file() || metadata.len() > 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("{} metadata failed: {error}", sidecar.display())),
+    }
+}
+
+pub fn browser_privacy_category_cleanup_targets(
+    profile: &wcleaner_browser::BrowserProfileRoot,
+    category: &str,
+    category_path: &std::path::Path,
+) -> Result<Vec<wcleaner_core::CleanupTarget>, String> {
+    let firefox_history =
+        profile.browser == wcleaner_browser::BrowserKind::Firefox && category == "history";
+    if firefox_history {
+        let metadata = std::fs::symlink_metadata(category_path)
+            .map_err(|error| format!("places.sqlite metadata failed: {error}"))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(
+                "Firefox places.sqlite is not a direct database file; row-level cleanup refused"
+                    .into(),
+            );
+        }
+    }
+    if firefox_history && sqlite_wal_sidecar_requires_refusal(category_path)? {
+        return Err(
+            "Firefox places.sqlite has an uncheckpointed or ambiguous WAL sidecar; open and close Firefox cleanly, then rescan before row-level cleanup"
+                .into(),
+        );
+    }
+    let mut targets = cleanup_targets_for_path(category_path)?;
+    if !firefox_history && category_path.is_file() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = sqlite_sidecar_path(category_path, suffix);
+            if !sidecar.exists() {
+                continue;
+            }
+            let metadata = std::fs::symlink_metadata(&sidecar)
+                .map_err(|error| format!("{} metadata failed: {error}", sidecar.display()))?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "{} is not a direct SQLite sidecar file; cleanup refused",
+                    sidecar.display()
+                ));
+            }
+            targets.push(wcleaner_core::CleanupTarget::File {
+                path: sidecar.display().to_string(),
+            });
+        }
+    }
+    if firefox_history {
+        let favicons_path = profile.root.join("favicons.sqlite");
+        if favicons_path.exists() {
+            let metadata = std::fs::symlink_metadata(&favicons_path)
+                .map_err(|error| format!("favicons.sqlite metadata failed: {error}"))?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(
+                    "Firefox favicons.sqlite is not a direct database file; row-level cleanup refused"
+                        .into(),
+                );
+            }
+            if sqlite_wal_sidecar_requires_refusal(&favicons_path)? {
+                return Err(
+                    "Firefox favicons.sqlite has an uncheckpointed or ambiguous WAL sidecar; open and close Firefox cleanly, then rescan before row-level cleanup"
+                        .into(),
+                );
+            }
+            targets.push(wcleaner_core::CleanupTarget::File {
+                path: favicons_path.display().to_string(),
+            });
+        }
+    }
+    Ok(targets)
 }
 
 #[derive(Clone, Debug)]
@@ -4342,9 +4452,9 @@ pub fn resolve_browser_privacy_target(
     {
         return Err("browser profile root changed since approval; mutation refused".into());
     }
-    let relative = browser_privacy_category_relative_path(&profile.browser, category)?;
+    let category_path = browser_privacy_category_path(&profile, category)?;
     Ok(BrowserPrivacyTarget {
-        category_path: profile.root.join(relative),
+        category_path,
         profile,
     })
 }

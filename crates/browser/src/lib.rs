@@ -16,6 +16,7 @@ pub struct BrowserProfileRoot {
     pub profile_id: String,
     pub profile_name: Option<String>,
     pub root: PathBuf,
+    pub cache_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -599,6 +600,7 @@ pub fn discover_chromium_profile_roots(
             profile_id: profile_id.clone(),
             profile_name: chromium_profile_name(&candidate).or_else(|| Some(profile_id.clone())),
             root: candidate,
+            cache_root: None,
         });
     }
     profiles.sort_by(|left, right| left.profile_id.cmp(&right.profile_id));
@@ -672,13 +674,18 @@ pub fn discover_browser_profile_roots(
     if let Some(roaming_app_data) = roaming_app_data {
         let opera = roaming_app_data.join("Opera Software").join("Opera Stable");
         if opera.is_dir() {
-            roots.push(discover_opera_profile_root(&opera));
+            let opera_local =
+                local_app_data.map(|local| local.join("Opera Software").join("Opera Stable"));
+            roots.push(discover_opera_profile_root(&opera, opera_local.as_deref()));
         }
-        roots.extend(discover_firefox_profile_roots(
+        let firefox_local_profiles =
+            local_app_data.map(|local| local.join("Mozilla").join("Firefox").join("Profiles"));
+        roots.extend(discover_firefox_profile_roots_with_cache_roots(
             &roaming_app_data
                 .join("Mozilla")
                 .join("Firefox")
                 .join("Profiles"),
+            firefox_local_profiles.as_deref(),
         ));
     }
     roots.sort_by(|left, right| {
@@ -689,16 +696,50 @@ pub fn discover_browser_profile_roots(
     roots
 }
 
-pub fn discover_opera_profile_root(opera_root: &Path) -> BrowserProfileRoot {
+fn opera_profile_markers_exist(path: &Path) -> bool {
+    ["Preferences", "Secure Preferences", "Bookmarks", "History"]
+        .iter()
+        .any(|name| path.join(name).is_file())
+        || path.join("Network").is_dir()
+}
+
+pub fn discover_opera_profile_root(
+    opera_root: &Path,
+    opera_local_root: Option<&Path>,
+) -> BrowserProfileRoot {
+    let default_profile = opera_root.join("Default");
+    let default_has_markers = opera_profile_markers_exist(&default_profile);
+    let root_has_markers = opera_profile_markers_exist(opera_root);
+    let use_default = default_has_markers || (!root_has_markers && default_profile.is_dir());
+    let root = if use_default {
+        default_profile
+    } else {
+        opera_root.to_path_buf()
+    };
+    let cache_root = opera_local_root.map(|local_root| {
+        if use_default {
+            local_root.join("Default")
+        } else {
+            local_root.to_path_buf()
+        }
+    });
     BrowserProfileRoot {
         browser: BrowserKind::Opera,
         profile_id: "opera-stable".into(),
         profile_name: Some("Opera Stable".into()),
-        root: opera_root.to_path_buf(),
+        root,
+        cache_root,
     }
 }
 
 pub fn discover_firefox_profile_roots(profiles_root: &Path) -> Vec<BrowserProfileRoot> {
+    discover_firefox_profile_roots_with_cache_roots(profiles_root, None)
+}
+
+fn discover_firefox_profile_roots_with_cache_roots(
+    profiles_root: &Path,
+    local_profiles_root: Option<&Path>,
+) -> Vec<BrowserProfileRoot> {
     let mut profiles = Vec::new();
     if let Ok(entries) = std::fs::read_dir(profiles_root) {
         for path in entries.flatten().map(|entry| entry.path()) {
@@ -709,11 +750,13 @@ pub fn discover_firefox_profile_roots(profiles_root: &Path) -> Vec<BrowserProfil
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "unknown".into());
+            let cache_root = local_profiles_root.map(|local_root| local_root.join(&profile_id));
             profiles.push(BrowserProfileRoot {
                 browser: BrowserKind::Firefox,
                 profile_name: Some(profile_id.clone()),
                 profile_id,
                 root: path,
+                cache_root,
             });
         }
     }
@@ -877,6 +920,7 @@ fn internet_explorer_inventory_profile() -> BrowserProfileRoot {
         profile_id: "current-user".into(),
         profile_name: Some("Internet Explorer".into()),
         root: PathBuf::new(),
+        cache_root: None,
     }
 }
 
@@ -2451,12 +2495,14 @@ mod tests {
                 profile_id: "profile-a".into(),
                 profile_name: Some("Same display name".into()),
                 root: selected_profile.clone(),
+                cache_root: None,
             },
             BrowserProfileRoot {
                 browser: BrowserKind::Firefox,
                 profile_id: "profile-b".into(),
                 profile_name: Some("Same display name".into()),
                 root: other_profile.clone(),
+                cache_root: None,
             },
         ]);
         assert!(inventory.issues.is_empty());
@@ -3065,6 +3111,7 @@ mod tests {
             profile_id: profile_id.into(),
             profile_name: Some("Same Name".into()),
             root: root.to_path_buf(),
+            cache_root: None,
         }
     }
 
@@ -3532,6 +3579,7 @@ mod tests {
             profile_id: "firefox-default".into(),
             profile_name: Some("Same Name".into()),
             root,
+            cache_root: None,
         }]);
         assert!(report.issues.is_empty(), "{:?}", report.issues);
         assert_eq!(report.extensions.len(), 2);
@@ -3679,6 +3727,7 @@ mod tests {
                 profile_id: "fx.default".into(),
                 profile_name: Some("Same Name".into()),
                 root: firefox,
+                cache_root: None,
             },
         ];
         let report = inventory_browser_profiles_with_metadata_reader(&roots, &|_: &Path| {
@@ -3778,6 +3827,7 @@ mod tests {
                 profile_id: "fx.default".into(),
                 profile_name: Some("Same Name".into()),
                 root: firefox,
+                cache_root: None,
             },
         ]);
         assert!(report.extensions.is_empty(), "{:?}", report.extensions);
@@ -3912,6 +3962,7 @@ mod tests {
             profile_id: "fx.default".into(),
             profile_name: Some("Same Name".into()),
             root,
+            cache_root: None,
         }]);
         assert!(report.extensions.is_empty());
         assert!(
@@ -3955,12 +4006,14 @@ mod tests {
                 profile_id: "wrong-container".into(),
                 profile_name: Some("Same Name".into()),
                 root: firefox_wrong_container,
+                cache_root: None,
             },
             BrowserProfileRoot {
                 browser: BrowserKind::Firefox,
                 profile_id: "bad-entry".into(),
                 profile_name: Some("Same Name".into()),
                 root: firefox_bad_entry,
+                cache_root: None,
             },
         ]);
         assert!(report.extensions.is_empty(), "{:?}", report.extensions);
@@ -4034,6 +4087,7 @@ mod tests {
                 profile_id: "fx.default".into(),
                 profile_name: Some("Same Name".into()),
                 root: firefox,
+                cache_root: None,
             },
         ];
         let report = inventory_browser_profiles_with_metadata_reader(&roots, &|path| {

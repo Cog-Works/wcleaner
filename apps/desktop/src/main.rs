@@ -216,32 +216,47 @@ fn load_browser_privacy_rows(cancel: Arc<AtomicBool>) -> Vec<BrowserPrivacyRow> 
         if cancel.load(Ordering::Acquire) {
             return rows;
         }
-        let categories: Vec<(&'static str, &'static str)> = match root.browser {
-            wcleaner_browser::BrowserKind::Firefox => vec![
-                ("history", "places.sqlite"),
-                ("cookies", "cookies.sqlite"),
-                ("cache", "cache2"),
-            ],
+        let categories: Vec<&'static str> = match root.browser {
+            wcleaner_browser::BrowserKind::Firefox => vec!["history", "cookies", "cache"],
             wcleaner_browser::BrowserKind::Chrome
             | wcleaner_browser::BrowserKind::Edge
-            | wcleaner_browser::BrowserKind::Opera => vec![
-                ("history", "History"),
-                ("cookies", "Network/Cookies"),
-                ("cache", "Cache"),
-            ],
+            | wcleaner_browser::BrowserKind::Opera => vec!["history", "cookies", "cache"],
             wcleaner_browser::BrowserKind::InternetExplorer => vec![],
         };
         let running = !wcleaner_windows::browser_processes_running(&root.browser).is_empty();
-        for (category, child) in categories {
-            let path = root.root.join(child);
+        for category in categories {
+            let Ok(path) = wcleaner_windows::browser_privacy_category_path(&root, category) else {
+                continue;
+            };
             if !path.exists() {
                 continue;
             }
+            let Ok(targets) =
+                wcleaner_windows::browser_privacy_category_cleanup_targets(&root, category, &path)
+            else {
+                continue;
+            };
+            let category_root = wcleaner_core::normalize_path(&path.to_string_lossy());
+            let category_root_prefix = format!("{category_root}\\");
+            let mut scan_roots = vec![wcleaner_scanner::FileScanRoot::owned_install_path(
+                &path,
+                "browser privacy category",
+            )];
+            for target_path in targets.iter().filter_map(|target| match target {
+                wcleaner_core::CleanupTarget::File { path }
+                | wcleaner_core::CleanupTarget::Directory { path } => Some(path),
+                _ => None,
+            }) {
+                let normalized = wcleaner_core::normalize_path(target_path);
+                if normalized != category_root && !normalized.starts_with(&category_root_prefix) {
+                    scan_roots.push(wcleaner_scanner::FileScanRoot::owned_install_path(
+                        target_path,
+                        "browser privacy category",
+                    ));
+                }
+            }
             let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
-                roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
-                    &path,
-                    "browser privacy category",
-                )],
+                roots: scan_roots,
                 intensity: wcleaner_core::ScanIntensity::Safe,
                 custom_exclusions: Vec::new(),
                 max_depth: 6,

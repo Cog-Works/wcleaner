@@ -8148,35 +8148,89 @@ fn run() -> anyhow::Result<()> {
                     .map(|process| process.process_id)
                     .collect::<Vec<_>>();
                 let browser_running = !running_processes.is_empty();
-                let relative = match root.browser {
+                let category_names = match root.browser {
                     wcleaner_browser::BrowserKind::Chrome
                     | wcleaner_browser::BrowserKind::Edge
                     | wcleaner_browser::BrowserKind::Opera => vec![
-                        ("history", "History"),
-                        ("cookies", "Network/Cookies"),
-                        ("cache", "Cache"),
-                        ("code-cache", "Code Cache"),
-                        ("local-storage", "Local Storage"),
-                        ("session-storage", "Session Storage"),
+                        "history",
+                        "cookies",
+                        "cache",
+                        "code-cache",
+                        "local-storage",
+                        "session-storage",
                     ],
-                    wcleaner_browser::BrowserKind::Firefox => vec![
-                        ("history", "places.sqlite"),
-                        ("cookies", "cookies.sqlite"),
-                        ("cache", "cache2"),
-                    ],
+                    wcleaner_browser::BrowserKind::Firefox => vec!["history", "cookies", "cache"],
                     wcleaner_browser::BrowserKind::InternetExplorer => vec![],
                 };
-                for (category, child) in relative {
-                    let path = root.root.join(child);
+                for category in category_names {
+                    let path =
+                        match wcleaner_windows::browser_privacy_category_path(&root, category) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                categories.push(serde_json::json!({
+                                    "browser": root.browser,
+                                    "profile_id": root.profile_id,
+                                    "profile_name": root.profile_name,
+                                    "category": category,
+                                    "unsupported": true,
+                                    "issues": [error],
+                                    "read_only": true,
+                                    "browser_running": browser_running,
+                                    "running_process_ids": running_process_ids,
+                                    "delete_blocked_when_running": browser_running
+                                }));
+                                continue;
+                            }
+                        };
                     if !path.exists() {
                         continue;
                     }
+                    let exact_targets =
+                        match wcleaner_windows::browser_privacy_category_cleanup_targets(
+                            &root, category, &path,
+                        ) {
+                            Ok(targets) => targets,
+                            Err(error) => {
+                                categories.push(serde_json::json!({
+                                    "browser": root.browser,
+                                    "profile_id": root.profile_id,
+                                    "profile_name": root.profile_name,
+                                    "category": category,
+                                    "path": path,
+                                    "unsupported": true,
+                                    "issues": [error],
+                                    "read_only": true,
+                                    "browser_running": browser_running,
+                                    "running_process_ids": running_process_ids,
+                                    "delete_blocked_when_running": browser_running
+                                }));
+                                continue;
+                            }
+                        };
+                    let category_root = wcleaner_core::normalize_path(&path.to_string_lossy());
+                    let category_root_prefix = format!("{category_root}\\");
+                    let mut scan_roots = vec![wcleaner_scanner::FileScanRoot::owned_install_path(
+                        &path,
+                        "browser privacy data category",
+                    )];
+                    for target_path in exact_targets.iter().filter_map(|target| match target {
+                        wcleaner_core::CleanupTarget::File { path }
+                        | wcleaner_core::CleanupTarget::Directory { path } => Some(path),
+                        _ => None,
+                    }) {
+                        let normalized = wcleaner_core::normalize_path(target_path);
+                        if normalized != category_root
+                            && !normalized.starts_with(&category_root_prefix)
+                        {
+                            scan_roots.push(wcleaner_scanner::FileScanRoot::owned_install_path(
+                                target_path,
+                                "browser privacy data category",
+                            ));
+                        }
+                    }
                     let report =
                         wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
-                            roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
-                                &path,
-                                "browser privacy data category",
-                            )],
+                            roots: scan_roots,
                             intensity: wcleaner_core::ScanIntensity::Safe,
                             custom_exclusions: vec![],
                             max_depth,
@@ -8184,7 +8238,6 @@ fn run() -> anyhow::Result<()> {
                             cancel_after_entries: None,
                             cancel_requested: Some(cancel_requested.clone()),
                         });
-                    let exact_targets = cleanup_targets_for_path(&path).unwrap_or_default();
                     categories.push(serde_json::json!({
                         "browser": root.browser,
                         "profile_id": root.profile_id,
@@ -8520,6 +8573,7 @@ fn run() -> anyhow::Result<()> {
                         "profile_id": root.profile_id,
                         "profile_name": root.profile_name,
                         "root": root.root,
+                        "cache_root": root.cache_root,
                         "exists": root.root.exists(),
                         "extension_count": extension_count,
                         "running_processes": wcleaner_windows::browser_processes_running(&root.browser),

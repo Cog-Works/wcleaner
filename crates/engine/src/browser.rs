@@ -48,15 +48,14 @@ pub fn plan_browser_category_cleanup(
                 .collect::<Vec<_>>()
         ));
     }
-    let relative =
-        wcleaner_windows::browser_privacy_category_relative_path(&root.browser, category)?;
-    let path = root.root.join(relative);
+    let path = wcleaner_windows::browser_privacy_category_path(root, category)?;
     if !path.exists() {
         return Err("category path is already absent; nothing to clean".to_string());
     }
     let user_sid = wcleaner_windows::current_user_sid()
         .ok_or_else(|| "current user SID unavailable".to_string())?;
-    let preview_targets = wcleaner_windows::cleanup_targets_for_path(&path)?;
+    let preview_targets =
+        wcleaner_windows::browser_privacy_category_cleanup_targets(root, category, &path)?;
     if preview_targets.is_empty() {
         return Err("category is already clear; nothing to clean".to_string());
     }
