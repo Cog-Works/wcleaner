@@ -1,20 +1,22 @@
 # Browser extension inventory
 
-Implementation anchors: `wcleaner-browser`, `wcleaner_windows::browser_profile_roots_for_current_user`, and `wcleaner-cli browser extensions`.
+Implementation anchors: `wcleaner-browser`, `wcleaner_windows::browser_inventory_for_current_user`, and `wcleaner-cli browser extensions`.
 
-Inventory is read-only and uses browser metadata files only. It does not enumerate browsing history, cookies, page content, passwords, or other browsing content.
+Inventory is read-only and uses browser metadata only. It does not enumerate browsing history, cookies, page content, passwords, or other browsing content. File-backed inventory opens only the metadata allowlist (`Secure Preferences`, `Preferences`, `manifest.json`, `messages.json`, and `extensions.json`); tests use a recording reader and decoy `History`, `Cookies`, `places.sqlite`, and `cookies.sqlite` files to catch regressions.
 
 ## Current guarantees
 
 - Chromium profile discovery covers `Default` and numbered `Profile N` directories for Chrome and Edge, with deterministic profile ordering and profile-name metadata.
-- Opera Stable uses its single roaming profile root; Firefox profiles are discovered beneath the roaming Firefox `Profiles` directory.
+- Opera Stable uses its single roaming profile root; Firefox profiles are discovered beneath the roaming Firefox `Profiles` directory. Browsers whose roots are absent are absent from inventory, not errors and not synthetic empty profiles.
 - Extension identity includes browser, profile ID, and extension ID, so two same-named profiles do not merge records.
 - Chromium inventory parses `Secure Preferences` or `Preferences`, extension state, install location, embedded or on-disk manifests, versions, and `_locales` message names.
 - Numeric Chromium policy locations 5 and 6, policy-labeled locations, and default/OEM-installed extensions are marked `managed_or_policy`.
 - Firefox inventory parses `extensions.json`, extension type, active/user-disabled state, system state, localized display name, and top-level version.
-- Malformed or unavailable metadata is reported as an issue instead of guessed.
+- Legacy Internet Explorer inventory enumerates only the fixed COM extension registry metadata locations for Browser Helper Objects, toolbars, URL search hooks, Explorer Bars, and IE command extensions. It normalizes CLSIDs, records hive/view source, resolves class display names, interprets the `Ext\Settings` disabled flag, and marks `Policies\Ext\CLSID` entries as managed/policy-controlled. Absent IE keys are not an error. COM server paths are deliberately not exposed as cleanup scan paths.
+- Malformed or unavailable metadata is reported as an issue instead of guessed. Structurally wrong containers, malformed embedded or on-disk manifests, malformed locale messages, malformed Firefox addon entries, malformed IE GUIDs/policy values, and unreadable registry keys do not panic or silently produce extension rows.
+- Access-denied or locked Chromium/Firefox stores fail with explicit `access denied or locked` issues and produce no extension rows for those profiles.
 - Chromium extension paths containing absolute or parent traversal components are not exposed as scan paths.
-- Synthetic tests cover two same-named profiles, repeated extension IDs in isolated profiles, localized names, disabled items, policy/system state, malformed metadata, traversal paths, deterministic discovery, and Firefox version/state handling.
+- Synthetic tests cover Chrome, Edge, Opera and Firefox adapters; legacy IE source/state/policy normalization; two same-named profiles with different IDs/directories; repeated extension IDs in isolated profiles; localized names; disabled items; policy/system state; malformed metadata; locked stores; missing browsers; traversal paths; deterministic discovery; narrow metadata access; and Firefox version/state handling. A Windows-only regression test also holds real exclusive file locks on Chromium and Firefox stores.
 
 CLI smoke command:
 
@@ -24,10 +26,9 @@ cargo run -p wcleaner-cli -- browser extensions
 
 ## Explicit gaps before WC-43 can close
 
-- Legacy Internet Explorer inventory is not implemented.
-- Locked-store behavior is not yet covered by a controlled concurrent-access fixture.
-- Source/location semantics need differential validation against real browser releases in the fixture VM lab.
-- Removal, running-browser handling, sync reinstall behavior, and profile-isolated mutation belong to WC-44 and are not implemented.
+- Source/location semantics need differential validation against real browser releases in the fixture VM lab, including real running-browser locks and legacy IE11 where the OS still provides it.
+- Legacy IE indirect resource display names (for example `@dll,-id`), version/publisher metadata, and architecture-specific duplicate registration merging need real-fixture validation; inventory currently keeps the raw registry display string and no version rather than guessing.
+- Removal, running-browser handling, sync reinstall behavior, and profile-isolated mutation belong to WC-44 and are not implemented for all browsers.
 
 ## Removal planning foundation for WC-44
 
