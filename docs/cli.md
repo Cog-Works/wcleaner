@@ -105,7 +105,9 @@ Still unverified: actual Explorer shell UX (right-click rendering, icon resoluti
 ## Traced uninstall (WC-53 slice)
 
 `trace logs` lists installed trace logs from the local trace library
-(`%LOCALAPPDATA%\WCleaner\TraceLibrary` by default). `trace plan-uninstall
+(`%LOCALAPPDATA%\WCleaner\TraceLibrary` by default). `--export txt|html|xls
+--output <path>` writes the list through the shared escaping exporters
+(verified live in all three formats; `--export` without `--output` exits 4). `trace plan-uninstall
 --log-id <id>` is read-only: it decodes and revalidates the versioned log and
 shows exactly which records would become deletion targets. `trace
 execute-uninstall --log-id <id> --database <path> --approve` executes only the

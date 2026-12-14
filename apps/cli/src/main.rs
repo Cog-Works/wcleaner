@@ -954,7 +954,12 @@ enum TraceCommand {
         #[arg(long)]
         after: PathBuf,
     },
-    Logs,
+    Logs {
+        #[arg(long, value_parser = ["txt", "html", "xls"])]
+        export: Option<String>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     PlanUninstall {
         #[arg(long)]
         log_id: String,
@@ -5650,13 +5655,69 @@ fn run() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&diff)?);
         }
         Command::Trace {
-            command: TraceCommand::Logs,
+            command: TraceCommand::Logs { export, output },
         } => {
             let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
             let logs = library
                 .list()
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            println!("{}", serde_json::to_string_pretty(&logs)?);
+            match (export.as_deref(), output) {
+                (Some(format), Some(output)) => {
+                    let headers = [
+                        "Log ID",
+                        "Display Name",
+                        "Product ID",
+                        "Version",
+                        "Created Epoch Seconds",
+                        "Record Count",
+                        "Automatic Records",
+                        "Review Records",
+                        "Blocked Records",
+                    ];
+                    let rows = logs
+                        .iter()
+                        .map(|log| {
+                            vec![
+                                log.log_id.clone(),
+                                log.display_name.clone(),
+                                log.product_id.clone().unwrap_or_default(),
+                                log.version.clone().unwrap_or_default(),
+                                log.created_epoch_seconds.to_string(),
+                                log.record_count.to_string(),
+                                log.automatic_records.to_string(),
+                                log.review_records.to_string(),
+                                log.blocked_records.to_string(),
+                            ]
+                        })
+                        .collect::<Vec<_>>();
+                    let export_format = match format {
+                        "txt" => wcleaner_exporters::InventoryExportFormat::Txt,
+                        "html" => wcleaner_exporters::InventoryExportFormat::Html,
+                        _ => wcleaner_exporters::InventoryExportFormat::Xls,
+                    };
+                    std::fs::write(
+                        &output,
+                        wcleaner_exporters::export_table(&headers, &rows, export_format),
+                    )?;
+                    let format_label = format;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "exported": output.display().to_string(),
+                            "row_count": rows.len(),
+                            "format": format_label,
+                        }))?
+                    );
+                }
+                (None, None) => {
+                    println!("{}", serde_json::to_string_pretty(&logs)?);
+                }
+                _ => {
+                    return Err(target_invalid(
+                        "trace log export requires both --export and --output",
+                    ));
+                }
+            }
         }
         Command::Trace {
             command: TraceCommand::PlanUninstall { log_id, library },
