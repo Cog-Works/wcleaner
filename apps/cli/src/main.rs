@@ -2920,11 +2920,13 @@ fn apply_staged_update(
         .join(format!("v{}", env!("CARGO_PKG_VERSION")));
     let mut snapshot_files = 0usize;
     let mut snapshot_error: Option<String> = None;
+    let mut integrity_manifest_sha256 = String::new();
     if let Some(dir) = &install_dir {
         if let Err(error) = std::fs::create_dir_all(&rollback_root) {
             snapshot_error = Some(format!("rollback directory creation failed: {error}"));
         } else {
             let mut hashes: Vec<(String, String)> = Vec::new();
+            let mut snapshot_dirs: Vec<String> = Vec::new();
             let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
                 vec![(dir.clone(), rollback_root.clone())];
             while let Some((src_dir, dst_dir)) = stack.pop() {
@@ -2932,8 +2934,26 @@ fn apply_staged_update(
                     Ok(entries) => {
                         for entry in entries.flatten() {
                             let path = entry.path();
+                            // Reparse points (symlinks, junctions) are never
+                            // followed or copied: following them would copy or
+                            // later delete content outside the install tree.
+                            let is_reparse = std::fs::symlink_metadata(&path)
+                                .map(|meta| {
+                                    use std::os::windows::fs::MetadataExt as _;
+                                    meta.file_attributes() & 0x400 != 0
+                                })
+                                .unwrap_or(true);
+                            if is_reparse {
+                                continue;
+                            }
                             let target = dst_dir.join(entry.file_name());
                             if path.is_dir() {
+                                snapshot_dirs.push(
+                                    target
+                                        .strip_prefix(&rollback_root)
+                                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                        .unwrap_or_default(),
+                                );
                                 if std::fs::create_dir_all(&target).is_ok() {
                                     stack.push((path, target));
                                 }
@@ -2945,9 +2965,20 @@ fn apply_staged_update(
                                         // sha256, verified before restore so
                                         // a tampered or partial snapshot can
                                         // never be restored over the install.
-                                        if let Ok(bytes) = std::fs::read(&target) {
+                                        let snapshot_bytes = match std::fs::read(&target) {
+                                            Ok(bytes) => bytes,
+                                            Err(error) => {
+                                                snapshot_error = Some(format!(
+                                                    "snapshot hash of {} failed: {error}",
+                                                    target.display()
+                                                ));
+                                                break;
+                                            }
+                                        };
+                                        {
+                                            let bytes = &snapshot_bytes;
                                             use sha2::Digest as _;
-                                            let digest = sha2::Sha256::digest(&bytes);
+                                            let digest = sha2::Sha256::digest(bytes);
                                             let hex = digest
                                                 .iter()
                                                 .map(|byte| format!("{byte:02x}"))
@@ -2979,13 +3010,27 @@ fn apply_staged_update(
                 }
             }
             if snapshot_error.is_none() {
-                let manifest: Vec<serde_json::Value> = hashes
+                let mut manifest: Vec<serde_json::Value> = hashes
                     .iter()
                     .map(|(rel, hex)| serde_json::json!({"path": rel, "sha256": hex}))
                     .collect();
+                for rel_dir in &snapshot_dirs {
+                    if !rel_dir.is_empty() {
+                        manifest.push(serde_json::json!({"path": rel_dir, "dir": true}));
+                    }
+                }
+                let manifest_bytes = serde_json::to_string_pretty(&manifest).unwrap_or_default();
+                {
+                    use sha2::Digest as _;
+                    let digest = sha2::Sha256::digest(manifest_bytes.as_bytes());
+                    integrity_manifest_sha256 = digest
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                }
                 if let Err(error) = std::fs::write(
                     rollback_root.join("snapshot-integrity.json"),
-                    serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+                    manifest_bytes,
                 ) {
                     snapshot_error = Some(format!("integrity manifest write failed: {error}"));
                 }
@@ -3012,6 +3057,7 @@ fn apply_staged_update(
         "previous_version": env!("CARGO_PKG_VERSION"),
         "rollback_snapshot": rollback_root.display().to_string(),
         "rollback_snapshot_files": snapshot_files,
+        "integrity_manifest_sha256": integrity_manifest_sha256,
         "install_dir": install_dir.map(|d| d.display().to_string()),
         "started_epoch_seconds": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3104,9 +3150,30 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         // Verify snapshot integrity before restoring anything: a tampered or
         // partial snapshot must never overwrite the installation.
         let integrity_path = std::path::Path::new(snapshot).join("snapshot-integrity.json");
-        let integrity_text = std::fs::read_to_string(&integrity_path).map_err(|error| {
+        let integrity_bytes = std::fs::read(&integrity_path).map_err(|error| {
             operational_trace_error(format!("snapshot integrity manifest unreadable: {error}"))
         })?;
+        // The manifest hash was recorded in the journal at apply time; the two
+        // live in different stores, so tampering or truncation of either is
+        // detected rather than trusted.
+        let expected_manifest = journal
+            .get("integrity_manifest_sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !expected_manifest.is_empty() {
+            use sha2::Digest as _;
+            let digest = sha2::Sha256::digest(&integrity_bytes);
+            let actual_manifest = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if actual_manifest != expected_manifest {
+                return Err(operational_trace_error(
+                    "integrity manifest does not match the journal record; refusing to restore",
+                ));
+            }
+        }
+        let integrity_text = String::from_utf8_lossy(&integrity_bytes).to_string();
         let integrity: Vec<serde_json::Value> =
             serde_json::from_str(&integrity_text).map_err(|error| {
                 operational_trace_error(format!("integrity manifest corrupt: {error}"))
@@ -3114,12 +3181,15 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         use sha2::Digest as _;
         for entry in &integrity {
             let rel = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let expected = entry.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
             if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains(':') {
                 return Err(operational_trace_error(
                     "integrity manifest carries an unsafe relative path",
                 ));
             }
+            if entry.get("dir").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let expected = entry.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
             let file_path = std::path::Path::new(snapshot).join(rel.replace('/', "\\"));
             let bytes = std::fs::read(&file_path).map_err(|error| {
                 operational_trace_error(format!("snapshot file {rel} unreadable: {error}"))
@@ -3137,6 +3207,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         }
         let mut restored = 0usize;
         let mut removed_new = 0usize;
+        let mut boot_scheduled: Vec<String> = Vec::new();
+        let mut boot_schedule_failures: Vec<String> = Vec::new();
         let mut deferred: Vec<String> = journal
             .get("deferred_locked_files")
             .and_then(|v| v.as_array())
@@ -3147,6 +3219,20 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             })
             .unwrap_or_default();
         let snapshot_root = std::path::PathBuf::from(snapshot);
+        // A deferred file completed by a previous boot replacement no longer
+        // differs from the snapshot; drop it so the journal can clear.
+        deferred.retain(|target| {
+            let target_path = std::path::Path::new(target);
+            let rel = target_path
+                .strip_prefix(&install_dir)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let snap_file = snapshot_root.join(rel.replace('/', "\\"));
+            match (std::fs::read(target_path), std::fs::read(&snap_file)) {
+                (Ok(current), Ok(expected)) => current != expected,
+                _ => true,
+            }
+        });
         let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
             vec![(snapshot_root.clone(), install_dir.clone())];
         while let Some((src_dir, dst_dir)) = stack.pop() {
@@ -3160,6 +3246,16 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     .map(|n| n == "snapshot-integrity.json")
                     .unwrap_or(false)
                 {
+                    continue;
+                }
+                // Never follow reparse points in the snapshot either.
+                let is_reparse = std::fs::symlink_metadata(&path)
+                    .map(|meta| {
+                        use std::os::windows::fs::MetadataExt as _;
+                        meta.file_attributes() & 0x400 != 0
+                    })
+                    .unwrap_or(true);
+                if is_reparse {
                     continue;
                 }
                 let target = dst_dir.join(entry.file_name());
@@ -3181,6 +3277,21 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 if !deferred.contains(&target.display().to_string()) {
                                     deferred.push(target.display().to_string());
                                 }
+                                // The canonical completion mechanism for a
+                                // locked running image: schedule the
+                                // replacement at boot, before any process can
+                                // lock it again.
+                                match wcleaner_windows::schedule_boot_file_replace(&path, &target) {
+                                    Ok(()) => {
+                                        boot_scheduled.push(target.display().to_string());
+                                    }
+                                    Err(schedule_error) => {
+                                        boot_schedule_failures.push(format!(
+                                            "{}: {schedule_error}",
+                                            target.display()
+                                        ));
+                                    }
+                                }
                             } else {
                                 return Err(operational_trace_error(format!(
                                     "restore of {} failed after {restored} files: {error}",
@@ -3197,15 +3308,34 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         // state, never operator data (the install directory is product-owned).
         let mut snap_files: std::collections::BTreeSet<String> = integrity
             .iter()
+            .filter(|e| !e.get("dir").and_then(|v| v.as_bool()).unwrap_or(false))
+            .filter_map(|e| e.get("path").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        let snap_dirs: std::collections::BTreeSet<String> = integrity
+            .iter()
+            .filter(|e| e.get("dir").and_then(|v| v.as_bool()).unwrap_or(false))
             .filter_map(|e| e.get("path").and_then(|v| v.as_str()).map(str::to_string))
             .collect();
         snap_files.insert("snapshot-integrity.json".into());
         let mut scan: Vec<std::path::PathBuf> = vec![install_dir.clone()];
+        let mut install_dirs: Vec<std::path::PathBuf> = Vec::new();
         while let Some(dir) = scan.pop() {
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
+                    // Never delete through reparse points: a junction planted
+                    // in the install tree must not reach outside it.
+                    let is_reparse = std::fs::symlink_metadata(&path)
+                        .map(|meta| {
+                            use std::os::windows::fs::MetadataExt as _;
+                            meta.file_attributes() & 0x400 != 0
+                        })
+                        .unwrap_or(true);
+                    if is_reparse {
+                        continue;
+                    }
                     if path.is_dir() {
+                        install_dirs.push(path.clone());
                         scan.push(path);
                     } else if path.is_file() {
                         let rel = path
@@ -3227,6 +3357,22 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 }
             }
         }
+        // Remove empty directories the interrupted install introduced: any
+        // install-tree directory the snapshot does not carry is post-snapshot
+        // state. Deepest-first so parents empty out as children disappear.
+        install_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for dir in install_dirs {
+            if dir == install_dir {
+                continue;
+            }
+            let rel = dir
+                .strip_prefix(&install_dir)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if !snap_dirs.contains(&rel) {
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
         // The journal is cleared ONLY when nothing remains deferred; while a
         // locked file is outstanding, the journal persists so a later
         // invocation can complete the restore.
@@ -3235,7 +3381,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         } else {
             let mut updated = journal.clone();
             updated["state"] = serde_json::json!("restore_deferred");
-            updated["deferred_locked_files"] = serde_json::json!(deferred);
+            updated["deferred_locked_files"] = serde_json::json!(deferred.clone());
+            updated["pending_boot_replacements"] = serde_json::json!(boot_scheduled.clone());
             let _ = std::fs::write(&journal_path, serde_json::to_string_pretty(&updated)?);
         }
         return Ok(serde_json::json!({
@@ -3243,7 +3390,9 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             "files_restored": restored,
             "introduced_files_removed": removed_new,
             "deferred_locked_files": deferred,
-            "note": "journal clears only when no deferred files remain; rerun update recover to complete a deferred restore",
+            "boot_replacements_scheduled": boot_scheduled,
+            "boot_replacement_failures": boot_schedule_failures,
+            "note": "locked running files are replaced at next boot via MoveFileEx; journal clears only when no deferred files remain",
         }));
     }
     Ok(serde_json::json!({

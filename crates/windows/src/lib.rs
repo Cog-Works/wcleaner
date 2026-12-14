@@ -2539,6 +2539,29 @@ pub struct AuthenticodeSignature {
 /// trust runtime. Returns Err only when verification infrastructure itself
 /// is unavailable; an unsigned or tampered file is a successful result with
 /// valid=false, never an error, so callers can make their own policy choice.
+pub fn schedule_boot_file_replace(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    };
+    use windows::core::HSTRING;
+    // MOVEFILE_DELAY_UNTIL_REBOOT moves files at boot before any process can
+    // lock them, which is the canonical mechanism for replacing a running
+    // executable image. The source must persist until the boot completes; the
+    // rollback snapshot in %PROGRAMDATA% satisfies that because restore is
+    // not complete until the replacement happens.
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(source.as_os_str()),
+            &HSTRING::from(target.as_os_str()),
+            MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING,
+        )
+    }
+    .map_err(|error| format!("MoveFileExW delayed replacement failed: {error}"))
+}
+
 pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSignature, String> {
     let display = path.to_string_lossy().replace('\'', "''");
     if display.len() > 1024 || display.contains(['\n', '\r']) {
