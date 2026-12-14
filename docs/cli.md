@@ -258,11 +258,12 @@ preserving all 6 records of a captured log.
 
 ## Capture-run install tracing (WC-50/WC-53 integration slice)
 
-`trace capture-run --log-id <id> --display-name <name> --scope-root <dir>
-[--registry-scope <hive\path>] [--product-id <id>] [--exclude-file-root <dir>]
+`trace capture-run --log-id <id> --display-name <name>
+[--scope-root <dir> | --broad-capture] [--registry-scope <hive\path>]
+[--product-id <id>] [--exclude-file-root <dir>]
 [--exclude-registry-root <hive\path>] [--exclude-process-name <name>]
-[--scope-process-pid <pid>] [--scope-include-descendants]
---installer <exe> [args...]`
+[--scope-process-pid <pid> | --scope-to-installer]
+[--scope-include-descendants] --installer <exe> [args...]`
 starts a journaled ETW capture session, launches the installer, waits for it,
 stops and parses the capture, converts scoped records into a validated
 normalized trace (deduplicated, post-capture SHA-256 hashes attached,
@@ -286,6 +287,28 @@ Conversion honesty rules:
 - Registry records are included only inside `--registry-scope`; `HKCU` is
   translated through the current user SID for kernel-identity matching, and
   hive forms are canonicalized to portable `HKEY_USERS`/SID-redacted form.
+  Multiple explicit registry roots currently fail closed rather than silently
+  dropping all but the first root; use broad capture for installer-wide
+  monitoring.
+- `--broad-capture` removes the need to know the install root or registry
+  roots before setup starts. It is mutually exclusive with explicit file and
+  registry scopes and requires `--scope-to-installer`, so the machine-wide
+  conversion input is still restricted to the launched installer process tree
+  before records enter the library. Portable file records are retained only
+  when their canonical identity is beneath the System32, Windows, Program
+  Files, ProgramData, or current-user profile scope mappings; other fixed or
+  unmapped locations are counted and excluded rather than embedded as
+  machine-specific instructions. Registry records are retained only beneath
+  HKLM, the capturing user's SID-redacted hive, or non-SID custom hive mount
+  names; other users' and service-shaped SID hives are counted and excluded.
+  Broad capture is attribution-based, not a claim that installer-internal
+  noise is absent: PowerShell/launcher self-writes and installer-caused
+  system-settings mutations are faithfully captured and can be filtered with
+  the existing exclusion flags. External brokers or services outside the
+  observed process tree remain unresolved capture-coverage gaps.
+- Installer arguments are trailing positional arguments. Put `--installer`
+  last; values after it are passed directly to the installer argv without a
+  shell, including hyphen-prefixed installer flags.
 - Rename destinations convert to created artifacts (correct for uninstall);
   the source path is kept as metadata evidence.
 - Exclusions and process scoping are conversion-time filtering only: raw
@@ -319,6 +342,32 @@ registry extraction work end to end: the created `HKCU` key and `InstallDir`
 value classified as `Create`/`Automatic`, and integrated vendor+trace uninstall
 exited 0 with install files removed, the created key removed, and a user-created
 file inside the install directory preserved as a negative control.
+
+Broad monitored-installer validation on the same platform used
+`--broad-capture --scope-to-installer --scope-include-descendants` with a
+synthetic PowerShell installer that wrote disposable files beneath Program
+Files, ProgramData, and the current user's LocalAppData; wrote unique HKCU
+and HKLM keys; created a child `cmd.exe` file write; and also wrote a
+negative-control tree at `C:\WCBroadOutside...` outside every portable scope.
+An independent pre-started noise writer wrote ProgramData and HKCU noise
+during the same capture. Kernel completeness was `complete` with zero lost
+events/buffers across 13,540 events; the installer root pid 4100 resolved
+exactly once. The installed archive contained 26 records (14 automatic, 12
+review), including all three intended portable file locations, the HKCU key
+as `HKEY_USERS\<UserSid>`, the HKLM key, and the child write attributed to
+`<SYSTEM32>/cmd.exe` pid 6472. The outside-root tree and independent noise
+were absent; exactly 3 records were counted as excluded because they were
+outside supported portable scope/machine-independent registry identity. The
+archive installed successfully in the trace library, proving validation did
+not reject the broad portable output. Raw input-wide loss remained explicit:
+13 file and 3 registry mutation events could not be conservatively correlated
+or carried no key name. Installer-internal PowerShell profile/cache writes
+were also captured, demonstrating that broad capture is faithful
+process-attributed evidence rather than a semantic installer-only filter.
+The fixture files, registry keys, and library log were removed after evidence
+capture. A narrow-scope regression capture in the same build remained
+complete with zero loss across 5,076 events and produced the expected 4
+records (3 automatic, 1 review) with zero skipped records.
 
 Nested installer validation on the same platform used `trace capture-run
 --scope-to-installer --scope-include-descendants` with a synthetic

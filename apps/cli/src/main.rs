@@ -993,6 +993,66 @@ fn capture_scope_mapping(
     best.map(|(scope, placeholder, prefix, _)| (scope, placeholder, prefix))
 }
 
+fn capture_path_scope_mappings() -> Vec<wcleaner_tracing::PathScopeMapping> {
+    use wcleaner_tracing::TracePathScope;
+    let candidates: Vec<(Option<std::ffi::OsString>, TracePathScope, &str)> = vec![
+        (
+            std::env::var_os("SystemRoot").map(|root| {
+                let mut path = std::path::PathBuf::from(root);
+                path.push("System32");
+                path.into_os_string()
+            }),
+            TracePathScope::System,
+            "<SYSTEM32>",
+        ),
+        (
+            std::env::var_os("SystemRoot"),
+            TracePathScope::Windows,
+            "<WINDOWS>",
+        ),
+        (
+            std::env::var_os("ProgramFiles"),
+            TracePathScope::ProgramFiles,
+            "<PROGRAMFILES>",
+        ),
+        (
+            std::env::var_os("ProgramFiles(x86)"),
+            TracePathScope::ProgramFilesX86,
+            "<PROGRAMFILESX86>",
+        ),
+        (
+            std::env::var_os("ProgramData"),
+            TracePathScope::ProgramData,
+            "<PROGRAMDATA>",
+        ),
+        (
+            std::env::var_os("LOCALAPPDATA"),
+            TracePathScope::UserLocalAppData,
+            "<LOCALAPPDATA>",
+        ),
+        (
+            std::env::var_os("APPDATA"),
+            TracePathScope::UserAppData,
+            "<APPDATA>",
+        ),
+        (
+            std::env::var_os("USERPROFILE"),
+            TracePathScope::UserProfile,
+            "<USERPROFILE>",
+        ),
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|(root, scope, placeholder)| {
+            root.map(|root| wcleaner_tracing::PathScopeMapping {
+                placeholder: placeholder.to_string(),
+                root: std::path::PathBuf::from(root).display().to_string(),
+                scope,
+            })
+        })
+        .collect()
+}
+
 fn capture_completeness_to_trace(
     completeness: &wcleaner_capture::CaptureCompleteness,
 ) -> wcleaner_tracing::CaptureCompleteness {
@@ -1020,10 +1080,79 @@ fn portable_registry_hive_form(identity: &str) -> String {
     }
 }
 
+fn normalize_capture_path_text(path: &str) -> String {
+    let replaced = path.replace('/', "\\");
+    let prefix_len = if replaced.starts_with("\\\\") {
+        2
+    } else if replaced.starts_with(char::from(92)) {
+        1
+    } else {
+        0
+    };
+    let body = &replaced[prefix_len..];
+    let normalized_body = body
+        .split(char::from(92))
+        .filter(|component| !component.is_empty())
+        .collect::<Vec<_>>()
+        .join("\\");
+    format!("{}{normalized_body}", &replaced[..prefix_len])
+}
+
+fn capture_file_path_is_portable(
+    path: &str,
+    mappings: &[wcleaner_tracing::PathScopeMapping],
+) -> bool {
+    let normalized = normalize_capture_path_text(path);
+    if normalized
+        .split(char::from(92))
+        .any(|component| component == "." || component == "..")
+    {
+        return false;
+    }
+    mappings.iter().any(|mapping| {
+        let root = normalize_capture_path_text(&mapping.root)
+            .trim_end_matches(char::from(92))
+            .to_string();
+        normalized.eq_ignore_ascii_case(&root)
+            || normalized
+                .get(..root.len() + 1)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&format!("{root}\\")))
+    })
+}
+
+fn capture_registry_identity_is_portable(identity: &str, current_user_sid: Option<&str>) -> bool {
+    let normalized = identity.trim().replace('/', "\\").to_ascii_lowercase();
+    if normalized == "hklm" || normalized.starts_with("hklm\\") {
+        return true;
+    }
+    let Some(rest) = normalized.strip_prefix("hkusers\\") else {
+        return false;
+    };
+    let first = rest.split(char::from(92)).next().unwrap_or_default();
+    if first.is_empty() {
+        return false;
+    }
+    if current_user_sid.is_some_and(|sid| first.eq_ignore_ascii_case(sid)) {
+        return true;
+    }
+    !is_sid_shaped_component(first)
+}
+
+fn is_sid_shaped_component(component: &str) -> bool {
+    component.strip_prefix("s-1-").is_some_and(|remainder| {
+        !remainder.is_empty()
+            && remainder
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '-')
+    })
+}
+
 fn convert_captured_records(
     records: &[wcleaner_capture::CapturedChangeRecord],
-    scope_root: &std::path::Path,
+    scope_root: Option<&std::path::Path>,
     installer_pid: u32,
+    broad_capture: bool,
+    path_scopes: &[wcleaner_tracing::PathScopeMapping],
 ) -> (Vec<wcleaner_tracing::TraceRecord>, Vec<String>, usize) {
     use wcleaner_capture::{CaptureOperation, CapturedTarget};
     use wcleaner_core::{Confidence, RegistryView};
@@ -1031,7 +1160,10 @@ fn convert_captured_records(
     let mut out: Vec<TraceRecord> = Vec::new();
     let mut notes = Vec::new();
     let mut skipped_unscoped = 0usize;
-    let mapping = capture_scope_mapping(scope_root);
+    let mapping = scope_root.and_then(capture_scope_mapping);
+    let current_user_sid = broad_capture
+        .then(wcleaner_windows::current_user_sid)
+        .flatten();
     // Repeated create/write cycles of the same target collapse into one
     // record, keeping the strongest evidence.
     let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -1040,11 +1172,16 @@ fn convert_captured_records(
         let target: TraceTarget;
         match &record.target {
             CapturedTarget::File {
-                scoped_relative_path: Some(_),
+                scoped_relative_path,
                 normalized_path,
                 ..
             } => {
-                if mapping.is_none() {
+                if broad_capture {
+                    if !capture_file_path_is_portable(normalized_path, path_scopes) {
+                        skipped_unscoped += 1;
+                        continue;
+                    }
+                } else if scoped_relative_path.is_none() || mapping.is_none() {
                     skipped_unscoped += 1;
                     continue;
                 }
@@ -1056,7 +1193,7 @@ fn convert_captured_records(
                 let has_drive = bytes.len() > 2
                     && bytes[0].is_ascii_alphabetic()
                     && bytes[1] == b':'
-                    && bytes[2] == b'\\';
+                    && bytes[2] == 92;
                 if !has_drive {
                     skipped_unscoped += 1;
                     continue;
@@ -1069,19 +1206,20 @@ fn convert_captured_records(
                     is_dir: false,
                 };
             }
-            CapturedTarget::File {
-                scoped_relative_path: None,
-                ..
-            } => {
-                skipped_unscoped += 1;
-                continue;
-            }
             CapturedTarget::RegistryKey {
                 normalized_key_path,
                 scoped_relative_path,
                 ..
             } => {
-                if scoped_relative_path.is_none() {
+                if broad_capture {
+                    if !capture_registry_identity_is_portable(
+                        normalized_key_path,
+                        current_user_sid.as_deref(),
+                    ) {
+                        skipped_unscoped += 1;
+                        continue;
+                    }
+                } else if scoped_relative_path.is_none() {
                     // Outside the configured registry scope (or no registry
                     // scope configured): system-wide capture noise is never
                     // imported into a trace log.
@@ -1100,7 +1238,15 @@ fn convert_captured_records(
                 scoped_relative_path,
                 ..
             } => {
-                if scoped_relative_path.is_none() {
+                if broad_capture {
+                    if !capture_registry_identity_is_portable(
+                        normalized_key_path,
+                        current_user_sid.as_deref(),
+                    ) {
+                        skipped_unscoped += 1;
+                        continue;
+                    }
+                } else if scoped_relative_path.is_none() {
                     skipped_unscoped += 1;
                     continue;
                 }
@@ -1191,9 +1337,15 @@ fn convert_captured_records(
         record.sequence = (index + 1) as u64;
     }
     if skipped_unscoped > 0 {
-        notes.push(format!(
-            "{skipped_unscoped} captured record(s) were outside the scope root and excluded"
-        ));
+        if broad_capture {
+            notes.push(format!(
+                "{skipped_unscoped} captured record(s) were outside supported portable file scopes or machine-independent registry roots and excluded"
+            ));
+        } else {
+            notes.push(format!(
+                "{skipped_unscoped} captured record(s) were outside the scope root and excluded"
+            ));
+        }
     }
     (out, notes, skipped_unscoped)
 }
@@ -1384,9 +1536,15 @@ enum TraceCommand {
         #[arg(long)]
         display_name: String,
         #[arg(long)]
-        scope_root: PathBuf,
+        scope_root: Option<PathBuf>,
         #[arg(long)]
         registry_scope: Vec<String>,
+        /// Capture all file/registry locations written by the installer process
+        /// tree, then keep only records with portable machine-independent scope
+        /// identity. Requires --scope-to-installer so this cannot become an
+        /// unfiltered system-wide log by accident.
+        #[arg(long)]
+        broad_capture: bool,
         #[arg(long)]
         product_id: Option<String>,
         /// File roots excluded from converted records (exact or descendant).
@@ -1414,7 +1572,13 @@ enum TraceCommand {
         /// installer start was not captured.
         #[arg(long)]
         scope_to_installer: bool,
-        #[arg(long, num_args = 1.., required = true)]
+        #[arg(
+            long,
+            num_args = 1..,
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
         installer: Vec<String>,
     },
     Rename {
@@ -9006,6 +9170,7 @@ fn run() -> anyhow::Result<()> {
                     display_name,
                     scope_root,
                     registry_scope,
+                    broad_capture,
                     product_id,
                     exclude_file_root,
                     exclude_registry_root,
@@ -9027,6 +9192,32 @@ fn run() -> anyhow::Result<()> {
                 return Err(target_invalid(format!(
                     "trace log id {log_id} already exists in the library; logs are immutable, choose a fresh id"
                 )));
+            }
+            if scope_to_installer && scope_process_pid.is_some() {
+                return Err(target_invalid(
+                    "--scope-to-installer and --scope-process-pid are mutually exclusive",
+                ));
+            }
+            if broad_capture {
+                if scope_root.is_some() || !registry_scope.is_empty() {
+                    return Err(target_invalid(
+                        "--broad-capture is mutually exclusive with --scope-root and --registry-scope",
+                    ));
+                }
+                if !scope_to_installer {
+                    return Err(target_invalid(
+                        "--broad-capture requires --scope-to-installer so records are restricted to the installer process tree",
+                    ));
+                }
+            } else if scope_root.is_none() {
+                return Err(target_invalid(
+                    "--scope-root is required unless --broad-capture is enabled",
+                ));
+            }
+            if registry_scope.len() > 1 {
+                return Err(target_invalid(
+                    "multiple --registry-scope roots are not yet converted atomically; use --broad-capture for installer-wide monitoring or one explicit root",
+                ));
             }
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -9077,13 +9268,13 @@ fn run() -> anyhow::Result<()> {
                     )));
                 }
             };
-            let registry_root = registry_scope
-                .first()
-                .map(|scope| wcleaner_capture::registry_scope_identity(scope));
-            if registry_scope.len() > 1 {
-                // The capture crate scopes one registry root per conversion;
-                // additional roots are applied by post-filtering below.
-            }
+            let registry_root = if broad_capture {
+                None
+            } else {
+                registry_scope
+                    .first()
+                    .map(|scope| wcleaner_capture::registry_scope_identity(scope))
+            };
             let exclusions = wcleaner_capture::CaptureRecordExclusions {
                 file_roots: exclude_file_root.clone(),
                 registry_roots: exclude_registry_root.clone(),
@@ -9091,7 +9282,11 @@ fn run() -> anyhow::Result<()> {
                 process_image_names: exclude_process_name.clone(),
             };
             let scope = wcleaner_capture::CaptureRecordScope {
-                file_root: Some(scope_root.clone()),
+                file_root: if broad_capture {
+                    None
+                } else {
+                    scope_root.clone()
+                },
                 registry_root: registry_root.clone(),
             };
             // Exclusions and process scoping are conversion-time filtering
@@ -9125,8 +9320,14 @@ fn run() -> anyhow::Result<()> {
             let unresolved_registry_mutations = conversion.unresolved_registry_mutation_events;
             let mut records = conversion.records;
             let hashed_records = wcleaner_capture::attach_post_capture_file_hashes(&mut records);
-            let (trace_records, mut conversion_notes, skipped_unscoped) =
-                convert_captured_records(&records, &scope_root, installer_pid);
+            let path_scopes = capture_path_scope_mappings();
+            let (trace_records, mut conversion_notes, skipped_unscoped) = convert_captured_records(
+                &records,
+                scope_root.as_deref(),
+                installer_pid,
+                broad_capture,
+                &path_scopes,
+            );
             // Paused captures are complete only for their active intervals:
             // the intentional monitoring gap must stay visible to anyone
             // replaying this log, because changes made during a pause are
@@ -9152,66 +9353,6 @@ fn run() -> anyhow::Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs())
                 .unwrap_or_default();
-            let mut path_scopes = Vec::new();
-            let candidates: Vec<(
-                Option<std::ffi::OsString>,
-                wcleaner_tracing::TracePathScope,
-                &str,
-            )> = vec![
-                (
-                    std::env::var_os("SystemRoot").map(|root| {
-                        let mut path = std::path::PathBuf::from(root);
-                        path.push("System32");
-                        path.into_os_string()
-                    }),
-                    wcleaner_tracing::TracePathScope::System,
-                    "<SYSTEM32>",
-                ),
-                (
-                    std::env::var_os("SystemRoot"),
-                    wcleaner_tracing::TracePathScope::Windows,
-                    "<WINDOWS>",
-                ),
-                (
-                    std::env::var_os("ProgramFiles"),
-                    wcleaner_tracing::TracePathScope::ProgramFiles,
-                    "<PROGRAMFILES>",
-                ),
-                (
-                    std::env::var_os("ProgramFiles(x86)"),
-                    wcleaner_tracing::TracePathScope::ProgramFilesX86,
-                    "<PROGRAMFILESX86>",
-                ),
-                (
-                    std::env::var_os("ProgramData"),
-                    wcleaner_tracing::TracePathScope::ProgramData,
-                    "<PROGRAMDATA>",
-                ),
-                (
-                    std::env::var_os("LOCALAPPDATA"),
-                    wcleaner_tracing::TracePathScope::UserLocalAppData,
-                    "<LOCALAPPDATA>",
-                ),
-                (
-                    std::env::var_os("APPDATA"),
-                    wcleaner_tracing::TracePathScope::UserAppData,
-                    "<APPDATA>",
-                ),
-                (
-                    std::env::var_os("USERPROFILE"),
-                    wcleaner_tracing::TracePathScope::UserProfile,
-                    "<USERPROFILE>",
-                ),
-            ];
-            for (env, scope, placeholder) in candidates {
-                if let Some(env) = env {
-                    path_scopes.push(wcleaner_tracing::PathScopeMapping {
-                        placeholder: placeholder.to_string(),
-                        root: std::path::PathBuf::from(env).display().to_string(),
-                        scope,
-                    });
-                }
-            }
             let capture = wcleaner_tracing::TraceCapture {
                 schema_version: wcleaner_tracing::TRACE_SCHEMA_VERSION,
                 trace_id: format!("trace-{log_id}"),
@@ -10358,6 +10499,60 @@ fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broad_capture_file_scope_filter_accepts_only_portable_roots() {
+        let mappings = vec![wcleaner_tracing::PathScopeMapping {
+            placeholder: "<PROGRAMFILES>".into(),
+            root: r"C:\Program Files".into(),
+            scope: wcleaner_tracing::TracePathScope::ProgramFiles,
+        }];
+        assert!(capture_file_path_is_portable(
+            r"c:\program files\Fixture\app.exe",
+            &mappings
+        ));
+        assert!(capture_file_path_is_portable(
+            r"C:\Program Files",
+            &mappings
+        ));
+        assert!(!capture_file_path_is_portable(
+            r"C:\Outside\app.exe",
+            &mappings
+        ));
+        assert!(!capture_file_path_is_portable(
+            r"C:\Program Files\..\Outside\app.exe",
+            &mappings
+        ));
+    }
+
+    #[test]
+    fn broad_capture_registry_filter_rejects_machine_specific_sids() {
+        let current = "S-1-5-21-100-200-300-1001";
+        assert!(capture_registry_identity_is_portable(
+            r"hklm\software\fixture",
+            None
+        ));
+        assert!(capture_registry_identity_is_portable(
+            r"hkusers\s-1-5-21-100-200-300-1001\software\fixture",
+            Some(current)
+        ));
+        assert!(capture_registry_identity_is_portable(
+            r"hkusers\WCHiveProbe\software\fixture",
+            Some(current)
+        ));
+        assert!(!capture_registry_identity_is_portable(
+            r"hkusers\s-1-5-21-999-999-999-1002\software\fixture",
+            Some(current)
+        ));
+        assert!(!capture_registry_identity_is_portable(
+            r"hkusers\s-1-5-80-123\software\fixture",
+            Some(current)
+        ));
+        assert!(!capture_registry_identity_is_portable(
+            r"hkusers",
+            Some(current)
+        ));
+    }
 
     #[test]
     fn custom_search_locations_are_deduplicated_and_scanned_for_exact_names() {

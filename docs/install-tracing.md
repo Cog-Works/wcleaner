@@ -18,4 +18,4 @@ Explicit gaps:
 
 - Service/task/driver state, snapshot compression, trace import validation commands, trace export formats, and traced-program inventory are not yet implemented. WC-06 prototype measurement and capture-direction evidence are in `docs/install-capture-benchmark.md`; the production-independent capture/session/data crate is in `docs/capture.md`.
 - Snapshots currently cover one caller-selected tree at a time and do not coordinate system-wide rollback or filter unrelated concurrent changes.
-- No installer monitoring workflow, product adapter mapping `wcleaner-capture` records into schema-one records, or zgx tracing UI exists. The WC-51 normalizer is a data-contract library; real-time capture qualification remains WC-50.
+- Product `trace capture-run` now maps `wcleaner-capture` records into schema-one logs and `--broad-capture` can monitor a launched installer process tree without a pre-known install root, retaining only portable machine-independent file/registry identity. A zgx tracing UI, Explorer monitored-setup launch, and external broker/service attribution workflow remain missing; real-time capture qualification remains WC-50.
