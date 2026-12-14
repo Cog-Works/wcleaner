@@ -2280,6 +2280,39 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
                 })
         })
         .collect::<Vec<_>>();
+    let visibility_rows = wcleaner_core::settings::KNOWN_MODULE_IDS
+        .iter()
+        .map(|module_id| {
+            let module_id = module_id.to_string();
+            let status = status.clone();
+            let hidden_now = current.hidden_modules.iter().any(|m| m == &module_id);
+            let label = if hidden_now {
+                format!("{module_id} (hidden)")
+            } else {
+                module_id.clone()
+            };
+            button()
+                .px(8.)
+                .py(4.)
+                .child(text(label).text_size(scaled_font(11.)))
+                .on_click(move || {
+                    let mut settings = wcleaner_core::settings::load_settings();
+                    if let Some(position) =
+                        settings.hidden_modules.iter().position(|m| m == &module_id)
+                    {
+                        settings.hidden_modules.remove(position);
+                    } else {
+                        settings.hidden_modules.push(module_id.clone());
+                    }
+                    match wcleaner_core::settings::save_settings(&settings) {
+                        Ok(()) => status.set(format!(
+                            "Visibility for {module_id} updated; takes effect on next launch"
+                        )),
+                        Err(error) => status.set(format!("Visibility rejected: {error}")),
+                    };
+                })
+        })
+        .collect::<Vec<_>>();
     let export_status = status.clone();
     let import_status = status.clone();
     let io_rows = vec![
@@ -2350,6 +2383,8 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
         .child(row().gap(6.).children_vec(io_rows))
         .child(text("Start module").text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(module_rows))
+        .child(text("Module visibility").text_size(scaled_font(15.)))
+        .child(row().gap(6.).children_vec(visibility_rows))
         .child(
             text("Settings are validated before saving and never carry cleanup consent; changes apply on next launch.")
                 .text_size(scaled_font(12.)),
