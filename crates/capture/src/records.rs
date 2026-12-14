@@ -1152,6 +1152,114 @@ mod tests {
         assert_eq!(conversion.process_scope_excluded_records, 1);
     }
 
+    fn tokened_process_start(
+        process_id: u32,
+        sequence_number: u64,
+        parent_process_id: u32,
+        parent_sequence_number: u64,
+        image_name: &str,
+        time: &str,
+        token_evidence: (u32, bool),
+    ) -> CaptureEvent {
+        CaptureEvent {
+            process_token_elevation_type: Some(token_evidence.0),
+            process_token_is_elevated: Some(token_evidence.1),
+            ..detailed_process_start(
+                process_id,
+                sequence_number,
+                parent_process_id,
+                parent_sequence_number,
+                image_name,
+                time,
+            )
+        }
+    }
+
+    #[test]
+    fn token_privilege_mismatch_breaks_process_tree_and_exclusion_inheritance() {
+        let events = |child_elevation_type, child_is_elevated| {
+            vec![
+                tokened_process_start(
+                    42,
+                    9,
+                    7,
+                    1,
+                    r"C:\Windows\System32\cmd.exe",
+                    "2026-12-13T20:30:20.1+00:00",
+                    (1, false),
+                ),
+                tokened_process_start(
+                    43,
+                    10,
+                    42,
+                    9,
+                    r"C:\Fixture\app.exe",
+                    "2026-12-13T20:30:21.1+00:00",
+                    (child_elevation_type, child_is_elevated),
+                ),
+                scoped_file_event(43, "2026-12-13T20:30:24Z", r"C:\Fixture\child.txt"),
+            ]
+        };
+        for events in [events(3, true), events(1, true)] {
+            let conversion = captured_change_records_with_options(
+                &events,
+                &CaptureRecordScope::default(),
+                &CaptureRecordConversionOptions {
+                    process_scope: Some(CaptureRecordProcessScope {
+                        root_process_id: 42,
+                        include_descendants: true,
+                    }),
+                    ..CaptureRecordConversionOptions::default()
+                },
+            );
+            assert!(conversion.records.is_empty());
+            assert_eq!(
+                captured_change_records_with_exclusions(
+                    &events,
+                    &CaptureRecordScope::default(),
+                    &CaptureRecordExclusions {
+                        process_image_names: vec!["cmd.exe".into()],
+                        ..CaptureRecordExclusions::default()
+                    },
+                )
+                .len(),
+                1
+            );
+        }
+
+        let matching = events(1, false);
+        let conversion = captured_change_records_with_options(
+            &matching,
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: true,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert_eq!(conversion.records.len(), 1);
+        let evidence = conversion.records[0]
+            .attribution
+            .process_instance
+            .as_ref()
+            .unwrap();
+        assert_eq!(evidence.process_token_elevation_type, Some(1));
+        assert_eq!(evidence.process_token_is_elevated, Some(false));
+        assert!(
+            captured_change_records_with_exclusions(
+                &matching,
+                &CaptureRecordScope::default(),
+                &CaptureRecordExclusions {
+                    process_image_names: vec!["cmd.exe".into()],
+                    ..CaptureRecordExclusions::default()
+                },
+            )
+            .is_empty()
+        );
+    }
+
     #[test]
     fn process_exclusion_includes_unambiguous_descendant_processes() {
         let events = vec![

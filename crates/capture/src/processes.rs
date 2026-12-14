@@ -16,6 +16,8 @@ struct ProcessInstance {
     image_path: Option<String>,
     parent_process_id: Option<u32>,
     parent_sequence_number: Option<u64>,
+    process_token_elevation_type: Option<u32>,
+    process_token_is_elevated: Option<bool>,
 }
 
 pub(crate) struct ProcessInstanceTable {
@@ -94,6 +96,8 @@ impl ProcessInstanceTable {
                 image_path: event.image_name.clone(),
                 parent_process_id: event.parent_process_id,
                 parent_sequence_number: event.parent_process_sequence_number,
+                process_token_elevation_type: event.process_token_elevation_type,
+                process_token_is_elevated: event.process_token_is_elevated,
             });
         }
         Self { instances }
@@ -154,6 +158,8 @@ impl ProcessInstanceTable {
                     ended_system_time: instance.ended_system_time.clone(),
                     parent_process_id: instance.parent_process_id,
                     parent_sequence_number: instance.parent_sequence_number,
+                    process_token_elevation_type: instance.process_token_elevation_type,
+                    process_token_is_elevated: instance.process_token_is_elevated,
                 }),
             }
         } else if matching.is_empty() {
@@ -295,7 +301,10 @@ impl ProcessInstanceTable {
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, parent)| parent.process_id == parent_process_id)
+            .filter(|(_, parent)| {
+                parent.process_id == parent_process_id
+                    && !process_token_privilege_differs(instance, parent)
+            })
             .collect::<Vec<_>>();
         if let Some(parent_sequence_number) = instance.parent_sequence_number {
             let exact = candidates
@@ -320,6 +329,15 @@ impl ProcessInstanceTable {
             .collect::<Vec<_>>();
         (lifetime_matches.len() == 1).then(|| lifetime_matches[0])
     }
+}
+
+fn process_token_privilege_differs(subject: &ProcessInstance, parent: &ProcessInstance) -> bool {
+    (subject.process_token_elevation_type.is_some()
+        && parent.process_token_elevation_type.is_some()
+        && subject.process_token_elevation_type != parent.process_token_elevation_type)
+        || (subject.process_token_is_elevated.is_some()
+            && parent.process_token_is_elevated.is_some()
+            && subject.process_token_is_elevated != parent.process_token_is_elevated)
 }
 
 #[cfg(test)]

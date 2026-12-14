@@ -219,6 +219,8 @@ pub struct ProcessInstanceEvidence {
     pub ended_system_time: Option<String>,
     pub parent_process_id: Option<u32>,
     pub parent_sequence_number: Option<u64>,
+    pub process_token_elevation_type: Option<u32>,
+    pub process_token_is_elevated: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
