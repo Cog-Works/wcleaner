@@ -121,6 +121,12 @@ pub struct CaptureOverhead {
     pub captured_wall_clock_millis: u128,
     pub added_wall_clock_millis: u128,
     pub trace_bytes: u64,
+    #[serde(default)]
+    pub xml_bytes: u64,
+    #[serde(default)]
+    pub capture_lifecycle_wall_clock_millis: u128,
+    #[serde(default)]
+    pub capture_control_and_export_millis: u128,
     pub parsed_events: usize,
     pub registry_events: usize,
 }
@@ -1559,6 +1565,8 @@ pub struct CaptureComparisonInput<'a> {
     pub baseline_wall_clock_millis: u128,
     pub captured_wall_clock_millis: u128,
     pub trace_bytes: u64,
+    pub xml_bytes: u64,
+    pub capture_lifecycle_wall_clock_millis: u128,
     pub completeness: TraceCompleteness,
     pub before_snapshot: Option<&'a FileSystemSnapshot>,
     pub lifecycle_file_sets: usize,
@@ -1683,6 +1691,11 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
                 .captured_wall_clock_millis
                 .saturating_sub(input.baseline_wall_clock_millis),
             trace_bytes: input.trace_bytes,
+            xml_bytes: input.xml_bytes,
+            capture_lifecycle_wall_clock_millis: input.capture_lifecycle_wall_clock_millis,
+            capture_control_and_export_millis: input
+                .capture_lifecycle_wall_clock_millis
+                .saturating_sub(input.captured_wall_clock_millis),
             parsed_events: input.events.len(),
             registry_events: input
                 .events
@@ -2297,9 +2310,11 @@ mod tests {
             ground_truth: &truth,
             events: &[],
             process_roles: &roles,
-            baseline_wall_clock_millis: 0,
-            captured_wall_clock_millis: 0,
-            trace_bytes: 0,
+            baseline_wall_clock_millis: 10,
+            captured_wall_clock_millis: 30,
+            trace_bytes: 1,
+            xml_bytes: 2,
+            capture_lifecycle_wall_clock_millis: 80,
             completeness: TraceCompleteness::Complete,
             before_snapshot: Some(&before),
             lifecycle_file_sets: 0,
@@ -2307,6 +2322,10 @@ mod tests {
         assert_eq!(report.snapshot.observations, 1);
         assert_eq!(report.snapshot.evaluation.matched_operations, 1);
         assert_eq!(report.snapshot.evaluation.missed_operations, 0);
+        assert_eq!(report.overhead.added_wall_clock_millis, 20);
+        assert_eq!(report.overhead.xml_bytes, 2);
+        assert_eq!(report.overhead.capture_lifecycle_wall_clock_millis, 80);
+        assert_eq!(report.overhead.capture_control_and_export_millis, 50);
     }
 
     #[test]
@@ -3482,6 +3501,8 @@ mod tests {
             baseline_wall_clock_millis: 0,
             captured_wall_clock_millis: 0,
             trace_bytes: 0,
+            xml_bytes: 0,
+            capture_lifecycle_wall_clock_millis: 0,
             completeness: TraceCompleteness::Complete,
             before_snapshot: None,
             lifecycle_file_sets: 0,
@@ -3521,6 +3542,8 @@ mod tests {
             baseline_wall_clock_millis: 0,
             captured_wall_clock_millis: 0,
             trace_bytes: 0,
+            xml_bytes: 0,
+            capture_lifecycle_wall_clock_millis: 0,
             completeness: TraceCompleteness::Complete,
             before_snapshot: None,
             lifecycle_file_sets: 0,

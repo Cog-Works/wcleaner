@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use wcleaner_capture_benchmark::{
@@ -324,8 +324,9 @@ fn run_synthetic(
     let (etl_path, xml_path) = synthetic_paths(&trace_dir);
     let session_name = format!("wc-capture-{}", std::process::id());
     let mut captured_ms = 0u128;
+    let (noise, noise_trigger) = start_noise_writer(&captured_target, brokered_noise)?;
+    let capture_started = Instant::now();
     let (operation_outcome, trace) = if include_registry {
-        let (noise, noise_trigger) = start_noise_writer(&captured_target, brokered_noise)?;
         capture_kernel_file_and_registry_events_with_buffering(
             &session_name,
             &etl_path,
@@ -346,7 +347,6 @@ fn run_synthetic(
             },
         )?
     } else {
-        let (noise, noise_trigger) = start_noise_writer(&captured_target, brokered_noise)?;
         capture_kernel_file_events_with_buffering(
             &session_name,
             &etl_path,
@@ -367,10 +367,14 @@ fn run_synthetic(
             },
         )?
     };
+    let capture_lifecycle_ms = capture_started.elapsed().as_millis();
     let roles = operation_outcome.roles;
     let pause_ranges = operation_outcome.pause_ranges;
     let excluded_paths = operation_outcome.excluded_paths;
     let trace_bytes = std::fs::metadata(&etl_path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let xml_bytes = std::fs::metadata(&xml_path)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
     let dropped_events = trace.events_lost.saturating_add(trace.buffers_lost);
@@ -404,6 +408,8 @@ fn run_synthetic(
         baseline_wall_clock_millis: baseline_ms,
         captured_wall_clock_millis: captured_ms,
         trace_bytes,
+        xml_bytes,
+        capture_lifecycle_wall_clock_millis: capture_lifecycle_ms,
         completeness,
         before_snapshot: before_capture_snapshot.as_ref(),
         lifecycle_file_sets: lifecycle_files,
