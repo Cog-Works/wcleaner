@@ -6871,6 +6871,18 @@ fn run() -> anyhow::Result<()> {
             };
             std::fs::write(&output, contents)
                 .with_context(|| format!("failed to write {}", output.display()))?;
+            print_operation_output(&serde_json::json!({
+                "status": "exported",
+                "format": match format {
+                    InventoryOutputFormat::Json => "json",
+                    InventoryOutputFormat::Txt => "txt",
+                    InventoryOutputFormat::Html => "html",
+                    InventoryOutputFormat::Xls => "xls",
+                    InventoryOutputFormat::Csv => "csv",
+                },
+                "output": output.display().to_string(),
+                "entries": entries.len(),
+            }))?;
         }
         Command::Browser {
             command:
