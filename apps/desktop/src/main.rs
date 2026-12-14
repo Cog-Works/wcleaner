@@ -439,28 +439,20 @@ fn desktop_history_database() -> std::path::PathBuf {
 /// Queue a startup-entry state change on the background pool and refresh the
 /// inventory afterwards. Mirrors the scan pipeline: the UI thread never blocks
 /// on privileged execution, and completion only applies when it is current.
-fn spawn_startup_state_toggle(
-    exec: &DesktopExec,
-    entry: wcleaner_windows::StartupEntry,
-    enable: bool,
-) {
+fn spawn_autoruns_operation<F>(exec: &DesktopExec, in_progress: String, operation: F)
+where
+    F: FnOnce() -> Result<String, String> + Send + 'static,
+{
     if exec.running.with_untracked(|running| *running) {
         exec.status
             .set("another inventory operation is already running; wait for it to finish".into());
         return;
     }
     exec.running.set(true);
-    exec.status.set(format!(
-        "{} {}...",
-        if enable { "Enabling" } else { "Disabling" },
-        entry.name
-    ));
+    exec.status.set(in_progress);
     let generation = Arc::new(AtomicBool::new(false));
     *exec.cancel_state.borrow_mut() = Some(generation.clone());
-    match exec
-        .pool
-        .spawn(move || execute_startup_state_toggle(&entry, enable))
-    {
+    match exec.pool.spawn(operation) {
         Ok(job) => {
             let tasks = exec.tasks.clone();
             let exec = exec.clone();
@@ -485,7 +477,7 @@ fn spawn_startup_state_toggle(
                     }
                     Err(error) => {
                         exec.status
-                            .set(format!("startup state change failed: {error}"));
+                            .set(format!("autoruns operation failed: {error}"));
                     }
                 }
                 start_desktop_inventory_load(
@@ -502,7 +494,7 @@ fn spawn_startup_state_toggle(
             exec.cancel_state.borrow_mut().take();
             exec.running.set(false);
             exec.status
-                .set(format!("startup state change could not be queued: {error}"));
+                .set(format!("autoruns operation could not be queued: {error}"));
         }
     }
 }
@@ -532,6 +524,87 @@ fn execute_startup_state_toggle(
     } else {
         AccountScope::CurrentUser
     };
+    execute_single_autoruns_target(
+        target,
+        account_scope,
+        "desktop-startup-state",
+        &entry.id,
+        enable,
+    )
+    .map(|_| {
+        format!(
+            "startup entry {} and verified on this machine",
+            if enable { "enabled" } else { "disabled" }
+        )
+    })
+}
+
+fn execute_service_start_type(
+    service: &wcleaner_windows::ServiceEntry,
+    desired_start_type: u32,
+    label: &str,
+) -> Result<String, String> {
+    if wcleaner_windows::service_protection_reason(&service.name).is_some() {
+        return Err("protected services are never mutated".to_string());
+    }
+    let target = wcleaner_core::CleanupTarget::ServiceStartType {
+        service_name: service.name.clone(),
+        desired_start_type,
+    };
+    execute_single_autoruns_target(
+        target,
+        AccountScope::Machine,
+        "desktop-service-start-type",
+        &service.name,
+        desired_start_type as u64 != 0,
+    )
+    .map(|_| {
+        format!(
+            "service {} start type set to {label} and verified",
+            service.name
+        )
+    })
+}
+
+fn execute_scheduled_task_state(
+    task: &wcleaner_windows::ScheduledTaskEntry,
+    enable: bool,
+) -> Result<String, String> {
+    if wcleaner_windows::scheduled_task_protection_reason(&task.task_path, &task.task_name)
+        .is_some()
+    {
+        return Err("protected scheduled tasks are never mutated".to_string());
+    }
+    let target = wcleaner_core::CleanupTarget::ScheduledTaskState {
+        task_path: task.task_path.clone(),
+        task_name: task.task_name.clone(),
+        desired_enabled: enable,
+    };
+    execute_single_autoruns_target(
+        target,
+        AccountScope::Machine,
+        "desktop-task-state",
+        &task.task_name,
+        enable,
+    )
+    .map(|_| {
+        format!(
+            "scheduled task {} {} and verified",
+            task.task_name,
+            if enable { "enabled" } else { "disabled" }
+        )
+    })
+}
+
+/// Shared single-target execution through the journaled engine. Returns the
+/// operation id on success.
+fn execute_single_autoruns_target(
+    target: wcleaner_core::CleanupTarget,
+    account_scope: AccountScope,
+    operation_prefix: &str,
+    identity: &str,
+    polarity: bool,
+) -> Result<String, String> {
     let user_sid = wcleaner_windows::current_user_sid()
         .ok_or_else(|| "current user SID unavailable".to_string())?;
     let now = std::time::SystemTime::now()
@@ -540,9 +613,9 @@ fn execute_startup_state_toggle(
         .as_secs();
     let plan = wcleaner_core::OperationPlan {
         id: format!(
-            "desktop-startup-state-{}",
+            "{operation_prefix}-{}",
             wcleaner_core::stable_hex_digest(
-                format!("{}|{now}|{user_sid}|{}", entry.id, enable).as_bytes()
+                format!("{identity}|{now}|{user_sid}|{polarity}").as_bytes()
             )
         ),
         module: wcleaner_core::Module::Autoruns,
@@ -573,22 +646,16 @@ fn execute_startup_state_toggle(
         now,
     )
     .map_err(|error| error.to_string())?;
-    let failed = report.failed_items;
-    let completed = report.completed_items;
-    if failed > 0 {
+    if report.cancelled {
+        return Err("operation was cancelled; the target was not mutated".to_string());
+    }
+    if report.failed_items > 0 {
         return Err(format!(
-            "startup state change failed ({failed} failed item(s)); the entry was not mutated or was partially restored"
+            "operation failed ({} failed item(s)); the target was not mutated or was partially restored",
+            report.failed_items
         ));
     }
-    Ok(format!(
-        "startup entry {} {}",
-        if enable { "enabled" } else { "disabled" },
-        if completed > 0 {
-            "and verified on this machine"
-        } else {
-            "request completed"
-        }
-    ))
+    Ok(plan.id)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1818,7 +1885,18 @@ fn autoruns_list(
                     .py(5.)
                     .child(text(if enabled { "Disable" } else { "Enable" }).text_size(13.))
                     .on_click(move || {
-                        spawn_startup_state_toggle(&exec, entry_for_click.clone(), !enabled);
+                        spawn_autoruns_operation(
+                            &exec,
+                            format!(
+                                "{} {}...",
+                                if enabled { "Enabling" } else { "Disabling" },
+                                entry_for_click.name
+                            ),
+                            {
+                                let entry_operation = entry_for_click.clone();
+                                move || execute_startup_state_toggle(&entry_operation, !enabled)
+                            },
+                        );
                     }),
             )
         } else {
@@ -1830,7 +1908,7 @@ fn autoruns_list(
 
     rows.extend(filtered_services.into_iter().map(|entry| {
         let protected = wcleaner_windows::service_protection_reason(&entry.name).is_some();
-        row()
+        let base = row()
             .w_full()
             .px(10.)
             .py(8.)
@@ -1840,16 +1918,17 @@ fn autoruns_list(
                 column()
                     .w_full()
                     .gap(2.)
-                    .child(text(entry.display_name).text_size(15.))
+                    .child(text(entry.display_name.clone()).text_size(15.))
                     .child(
                         text(format!(
                             "{} · {} · {} · {}",
                             entry.name,
                             entry
                                 .publisher
+                                .clone()
                                 .unwrap_or_else(|| "publisher unknown".into()),
                             entry.start_mode,
-                            entry.path_name.unwrap_or_default()
+                            entry.path_name.clone().unwrap_or_default()
                         ))
                         .text_size(12.),
                     ),
@@ -1858,11 +1937,61 @@ fn autoruns_list(
                 text(if protected {
                     format!("{} · protected", entry.state)
                 } else {
-                    entry.state
+                    entry.state.clone()
                 })
                 .w(120.)
                 .text_size(13.),
+            );
+        // Start-type cycling: each click moves one step towards a safer or
+        // more available configuration through the journaled engine.
+        let mode = entry.start_mode.to_ascii_lowercase();
+        let next = if mode.starts_with("auto") {
+            Some((
+                wcleaner_windows::SERVICE_START_TYPE_MANUAL,
+                "manual",
+                "Set manual",
+            ))
+        } else if mode.starts_with("manual") || mode.starts_with("demand") {
+            Some((
+                wcleaner_windows::SERVICE_START_TYPE_DISABLED,
+                "disabled",
+                "Set disabled",
+            ))
+        } else if mode.starts_with("disab") {
+            Some((
+                wcleaner_windows::SERVICE_START_TYPE_AUTOMATIC,
+                "automatic",
+                "Set automatic",
+            ))
+        } else {
+            None
+        };
+        if let (Some(exec), Some((value, label, caption))) =
+            (exec.clone().filter(|_| !protected), next)
+        {
+            let entry_for_click = entry.clone();
+            let caption_owned = caption.to_string();
+            base.child(
+                button()
+                    .px(10.)
+                    .py(5.)
+                    .child(text(caption).text_size(13.))
+                    .on_click(move || {
+                        let entry_operation = entry_for_click.clone();
+                        let caption_text = caption_owned.clone();
+                        spawn_autoruns_operation(
+                            &exec,
+                            format!(
+                                "Setting {} start type to {caption_text}...",
+                                entry_for_click.name
+                            ),
+                            move || execute_service_start_type(&entry_operation, value, label),
+                        );
+                    }),
             )
+        } else {
+            base
+        }
     }));
 
     rows.push(text("Scheduled tasks").text_size(15.));
@@ -1871,7 +2000,7 @@ fn autoruns_list(
         let protected =
             wcleaner_windows::scheduled_task_protection_reason(&entry.task_path, &entry.task_name)
                 .is_some();
-        row()
+        let base = row()
             .w_full()
             .px(10.)
             .py(8.)
@@ -1881,12 +2010,12 @@ fn autoruns_list(
                 column()
                     .w_full()
                     .gap(2.)
-                    .child(text(entry.task_name).text_size(15.))
+                    .child(text(entry.task_name.clone()).text_size(15.))
                     .child(
                         text(format!(
                             "{} · {}",
                             entry.task_path,
-                            entry.author.unwrap_or_default()
+                            entry.author.clone().unwrap_or_default()
                         ))
                         .text_size(12.),
                     ),
@@ -1895,11 +2024,35 @@ fn autoruns_list(
                 text(if protected {
                     format!("{} · protected", entry.state)
                 } else {
-                    entry.state
+                    entry.state.clone()
                 })
                 .w(120.)
                 .text_size(13.),
+            );
+        let disabled = entry.state.to_ascii_lowercase().contains("disabled");
+        if let Some(exec) = exec.clone().filter(|_| !protected) {
+            let entry_for_click = entry.clone();
+            base.child(
+                button()
+                    .px(10.)
+                    .py(5.)
+                    .child(text(if disabled { "Enable" } else { "Disable" }).text_size(13.))
+                    .on_click(move || {
+                        let entry_operation = entry_for_click.clone();
+                        spawn_autoruns_operation(
+                            &exec,
+                            format!(
+                                "{} scheduled task {}...",
+                                if disabled { "Enabling" } else { "Disabling" },
+                                entry_for_click.task_name
+                            ),
+                            move || execute_scheduled_task_state(&entry_operation, disabled),
+                        );
+                    }),
             )
+        } else {
+            base
+        }
     }));
 
     column()
@@ -1912,7 +2065,7 @@ fn autoruns_list(
 
         .child(text(format!(
 
-            "{startup_count} startup entries, {service_count} services, {task_count} tasks shown; service/task results are read-only and capped at 100 each"
+            "{startup_count} startup entries, {service_count} services, {task_count} tasks shown; service/task results are capped at 100 each; unprotected entries can be toggled through the journaled engine"
 
         )))
 
