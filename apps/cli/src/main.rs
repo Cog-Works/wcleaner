@@ -7714,7 +7714,7 @@ fn run() -> anyhow::Result<()> {
                 ));
             }
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
-            let report = wcleaner_browser::inventory_browser_profiles(&roots);
+            let report = wcleaner_windows::browser_inventory_for_roots(&roots);
             let matches = report
                 .extensions
                 .iter()
@@ -7793,7 +7793,7 @@ fn run() -> anyhow::Result<()> {
             command: BrowserCommand::ExtensionPlan { stable_id },
         } => {
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
-            let report = wcleaner_browser::inventory_browser_profiles(&roots);
+            let report = wcleaner_windows::browser_inventory_for_roots(&roots);
             let matches = report
                 .extensions
                 .iter()
@@ -7912,7 +7912,7 @@ fn run() -> anyhow::Result<()> {
             command: BrowserCommand::Extensions,
         } => {
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
-            let report = wcleaner_browser::inventory_browser_profiles(&roots);
+            let report = wcleaner_windows::browser_inventory_for_roots(&roots);
             print_operation_output(&report)?;
         }
         Command::Backup {
