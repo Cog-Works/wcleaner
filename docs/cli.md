@@ -336,10 +336,29 @@ chain:
   immediately before execution, and verifies the package with the platform
   Authenticode runtime: unsigned, tampered, untrusted, or wrong-signer
   binaries never execute, regardless of what manifest metadata claims.
-- Apply refuses to proceed without a complete pre-upgrade installation
-  snapshot. `update recover` detects interrupted upgrades on next start and
-  `--restore --confirm` actually restores the snapshot; the locked running
-  binary restores on next launch or boot and is reported as deferred.
+  snapshot. Snapshots are recursive and verified: a SHA-256 integrity
+  manifest bound into the journal covers every file, and restore fails
+  closed on any tampering. Content, timestamps, Win32 attributes, security
+  descriptors (raw byte-exact), junctions, and file/directory symlinks all
+  round-trip; dead-target links and links with shell-metacharacter paths
+  restore exactly through direct reparse-point and CreateSymbolicLinkW
+  APIs rather than shell command lines.
+- `update recover` detects interrupted upgrades on next start and
+  `--restore --confirm` restores the snapshot. Restore never writes
+  through a link: file-level and ancestor-level reparse links planted
+  after the snapshot are removed as link objects before copying, and
+  final completeness verification requires every manifest file to exist
+  as a real file. Locked files defer to boot-time replacement or deletion
+  through MoveFileEx with typed journal entries that complete only when
+  the target state is byte-exact or absent; the journal clears and boot
+  staging cleans up deterministically once nothing remains deferred.
+- Version equality never completes an upgrade: an installer interrupted
+  after replacing the executable but before later payload files leaves
+  the version string matching with the install incomplete. The completion
+  contract is explicit - the final step of a successful update invokes
+  `update complete` from the new version, which verifies the running
+  version matches the journaled target, writes the completion marker,
+  and only then clears the journal.
 - `update schedule enable` registers a daily Task Scheduler entry that runs
   `update run-scheduled`, which reads manifest URL, signer thumbprint, and
   pinned key material from validated settings rather than the command line.
