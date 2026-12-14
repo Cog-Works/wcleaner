@@ -4229,8 +4229,31 @@ fn run_diagnostics_export(
             commit: None,
         },
         system: DiagnosticSystem {
-            os_product: "Windows".into(),
-            os_version: "unknown".into(),
+            os_product: std::env::var("OS").unwrap_or_else(|_| "Windows".into()),
+            os_version: {
+                // Real version detection through the same CIM surface the
+                // crate-local utility uses; unknown only when detection fails.
+                let detected = std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version | ConvertTo-Json -Compress",
+                    ])
+                    .output()
+                    .ok()
+                    .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+                    .and_then(|value| {
+                        let caption = value.get("Caption").and_then(|v| v.as_str()).unwrap_or("");
+                        let version = value.get("Version").and_then(|v| v.as_str()).unwrap_or("");
+                        if caption.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{caption} ({version})"))
+                        }
+                    });
+                detected.unwrap_or_else(|| "unknown".into())
+            },
             os_build: wcleaner_windows::os_build_number().unwrap_or(0),
             architecture: std::env::consts::ARCH.to_string(),
             machine_name: std::env::var("COMPUTERNAME").ok(),
