@@ -3531,6 +3531,33 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 },
                             )?;
                         }
+                        // ACL fidelity applies on the skip path too: identical
+                        // bytes say nothing about the security descriptor.
+                        if let Some(sd_hex) = integrity
+                            .iter()
+                            .find(|entry| {
+                                entry.get("path").and_then(|v| v.as_str())
+                                    == Some(rel_text.as_str())
+                            })
+                            .and_then(|entry| entry.get("security_descriptor"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let sd_bytes: Result<Vec<u8>, _> = (0..sd_hex.len())
+                                .step_by(2)
+                                .map(|i| u8::from_str_radix(&sd_hex[i..i + 2], 16))
+                                .collect();
+                            if let Ok(sd_bytes) = sd_bytes {
+                                wcleaner_windows::apply_security_descriptor_bytes(
+                                    &target, &sd_bytes,
+                                )
+                                .map_err(|error| {
+                                    operational_trace_error(format!(
+                                        "security descriptor restore for {} failed: {error}",
+                                        target.display()
+                                    ))
+                                })?;
+                            }
+                        }
                         restored += 1;
                         deferred.retain(|(d, _)| d != &target.display().to_string());
                         continue;
