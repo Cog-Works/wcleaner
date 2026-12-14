@@ -296,9 +296,46 @@ pub fn decode_trace_log(bytes: &[u8]) -> Result<TraceLog, TraceLibraryError> {
             MAX_TRACE_ARCHIVE_BYTES
         )));
     }
-    let log: TraceLog = serde_json::from_slice(bytes)?;
+    let mut log: TraceLog = serde_json::from_slice(bytes)?;
+    migrate_legacy_capture_incomplete_dispositions(&mut log.normalized_trace);
     validate_trace_log(&log)?;
     Ok(log)
+}
+
+// The initial WC-53 implementation marked capture-level incompleteness as
+// Blocked. That proved too strong: lost events reduce coverage but do not
+// invalidate accurately captured records. Archives written by that pre-release
+// contract have an unambiguous legacy shape, so decode migrates them in memory
+// to the current reviewable contract. Record-level incompleteness remains
+// blocked because the record itself is unreliable.
+fn migrate_legacy_capture_incomplete_dispositions(trace: &mut NormalizedTrace) {
+    let mut migrated = false;
+    for record in &mut trace.records {
+        if record.disposition == ReplayDisposition::Blocked
+            && record
+                .review_reasons
+                .contains(&wcleaner_tracing::ReviewReason::CaptureIncomplete)
+            && !record
+                .review_reasons
+                .contains(&wcleaner_tracing::ReviewReason::RecordIncomplete)
+        {
+            record.disposition = ReplayDisposition::RequiresReview;
+            migrated = true;
+        }
+    }
+    if migrated {
+        let mut replay = wcleaner_tracing::ReplaySummary::default();
+        for record in &trace.records {
+            match record.disposition {
+                ReplayDisposition::Automatic => replay.automatic += 1,
+                ReplayDisposition::RequiresReview => replay.requires_review += 1,
+                ReplayDisposition::Blocked => replay.blocked += 1,
+            }
+        }
+        replay.can_auto_apply =
+            !trace.records.is_empty() && replay.requires_review == 0 && replay.blocked == 0;
+        trace.replay = replay;
+    }
 }
 
 pub fn encode_zip_trace_log(log: &TraceLog) -> Result<Vec<u8>, TraceLibraryError> {
@@ -745,6 +782,62 @@ mod tests {
         let encoded = encode_trace_log(&archive_log).unwrap();
         let decoded = decode_trace_log(&encoded).unwrap();
         assert_eq!(decoded, archive_log);
+
+        let mut incomplete_capture = capture;
+        incomplete_capture.completeness = CaptureCompleteness::DroppedEvents;
+        let incomplete = wcleaner_tracing::normalize_trace(&incomplete_capture).unwrap();
+        assert!(
+            incomplete
+                .records
+                .iter()
+                .all(|record| record.disposition == ReplayDisposition::RequiresReview)
+        );
+        let mut incomplete_log = log();
+        incomplete_log.normalized_trace = incomplete;
+        let encoded = encode_trace_log(&incomplete_log).unwrap();
+        let decoded = decode_trace_log(&encoded).unwrap();
+        assert_eq!(decoded, incomplete_log);
+    }
+
+    #[test]
+    fn legacy_capture_incomplete_blocked_archives_decode_as_reviewable() {
+        let mut value = serde_json::to_value(log()).unwrap();
+        value["normalized_trace"]["records"][0]["disposition"] = serde_json::json!("Blocked");
+        value["normalized_trace"]["records"][0]["review_reasons"] =
+            serde_json::json!(["CaptureIncomplete"]);
+        value["normalized_trace"]["replay"] = serde_json::json!({
+            "automatic": 0,
+            "requires_review": 0,
+            "blocked": 1,
+            "can_auto_apply": false,
+        });
+        let decoded = decode_trace_log(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            decoded.normalized_trace.records[0].disposition,
+            ReplayDisposition::RequiresReview
+        );
+        assert_eq!(decoded.normalized_trace.replay.requires_review, 1);
+        assert_eq!(decoded.normalized_trace.replay.blocked, 0);
+    }
+
+    #[test]
+    fn legacy_record_incomplete_archives_remain_blocked() {
+        let mut value = serde_json::to_value(log()).unwrap();
+        value["normalized_trace"]["records"][0]["disposition"] = serde_json::json!("Blocked");
+        value["normalized_trace"]["records"][0]["review_reasons"] =
+            serde_json::json!(["CaptureIncomplete", "RecordIncomplete"]);
+        value["normalized_trace"]["replay"] = serde_json::json!({
+            "automatic": 0,
+            "requires_review": 0,
+            "blocked": 1,
+            "can_auto_apply": false,
+        });
+        let decoded = decode_trace_log(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            decoded.normalized_trace.records[0].disposition,
+            ReplayDisposition::Blocked
+        );
+        assert_eq!(decoded.normalized_trace.replay.blocked, 1);
     }
 
     #[test]

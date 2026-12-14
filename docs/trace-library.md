@@ -21,6 +21,7 @@
 - Zip-compatible multi-file archives with a schema-versioned `manifest.json`, canonical `trace.json`, and optional separate `icon.png` or `icon.ico`. Exported zip entries are deflate-compressed, and stored or deflate-compressed input can be decoded. Zip import rejects missing/mismatched manifest data, duplicate or unexpected entries, path-like entry names, oversized compressed or uncompressed content, embedded duplicate icons, and invalid icon bytes before applying the same trace-log validation as JSON import.
 - Local library operations: import, install, list, search, rename, set/clear icon, delete, and export. Updates write a same-directory temporary file and replace the prior log with Windows replace-existing/write-through move semantics rather than deleting the old log first.
 - Immutable import behavior: an existing log id cannot be replaced by different content; reimporting identical content is idempotent.
+- Pre-release compatibility: archives written when capture-level incompleteness was incorrectly normalized as `Blocked` are migrated in memory at decode time to `RequiresReview` when `CaptureIncomplete` is the only blocking evidence. `RecordIncomplete` remains blocked. The archive bytes are not rewritten by decode; new writes use the current contract.
 - Text export and escaped HTML export.
 - Portable round-trip between separate library roots using scoped placeholders rather than machine-specific profile roots.
 
