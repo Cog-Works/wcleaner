@@ -3430,31 +3430,15 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     continue;
                 }
                 let target = dst_dir.join(entry.file_name());
-                if path.is_dir() {
-                    std::fs::create_dir_all(&target).map_err(|error| {
-                        operational_trace_error(format!(
-                            "restore directory creation for {} failed: {error}",
-                            target.display()
-                        ))
-                    })?;
-                    stack.push((path, target));
-                } else if path.is_file() {
-                    // Byte-exactness is the goal, not copying for its own sake:
-                    // if the target already matches the snapshot bytes (for
-                    // example a boot-time replacement already landed), skip the
-                    // copy entirely. Without this, the locked running image
-                    // would re-fail its copy on every recovery and the deferred
-                    // entry could never clear even after a successful boot.
-                    // Ancestor links are the same write-through class one level
-                    // up: if any directory between the install root and the
-                    // target is a post-snapshot symlink or junction, directory
-                    // creation and copying would traverse it into an outside
-                    // victim. Walk every ancestor link-aware and remove link
-                    // objects before anything below them is recreated.
+                // Ancestor-link neutralization must run before ANY use of the
+                // target path - directory creation included - because
+                // create_dir_all through a planted link silently succeeds while
+                // everything below writes into the victim. After neutralizing,
+                // the parent chain is recreated so copies never hit error 3.
+                {
                     let mut ancestor = target.parent();
-                    let install_root = install_dir.clone();
                     while let Some(dir) = ancestor {
-                        if dir == install_root.as_path() || !dir.starts_with(&install_root) {
+                        if dir == install_dir.as_path() || !dir.starts_with(&install_dir) {
                             break;
                         }
                         let is_link = std::fs::symlink_metadata(dir)
@@ -3474,6 +3458,32 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 })?;
                         }
                         ancestor = dir.parent();
+                    }
+                }
+                if path.is_dir() {
+                    std::fs::create_dir_all(&target).map_err(|error| {
+                        operational_trace_error(format!(
+                            "restore directory creation for {} failed: {error}",
+                            target.display()
+                        ))
+                    })?;
+                    stack.push((path, target));
+                } else if path.is_file() {
+                    // Byte-exactness is the goal, not copying for its own sake:
+                    // if the target already matches the snapshot bytes (for
+                    // example a boot-time replacement already landed), skip the
+                    // copy entirely. Without this, the locked running image
+                    // would re-fail its copy on every recovery and the deferred
+                    // entry could never clear even after a successful boot.
+                    // The neutralized ancestor chain must exist before copying:
+                    // recreate it now that no link can be traversed.
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent).map_err(|error| {
+                            operational_trace_error(format!(
+                                "restore parent recreation for {} failed: {error}",
+                                parent.display()
+                            ))
+                        })?;
                     }
                     // Never write through a link: if the target path has been
                     // replaced by a post-snapshot symlink or junction, copying
@@ -3617,10 +3627,16 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 .and_then(|entry| entry.get("security_descriptor"))
                                 .and_then(|v| v.as_str())
                             {
-                                let sd_bytes: Result<Vec<u8>, _> = (0..sd_hex.len())
-                                    .step_by(2)
-                                    .map(|i| u8::from_str_radix(&sd_hex[i..i + 2], 16))
-                                    .collect();
+                                // Odd-length or trailing-truncated hex must never
+                                // panic recovery: require even length and full pairs.
+                                let sd_bytes: Result<Vec<u8>, _> = if sd_hex.len() % 2 == 0 {
+                                    (0..sd_hex.len())
+                                        .step_by(2)
+                                        .map(|i| u8::from_str_radix(&sd_hex[i..i + 2], 16))
+                                        .collect()
+                                } else {
+                                    Err(u8::from_str_radix("zz", 16).unwrap_err())
+                                };
                                 if let Ok(sd_bytes) = sd_bytes {
                                     wcleaner_windows::apply_security_descriptor_bytes(
                                         &target, &sd_bytes,
@@ -3986,8 +4002,24 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             updated["pending_boot_deletions"] = serde_json::json!(boot_deletions_scheduled.clone());
             let _ = std::fs::write(&journal_path, serde_json::to_string_pretty(&updated)?);
         }
+        // ACL fidelity degradation must be visible: an uncaptured-descriptor
+        // count above zero means the restore is byte-and-attribute exact but
+        // not ACL exact, and reporting plain restored would overstate it.
+        let acl_uncaptured = journal
+            .get("rollback_acl_uncaptured")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let acl_note = if acl_uncaptured > 0 {
+            serde_json::json!(format!(
+                "WARNING: {acl_uncaptured} file(s) had uncapturable security descriptors; ACL fidelity is partial"
+            ))
+        } else {
+            serde_json::json!(null)
+        };
         return Ok(serde_json::json!({
             "outcome": if deferred.is_empty() { "restored" } else { "restore_partially_deferred" },
+            "acl_uncaptured": acl_uncaptured,
+            "acl_warning": acl_note,
             "files_restored": restored,
             "introduced_files_removed": removed_new,
             "deferred_locked_files": deferred.iter().map(|(path, kind)| format!("{kind}:{path}")).collect::<Vec<_>>(),

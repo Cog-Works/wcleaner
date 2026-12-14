@@ -4413,6 +4413,7 @@ dependencies = [
  "wcleaner-catalog-matching",
  "wcleaner-catalog-transport",
  "wcleaner-core",
+ "wcleaner-diagnostics",
  "wcleaner-engine",
  "wcleaner-exporters",
  "wcleaner-fixtures",
