@@ -3818,9 +3818,10 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             // Application is impossible for the running image,
                             // but malformed metadata must still surface: probe
                             // the validation outcome and count degradation.
-                            match apply_file_times_from_manifest(&integrity, &rel_text, &target) {
-                                Ok(false) => restore_time_malformed += 1,
-                                _ => {}
+                            if let Ok(false) =
+                                apply_file_times_from_manifest(&integrity, &rel_text, &target)
+                            {
+                                restore_time_malformed += 1;
                             }
                             true
                         } else {
