@@ -1734,6 +1734,8 @@ enum PrivacyHistoryCommand {
         max_entries: usize,
         #[arg(long = "cleanup-target")]
         selected_cleanup_targets: Vec<String>,
+        #[arg(long, hide = true)]
+        registry_fixture_root: Option<String>,
     },
     Clean {
         #[arg(long)]
@@ -1746,6 +1748,8 @@ enum PrivacyHistoryCommand {
         approval_fingerprint: String,
         #[arg(long = "cleanup-target")]
         selected_cleanup_targets: Vec<String>,
+        #[arg(long, hide = true)]
+        registry_fixture_root: Option<String>,
     },
 }
 
@@ -2197,104 +2201,693 @@ fn completed_operation_detail(
     Ok(None)
 }
 
-fn windows_privacy_category_definitions() -> Vec<(&'static str, &'static str, &'static str)> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowsPrivacyCategoryLocation {
+    Directory {
+        variable: &'static str,
+        relative: &'static str,
+    },
+    CommonDialogOpenSave,
+    CommonDialogLastVisited,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WindowsPrivacyCategoryDefinition {
+    name: &'static str,
+    location: WindowsPrivacyCategoryLocation,
+    retention_warning: &'static str,
+}
+
+fn windows_privacy_category_definitions() -> Vec<WindowsPrivacyCategoryDefinition> {
     vec![
-        ("recent-files", "APPDATA", r"Microsoft\Windows\Recent"),
-        (
-            "automatic-jump-lists",
-            "APPDATA",
-            r"Microsoft\Windows\Recent\AutomaticDestinations",
-        ),
-        (
-            "custom-jump-lists",
-            "APPDATA",
-            r"Microsoft\Windows\Recent\CustomDestinations",
-        ),
-        (
-            "windows-error-reports",
-            "LOCALAPPDATA",
-            r"Microsoft\Windows\WER",
-        ),
+        WindowsPrivacyCategoryDefinition {
+            name: "recent-files",
+            location: WindowsPrivacyCategoryLocation::Directory {
+                variable: "APPDATA",
+                relative: r"Microsoft\Windows\Recent",
+            },
+            retention_warning: "Clears shortcut history only; original documents are not cleanup targets. Windows may recreate recent-item entries as files are used.",
+        },
+        WindowsPrivacyCategoryDefinition {
+            name: "automatic-jump-lists",
+            location: WindowsPrivacyCategoryLocation::Directory {
+                variable: "APPDATA",
+                relative: r"Microsoft\Windows\Recent\AutomaticDestinations",
+            },
+            retention_warning: "Clears automatic taskbar jump-list history only; applications and their settings remain installed. Windows may recreate jump lists as applications are used.",
+        },
+        WindowsPrivacyCategoryDefinition {
+            name: "custom-jump-lists",
+            location: WindowsPrivacyCategoryLocation::Directory {
+                variable: "APPDATA",
+                relative: r"Microsoft\Windows\Recent\CustomDestinations",
+            },
+            retention_warning: "Clears custom taskbar jump-list history only; pinned applications and application settings are not removed. Windows or applications may recreate jump lists.",
+        },
+        WindowsPrivacyCategoryDefinition {
+            name: "common-dialog-open-save",
+            location: WindowsPrivacyCategoryLocation::CommonDialogOpenSave,
+            retention_warning: "Clears common Open/Save dialog MRU registry entries only; the referenced files and folders are not deleted. Windows recreates entries as dialogs are used.",
+        },
+        WindowsPrivacyCategoryDefinition {
+            name: "common-dialog-last-visited",
+            location: WindowsPrivacyCategoryLocation::CommonDialogLastVisited,
+            retention_warning: "Clears the last-folder history used by common Open/Save dialogs only; applications, files, and folders are not deleted. Windows recreates entries as dialogs are used.",
+        },
+        WindowsPrivacyCategoryDefinition {
+            name: "windows-error-reports",
+            location: WindowsPrivacyCategoryLocation::Directory {
+                variable: "LOCALAPPDATA",
+                relative: r"Microsoft\Windows\WER",
+            },
+            retention_warning: "Deletes stored per-user Windows error-report data. This does not diagnose or fix the underlying errors, and Windows may create new reports.",
+        },
+        WindowsPrivacyCategoryDefinition {
+            name: "windows-temp-files",
+            location: WindowsPrivacyCategoryLocation::Directory {
+                variable: "TEMP",
+                relative: "",
+            },
+            retention_warning: "Deletes reviewed per-user temporary data only. Close applications and installers first: locked items fail rather than being forced, active programs may recreate temporary data, and protected documents or redirected links are skipped.",
+        },
+        WindowsPrivacyCategoryDefinition {
+            name: "crash-dumps",
+            location: WindowsPrivacyCategoryLocation::Directory {
+                variable: "LOCALAPPDATA",
+                relative: "CrashDumps",
+            },
+            retention_warning: "Deletes stored per-user crash dump files. This does not diagnose or fix the crashes, and future crashes may create new dumps.",
+        },
     ]
 }
 
-fn privacy_categories(definitions: &[(&'static str, &str, &str)]) -> Vec<(&'static str, PathBuf)> {
-    definitions
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PrivacyRegistryRoots {
+    user_root: String,
+    machine_root: String,
+}
+
+fn validate_privacy_registry_fixture_root(root: &str) -> anyhow::Result<String> {
+    let normalized = root.replace('/', "\\").trim_matches('\\').to_string();
+    if normalized.len() > 512 || normalized.chars().any(char::is_control) {
+        return Err(target_invalid(
+            "registry fixture root is too long or contains control characters",
+        ));
+    }
+    let prefix = r"HKCU\Software\WCleaner\Fixtures\";
+    if !normalized
+        .to_ascii_lowercase()
+        .starts_with(&prefix.to_ascii_lowercase())
+    {
+        return Err(target_invalid(
+            "registry fixture root must stay under HKCU\\Software\\WCleaner\\Fixtures",
+        ));
+    }
+    let suffix = &normalized[prefix.len()..];
+    if suffix.is_empty()
+        || suffix
+            .split('\\')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Err(target_invalid(
+            "registry fixture root must name a non-empty fixture leaf without traversal-like components",
+        ));
+    }
+    Ok(normalized)
+}
+
+fn privacy_registry_roots(fixture_root: Option<&str>) -> anyhow::Result<PrivacyRegistryRoots> {
+    if let Some(root) = fixture_root {
+        let root = validate_privacy_registry_fixture_root(root)?;
+        return Ok(PrivacyRegistryRoots {
+            user_root: format!(r"{root}\HKCU"),
+            machine_root: format!(r"{root}\HKLM"),
+        });
+    }
+    Ok(PrivacyRegistryRoots {
+        user_root: "HKCU".into(),
+        machine_root: "HKLM".into(),
+    })
+}
+
+fn office_user_registry_base(registry_roots: &PrivacyRegistryRoots) -> String {
+    format!(r"{}\Software\Microsoft\Office", registry_roots.user_root)
+}
+
+fn office_machine_registry_base(registry_roots: &PrivacyRegistryRoots) -> String {
+    format!(r"{}\Software\Microsoft\Office", registry_roots.machine_root)
+}
+
+#[derive(Clone, Debug)]
+struct PrivacyTargetExclusion {
+    identity: String,
+    path: String,
+    reason: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PrivacyCleanupTargetSelection {
+    targets: Vec<wcleaner_core::CleanupTarget>,
+    exclusions: Vec<PrivacyTargetExclusion>,
+}
+
+fn privacy_metadata_is_reparse_or_link(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn privacy_target_exclusion(
+    target: &wcleaner_core::CleanupTarget,
+    path: &str,
+    reason: &'static str,
+) -> PrivacyTargetExclusion {
+    PrivacyTargetExclusion {
+        identity: cleanup_target_identity(target),
+        path: path.into(),
+        reason,
+    }
+}
+
+fn privacy_directory_exclusion_reason(
+    path: &std::path::Path,
+    remaining_review_entries: &mut usize,
+) -> Option<&'static str> {
+    const MAX_REVIEW_DEPTH: usize = 6;
+    const MAX_REVIEW_ENTRIES_PER_DIRECTORY: usize = 1_000;
+    for (visited, entry) in walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .max_depth(MAX_REVIEW_DEPTH)
+        .into_iter()
+        .enumerate()
+    {
+        if visited >= MAX_REVIEW_ENTRIES_PER_DIRECTORY {
+            return Some("directory exceeds the bounded privacy review entry limit");
+        }
+        if *remaining_review_entries == 0 {
+            return Some("category exceeds the bounded privacy review entry limit");
+        }
+        *remaining_review_entries -= 1;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return Some("directory could not be fully reviewed"),
+        };
+        let metadata = match std::fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(_) => return Some("directory entry metadata could not be reviewed"),
+        };
+        if entry.depth() >= MAX_REVIEW_DEPTH && metadata.is_dir() {
+            return Some("directory exceeds the bounded privacy review depth");
+        }
+        if privacy_metadata_is_reparse_or_link(&metadata) {
+            return Some("directory contains a redirected link or reparse point");
+        }
+        if metadata.is_file()
+            && entry.path().file_name().is_some_and(|name| {
+                wcleaner_core::is_protected_user_document_name(&name.to_string_lossy())
+            })
+        {
+            return Some("directory contains protected user document or media data");
+        }
+    }
+    None
+}
+
+fn privacy_cleanup_targets_for_path(
+    path: &std::path::Path,
+) -> anyhow::Result<PrivacyCleanupTargetSelection> {
+    const MAX_TOTAL_DIRECTORY_REVIEW_ENTRIES: usize = 10_000;
+    let candidates = cleanup_targets_for_path(path)?;
+    let mut remaining_review_entries = MAX_TOTAL_DIRECTORY_REVIEW_ENTRIES;
+    let mut selection = PrivacyCleanupTargetSelection::default();
+    for target in candidates {
+        let target_path = match &target {
+            wcleaner_core::CleanupTarget::File { path }
+            | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
+            other => unreachable!("privacy file enumeration produced non-file target: {other:?}"),
+        };
+        let path_buf = PathBuf::from(&target_path);
+        let metadata = match std::fs::symlink_metadata(&path_buf) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                selection.exclusions.push(privacy_target_exclusion(
+                    &target,
+                    &target_path,
+                    "target metadata could not be reviewed",
+                ));
+                continue;
+            }
+        };
+        let mut exclusion_reason = None;
+        if privacy_metadata_is_reparse_or_link(&metadata) {
+            exclusion_reason =
+                Some("redirected links and reparse points are not privacy cleanup targets");
+        } else if let wcleaner_core::PathDisposition::ReviewOnly(reason) =
+            wcleaner_core::evaluate_path(&target_path, &[])
+        {
+            exclusion_reason = Some(match reason {
+                wcleaner_core::ProtectionReason::UserDocuments => {
+                    "user document, desktop, and download locations are preserved"
+                }
+                wcleaner_core::ProtectionReason::WindowsRoot => {
+                    "Windows system paths are not privacy cleanup targets"
+                }
+                wcleaner_core::ProtectionReason::RedirectedPath => {
+                    "redirected or network paths are not privacy cleanup targets"
+                }
+                wcleaner_core::ProtectionReason::CustomExclusion
+                | wcleaner_core::ProtectionReason::AmbiguousOwnership
+                | wcleaner_core::ProtectionReason::SharedDependency => {
+                    "path is outside the approved privacy cleanup scope"
+                }
+            });
+        } else if path_buf
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("desktop.ini"))
+        {
+            exclusion_reason = Some("shell folder metadata is preserved");
+        } else if metadata.is_file()
+            && path_buf.file_name().is_some_and(|name| {
+                wcleaner_core::is_protected_user_document_name(&name.to_string_lossy())
+            })
+        {
+            exclusion_reason = Some("protected user document or media formats are preserved");
+        } else if metadata.is_dir() {
+            exclusion_reason =
+                privacy_directory_exclusion_reason(&path_buf, &mut remaining_review_entries);
+        } else if !metadata.is_file() {
+            exclusion_reason =
+                Some("non-regular filesystem objects are not privacy cleanup targets");
+        }
+        if let Some(reason) = exclusion_reason {
+            selection
+                .exclusions
+                .push(privacy_target_exclusion(&target, &target_path, reason));
+        } else {
+            selection.targets.push(target);
+        }
+    }
+    selection.targets.sort_by_key(cleanup_target_identity);
+    selection
+        .targets
+        .dedup_by(|left, right| cleanup_target_identity(left) == cleanup_target_identity(right));
+    selection.exclusions.sort_by(|left, right| {
+        left.identity
+            .cmp(&right.identity)
+            .then(left.reason.cmp(right.reason))
+    });
+    Ok(selection)
+}
+
+fn privacy_exclusions_json(exclusions: &[PrivacyTargetExclusion]) -> Vec<serde_json::Value> {
+    exclusions
         .iter()
-        .filter_map(|(category, variable, relative)| {
-            std::env::var_os(variable).map(|base| (*category, PathBuf::from(base).join(relative)))
+        .map(|exclusion| {
+            serde_json::json!({
+                "identity": exclusion.identity,
+                "path": exclusion.path,
+                "reason": exclusion.reason,
+            })
         })
-        .filter(|(_, path)| path.exists())
         .collect()
 }
 
-fn measure_privacy_categories(
-    categories: Vec<(&'static str, PathBuf)>,
+fn measure_privacy_file_category(
+    category: &'static str,
+    path: Option<PathBuf>,
+    retention_warning: &'static str,
     max_depth: usize,
     max_entries: usize,
     selected_cleanup_targets: &[String],
     cancel_requested: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    categories
-        .into_iter()
-        .map(|(category, path)| -> anyhow::Result<serde_json::Value> {
-            let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
-                roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
-                    &path,
-                    "privacy history category",
-                )],
-                intensity: wcleaner_core::ScanIntensity::Safe,
-                custom_exclusions: vec![],
-                max_depth,
-                max_entries,
-                cancel_after_entries: None,
-                cancel_requested: cancel_requested.clone(),
-            });
-            let exact_targets = cleanup_targets_for_path(&path).unwrap_or_default();
-            let selected_targets = select_automatic_cleanup_targets(
-                &exact_targets,
-                selected_cleanup_targets,
-            )?;
-            Ok(serde_json::json!({
-                "category": category,
-                "path": path,
-                "logical_bytes": report.candidates.iter().map(|candidate| candidate.logical_bytes).sum::<u64>(),
-                "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&report),
-                "entries": report.candidates.len(),
-                "approval_fingerprint": cleanup_target_set_fingerprint(&selected_targets),
-                "approved_target_count": selected_targets.len(),
-                "automatic_candidate_count": exact_targets.len(),
-                "target_identity_preview": exact_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
-                "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
-                "issues": report.issues,
-                "truncated": report.truncated,
-                "cancelled": report.cancelled,
-                "content_enumerated": true,
-                "read_only": true
-            }))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()
+) -> anyhow::Result<serde_json::Value> {
+    let Some(path) = path else {
+        let selected_targets = select_automatic_cleanup_targets(&[], selected_cleanup_targets)?;
+        return Ok(serde_json::json!({
+            "category": category,
+            "category_kind": "file",
+            "account_scope": "current_user",
+            "path": serde_json::Value::Null,
+            "present": false,
+            "presence_detail": "category base path environment variable is unavailable",
+            "logical_bytes": 0,
+            "reclaimable_bytes": 0,
+            "entries": 0,
+            "approval_fingerprint": cleanup_target_set_fingerprint(&selected_targets),
+            "approved_target_count": selected_targets.len(),
+            "automatic_candidate_count": 0,
+            "target_identity_preview": Vec::<String>::new(),
+            "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
+            "excluded_target_count": 0,
+            "excluded_target_preview": Vec::<serde_json::Value>::new(),
+            "issues": Vec::<String>::new(),
+            "truncated": false,
+            "cancelled": false,
+            "content_enumerated": false,
+            "read_only": true,
+            "retention_warning": retention_warning,
+        }));
+    };
+    if !path.exists() {
+        let selected_targets = select_automatic_cleanup_targets(&[], selected_cleanup_targets)?;
+        return Ok(serde_json::json!({
+            "category": category,
+            "category_kind": "file",
+            "account_scope": "current_user",
+            "path": path,
+            "present": false,
+            "presence_detail": "category location is absent",
+            "logical_bytes": 0,
+            "reclaimable_bytes": 0,
+            "entries": 0,
+            "approval_fingerprint": cleanup_target_set_fingerprint(&selected_targets),
+            "approved_target_count": selected_targets.len(),
+            "automatic_candidate_count": 0,
+            "target_identity_preview": Vec::<String>::new(),
+            "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
+            "excluded_target_count": 0,
+            "excluded_target_preview": Vec::<serde_json::Value>::new(),
+            "issues": Vec::<String>::new(),
+            "truncated": false,
+            "cancelled": false,
+            "content_enumerated": false,
+            "read_only": true,
+            "retention_warning": retention_warning,
+        }));
+    }
+    let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+        roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
+            &path,
+            "privacy history category",
+        )],
+        intensity: wcleaner_core::ScanIntensity::Safe,
+        custom_exclusions: vec![],
+        max_depth,
+        max_entries,
+        cancel_after_entries: None,
+        cancel_requested,
+    });
+    let target_selection = privacy_cleanup_targets_for_path(&path)?;
+    let exact_targets = target_selection.targets;
+    let selected_targets =
+        select_automatic_cleanup_targets(&exact_targets, selected_cleanup_targets)?;
+    Ok(serde_json::json!({
+        "category": category,
+        "category_kind": "file",
+        "account_scope": "current_user",
+        "path": path,
+        "present": true,
+        "presence_detail": "category location is present",
+        "logical_bytes": report.candidates.iter().map(|candidate| candidate.logical_bytes).sum::<u64>(),
+        "reclaimable_bytes": wcleaner_scanner::total_reclaimable_bytes(&report),
+        "entries": report.candidates.len(),
+        "approval_fingerprint": cleanup_target_set_fingerprint(&selected_targets),
+        "approved_target_count": selected_targets.len(),
+        "automatic_candidate_count": exact_targets.len(),
+        "target_identity_preview": exact_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
+        "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
+        "excluded_target_count": target_selection.exclusions.len(),
+        "excluded_target_preview": privacy_exclusions_json(&target_selection.exclusions).into_iter().take(100).collect::<Vec<_>>(),
+        "issues": report.issues,
+        "truncated": report.truncated,
+        "cancelled": report.cancelled,
+        "content_enumerated": true,
+        "read_only": true,
+        "retention_warning": retention_warning,
+    }))
 }
 
-fn office_history_targets(category: &str) -> anyhow::Result<Vec<wcleaner_core::CleanupTarget>> {
+const PRIVACY_REGISTRY_MAX_ENTRIES: usize = 20_000;
+
+#[derive(Clone, Debug, Default)]
+struct RegistryPrivacyTargetCollection {
+    targets: Vec<wcleaner_core::CleanupTarget>,
+    key_summaries: Vec<serde_json::Value>,
+    issues: Vec<String>,
+    truncated: bool,
+}
+
+fn append_registry_value_targets(
+    collection: &mut RegistryPrivacyTargetCollection,
+    key_path: &str,
+    max_entries: usize,
+) {
+    let value_names = match wcleaner_windows::registry_value_names_if_present(
+        &wcleaner_core::RegistryView::X64,
+        key_path,
+    ) {
+        Ok(Some(value_names)) => value_names,
+        Ok(None) => return,
+        Err(error) => {
+            collection
+                .issues
+                .push(format!("{key_path} value enumeration failed: {error}"));
+            return;
+        }
+    };
+    let discovered_value_count = value_names.len();
+    let mut value_names = value_names;
+    value_names.sort_by_key(|name| name.to_ascii_lowercase());
+    let remaining = max_entries.saturating_sub(collection.targets.len());
+    if value_names.len() > remaining {
+        collection.truncated = true;
+        value_names.truncate(remaining);
+    }
+    for value_name in &value_names {
+        collection
+            .targets
+            .push(wcleaner_core::CleanupTarget::RegistryValue {
+                key_path: key_path.into(),
+                value_name: value_name.clone(),
+                view: wcleaner_core::RegistryView::X64,
+            });
+    }
+    collection.key_summaries.push(serde_json::json!({
+        "key_path": key_path,
+        "discovered_value_count": discovered_value_count,
+        "previewed_value_count": value_names.len(),
+        "content_enumerated": false,
+    }));
+}
+
+fn collect_windows_registry_privacy_targets(
+    location: WindowsPrivacyCategoryLocation,
+    registry_roots: &PrivacyRegistryRoots,
+    max_entries: usize,
+) -> RegistryPrivacyTargetCollection {
+    let mut collection = RegistryPrivacyTargetCollection::default();
+    let comdlg32 = format!(
+        r"{}\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32",
+        registry_roots.user_root
+    );
+    let mut key_paths = Vec::new();
+    match location {
+        WindowsPrivacyCategoryLocation::CommonDialogOpenSave => {
+            for leaf in ["OpenSavePidlMRU", "OpenSaveMRU"] {
+                let root_key = format!(r"{comdlg32}\{leaf}");
+                match wcleaner_windows::registry_subkey_names_if_present(
+                    &wcleaner_core::RegistryView::X64,
+                    &root_key,
+                ) {
+                    Ok(Some(mut subkeys)) => {
+                        subkeys.sort_by_key(|name| name.to_ascii_lowercase());
+                        key_paths.push(root_key.clone());
+                        for subkey in subkeys {
+                            if key_paths.len() >= max_entries {
+                                collection.truncated = true;
+                                break;
+                            }
+                            key_paths.push(format!(r"{root_key}\{subkey}"));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => collection
+                        .issues
+                        .push(format!("{root_key} subkey enumeration failed: {error}")),
+                }
+            }
+        }
+        WindowsPrivacyCategoryLocation::CommonDialogLastVisited => {
+            for leaf in [
+                "LastVisitedPidlMRU",
+                "LastVisitedPidlMRULegacy",
+                "LastVisitedMRU",
+            ] {
+                key_paths.push(format!(r"{comdlg32}\{leaf}"));
+            }
+        }
+        WindowsPrivacyCategoryLocation::Directory { .. } => {
+            unreachable!("registry privacy target collection received a filesystem category")
+        }
+    }
+    key_paths.sort_by_key(|path| path.to_ascii_lowercase());
+    key_paths.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    for key_path in key_paths {
+        if collection.targets.len() >= max_entries {
+            collection.truncated = true;
+            break;
+        }
+        append_registry_value_targets(&mut collection, &key_path, max_entries);
+    }
+    collection.targets.sort_by_key(cleanup_target_identity);
+    collection
+        .targets
+        .dedup_by(|left, right| cleanup_target_identity(left) == cleanup_target_identity(right));
+    collection.issues.sort();
+    collection.issues.dedup();
+    collection
+}
+
+fn measure_windows_registry_privacy_category(
+    definition: &WindowsPrivacyCategoryDefinition,
+    registry_roots: &PrivacyRegistryRoots,
+    selected_cleanup_targets: &[String],
+) -> anyhow::Result<serde_json::Value> {
+    let collection = collect_windows_registry_privacy_targets(
+        definition.location,
+        registry_roots,
+        PRIVACY_REGISTRY_MAX_ENTRIES,
+    );
+    let exact_targets = collection.targets;
+    let selected_targets =
+        select_automatic_cleanup_targets(&exact_targets, selected_cleanup_targets)?;
+    let enumeration_complete = collection.issues.is_empty() && !collection.truncated;
+    let approval_fingerprint = if enumeration_complete {
+        serde_json::Value::String(cleanup_target_set_fingerprint(&selected_targets))
+    } else {
+        serde_json::Value::Null
+    };
+    Ok(serde_json::json!({
+        "category": definition.name,
+        "category_kind": "registry-values",
+        "account_scope": "current_user",
+        "present": !collection.key_summaries.is_empty(),
+        "presence_detail": if collection.key_summaries.is_empty() { "no dialog-history registry keys are present" } else { "dialog-history registry keys are present" },
+        "entries": exact_targets.len(),
+        "approval_fingerprint": approval_fingerprint,
+        "approval_available": enumeration_complete,
+        "approved_target_count": selected_targets.len(),
+        "automatic_candidate_count": exact_targets.len(),
+        "target_identity_preview": exact_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
+        "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
+        "registry_keys": collection.key_summaries,
+        "issues": collection.issues,
+        "truncated": collection.truncated,
+        "enumeration_complete": enumeration_complete,
+        "cancelled": false,
+        "content_enumerated": false,
+        "read_only": true,
+        "retention_warning": definition.retention_warning,
+    }))
+}
+
+fn measure_windows_privacy_category(
+    definition: &WindowsPrivacyCategoryDefinition,
+    registry_roots: &PrivacyRegistryRoots,
+    max_depth: usize,
+    max_entries: usize,
+    selected_cleanup_targets: &[String],
+    cancel_requested: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> anyhow::Result<serde_json::Value> {
+    match definition.location {
+        WindowsPrivacyCategoryLocation::Directory { variable, relative } => {
+            let path = std::env::var_os(variable).map(|base| PathBuf::from(base).join(relative));
+            measure_privacy_file_category(
+                definition.name,
+                path,
+                definition.retention_warning,
+                max_depth,
+                max_entries,
+                selected_cleanup_targets,
+                cancel_requested,
+            )
+        }
+        WindowsPrivacyCategoryLocation::CommonDialogOpenSave
+        | WindowsPrivacyCategoryLocation::CommonDialogLastVisited => {
+            measure_windows_registry_privacy_category(
+                definition,
+                registry_roots,
+                selected_cleanup_targets,
+            )
+        }
+    }
+}
+
+fn ensure_registry_privacy_collection_cleanable(
+    collection: &RegistryPrivacyTargetCollection,
+    category: &str,
+) -> anyhow::Result<()> {
+    if collection.truncated || !collection.issues.is_empty() {
+        return Err(target_invalid(format!(
+            "{category} registry enumeration is incomplete; cleanup refused until a complete read-only scan succeeds"
+        )));
+    }
+    Ok(())
+}
+
+fn windows_registry_privacy_targets(
+    category: &str,
+    registry_roots: &PrivacyRegistryRoots,
+) -> anyhow::Result<Option<RegistryPrivacyTargetCollection>> {
+    let definitions = windows_privacy_category_definitions();
+    let Some(definition) = definitions
+        .iter()
+        .find(|definition| definition.name == category)
+    else {
+        return Ok(None);
+    };
+    if matches!(
+        definition.location,
+        WindowsPrivacyCategoryLocation::CommonDialogOpenSave
+            | WindowsPrivacyCategoryLocation::CommonDialogLastVisited
+    ) {
+        let collection = collect_windows_registry_privacy_targets(
+            definition.location,
+            registry_roots,
+            PRIVACY_REGISTRY_MAX_ENTRIES,
+        );
+        ensure_registry_privacy_collection_cleanable(&collection, category)?;
+        return Ok(Some(collection));
+    }
+    Ok(None)
+}
+
+fn office_history_targets(
+    category: &str,
+    registry_roots: &PrivacyRegistryRoots,
+) -> anyhow::Result<Vec<wcleaner_core::CleanupTarget>> {
     match category {
         "office-recent" => {
             let Some(base) = std::env::var_os("APPDATA") else {
-                return Err(target_invalid(
-                    "Office history category base path is unavailable",
-                ));
+                return Ok(Vec::new());
             };
             let path = PathBuf::from(base).join(r"Microsoft\Office\Recent");
             if !path.exists() {
                 Ok(Vec::new())
             } else {
-                cleanup_targets_for_path(&path)
+                Ok(privacy_cleanup_targets_for_path(&path)?.targets)
             }
         }
         "file-mru" => {
             let mut targets = Vec::new();
-            for key in wcleaner_windows::discover_office_mru_registry_keys() {
-                for value_name in wcleaner_windows::office_mru_value_names(&key.key_path)
+            let office_base = office_user_registry_base(registry_roots);
+            for key in wcleaner_windows::discover_office_mru_registry_keys_under(&office_base)
+                .map_err(|error| anyhow::anyhow!(error))?
+            {
+                if !key.supported_version || !key.supported_application {
+                    continue;
+                }
+                for value_name in wcleaner_windows::office_mru_history_value_names(&key.key_path)
                     .map_err(|error| anyhow::anyhow!(error))?
                 {
                     targets.push(wcleaner_core::CleanupTarget::RegistryValue {
@@ -2304,6 +2897,10 @@ fn office_history_targets(category: &str) -> anyhow::Result<Vec<wcleaner_core::C
                     });
                 }
             }
+            targets.sort_by_key(cleanup_target_identity);
+            targets.dedup_by(|left, right| {
+                cleanup_target_identity(left) == cleanup_target_identity(right)
+            });
             Ok(targets)
         }
         _ => Err(target_invalid(format!(
@@ -10050,6 +10647,7 @@ fn run() -> anyhow::Result<()> {
                     approve,
                     approval_fingerprint,
                     selected_cleanup_targets,
+                    registry_fixture_root,
                 },
         } => {
             if !approve {
@@ -10057,35 +10655,47 @@ fn run() -> anyhow::Result<()> {
                     "Windows history cleanup requires --approve after reviewing the exact category",
                 ));
             }
+            let registry_roots = privacy_registry_roots(registry_fixture_root.as_deref())?;
             let definitions = windows_privacy_category_definitions();
-            let Some((_, variable, relative)) =
-                definitions.iter().find(|(name, _, _)| *name == category)
+            let Some(definition) = definitions
+                .iter()
+                .find(|definition| definition.name == category)
             else {
                 return Err(target_invalid(format!(
                     "unsupported Windows history category: {category}"
                 )));
             };
-            let Some(base) = std::env::var_os(variable) else {
-                return Err(target_invalid(
-                    "Windows history category base path is unavailable",
-                ));
+            let mut path_for_output = None;
+            let mut excluded_target_count = 0usize;
+            let exact_targets = if let Some(collection) =
+                windows_registry_privacy_targets(&category, &registry_roots)?
+            {
+                collection.targets
+            } else {
+                let WindowsPrivacyCategoryLocation::Directory { variable, relative } =
+                    definition.location
+                else {
+                    return Err(target_invalid(format!(
+                        "unsupported Windows history category: {category}"
+                    )));
+                };
+                match std::env::var_os(variable) {
+                    None => Vec::new(),
+                    Some(base) => {
+                        let path = PathBuf::from(base).join(relative);
+                        path_for_output = Some(path.clone());
+                        if !path.exists() {
+                            Vec::new()
+                        } else {
+                            let selection = privacy_cleanup_targets_for_path(&path)?;
+                            excluded_target_count = selection.exclusions.len();
+                            selection.targets
+                        }
+                    }
+                }
             };
-            let path = PathBuf::from(base).join(relative);
-            if !path.exists() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "already_absent",
-                        "category": category,
-                        "path": path,
-                    }))?
-                );
-                return Ok(());
-            }
-            let targets = select_automatic_cleanup_targets(
-                &cleanup_targets_for_path(&path)?,
-                &selected_cleanup_targets,
-            )?;
+            let targets =
+                select_automatic_cleanup_targets(&exact_targets, &selected_cleanup_targets)?;
             require_reviewed_target_set(
                 &targets,
                 &approval_fingerprint,
@@ -10097,11 +10707,14 @@ fn run() -> anyhow::Result<()> {
                     serde_json::to_string_pretty(&serde_json::json!({
                         "status": "already_clear",
                         "category": category,
-                        "path": path,
+                        "path": path_for_output,
+                        "excluded_target_count": excluded_target_count,
+                        "retention_warning": definition.retention_warning,
                     }))?
                 );
                 return Ok(());
             }
+            let target_count = targets.len();
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::WindowsHistory,
                 targets,
@@ -10109,7 +10722,13 @@ fn run() -> anyhow::Result<()> {
                 "cli-windows-history-clean",
                 wcleaner_core::AccountScope::CurrentUser,
             )?;
-            print_operation_output(&report)?;
+            print_operation_output(&serde_json::json!({
+                "category": category,
+                "approved_targets": target_count,
+                "excluded_target_count": excluded_target_count,
+                "retention_warning": definition.retention_warning,
+                "report": report,
+            }))?;
         }
         Command::OfficeHistory {
             command:
@@ -10119,12 +10738,35 @@ fn run() -> anyhow::Result<()> {
                     approve,
                     approval_fingerprint,
                     selected_cleanup_targets,
+                    registry_fixture_root,
                 },
         } => {
             if !approve {
                 return Err(approval_required(
                     "Office history cleanup requires --approve after reviewing the exact category",
                 ));
+            }
+            let registry_roots = privacy_registry_roots(registry_fixture_root.as_deref())?;
+            let office_inventory = wcleaner_windows::inventory_office_installations_under(
+                &office_machine_registry_base(&registry_roots),
+            );
+            let office_detected = !office_inventory.installations.is_empty();
+            let targets = select_automatic_cleanup_targets(
+                &office_history_targets(&category, &registry_roots)?,
+                &selected_cleanup_targets,
+            )?;
+            require_reviewed_target_set(&targets, &approval_fingerprint, "Office history cleanup")?;
+            if targets.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "already_clear",
+                        "category": category,
+                        "office_detected": office_detected,
+                        "office_inventory_issues": office_inventory.issues,
+                    }))?
+                );
+                return Ok(());
             }
             let running = wcleaner_windows::office_processes_running();
             if !running.is_empty() {
@@ -10135,21 +10777,6 @@ fn run() -> anyhow::Result<()> {
                         .map(|process| process.process_id)
                         .collect::<Vec<_>>()
                 )));
-            }
-            let targets = select_automatic_cleanup_targets(
-                &office_history_targets(&category)?,
-                &selected_cleanup_targets,
-            )?;
-            require_reviewed_target_set(&targets, &approval_fingerprint, "Office history cleanup")?;
-            if targets.is_empty() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "already_clear",
-                        "category": category,
-                    }))?
-                );
-                return Ok(());
             }
             let target_count = targets.len();
             if !wcleaner_windows::office_processes_running().is_empty() {
@@ -10164,14 +10791,12 @@ fn run() -> anyhow::Result<()> {
                 "cli-office-history-clean",
                 wcleaner_core::AccountScope::CurrentUser,
             )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "category": category,
-                    "approved_targets": target_count,
-                    "report": report,
-                }))?
-            );
+            print_operation_output(&serde_json::json!({
+                "category": category,
+                "approved_targets": target_count,
+                "office_detected": office_detected,
+                "report": report,
+            }))?;
         }
         Command::WindowsHistory {
             command:
@@ -10180,6 +10805,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     selected_cleanup_targets,
+                    registry_fixture_root,
                 },
         } => {
             if category.is_none() && !selected_cleanup_targets.is_empty() {
@@ -10187,24 +10813,31 @@ fn run() -> anyhow::Result<()> {
                     "--cleanup-target requires --category so the reviewed target set is unambiguous",
                 ));
             }
+            let registry_roots = privacy_registry_roots(registry_fixture_root.as_deref())?;
             let mut definitions = windows_privacy_category_definitions();
             if let Some(filter) = category.as_deref() {
-                if !definitions.iter().any(|(name, _, _)| *name == filter) {
+                if !definitions
+                    .iter()
+                    .any(|definition| definition.name == filter)
+                {
                     return Err(target_invalid(format!(
                         "unsupported Windows history category: {filter}"
                     )));
                 }
-                definitions.retain(|(name, _, _)| *name == filter);
+                definitions.retain(|definition| definition.name == filter);
             }
-            let categories = privacy_categories(&definitions);
             let cancel_requested = cli_cancellation_token()?;
-            let output = measure_privacy_categories(
-                categories,
-                max_depth,
-                max_entries,
-                &selected_cleanup_targets,
-                Some(cancel_requested),
-            )?;
+            let mut output = Vec::new();
+            for definition in &definitions {
+                output.push(measure_windows_privacy_category(
+                    definition,
+                    &registry_roots,
+                    max_depth,
+                    max_entries,
+                    &selected_cleanup_targets,
+                    Some(cancel_requested.clone()),
+                )?);
+            }
             print_operation_output(&output)?;
         }
         Command::OfficeHistory {
@@ -10214,6 +10847,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     selected_cleanup_targets,
+                    registry_fixture_root,
                 },
         } => {
             if category.is_none() && !selected_cleanup_targets.is_empty() {
@@ -10228,6 +10862,7 @@ fn run() -> anyhow::Result<()> {
                     "unsupported Office history category: {filter}"
                 )));
             }
+            let registry_roots = privacy_registry_roots(registry_fixture_root.as_deref())?;
             let include_file_category = category
                 .as_deref()
                 .is_none_or(|filter| filter == "office-recent");
@@ -10240,26 +10875,33 @@ fn run() -> anyhow::Result<()> {
             } else {
                 empty_selections.as_slice()
             };
-            let categories = if include_file_category {
-                privacy_categories(&[("office-recent", "APPDATA", r"Microsoft\Office\Recent")])
+            let cancel_requested = cli_cancellation_token()?;
+            let file_categories = if include_file_category {
+                let path = std::env::var_os("APPDATA")
+                    .map(|base| PathBuf::from(base).join(r"Microsoft\Office\Recent"));
+                vec![measure_privacy_file_category(
+                    "office-recent",
+                    path,
+                    "Clears Office Recent shortcut history only; original documents are not cleanup targets. Office may recreate entries as documents are opened, and cloud/account-linked document history is outside this category.",
+                    max_depth,
+                    max_entries,
+                    file_selections,
+                    Some(cancel_requested),
+                )?]
             } else {
                 Vec::new()
             };
-            let cancel_requested = cli_cancellation_token()?;
-            let file_categories = measure_privacy_categories(
-                categories,
-                max_depth,
-                max_entries,
-                file_selections,
-                Some(cancel_requested),
-            )?;
+            let office_user_base = office_user_registry_base(&registry_roots);
             let registry_mru_keys = if include_file_mru {
-                wcleaner_windows::discover_office_mru_registry_keys()
+                wcleaner_windows::discover_office_mru_registry_keys_under(&office_user_base)
+                    .map_err(|error| {
+                        target_invalid(format!("Office MRU registry enumeration failed: {error}"))
+                    })?
             } else {
                 Vec::new()
             };
             let file_mru_targets = if include_file_mru {
-                office_history_targets("file-mru")?
+                office_history_targets("file-mru", &registry_roots)?
             } else {
                 Vec::new()
             };
@@ -10268,9 +10910,21 @@ fn run() -> anyhow::Result<()> {
             } else {
                 file_mru_targets.clone()
             };
+            let office_inventory = wcleaner_windows::inventory_office_installations_under(
+                &office_machine_registry_base(&registry_roots),
+            );
+            let office_installation_count = office_inventory.installations.len();
             print_operation_output(&serde_json::json!({
+                "account_scope": "current_user",
                 "file_categories": file_categories,
                 "registry_mru_keys": registry_mru_keys,
+                "office_installations": office_inventory.installations,
+                "office_inventory_issues": office_inventory.issues,
+                "office_detected": office_installation_count > 0,
+                "office_detection_status": if office_installation_count > 0 { "detected" } else { "not_detected" },
+                "supported_office_versions": wcleaner_windows::office_version_support_matrix(),
+                "supported_office_applications": wcleaner_windows::office_supported_mru_applications(),
+                "file_mru_scope": "supported Office versions and Word/Excel/PowerPoint/Access only; unsupported discoveries are inventory-only and non-history values such as Max Display are preserved",
                 "file_mru_approval_fingerprint": cleanup_target_set_fingerprint(&selected_file_mru_targets),
                 "file_mru_target_count": selected_file_mru_targets.len(),
                 "file_mru_automatic_candidate_count": file_mru_targets.len(),

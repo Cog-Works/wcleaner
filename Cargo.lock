@@ -4428,6 +4428,7 @@ dependencies = [
  "wcleaner-trace-library",
  "wcleaner-tracing",
  "wcleaner-windows",
+ "windows-registry",
 ]
 
 [[package]]
@@ -4491,9 +4492,11 @@ dependencies = [
  "wcleaner-browser",
  "wcleaner-capture",
  "wcleaner-core",
+ "wcleaner-engine",
  "wcleaner-storage",
  "wcleaner-windows",
  "windows",
+ "windows-registry",
 ]
 
 [[package]]
