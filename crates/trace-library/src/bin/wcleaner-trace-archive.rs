@@ -10,8 +10,8 @@ use wcleaner_trace_library::{
 };
 use wcleaner_tracing::{
     NormalizedOperation, NormalizedTarget, NormalizedTrace, NormalizedTraceRecord,
-    ReplayDisposition, ReplaySummary, TRACE_SCHEMA_VERSION, TraceArchitecture, TraceBeforeState,
-    TraceOs,
+    ReplayDisposition, ReplaySummary, ScopedPath, TRACE_SCHEMA_VERSION, TraceArchitecture,
+    TraceBeforeState, TraceOs, TracePathScope,
 };
 
 #[derive(Parser)]
@@ -163,22 +163,42 @@ fn fixture_log(log_id: &str, display_name: &str) -> TraceLog {
                 version: "10.0".into(),
                 build: 20348,
             },
-            records: vec![NormalizedTraceRecord {
-                sequence: 1,
-                operation: NormalizedOperation::Create,
-                target: NormalizedTarget::RegistryKey {
-                    key_path: "HKCU\\Software\\WCleanerFixtureExchange".into(),
-                    view: RegistryView::X64,
+            records: vec![
+                NormalizedTraceRecord {
+                    sequence: 1,
+                    operation: NormalizedOperation::Create,
+                    target: NormalizedTarget::File {
+                        path: ScopedPath {
+                            scope: TracePathScope::UserAppData,
+                            placeholder: "<UserAppData>".into(),
+                            relative_path: "WCleanerFixtureExchange/settings.ini".into(),
+                        },
+                        is_dir: false,
+                    },
+                    before_state: Some(TraceBeforeState::Absent),
+                    ownership_confidence: Confidence::High,
+                    shared_resource: false,
+                    metadata: BTreeMap::new(),
+                    disposition: ReplayDisposition::Automatic,
+                    review_reasons: Vec::new(),
                 },
-                before_state: Some(TraceBeforeState::Absent),
-                ownership_confidence: Confidence::High,
-                shared_resource: false,
-                metadata: BTreeMap::new(),
-                disposition: ReplayDisposition::Automatic,
-                review_reasons: Vec::new(),
-            }],
+                NormalizedTraceRecord {
+                    sequence: 2,
+                    operation: NormalizedOperation::Create,
+                    target: NormalizedTarget::RegistryKey {
+                        key_path: "HKCU\\Software\\WCleanerFixtureExchange".into(),
+                        view: RegistryView::X64,
+                    },
+                    before_state: Some(TraceBeforeState::Absent),
+                    ownership_confidence: Confidence::High,
+                    shared_resource: false,
+                    metadata: BTreeMap::new(),
+                    disposition: ReplayDisposition::Automatic,
+                    review_reasons: Vec::new(),
+                },
+            ],
             replay: ReplaySummary {
-                automatic: 1,
+                automatic: 2,
                 requires_review: 0,
                 blocked: 0,
                 can_auto_apply: true,
