@@ -2941,7 +2941,19 @@ fn apply_staged_update(
             while let Some((src_dir, dst_dir)) = stack.pop() {
                 match std::fs::read_dir(&src_dir) {
                     Ok(entries) => {
-                        for entry in entries.flatten() {
+                        for entry in entries {
+                            let entry = match entry {
+                                Ok(entry) => entry,
+                                Err(error) => {
+                                    // Fail-closed enumeration: a dropped entry
+                                    // would silently omit content from both the
+                                    // snapshot and the integrity manifest.
+                                    snapshot_error = Some(format!(
+                                        "install directory enumeration entry failed: {error}"
+                                    ));
+                                    break;
+                                }
+                            };
                             let path = entry.path();
                             // Reparse points (symlinks, junctions) are never
                             // followed or copied: following them would copy or
@@ -2982,8 +2994,18 @@ fn apply_staged_update(
                                         .map(|r| r.to_string_lossy().replace('\\', "/"))
                                         .unwrap_or_default(),
                                 );
-                                if std::fs::create_dir_all(&target).is_ok() {
-                                    stack.push((path, target));
+                                match std::fs::create_dir_all(&target) {
+                                    Ok(()) => stack.push((path, target)),
+                                    Err(error) => {
+                                        // A directory we cannot mirror is a partial
+                                        // snapshot; refuse the upgrade rather than
+                                        // silently omitting its contents.
+                                        snapshot_error = Some(format!(
+                                            "snapshot directory creation for {} failed: {error}",
+                                            target.display()
+                                        ));
+                                        break;
+                                    }
                                 }
                             } else if path.is_file() {
                                 match std::fs::copy(&path, &target) {
