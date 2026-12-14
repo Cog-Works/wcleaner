@@ -2577,6 +2577,33 @@ pub fn schedule_boot_file_delete(target: &std::path::Path) -> Result<(), String>
     .map_err(|error| format!("MoveFileExW delayed deletion failed: {error}"))
 }
 
+/// Apply Win32 file attributes exactly as captured. Fails closed.
+pub fn set_file_attributes(path: &std::path::Path, attributes: u32) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Storage::FileSystem::SetFileAttributesW;
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        SetFileAttributesW(
+            PCWSTR(wide.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attributes),
+        )
+    }
+    .map_err(|error| format!("SetFileAttributesW failed: {error}"))
+}
+
+/// Read Win32 file attributes without following links.
+pub fn file_attributes_of(path: &std::path::Path) -> u32 {
+    use std::os::windows::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_attributes())
+        .unwrap_or(0)
+}
+
 pub fn reparse_point_target(path: &std::path::Path) -> Result<(bool, String), String> {
     // Narrow adapter: PowerShell reads the reparse target without following it.
     let path_text = path.display().to_string();

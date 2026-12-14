@@ -2933,7 +2933,7 @@ fn apply_staged_update(
         if let Err(error) = std::fs::create_dir_all(&rollback_root) {
             snapshot_error = Some(format!("rollback directory creation failed: {error}"));
         } else {
-            let mut hashes: Vec<(String, String)> = Vec::new();
+            let mut hashes: Vec<(String, String, u32)> = Vec::new();
             let mut snapshot_dirs: Vec<String> = Vec::new();
             let mut reparse_records: Vec<(String, bool, String, bool)> = Vec::new();
             let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
@@ -3073,7 +3073,9 @@ fn apply_staged_update(
                                                 .strip_prefix(&rollback_root)
                                                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                                                 .unwrap_or_default();
-                                            hashes.push((rel, hex));
+                                            let file_attrs =
+                                                wcleaner_windows::file_attributes_of(&target);
+                                            hashes.push((rel, hex, file_attrs));
                                         }
                                     }
                                     Err(error) => {
@@ -3098,7 +3100,9 @@ fn apply_staged_update(
             if snapshot_error.is_none() {
                 let mut manifest: Vec<serde_json::Value> = hashes
                     .iter()
-                    .map(|(rel, hex)| serde_json::json!({"path": rel, "sha256": hex}))
+                    .map(|(rel, hex, attrs)| {
+                        serde_json::json!({"path": rel, "sha256": hex, "attributes": attrs})
+                    })
                     .collect();
                 for rel_dir in &snapshot_dirs {
                     if !rel_dir.is_empty() {
@@ -3423,6 +3427,29 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                     .write(true)
                                     .open(&target)
                                     .and_then(|file| file.set_times(times));
+                            }
+                            // Attribute fidelity: reinstate read-only/hidden/system
+                            // flags recorded in the manifest; copy resets them.
+                            let rel_text = path
+                                .strip_prefix(&snapshot_root)
+                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                .unwrap_or_default();
+                            if let Some(attrs) = integrity
+                                .iter()
+                                .find(|entry| {
+                                    entry.get("path").and_then(|v| v.as_str())
+                                        == Some(rel_text.as_str())
+                                })
+                                .and_then(|entry| entry.get("attributes"))
+                                .and_then(|v| v.as_u64())
+                            {
+                                wcleaner_windows::set_file_attributes(&target, attrs as u32)
+                                    .map_err(|error| {
+                                        operational_trace_error(format!(
+                                            "attribute restore for {} failed: {error}",
+                                            target.display()
+                                        ))
+                                    })?;
                             }
                             restored += 1;
                             deferred.retain(|(d, _)| d != &target.display().to_string());
