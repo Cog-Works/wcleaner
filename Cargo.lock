@@ -4440,6 +4440,8 @@ dependencies = [
  "tracing-subscriber",
  "wcleaner-backup",
  "wcleaner-browser",
+ "wcleaner-catalog",
+ "wcleaner-catalog-matching",
  "wcleaner-core",
  "wcleaner-engine",
  "wcleaner-exporters",

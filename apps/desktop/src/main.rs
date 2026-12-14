@@ -2404,6 +2404,71 @@ fn module_shell(title: &'static str, query: Signal<String>, status: &str, conten
         .child(content)
 }
 
+/// Match an inventory entry against the locally cached signed catalog.
+/// Purely offline; honest reporting when no signed cache exists.
+fn match_catalog_entry(entry: &InstallEntry) -> String {
+    let trust_path = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("WCleaner")
+        .join("catalog-trusted-keys.json");
+    let keys = match wcleaner_catalog::load_trusted_key_store(&trust_path) {
+        Ok(keys) => keys,
+        Err(_) => return "Catalog unavailable: no trusted key store configured".to_string(),
+    };
+    let cache_root = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("WCleaner")
+        .join("CatalogCache");
+    let cache = wcleaner_catalog::CatalogCache::new(cache_root);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cached = match cache.load_last_known_good(&keys, now) {
+        Ok(cached) => cached,
+        Err(_) => {
+            return "Catalog unavailable: no signed offline cache; refresh the catalog first"
+                .to_string();
+        }
+    };
+    let matcher = wcleaner_catalog_matching::CatalogMatcher::from_cached(&cached);
+    let query = wcleaner_catalog_matching::InstalledProgramQuery {
+        product_id: None,
+        display_name: entry.display_name.clone(),
+        version: entry.version.clone(),
+        locale: None,
+        architecture: None,
+    };
+    let report = matcher.match_program(&query);
+    use wcleaner_catalog_matching::{CatalogMatchOutcome, MatchRecommendation};
+    let outcome = match &report.outcome {
+        CatalogMatchOutcome::Exact { .. } => "exact catalog match found".to_string(),
+        CatalogMatchOutcome::Ambiguous { candidates } => {
+            format!("{} candidate(s) need review", candidates.len())
+        }
+        CatalogMatchOutcome::Mismatched { candidates } => {
+            format!("{} mismatched candidate(s)", candidates.len())
+        }
+        CatalogMatchOutcome::Revoked { .. } => "matching catalog record is revoked".to_string(),
+        CatalogMatchOutcome::NoMatch { .. } => "no catalog match".to_string(),
+    };
+    let recommendation = match report.recommendation {
+        MatchRecommendation::UseCatalogTrace => "catalog trace usable",
+        MatchRecommendation::ReviewCatalogCandidates => "review candidates",
+        MatchRecommendation::ReviewMismatchedRecords => "review mismatches",
+        MatchRecommendation::DoNotReplayRevokedRecord => "do not replay revoked record",
+        MatchRecommendation::FallbackToLocalTraceOrForcedReview => {
+            "fall back to local trace or forced review"
+        }
+    };
+    format!(
+        "Catalog: {} for '{}' ({})",
+        outcome, entry.display_name, recommendation
+    )
+}
+
 fn inventory_list_filtered(
     entries: Rc<Vec<InstallEntry>>,
 
@@ -2439,6 +2504,8 @@ fn inventory_list_filtered(
     let list_entries = row_entries.clone();
 
     let export_entries = row_entries.clone();
+
+    let catalog_status_outer = export_status.clone();
 
     column()
         .w_full()
@@ -2524,6 +2591,17 @@ fn inventory_list_filtered(
                     // The click handler re-reads the armed state fresh rather
                     // than trusting the render-time capture, so the consent
                     // sequence is correct even if the label re-render lags.
+                    let catalog_status = catalog_status_outer.clone();
+                    let entry_for_catalog = entry.clone();
+                    let base = base.child(
+                        button()
+                            .px(10.)
+                            .py(5.)
+                            .child(text("Catalog").text_size(scaled_font(13.)))
+                            .on_click(move || {
+                                catalog_status.set(match_catalog_entry(&entry_for_catalog));
+                            }),
+                    );
                     if let Some(exec) = exec.clone() {
                         let stable_id = entry.stable_id.clone();
                         let armed_now = armed_uninstall
