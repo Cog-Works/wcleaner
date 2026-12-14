@@ -414,13 +414,31 @@ impl Redactor {
         let mut text = text.to_string();
         text = self.replace_regex(
             &text,
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            "private-key",
+            |_| "<redacted-private-key>".into(),
+        );
+        text = self.replace_regex(
+            &text,
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
+            "private-key",
+            |_| "<redacted-private-key>".into(),
+        );
+        text = self.replace_regex(
+            &text,
+            r"(?i)\b(authorization)(\s*[:=]\s*)digest\s+[^\r\n]+",
+            "credential",
+            |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
+        );
+        text = self.replace_regex(
+            &text,
             r"(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|digest)\s+)?([^\s;,&]+)",
             "credential",
             |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
         );
         text = self.replace_regex(
             &text,
-            r"(?i)\b(password|passphrase|token|secret|api[-_ ]?key)(\s*[:=]\s*)([^\s;,&]+)",
+            r"(?i)\b((?:[a-z0-9]+[-_ ])?(?:password|passphrase|tokens?|secrets?|credentials?|api[-_ ]?key))(\s*[:=]\s*)([^\s;,&]+)",
             "credential",
             |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
         );
@@ -567,6 +585,42 @@ mod tests {
         assert!(!prepared.review_text.contains("secret456"));
         assert!(prepared.review_text.contains("<local-path>"));
         assert_eq!(prepared.export.redaction_counts.get("credential"), Some(&3));
+    }
+
+    #[test]
+    fn prefixed_credentials_digest_authorization_and_private_keys_do_not_leak() {
+        let mut input = input();
+        input.sections[0].entries.push(DiagnosticEntry::Text {
+            label: "nested-credentials".into(),
+            value: concat!(
+                "client_secret=oauth-secret access_token=access-secret refresh_token=refresh-secret\n",
+                "Authorization: Digest username=\"user\", response=\"digest-secret\", opaque=\"opaque-secret\"\n",
+                "-----BEGIN RSA PRIVATE KEY-----\nkey-material\n-----END RSA PRIVATE KEY-----"
+            )
+            .into(),
+        });
+        input.sections[0].entries.push(DiagnosticEntry::Text {
+            label: "truncated-key".into(),
+            value: "-----BEGIN PRIVATE KEY-----\nunterminated-key-material".into(),
+        });
+        let prepared = prepare_export(input).unwrap();
+        for leaked in [
+            "oauth-secret",
+            "access-secret",
+            "refresh-secret",
+            "digest-secret",
+            "opaque-secret",
+            "key-material",
+            "unterminated-key-material",
+        ] {
+            assert!(!prepared.review_text.contains(leaked), "leaked {leaked}");
+        }
+        assert!(prepared.review_text.contains("<redacted-private-key>"));
+        assert!(prepared.review_text.contains("<redacted-secret>"));
+        assert_eq!(
+            prepared.export.redaction_counts.get("private-key"),
+            Some(&2)
+        );
     }
 
     #[test]
