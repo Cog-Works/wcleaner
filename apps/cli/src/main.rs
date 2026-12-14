@@ -1,9 +1,7 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
-use wcleaner_engine::traced::{
-    plan_traced_uninstall, reconcile_traced_targets,
-};
+use wcleaner_engine::traced::{plan_traced_uninstall, reconcile_traced_targets};
 
 #[derive(Parser)]
 #[command(
@@ -3988,108 +3986,56 @@ fn run() -> anyhow::Result<()> {
                     "browser privacy cleanup requires --approve after reviewing the exact category",
                 ));
             }
-            let roots = wcleaner_windows::browser_profile_roots_for_current_user();
-            let matches = roots
-                .iter()
-                .filter(|root| {
-                    format!("{:?}", root.browser).eq_ignore_ascii_case(&browser)
-                        && root.profile_id == profile_id
-                })
-                .collect::<Vec<_>>();
-            if matches.len() != 1 {
-                return Err(target_invalid(format!(
-                    "browser/profile must resolve to exactly one profile, found {}",
-                    matches.len()
-                )));
-            }
-            let root = matches[0];
-            let running = wcleaner_windows::browser_processes_running(&root.browser);
-            if !running.is_empty() {
-                return Err(blocked_by_state(format!(
-                    "browser cleanup is blocked while browser processes are running: {:?}",
-                    running
-                        .iter()
-                        .map(|process| process.process_id)
-                        .collect::<Vec<_>>()
-                )));
-            }
-            let relative =
-                wcleaner_windows::browser_privacy_category_relative_path(&root.browser, &category)
-                    .map_err(target_invalid)?;
-            let path = root.root.join(relative);
-            if !path.exists() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "already_absent",
-                        "path": path,
-                    }))?
-                );
-                return Ok(());
-            }
-            let user_sid = wcleaner_windows::current_user_sid()
-                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            let preview_targets = cleanup_targets_for_path(&path)?;
+            let (plan, preview_targets) = wcleaner_engine::browser::plan_browser_category_cleanup(
+                &browser,
+                &profile_id,
+                &category,
+                "cli-browser-clean",
+                now,
+            )
+            .map_err(|error| {
+                let message = error.as_str();
+                if message.starts_with("browser/profile must resolve")
+                    || message.starts_with("unsupported")
+                {
+                    target_invalid(error)
+                } else if message.starts_with("browser cleanup is blocked") {
+                    blocked_by_state(error)
+                } else {
+                    anyhow::anyhow!(error)
+                }
+            })?;
             require_reviewed_target_set(
                 &preview_targets,
                 &approval_fingerprint,
                 "browser privacy cleanup",
             )?;
-            if preview_targets.is_empty() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "already_clear",
-                        "path": path,
-                    }))?
-                );
-                return Ok(());
-            }
-            let plan = wcleaner_core::OperationPlan {
-                id: format!(
-                    "cli-browser-clean-{}",
-                    wcleaner_core::stable_hex_digest(
-                        format!("{}|{}|{}|{now}", browser, profile_id, category).as_bytes()
-                    )
-                ),
-                module: wcleaner_core::Module::BrowserHistory,
-                account_scope: wcleaner_core::AccountScope::CurrentUser,
-                scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
-                targets: vec![
-                    wcleaner_core::CleanupTarget::BrowserProfileCategoryCleanup {
-                        browser: format!("{:?}", root.browser),
-                        profile_id: root.profile_id.clone(),
-                        profile_root: root.root.display().to_string(),
-                        category: category.clone(),
-                        expected_paths: preview_targets
-                            .iter()
-                            .map(|target| match target {
-                                wcleaner_core::CleanupTarget::File { path }
-                                | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
-                                _ => String::new(),
-                            })
-                            .collect(),
-                    },
-                ],
-                requested_by_sid: user_sid.clone(),
-                created_epoch_seconds: now,
-            };
             let approval = wcleaner_core::Approval {
                 operation_id: plan.id.clone(),
                 plan_fingerprint: plan.fingerprint(),
                 account_scope: plan.account_scope.clone(),
-                granted_by_sid: user_sid,
+                granted_by_sid: plan.requested_by_sid.clone(),
                 expires_epoch_seconds: now + 300,
             };
             let mut executor = connect_elevated_executor(&plan, &approval, now)?;
-            let running = wcleaner_windows::browser_processes_running(&root.browser);
-            if !running.is_empty() {
-                return Err(blocked_by_state(
-                    "browser started before cleanup; operation was not executed",
-                ));
+            let roots = wcleaner_windows::browser_profile_roots_for_current_user();
+            let browser_kind = roots
+                .iter()
+                .find(|root| {
+                    format!("{:?}", root.browser).eq_ignore_ascii_case(&browser)
+                        && root.profile_id == profile_id
+                })
+                .map(|root| root.browser.clone());
+            if let Some(browser_kind) = browser_kind {
+                let running = wcleaner_windows::browser_processes_running(&browser_kind);
+                if !running.is_empty() {
+                    return Err(blocked_by_state(
+                        "browser started before cleanup; operation was not executed",
+                    ));
+                }
             }
             let mut store = wcleaner_storage::Store::open(&database)?;
             let cancellation = cli_cancellation_token()?;
