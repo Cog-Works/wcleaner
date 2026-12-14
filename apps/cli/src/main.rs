@@ -1560,6 +1560,9 @@ enum TraceCommand {
         /// Process image file names excluded from converted records.
         #[arg(long)]
         exclude_process_name: Vec<String>,
+        /// Force the authenticated elevated-worker capture path (test/support use).
+        #[arg(long, hide = true)]
+        use_elevated_worker: bool,
         #[arg(
             long,
             num_args = 1..,
@@ -1611,6 +1614,9 @@ enum TraceCommand {
         /// installer start was not captured.
         #[arg(long)]
         scope_to_installer: bool,
+        /// Force the authenticated elevated-worker capture path (test/support use).
+        #[arg(long, hide = true)]
+        use_elevated_worker: bool,
         #[arg(
             long,
             num_args = 1..,
@@ -5995,7 +6001,128 @@ struct TraceCaptureRunOptions {
     scope_process_pid: Option<u32>,
     scope_include_descendants: bool,
     scope_to_installer: bool,
+    use_elevated_worker: bool,
     installer: Vec<String>,
+}
+
+fn canonical_path_for_monitoring(path: &std::path::Path, label: &str) -> anyhow::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("{label} cannot be resolved: {}", path.display()))?;
+    let text = canonical.display().to_string();
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    Ok(PathBuf::from(stripped))
+}
+
+fn execute_worker_monitored_capture(
+    spec: wcleaner_core::MonitoredInstallerCaptureSpec,
+) -> anyhow::Result<wcleaner_capture::MonitoredInstallerCaptureBundle> {
+    if !spec.has_valid_shape() {
+        return Err(target_invalid(
+            "monitored installer capture specification is malformed",
+        ));
+    }
+    let user_sid = wcleaner_windows::current_user_sid()
+        .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let plan = wcleaner_core::OperationPlan {
+        id: format!(
+            "cli-monitored-installer-{}",
+            wcleaner_core::stable_hex_digest(
+                format!("{now}|{user_sid}|{}|{}", spec.program, spec.session_name).as_bytes()
+            )
+        ),
+        module: wcleaner_core::Module::TracedPrograms,
+        account_scope: wcleaner_core::AccountScope::Machine,
+        scan_intensity: None,
+        targets: vec![wcleaner_core::CleanupTarget::MonitoredInstallerCapture {
+            spec: spec.clone(),
+        }],
+        requested_by_sid: user_sid.clone(),
+        created_epoch_seconds: now,
+    };
+    let approval = wcleaner_core::Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope: plan.account_scope.clone(),
+        granted_by_sid: user_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let operation = wcleaner_core::PrivilegedOperation::RunMonitoredInstallerCapture {
+        operation_id: plan.id.clone(),
+        spec: spec.clone(),
+    };
+    let request = wcleaner_core::PrivilegedRequest {
+        plan: plan.clone(),
+        approval: approval.clone(),
+        operation,
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: now,
+    };
+    let mut session = wcleaner_windows::launch_authenticated_worker_session(&plan.id)
+        .map_err(elevated_connect_failure)?;
+    let response = session
+        .send_request(&request)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if response.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
+        let detail = response
+            .get("detail")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("elevated monitored capture failed without detail");
+        return Err(blocked_by_state(format!(
+            "elevated monitored capture failed; artifacts may remain in {}: {detail}",
+            spec.artifact_root
+        )));
+    }
+    let handoff_path = PathBuf::from(&spec.artifact_root).join("monitored-capture.json");
+    let metadata = std::fs::metadata(&handoff_path).with_context(|| {
+        format!(
+            "elevated capture completed without the expected handoff {}",
+            handoff_path.display()
+        )
+    })?;
+    if metadata.len() > 256 * 1024 * 1024 {
+        return Err(blocked_by_state(format!(
+            "elevated capture handoff exceeds the 256 MiB safety limit: {}",
+            handoff_path.display()
+        )));
+    }
+    let handoff_file = std::fs::File::open(&handoff_path).with_context(|| {
+        format!(
+            "failed to read elevated capture handoff {}",
+            handoff_path.display()
+        )
+    })?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(handoff_file, 256 * 1024 * 1024 + 1),
+        &mut bytes,
+    )
+    .with_context(|| {
+        format!(
+            "failed to read elevated capture handoff {}",
+            handoff_path.display()
+        )
+    })?;
+    if bytes.len() > 256 * 1024 * 1024 {
+        return Err(blocked_by_state(format!(
+            "elevated capture handoff exceeds the 256 MiB safety limit: {}",
+            handoff_path.display()
+        )));
+    }
+    let bundle: wcleaner_capture::MonitoredInstallerCaptureBundle = serde_json::from_slice(&bytes)
+        .map_err(|error| {
+            operational_trace_error(format!("elevated capture handoff is malformed: {error}"))
+        })?;
+    if bundle.schema_version != wcleaner_capture::MONITORED_INSTALLER_CAPTURE_BUNDLE_SCHEMA_VERSION
+    {
+        return Err(operational_trace_error(format!(
+            "elevated capture handoff schema {} is unsupported",
+            bundle.schema_version
+        )));
+    }
+    Ok(bundle)
 }
 
 fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
@@ -6012,6 +6139,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
         scope_process_pid,
         scope_include_descendants,
         scope_to_installer,
+        use_elevated_worker,
         installer,
     } = options;
     wcleaner_trace_library::validate_log_id(&log_id)
@@ -6054,148 +6182,127 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             "multiple --registry-scope roots are not yet converted atomically; use --broad-capture for installer-wide monitoring or one explicit root",
         ));
     }
-    match wcleaner_windows::current_process_is_elevated() {
-        Some(true) => {}
-        Some(false) => {
-            return Err(blocked_by_state(
-                "kernel ETW capture requires an elevated/administrative capture context; a typed worker/UAC handoff is not yet implemented",
-            ));
-        }
-        None => {
-            return Err(operational_trace_error(
-                "could not determine process elevation before starting kernel ETW capture",
-            ));
-        }
+
+    let program = installer
+        .first()
+        .ok_or_else(|| target_invalid("installer command is required"))?;
+    let canonical_program =
+        canonical_path_for_monitoring(std::path::Path::new(program), "monitored installer path")?;
+    if !canonical_program.is_file() {
+        return Err(target_invalid("monitored installer path is not a file"));
     }
+    let program_sha256 = wcleaner_core::sha256_file_hex(&canonical_program)
+        .ok_or_else(|| target_invalid("monitored installer hash could not be read"))?;
+
+    let elevation = wcleaner_windows::current_process_is_elevated();
+    let use_worker = use_elevated_worker || elevation == Some(false);
+    if elevation.is_none() && !use_worker {
+        return Err(operational_trace_error(
+            "could not determine process elevation before starting kernel ETW capture",
+        ));
+    }
+
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
     let artifact_root =
         std::env::temp_dir().join(format!("wc-capture-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&artifact_root).with_context(|| {
+        format!(
+            "failed to create capture artifact root {}",
+            artifact_root.display()
+        )
+    })?;
+    let artifact_root = canonical_path_for_monitoring(&artifact_root, "capture artifact root")?;
     let session_name = format!("wcleaner-{}-{unique}", std::process::id());
-    let config = wcleaner_capture::CaptureSessionConfig::file_system_and_registry(
-        session_name,
-        artifact_root.join("capture.etl"),
-        artifact_root.join("capture.xml"),
-    );
-    let session = wcleaner_capture::CaptureSession::start(config)
-        .map_err(|error| blocked_by_state(format!("capture session failed to start: {error}")))?;
-    let program = installer
-        .first()
-        .ok_or_else(|| target_invalid("installer command is required"))?;
-    let child = std::process::Command::new(program)
-        .args(&installer[1..])
-        .spawn();
-    let installer_pid = match child {
-        Ok(ref child) => child.id(),
-        Err(error) => {
-            drop(session);
-            return Err(target_invalid(format!(
-                "installer failed to launch: {error}; capture artifacts kept in {}",
-                artifact_root.display()
-            )));
-        }
-    };
-    let mut child = child.expect("checked above");
-    let wait_result = child.wait();
-    let installer_exit = wait_result.ok().and_then(|status| status.code());
-    // The capture is stopped and parsed even when the installer fails:
-    // partial evidence is still honest evidence, and completeness
-    // markers distinguish it.
-    let recording = match session.stop_and_parse() {
-        Ok(recording) => recording,
-        Err(error) => {
-            // ETL/XML artifacts are deliberately kept: the journal
-            // stays interrupted and the raw capture remains
-            // inspectable for diagnosis rather than vanishing.
-            return Err(blocked_by_state(format!(
-                "capture stop/parse failed (journal stays interrupted for inspection; artifacts kept in {}): {error}",
-                artifact_root.display()
-            )));
-        }
-    };
-    let registry_root = if broad_capture {
-        None
-    } else {
-        registry_scope
-            .first()
-            .map(|scope| wcleaner_capture::registry_scope_identity(scope))
-    };
     let exclusions = wcleaner_capture::CaptureRecordExclusions {
         file_roots: exclude_file_root.clone(),
         registry_roots: exclude_registry_root.clone(),
         process_image_paths: Vec::new(),
         process_image_names: exclude_process_name.clone(),
     };
-    let scope = wcleaner_capture::CaptureRecordScope {
-        file_root: if broad_capture {
-            None
-        } else {
-            scope_root.clone()
-        },
-        registry_root: registry_root.clone(),
-    };
-    // Exclusions and process scoping are conversion-time filtering
-    // only; the raw capture artifacts remain system-wide.
-    if scope_to_installer && scope_process_pid.is_some() {
-        return Err(target_invalid(
-            "--scope-to-installer and --scope-process-pid are mutually exclusive",
-        ));
-    }
-    let effective_scope_pid = if scope_to_installer {
-        Some(installer_pid)
-    } else {
-        scope_process_pid
-    };
-    let process_scope =
-        effective_scope_pid.map(|pid| wcleaner_capture::CaptureRecordProcessScope {
-            root_process_id: pid,
+
+    let bundle = if use_worker {
+        let spec = wcleaner_core::MonitoredInstallerCaptureSpec {
+            program: canonical_program.display().to_string(),
+            program_sha256,
+            arguments: installer[1..].to_vec(),
+            artifact_root: artifact_root.display().to_string(),
+            session_name,
+            broad_capture,
+            scope_root: scope_root.as_ref().map(|path| path.display().to_string()),
+            registry_scope: registry_scope.first().cloned(),
+            exclude_file_root: exclude_file_root
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+            exclude_registry_root: exclude_registry_root.clone(),
+            exclude_process_name: exclude_process_name.clone(),
+            scope_process_pid,
+            scope_to_installer,
             include_descendants: scope_include_descendants,
-        });
-    let conversion = wcleaner_capture::captured_change_records_with_options(
-        &recording.trace.events,
-        &scope,
-        &wcleaner_capture::CaptureRecordConversionOptions {
+        };
+        execute_worker_monitored_capture(spec)?
+    } else {
+        let capture_request = wcleaner_capture::MonitoredInstallerCaptureRequest {
+            program: canonical_program,
+            expected_program_sha256: Some(program_sha256.clone()),
+            arguments: installer[1..].to_vec(),
+            artifact_root: artifact_root.clone(),
+            session_name,
+            broad_capture,
+            scope_root: scope_root.clone(),
+            registry_scope: registry_scope.first().cloned(),
             exclusions: exclusions.clone(),
-            process_scope,
-            ..recording.record_conversion_options()
-        },
-    );
+            scope_process_pid,
+            scope_to_installer,
+            include_descendants: scope_include_descendants,
+        };
+        wcleaner_capture::capture_monitored_installer(&capture_request).map_err(|error| {
+            blocked_by_state(format!(
+                "capture failed (journal stays interrupted for inspection if artifacts exist in {}): {error}",
+                artifact_root.display()
+            ))
+        })?
+    };
+
+    let conversion = bundle.conversion;
     let scope_report = conversion.process_scope;
     let unresolved_file_mutations = conversion.unresolved_file_mutation_events;
     let unresolved_registry_mutations = conversion.unresolved_registry_mutation_events;
-    let mut records = conversion.records;
-    let hashed_records = wcleaner_capture::attach_post_capture_file_hashes(&mut records);
+    let records = conversion.records;
+    let hashed_records = bundle.hashed_file_records;
     let path_scopes = capture_path_scope_mappings();
     let (trace_records, mut conversion_notes, skipped_unscoped) = convert_captured_records(
         &records,
         scope_root.as_deref(),
-        installer_pid,
+        bundle.installer_process_id,
         broad_capture,
         &path_scopes,
     );
-    // Paused captures are complete only for their active intervals:
-    // the intentional monitoring gap must stay visible to anyone
-    // replaying this log, because changes made during a pause are
-    // absent rather than negative evidence.
     if unresolved_file_mutations > 0 {
         conversion_notes.push(format!(
-                    "{unresolved_file_mutations} file mutation event(s) had no conservative path correlation or unmapped kernel device paths; scoped file recall may be incomplete even when kernel completeness is complete"
-                ));
+            "{unresolved_file_mutations} file mutation event(s) had no conservative path correlation or unmapped kernel device paths; scoped file recall may be incomplete even when kernel completeness is complete"
+        ));
     }
     if unresolved_registry_mutations > 0 {
         conversion_notes.push(format!(
-                    "{unresolved_registry_mutations} registry mutation event(s) carried no key name (pre-opened keys); scoped recall may be incomplete even when kernel completeness is complete"
-                ));
+            "{unresolved_registry_mutations} registry mutation event(s) carried no key name (pre-opened keys); scoped recall may be incomplete even when kernel completeness is complete"
+        ));
     }
-    if recording.paused_events_excluded > 0 {
+    if bundle.paused_events_excluded > 0 {
         conversion_notes.push(format!(
-                    "capture was paused: {} event(s) excluded inside the monitoring gap; absence of a record is not evidence of absence",
-                    recording.paused_events_excluded
-                ));
+            "capture was paused: {} event(s) excluded inside the monitoring gap; absence of a record is not evidence of absence",
+            bundle.paused_events_excluded
+        ));
     }
-    let completeness = capture_completeness_to_trace(&recording.completeness);
+    if use_worker {
+        conversion_notes.push(
+            "capture executed through the authenticated elevated worker; handoff records were revalidated as untrusted data".to_string(),
+        );
+    }
+    let completeness = capture_completeness_to_trace(&bundle.completeness);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -6239,14 +6346,15 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             "automatic_records": summary.automatic_records,
             "review_records": summary.review_records,
             "blocked_records": summary.blocked_records,
-            "capture_completeness": recording.completeness,
-            "capture_events": recording.trace.events.len(),
-            "paused_events_excluded": recording.paused_events_excluded,
+            "capture_completeness": bundle.completeness,
+            "capture_events": bundle.capture_events,
+            "paused_events_excluded": bundle.paused_events_excluded,
             "process_scope": scope_report,
             "hashed_file_records": hashed_records,
             "skipped_unscoped_records": skipped_unscoped,
             "conversion_notes": conversion_notes,
-            "installer_exit_code": installer_exit,
+            "installer_exit_code": bundle.installer_exit_code,
+            "elevated_worker": use_worker,
             "next_step": format!("review with: wcleaner-cli trace plan-uninstall --log-id {log_id}"),
         }))?
     );
@@ -9482,6 +9590,7 @@ fn run() -> anyhow::Result<()> {
                     exclude_file_root,
                     exclude_registry_root,
                     exclude_process_name,
+                    use_elevated_worker,
                     installer,
                 },
         } => {
@@ -9515,6 +9624,7 @@ fn run() -> anyhow::Result<()> {
                 scope_process_pid: None,
                 scope_include_descendants: true,
                 scope_to_installer: true,
+                use_elevated_worker,
                 installer,
             })?;
         }
@@ -9533,6 +9643,7 @@ fn run() -> anyhow::Result<()> {
                     scope_process_pid,
                     scope_include_descendants,
                     scope_to_installer,
+                    use_elevated_worker,
                     installer,
                 },
         } => {
@@ -9549,6 +9660,7 @@ fn run() -> anyhow::Result<()> {
                 scope_process_pid,
                 scope_include_descendants,
                 scope_to_installer,
+                use_elevated_worker,
                 installer,
             })?;
         }

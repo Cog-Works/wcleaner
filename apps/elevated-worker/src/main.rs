@@ -151,6 +151,104 @@ fn run_vendor_invocation(
     Err("vendor uninstaller process tree timed out after 30 minutes".into())
 }
 
+fn normalized_path_text(path: &std::path::Path) -> String {
+    path.display()
+        .to_string()
+        .replace('/', "\\")
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn paths_equal_ignore_case(left: &std::path::Path, right: &std::path::Path) -> bool {
+    normalized_path_text(left) == normalized_path_text(right)
+}
+
+fn run_monitored_installer_capture(
+    spec: &wcleaner_core::MonitoredInstallerCaptureSpec,
+) -> Result<serde_json::Value, String> {
+    if !spec.has_valid_shape() {
+        return Err("monitored installer capture specification is malformed".into());
+    }
+    let requested_program = std::path::PathBuf::from(&spec.program);
+    let canonical_program = std::fs::canonicalize(&requested_program)
+        .map_err(|error| format!("monitored installer path cannot be resolved: {error}"))?;
+    if !canonical_program.is_file() {
+        return Err("monitored installer path is not a file".into());
+    }
+    if !paths_equal_ignore_case(&canonical_program, &requested_program) {
+        return Err(
+            "monitored installer path is not canonical; approval cannot be rebound through links"
+                .into(),
+        );
+    }
+    let actual_hash = wcleaner_core::sha256_file_hex(&canonical_program)
+        .ok_or_else(|| "monitored installer hash could not be read".to_string())?;
+    if !actual_hash.eq_ignore_ascii_case(&spec.program_sha256) {
+        return Err(
+            "monitored installer bytes changed after approval; capture refused before launch"
+                .into(),
+        );
+    }
+
+    let requested_artifact_root = std::path::PathBuf::from(&spec.artifact_root);
+    let canonical_artifact_root = std::fs::canonicalize(&requested_artifact_root)
+        .map_err(|error| format!("capture artifact root cannot be resolved: {error}"))?;
+    if !canonical_artifact_root.is_dir() {
+        return Err("capture artifact root is not a directory".into());
+    }
+    if !paths_equal_ignore_case(&canonical_artifact_root, &requested_artifact_root) {
+        return Err("capture artifact root is not canonical".into());
+    }
+    if canonical_artifact_root
+        .join("monitored-capture.json")
+        .exists()
+    {
+        return Err(
+            "monitored capture handoff already exists; choose a fresh artifact root".into(),
+        );
+    }
+
+    let capture_request = wcleaner_capture::MonitoredInstallerCaptureRequest {
+        program: canonical_program,
+        expected_program_sha256: Some(spec.program_sha256.clone()),
+        arguments: spec.arguments.clone(),
+        artifact_root: std::path::PathBuf::from(spec.artifact_root.clone()),
+        session_name: spec.session_name.clone(),
+        broad_capture: spec.broad_capture,
+        scope_root: spec.scope_root.as_ref().map(std::path::PathBuf::from),
+        registry_scope: spec.registry_scope.clone(),
+        exclusions: wcleaner_capture::CaptureRecordExclusions {
+            file_roots: spec
+                .exclude_file_root
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            registry_roots: spec.exclude_registry_root.clone(),
+            process_image_paths: Vec::new(),
+            process_image_names: spec.exclude_process_name.clone(),
+        },
+        scope_process_pid: spec.scope_process_pid,
+        scope_to_installer: spec.scope_to_installer,
+        include_descendants: spec.include_descendants,
+    };
+    let bundle = wcleaner_capture::capture_monitored_installer(&capture_request)
+        .map_err(|error| format!("monitored installer capture failed: {error}"))?;
+    let handoff_path = canonical_artifact_root.join("monitored-capture.json");
+    if !handoff_path.is_file() {
+        return Err("monitored installer capture completed without its durable handoff".into());
+    }
+    Ok(serde_json::json!({
+        "monitored_installer_capture": {
+            "handoff_path": handoff_path.display().to_string(),
+            "capture_events": bundle.capture_events,
+            "record_count": bundle.conversion.records.len(),
+            "installer_process_id": bundle.installer_process_id,
+            "installer_exit_code": bundle.installer_exit_code,
+        }
+    }))
+}
+
 fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
     let vault = backup_vault_path();
     let needs_vault = matches!(
@@ -605,6 +703,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::InstallListingRemoval { .. }
                     | CleanupTarget::InstallListingRename { .. }
                     | CleanupTarget::BrowserProfileCategoryCleanup { .. }
+                    | CleanupTarget::MonitoredInstallerCapture { .. }
                     | CleanupTarget::SecureErasure { .. } => {
                         Err("startup entries require typed startup state operations".into())
                     }
@@ -1460,6 +1559,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 }
             }))
         })(),
+        PrivilegedOperation::RunMonitoredInstallerCapture { spec, .. } => {
+            run_monitored_installer_capture(spec)
+        }
         PrivilegedOperation::RunVendorUninstaller { stable_id, .. }
         | PrivilegedOperation::RunForcedMsiUninstaller { stable_id, .. } => {
             let prefer_quiet = match &request.operation {
@@ -1763,4 +1865,73 @@ fn clean_firefox_places_history_rows(
         .commit()
         .map_err(|error| format!("places.sqlite commit failed: {error}"))?;
     Ok((visits_deleted, places_deleted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canonical_test_path(path: &std::path::Path) -> std::path::PathBuf {
+        let canonical = std::fs::canonicalize(path).unwrap();
+        let text = canonical.display().to_string();
+        std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    }
+
+    fn valid_spec(
+        program: &std::path::Path,
+        artifact_root: &std::path::Path,
+    ) -> wcleaner_core::MonitoredInstallerCaptureSpec {
+        let program = canonical_test_path(program);
+        let artifact_root = canonical_test_path(artifact_root);
+        wcleaner_core::MonitoredInstallerCaptureSpec {
+            program: program.display().to_string(),
+            program_sha256: wcleaner_core::sha256_file_hex(&program).unwrap(),
+            arguments: vec!["/c".into()],
+            artifact_root: artifact_root.display().to_string(),
+            session_name: "wcleaner-worker-test".into(),
+            broad_capture: true,
+            scope_root: None,
+            registry_scope: None,
+            exclude_file_root: vec![],
+            exclude_registry_root: vec![],
+            exclude_process_name: vec![],
+            scope_process_pid: None,
+            scope_to_installer: true,
+            include_descendants: true,
+        }
+    }
+
+    #[test]
+    fn monitored_capture_rejects_installer_bytes_changed_after_approval() {
+        let unique = format!(
+            "wc-worker-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let artifact_root = root.join("artifacts");
+        std::fs::create_dir_all(&artifact_root).unwrap();
+        let program = root.join("fixture-installer.exe");
+        std::fs::write(&program, b"approved bytes").unwrap();
+        let spec = valid_spec(&program, &artifact_root);
+        std::fs::write(&program, b"tampered bytes").unwrap();
+
+        let error = run_monitored_installer_capture(&spec).unwrap_err();
+        assert!(
+            error.contains("changed after approval"),
+            "unexpected error: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalized_path_comparison_accepts_canonical_verbatim_identity() {
+        assert_eq!(
+            normalized_path_text(std::path::Path::new(r"\\?\C:\Foo\Bar\")),
+            normalized_path_text(std::path::Path::new(r"C:\foo\bar"))
+        );
+    }
 }

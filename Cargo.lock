@@ -4484,6 +4484,7 @@ dependencies = [
  "tracing-subscriber",
  "wcleaner-backup",
  "wcleaner-browser",
+ "wcleaner-capture",
  "wcleaner-core",
  "wcleaner-windows",
  "windows",

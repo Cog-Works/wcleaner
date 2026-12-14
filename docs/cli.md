@@ -106,7 +106,7 @@ Design decisions:
 
 Live evidence (Windows Server 2022 x64): status reported absent before; `register` without `--approve` exited 3; `register --approve` wrote both forced-scan class verbs with post-write verification; reg.exe independently confirmed `MUIVerb`="Analyze with WCleaner" and the exact command line including the `%1` placeholder; invoking the registered command pattern against a fixture directory resolved `target_kind: exact-path` as a read-only scan; a planted foreign key (pointing at notepad) caused both register and unregister to refuse with exit 4 while the foreign key survived untouched; `unregister --approve` removed both verb keys verified absent afterwards — exact reversal with no residue. The newer monitored-installer exefile verb uses the same registration implementation and is unit-tested for exact target classes and quoted command construction, but its registry write/removal has not yet been reverified on a resettable VM.
 
-Still unverified: actual Explorer shell UX (right-click rendering, icon resolution, monitored-capture progress/failure presentation) requires interactive desktop validation; monitored-installer registry write/removal evidence on a resettable VM; verb placement for `.lnk` shortcuts and MSI-advertised shortcuts; MSI/package monitoring beyond direct executable launch; GUI-first launch rather than CLI scan. Kernel ETW capture requires an administrative capture context, while the Explorer verb itself does not elevate; the CLI fails closed in a non-elevated launch, so a typed authenticated worker/UAC flow remains required before this can be a complete end-user monitored-setup workflow.
+Still unverified: actual Explorer shell UX (right-click rendering, icon resolution, monitored-capture progress/failure presentation) requires interactive desktop validation; monitored-installer registry write/removal evidence on a resettable VM; verb placement for `.lnk` shortcuts and MSI-advertised shortcuts; MSI/package monitoring beyond direct executable launch; GUI-first launch rather than CLI scan. Kernel ETW capture requires an administrative capture context. The CLI now routes a non-elevated monitored-installer launch through the authenticated typed worker/UAC handoff described below, but the actual interactive UAC prompt and Explorer end-to-end experience have not been validated on this VM.
 
 ## Traced uninstall (WC-53 slice)
 
@@ -271,9 +271,28 @@ verb to invent a log id or know install roots in advance. Optional exclusion
 filters remain conversion-time noise controls only; raw capture artifacts can
 still contain those events. The command remains synchronous and console-bound:
 Explorer integration can launch it, but it does not yet provide a zgx progress
-or cancellation surface. Kernel ETW capture requires an administrative capture
-context; the command now fails closed before launch when that context is
-absent rather than performing a typed authenticated worker/UAC handoff itself.
+or cancellation surface.
+
+Kernel ETW capture requires an administrative capture context. In an elevated
+CLI the capture executes in-process. In a non-elevated CLI (or with the hidden
+support/test flag `--use-elevated-worker`) the CLI canonicalizes the installer
+and artifact root, hashes the installer, and sends one exact
+`RunMonitoredInstallerCapture` typed operation through the existing
+authenticated worker IPC flow. The approved data is the full capture spec:
+installer path, SHA-256, arguments, artifact root, session name, broad/scope
+mode, exclusion filters, process-scope mode, and descendant inclusion. The
+worker revalidates the exact approved spec, canonical path identity, and hash;
+the capture layer then pins the installer open with read-only sharing and pins
+the artifact directory open without delete sharing while capture and handoff
+writes occur. A changed installer, non-canonical/rebound path, reparse-point
+artifact root, preexisting handoff, malformed spec, or mismatched typed target
+fails closed before launch/mutation. The worker writes a durable schema-one
+`monitored-capture.json` handoff; the unelevated parent bounds it at 256 MiB,
+checks the schema version, and treats all records as untrusted data before
+normalization and immutable trace-library install. The handoff is integrity-
+meaningful product evidence, not authorization for later mutation. The actual
+interactive UAC prompt has not been validated because this session is already
+elevated; the forced worker path was validated end-to-end.
 
 Live validation on Windows Server 2022 x64 used a copied PowerShell executable
 and disposable script through `trace monitor-installer`. The generated log id
@@ -286,6 +305,24 @@ files were also captured as honest process-attributed evidence. A path-shaped
 custom log id (`../bad`) was rejected with exit 4 before any capture or
 installer launch. The disposable files, key, executable copy, and
 trace-library log were removed after evidence capture.
+
+Elevated-worker handoff validation on the same platform used a forced worker
+`trace monitor-installer` run of `cmd.exe` writing a disposable LocalAppData
+directory/file and a child `reg.exe` HKCU value. The run installed
+`monitor-1797264219990-9864` after a complete zero-loss 757-event capture; the
+installer process resolved exactly once; output contained 4 records (2
+automatic, 2 review), one post-capture file hash, `elevated_worker: true`, and
+the worker-handoff conversion note. The archive carried portable
+`<LOCALAPPDATA>` identity for the directory/file, redacted
+`HKEY_USERS\<UserSid>` registry identity, and distinct exact process
+attribution for `cmd.exe` and `reg.exe`. A direct elevated regression run
+(`monitor-1797264334945-5432`) also remained complete zero-loss with the same
+portable records after installer/artifact pinning. Unit evidence covers exact
+approved-spec validation, changed-installer-byte refusal, installer write and
+rename denial while pinned, and artifact-directory rename denial while pinned.
+This validates the typed worker path and local regression path, not the real
+interactive UAC prompt, interactive Explorer UX, a resettable-VM shell verb, or
+MSI/package launch coverage.
 
 ## Capture-run install tracing (WC-50/WC-53 integration slice)
 

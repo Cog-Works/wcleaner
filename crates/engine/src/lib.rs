@@ -675,6 +675,9 @@ fn privileged_delete_operation_for_target(
             expected_executable_path: executable_path.clone(),
             expected_creation_filetime: *creation_filetime,
         }),
+        CleanupTarget::MonitoredInstallerCapture { .. } => {
+            Err("monitored installer capture requires the typed capture operation".into())
+        }
         CleanupTarget::InstallEntry { .. } => {
             Err("install entries require typed vendor uninstall orchestration".into())
         }

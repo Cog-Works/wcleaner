@@ -308,6 +308,25 @@ impl CaptureRecording {
     }
 }
 
+pub const MONITORED_INSTALLER_CAPTURE_BUNDLE_SCHEMA_VERSION: u32 = 1;
+
+/// Serializable handoff from the elevated capture worker back to the
+/// unelevated product process. The records remain untrusted capture data;
+/// product validation/normalization happens after deserialization.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MonitoredInstallerCaptureBundle {
+    pub schema_version: u32,
+    pub completeness: CaptureCompleteness,
+    pub session_state: CaptureSessionState,
+    pub capture_events: usize,
+    pub trace_bytes: u64,
+    pub paused_events_excluded: usize,
+    pub conversion: CaptureRecordConversion,
+    pub hashed_file_records: usize,
+    pub installer_process_id: u32,
+    pub installer_exit_code: Option<i32>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CaptureInstanceCorrelation {

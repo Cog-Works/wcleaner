@@ -104,6 +104,111 @@ pub enum ScanIntensity {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MonitoredInstallerCaptureSpec {
+    pub program: String,
+    pub program_sha256: String,
+    pub arguments: Vec<String>,
+    pub artifact_root: String,
+    pub session_name: String,
+    pub broad_capture: bool,
+    pub scope_root: Option<String>,
+    pub registry_scope: Option<String>,
+    pub exclude_file_root: Vec<String>,
+    pub exclude_registry_root: Vec<String>,
+    pub exclude_process_name: Vec<String>,
+    pub scope_process_pid: Option<u32>,
+    pub scope_to_installer: bool,
+    pub include_descendants: bool,
+}
+
+impl MonitoredInstallerCaptureSpec {
+    pub fn has_valid_shape(&self) -> bool {
+        fn valid_text(value: &str, max_len: usize) -> bool {
+            !value.is_empty()
+                && value.len() <= max_len
+                && !value.chars().any(|character| {
+                    character.is_control() || matches!(character, '"' | '*' | '?' | '<' | '>' | '|')
+                })
+        }
+        fn valid_argument(value: &str) -> bool {
+            value.len() <= 4096 && !value.chars().any(|character| character.is_control())
+        }
+        fn valid_absolute_path(value: &str, max_len: usize) -> bool {
+            if !valid_text(value, max_len) || value.len() < 3 {
+                return false;
+            }
+            let bytes = value.as_bytes();
+            let drive_absolute = bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/');
+            let unc_absolute = value.starts_with(r"\\");
+            drive_absolute || unc_absolute
+        }
+        valid_absolute_path(&self.program, 1024)
+            && self.program_sha256.len() == 64
+            && self
+                .program_sha256
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+            && self.arguments.len() <= 64
+            && self
+                .arguments
+                .iter()
+                .all(|argument| valid_argument(argument))
+            && valid_absolute_path(&self.artifact_root, 1024)
+            && valid_text(&self.session_name, 128)
+            && self.session_name.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+            && self
+                .scope_root
+                .as_deref()
+                .is_none_or(|value| valid_absolute_path(value, 1024))
+            && self
+                .registry_scope
+                .as_deref()
+                .is_none_or(|value| valid_text(value, 1024))
+            && self.exclude_file_root.len() <= 64
+            && self
+                .exclude_file_root
+                .iter()
+                .all(|value| valid_absolute_path(value, 1024))
+            && self.exclude_registry_root.len() <= 64
+            && self
+                .exclude_registry_root
+                .iter()
+                .all(|value| valid_text(value, 1024))
+            && self.exclude_process_name.len() <= 64
+            && self
+                .exclude_process_name
+                .iter()
+                .all(|value| valid_text(value, 256))
+    }
+}
+
+pub fn sha256_file_hex(path: &std::path::Path) -> Option<String> {
+    use sha2::Digest as _;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CleanupTarget {
     RegistryKey {
         path: String,
@@ -220,6 +325,9 @@ pub enum CleanupTarget {
         process_id: u32,
         executable_path: String,
         creation_filetime: u64,
+    },
+    MonitoredInstallerCapture {
+        spec: MonitoredInstallerCaptureSpec,
     },
     InstallEntry {
         stable_id: StableInstallId,
@@ -459,6 +567,10 @@ pub enum PrivilegedOperation {
         expected_executable_path: String,
         expected_creation_filetime: u64,
     },
+    RunMonitoredInstallerCapture {
+        operation_id: OperationId,
+        spec: MonitoredInstallerCaptureSpec,
+    },
     RunVendorUninstaller {
         operation_id: OperationId,
         stable_id: String,
@@ -508,6 +620,7 @@ impl PrivilegedOperation {
             | Self::CleanBrowserProfileCategory { operation_id, .. }
             | Self::SecurelyDeletePath { operation_id, .. }
             | Self::TerminateProcess { operation_id, .. }
+            | Self::RunMonitoredInstallerCapture { operation_id, .. }
             | Self::RunVendorUninstaller { operation_id, .. }
             | Self::RunForcedMsiUninstaller { operation_id, .. }
             | Self::RemoveStoreAppPackage { operation_id, .. }
@@ -1183,6 +1296,20 @@ pub fn validate_privileged_request(
                         if approved_stable_id == stable_id
                 )
             });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::RunMonitoredInstallerCapture { spec, .. } => {
+            let approved = spec.has_valid_shape()
+                && request.plan.targets.iter().any(|target| {
+                    matches!(
+                        target,
+                        CleanupTarget::MonitoredInstallerCapture {
+                            spec: approved_spec
+                        } if approved_spec == spec
+                    )
+                });
             if !approved {
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
@@ -1932,6 +2059,75 @@ mod tests {
         );
         assert_eq!(
             validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    fn monitored_capture_spec() -> MonitoredInstallerCaptureSpec {
+        MonitoredInstallerCaptureSpec {
+            program: r"C:\Fixtures\setup.exe".into(),
+            program_sha256: "a".repeat(64),
+            arguments: vec!["/quiet".into()],
+            artifact_root: r"C:\Users\Fixture\AppData\Local\Temp\wc-capture".into(),
+            session_name: "wcleaner-test".into(),
+            broad_capture: true,
+            scope_root: None,
+            registry_scope: None,
+            exclude_file_root: vec![],
+            exclude_registry_root: vec![],
+            exclude_process_name: vec![],
+            scope_process_pid: None,
+            scope_to_installer: true,
+            include_descendants: true,
+        }
+    }
+
+    #[test]
+    fn monitored_capture_requires_exact_approved_spec() {
+        let spec = monitored_capture_spec();
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.targets = vec![CleanupTarget::MonitoredInstallerCapture { spec: spec.clone() }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::RunMonitoredInstallerCapture {
+                operation_id: plan.id.clone(),
+                spec: spec.clone(),
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+
+        let mut changed = spec.clone();
+        changed.arguments.push("/unexpected".into());
+        let invalid = request_for(
+            &plan,
+            PrivilegedOperation::RunMonitoredInstallerCapture {
+                operation_id: plan.id.clone(),
+                spec: changed,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&invalid),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+
+        let mut malformed = spec;
+        malformed.program_sha256 = "not-a-sha256".into();
+        let mut malformed_plan = plan.clone();
+        malformed_plan.targets = vec![CleanupTarget::MonitoredInstallerCapture {
+            spec: malformed.clone(),
+        }];
+        let malformed_request = request_for(
+            &malformed_plan,
+            PrivilegedOperation::RunMonitoredInstallerCapture {
+                operation_id: malformed_plan.id.clone(),
+                spec: malformed,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&malformed_request),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
     }

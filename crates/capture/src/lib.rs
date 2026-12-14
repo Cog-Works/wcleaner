@@ -6,6 +6,7 @@
 
 mod error;
 mod hashes;
+mod monitor;
 mod paths;
 mod processes;
 mod records;
@@ -16,6 +17,7 @@ mod types;
 
 pub use error::CaptureError;
 pub use hashes::{POST_CAPTURE_FILE_SHA256_METADATA_KEY, attach_post_capture_file_hashes};
+pub use monitor::{MonitoredInstallerCaptureRequest, capture_monitored_installer};
 pub use paths::{
     canonical_file_identity, canonical_file_identity_with_volume_map, normalize_path_identity,
     normalize_path_identity_with_volume_map, registry_path_identity, registry_scope_identity,
@@ -41,5 +43,6 @@ pub use types::{
     CaptureSessionConfig, CaptureSessionLifecycleEvent, CaptureSessionLifecycleKind,
     CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus, CapturedChangeRecord,
     CapturedProcessInstance, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER,
-    KERNEL_REGISTRY_PROVIDER, ParsedCaptureTrace, ProcessInstanceEvidence,
+    KERNEL_REGISTRY_PROVIDER, MONITORED_INSTALLER_CAPTURE_BUNDLE_SCHEMA_VERSION,
+    MonitoredInstallerCaptureBundle, ParsedCaptureTrace, ProcessInstanceEvidence,
 };
