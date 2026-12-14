@@ -525,6 +525,7 @@ fn execute_startup_state_toggle(
         AccountScope::CurrentUser
     };
     execute_single_autoruns_target(
+        wcleaner_core::Module::Autoruns,
         target,
         account_scope,
         "desktop-startup-state",
@@ -552,6 +553,7 @@ fn execute_service_start_type(
         desired_start_type,
     };
     execute_single_autoruns_target(
+        wcleaner_core::Module::Autoruns,
         target,
         AccountScope::Machine,
         "desktop-service-start-type",
@@ -581,6 +583,7 @@ fn execute_scheduled_task_state(
         desired_enabled: enable,
     };
     execute_single_autoruns_target(
+        wcleaner_core::Module::Autoruns,
         target,
         AccountScope::Machine,
         "desktop-task-state",
@@ -599,6 +602,7 @@ fn execute_scheduled_task_state(
 /// Shared single-target execution through the journaled engine. Returns the
 /// operation id on success.
 fn execute_single_autoruns_target(
+    module: wcleaner_core::Module,
     target: wcleaner_core::CleanupTarget,
     account_scope: AccountScope,
     operation_prefix: &str,
@@ -618,7 +622,7 @@ fn execute_single_autoruns_target(
                 format!("{identity}|{now}|{user_sid}|{polarity}").as_bytes()
             )
         ),
-        module: wcleaner_core::Module::Autoruns,
+        module,
         account_scope: account_scope.clone(),
         scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
         targets: vec![target],
@@ -726,6 +730,76 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
         "vendor uninstaller completed for {}; scan leftovers with the CLI uninstall execute flow",
         entry.display_name
     ))
+}
+
+/// Firefox extension removal through the shared journaled engine. Discovery
+/// is repeated at execution time and the target binds the exact
+/// extensions.json hash, so a changed profile is never mutated. Chromium is
+/// refused by design: Secure Preferences is tamper-signed and direct editing
+/// is unsafe.
+fn execute_firefox_extension_removal(stable_id: &str) -> Result<String, String> {
+    let roots = wcleaner_windows::browser_profile_roots_for_current_user();
+    let report = wcleaner_browser::inventory_browser_profiles(&roots);
+    let matches = report
+        .extensions
+        .iter()
+        .filter(|extension| extension.stable_id == stable_id)
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err("extension identity is no longer unique or present; refusing".into());
+    }
+    let extension = matches[0];
+    if extension.browser != wcleaner_browser::BrowserKind::Firefox {
+        return Err(
+            "only Firefox extension removal is supported; Chromium Secure Preferences is tamper-signed"
+                .into(),
+        );
+    }
+    if extension.managed_or_policy {
+        return Err("extension is managed or policy-controlled; removal is refused".into());
+    }
+    let running =
+        wcleaner_windows::browser_processes_running(&wcleaner_browser::BrowserKind::Firefox);
+    if !running.is_empty() {
+        return Err(format!(
+            "firefox is running in {} process(es); close it before extension removal",
+            running.len()
+        ));
+    }
+    let root = roots
+        .iter()
+        .find(|root| {
+            root.browser == wcleaner_browser::BrowserKind::Firefox
+                && root.profile_id == extension.profile_id
+        })
+        .ok_or_else(|| "firefox profile root for the extension is unavailable".to_string())?;
+    let extensions_json_path = root.root.join("extensions.json");
+    let current_text = std::fs::read_to_string(&extensions_json_path)
+        .map_err(|error| format!("extensions.json unreadable before approval: {error}"))?;
+    wcleaner_browser::plan_firefox_extension_removal(&current_text, &extension.extension_id)
+        .map_err(|error| error.to_string())?;
+    let expected_hash = wcleaner_core::approval_fingerprint(current_text.as_bytes());
+    let target = wcleaner_core::CleanupTarget::FirefoxExtensionRemoval {
+        browser: "firefox".into(),
+        profile_id: extension.profile_id.clone(),
+        profile_root: root.root.display().to_string(),
+        extension_id: extension.extension_id.clone(),
+        expected_extensions_json_sha256: expected_hash,
+    };
+    execute_single_autoruns_target(
+        wcleaner_core::Module::BrowserExtensions,
+        target,
+        AccountScope::CurrentUser,
+        "desktop-extension-removal",
+        &extension.stable_id,
+        true,
+    )
+    .map(|_| {
+        format!(
+            "extension {} removed from Firefox profile {}; verify browser state",
+            extension.extension_id, extension.profile_id
+        )
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -931,7 +1005,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Browser extensions",
                                 query.clone(),
                                 &status,
-                                browser_extensions_list(data.browser_inventory.clone(), &search),
+                                browser_extensions_list(
+                                    data.browser_inventory.clone(),
+                                    &search,
+                                    content_exec.clone(),
+                                    content_armed.clone(),
+                                ),
                             ),
 
                             DesktopModule::Backups => module_shell(
@@ -1532,6 +1611,10 @@ fn browser_extensions_list(
     report: Rc<wcleaner_browser::BrowserInventoryReport>,
 
     search: &str,
+
+    exec: Option<Rc<DesktopExec>>,
+
+    armed_removal: Signal<Option<String>>,
 ) -> View {
     let filtered = report
         .extensions
@@ -1556,7 +1639,9 @@ fn browser_extensions_list(
     let rows = filtered
         .into_iter()
         .map(|entry| {
-            row()
+            let removable =
+                entry.browser == wcleaner_browser::BrowserKind::Firefox && !entry.managed_or_policy;
+            let base = row()
                 .w_full()
                 .px(10.)
                 .py(8.)
@@ -1566,13 +1651,24 @@ fn browser_extensions_list(
                     column()
                         .w_full()
                         .gap(2.)
-                        .child(text(entry.name.unwrap_or(entry.extension_id)).text_size(15.))
+                        .child(
+                            text(
+                                entry
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| entry.extension_id.clone()),
+                            )
+                            .text_size(15.),
+                        )
                         .child(
                             text(format!(
                                 "{:?} · {} · {}",
                                 entry.browser,
-                                entry.profile_name.unwrap_or(entry.profile_id),
-                                entry.version.unwrap_or_default()
+                                entry
+                                    .profile_name
+                                    .clone()
+                                    .unwrap_or_else(|| entry.profile_id.clone()),
+                                entry.version.clone().unwrap_or_default()
                             ))
                             .text_size(12.),
                         ),
@@ -1587,7 +1683,49 @@ fn browser_extensions_list(
                     })
                     .w(90.)
                     .text_size(13.),
+                );
+            // Two-click destructive consent, same as Programs rows; removal is
+            // only offered for Firefox entries because Chromium Secure
+            // Preferences is tamper-signed.
+            if let Some(exec) = exec.clone().filter(|_| removable) {
+                let stable_id = entry.stable_id.clone();
+                let armed_now = armed_removal
+                    .with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
+                let armed_state = armed_removal.clone();
+                let row_id = stable_id.clone();
+                base.child(
+                    button()
+                        .px(10.)
+                        .py(5.)
+                        .child(
+                            text(if armed_now {
+                                "Confirm removal"
+                            } else {
+                                "Remove"
+                            })
+                            .text_size(13.),
+                        )
+                        .on_click(move || {
+                            let row_id_click = row_id.clone();
+                            let is_armed = armed_state.with_untracked(|armed| {
+                                armed.as_deref() == Some(row_id_click.as_str())
+                            });
+                            if !is_armed {
+                                armed_state.set(Some(row_id_click));
+                                return;
+                            }
+                            armed_state.set(None);
+                            let removal_id = row_id_click.clone();
+                            spawn_autoruns_operation(
+                                &exec,
+                                format!("Removing Firefox extension {removal_id}..."),
+                                move || execute_firefox_extension_removal(&removal_id),
+                            );
+                        }),
                 )
+            } else {
+                base
+            }
         })
         .collect::<Vec<_>>();
 
@@ -1596,7 +1734,7 @@ fn browser_extensions_list(
         .h_full()
         .gap(6.)
         .child(text(format!(
-            "{} extensions shown; results are capped at 200; read-only inventory",
+            "{} extensions shown; results are capped at 200; Firefox non-managed extensions can be removed through the journaled engine",
             rows.len()
         )))
         .children_vec(rows)
