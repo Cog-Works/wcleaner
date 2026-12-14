@@ -1824,6 +1824,9 @@ enum InventoryCommand {
         offset: usize,
         #[arg(long)]
         limit: Option<usize>,
+        /// Machine-readable output format; omit for legacy tab-separated rows.
+        #[arg(long, value_enum)]
+        format: Option<InventoryOutputFormat>,
     },
     Export {
         #[arg(long)]
@@ -6479,23 +6482,52 @@ fn run() -> anyhow::Result<()> {
                     match_patterns,
                     offset,
                     limit,
+                    format,
                 },
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?;
-            for entry in entries
+            let selected: Vec<_> = entries
                 .iter()
                 .filter(|entry| include_hidden || !entry.hidden)
                 .filter(|entry| inventory_matches(entry, &match_patterns))
                 .skip(offset)
                 .take(limit.unwrap_or(usize::MAX))
-            {
-                println!(
-                    "{}\t{}\t{}\t{}",
-                    entry.stable_id,
-                    entry.display_name,
-                    entry.version.as_deref().unwrap_or(""),
-                    entry.publisher.as_deref().unwrap_or("")
-                );
+                .collect();
+            match format {
+                Some(InventoryOutputFormat::Json) => {
+                    println!("{}", serde_json::to_string_pretty(&selected)?);
+                }
+                Some(other) => {
+                    let owned: Vec<_> = selected.iter().map(|entry| (*entry).clone()).collect();
+                    let rows = wcleaner_exporters::inventory_rows(&owned);
+                    let contents = match other {
+                        InventoryOutputFormat::Txt => wcleaner_exporters::export_inventory(
+                            &rows,
+                            wcleaner_exporters::InventoryExportFormat::Txt,
+                        ),
+                        InventoryOutputFormat::Html => wcleaner_exporters::export_inventory(
+                            &rows,
+                            wcleaner_exporters::InventoryExportFormat::Html,
+                        ),
+                        InventoryOutputFormat::Xls => wcleaner_exporters::export_inventory(
+                            &rows,
+                            wcleaner_exporters::InventoryExportFormat::Xls,
+                        ),
+                        InventoryOutputFormat::Json => unreachable!(),
+                    };
+                    println!("{contents}");
+                }
+                None => {
+                    for entry in &selected {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            entry.stable_id,
+                            entry.display_name,
+                            entry.version.as_deref().unwrap_or(""),
+                            entry.publisher.as_deref().unwrap_or("")
+                        );
+                    }
+                }
             }
         }
         Command::Inventory {
