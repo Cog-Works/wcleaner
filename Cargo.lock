@@ -4409,6 +4409,8 @@ dependencies = [
  "wcleaner-backup",
  "wcleaner-browser",
  "wcleaner-capture",
+ "wcleaner-catalog",
+ "wcleaner-catalog-matching",
  "wcleaner-core",
  "wcleaner-engine",
  "wcleaner-exporters",

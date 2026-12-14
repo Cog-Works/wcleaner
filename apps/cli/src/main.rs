@@ -44,6 +44,11 @@ enum Command {
         #[command(subcommand)]
         command: SettingsCommand,
     },
+    Catalog {
+        #[command(subcommand)]
+        command: CatalogCommand,
+    },
+
     Update {
         #[command(subcommand)]
         command: UpdateCommand,
@@ -324,6 +329,26 @@ impl ServiceStartTypeArg {
             Self::Disabled => wcleaner_windows::SERVICE_START_TYPE_DISABLED,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum CatalogCommand {
+    /// Search the locally cached signed catalog for trace logs matching an
+    /// installed program. Purely offline: never touches the network. Fails
+    /// closed with a clear error when no signed cache is present.
+    Search {
+        /// Display name of the installed program.
+        #[arg(long)]
+        name: String,
+
+        /// Optional installed version string.
+        #[arg(long)]
+        version: Option<String>,
+
+        /// Optional architecture token: x64, x86, arm64.
+        #[arg(long)]
+        architecture: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2789,6 +2814,85 @@ fn recover_update_journal() -> anyhow::Result<serde_json::Value> {
         "journal": journal,
         "note": "running version does not match journaled target; re-stage the package or restore the previous installation from backup before retrying",
     }))
+}
+
+fn catalog_cache_root() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("WCleaner")
+        .join("CatalogCache")
+}
+
+fn catalog_trust_store_path() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("WCleaner")
+        .join("catalog-trusted-keys.json")
+}
+
+fn run_catalog_command(command: CatalogCommand) -> anyhow::Result<()> {
+    match command {
+        CatalogCommand::Search {
+            name,
+            version,
+            architecture,
+        } => {
+            let trust_path = catalog_trust_store_path();
+            let keys = wcleaner_catalog::load_trusted_key_store(&trust_path).map_err(|error| {
+                target_invalid(format!(
+                    "catalog trust store unavailable at {}: {error}",
+                    trust_path.display()
+                ))
+            })?;
+            let cache = wcleaner_catalog::CatalogCache::new(catalog_cache_root());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let cached = cache.load_last_known_good(&keys, now).map_err(|error| {
+                operational_trace_error(format!(
+                    "no usable signed catalog cache: {error}; catalog search is offline-safe and never fabricates matches"
+                ))
+            })?;
+            let matcher = wcleaner_catalog_matching::CatalogMatcher::from_cached(&cached);
+            let arch = architecture.as_deref().map(|token| match token {
+                "x64" => Ok(wcleaner_tracing::TraceArchitecture::X64),
+                "x86" => Ok(wcleaner_tracing::TraceArchitecture::X86),
+                "arm64" => Ok(wcleaner_tracing::TraceArchitecture::Arm64),
+                other => Err(target_invalid(format!(
+                    "unknown architecture {other:?}; expected x64, x86, or arm64"
+                ))),
+            });
+            let arch = match arch {
+                Some(Ok(a)) => Some(a),
+                Some(Err(error)) => return Err(error),
+                None => None,
+            };
+            let query = wcleaner_catalog_matching::InstalledProgramQuery {
+                product_id: None,
+                display_name: name.clone(),
+                version,
+                locale: None,
+                architecture: arch,
+            };
+            let report = matcher.match_program(&query);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "query": name,
+                    "outcome": report.outcome,
+                    "recommendation": report.recommendation,
+                    "freshness": report.freshness,
+                    "cache_issues": report.cache_issues,
+                    "explanations": report.explanations,
+                    "catalog_index_version": cached.index_version,
+                }))?
+            );
+        }
+    }
+    Ok(())
 }
 
 fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
@@ -6191,6 +6295,9 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Settings { command } => {
             run_settings_command(command)?;
+        }
+        Command::Catalog { command } => {
+            run_catalog_command(command)?;
         }
         Command::Update { command } => {
             run_update_command(command)?;
