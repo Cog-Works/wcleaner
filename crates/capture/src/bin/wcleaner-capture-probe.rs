@@ -8,6 +8,7 @@ use wcleaner_capture::{
     CaptureRecordProcessScope, CaptureSession, CaptureSessionConfig, CapturedChangeRecord,
     attach_post_capture_file_hashes, cancel_capture_session_state, captured_change_records,
     captured_change_records_with_exclusions, captured_change_records_with_options,
+    captured_process_instances,
 };
 
 #[derive(Parser)]
@@ -236,6 +237,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         captured_change_records(&recording.trace.events, &scope)
     };
     let hashed_records = attach_post_capture_file_hashes(&mut records);
+    let process_instances = captured_process_instances(&recording.trace.events);
+    let process_instances_with_image = process_instances
+        .iter()
+        .filter(|instance| instance.image_identity.is_some())
+        .count();
+    let process_instances_with_token_evidence = process_instances
+        .iter()
+        .filter(|instance| {
+            instance.process_token_elevation_type.is_some()
+                || instance.process_token_is_elevated.is_some()
+        })
+        .count();
     println!(
         "{}",
         serde_json::json!({
@@ -245,6 +258,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "trace_bytes": recording.trace_bytes,
             "paused_events_excluded": recording.paused_events_excluded,
             "event_count": recording.trace.events.len(),
+            "process_instance_count": process_instances.len(),
+            "process_instances_with_image": process_instances_with_image,
+            "process_instances_with_token_evidence": process_instances_with_token_evidence,
             "record_count": records.len(),
             "unfiltered_record_count": unfiltered_record_count,
             "excluded_records_removed": unfiltered_record_count.saturating_sub(records.len()),

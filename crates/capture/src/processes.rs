@@ -4,7 +4,7 @@ use crate::paths::normalize_path_identity;
 use crate::time::normalized_capture_system_time;
 use crate::types::{
     CaptureAttribution, CaptureEvent, CaptureInstanceCorrelation, CaptureProcessRootResolution,
-    KERNEL_PROCESS_PROVIDER, ProcessInstanceEvidence,
+    CapturedProcessInstance, KERNEL_PROCESS_PROVIDER, ProcessInstanceEvidence,
 };
 
 #[derive(Clone, Debug)]
@@ -331,6 +331,28 @@ impl ProcessInstanceTable {
     }
 }
 
+/// Exposes every uniquely observed process lifetime as immutable capture data.
+/// Processes already running before capture have no start event and therefore
+/// no instance; consumers must not infer their existence or role by guessing.
+pub fn captured_process_instances(events: &[CaptureEvent]) -> Vec<CapturedProcessInstance> {
+    ProcessInstanceTable::from_events(events)
+        .instances
+        .into_iter()
+        .map(|instance| CapturedProcessInstance {
+            process_id: instance.process_id,
+            sequence_number: instance.sequence_number,
+            image_identity: instance.image_path.as_deref().map(normalize_path_identity),
+            image_path: instance.image_path,
+            started_system_time: instance.started_system_time,
+            ended_system_time: instance.ended_system_time,
+            parent_process_id: instance.parent_process_id,
+            parent_sequence_number: instance.parent_sequence_number,
+            process_token_elevation_type: instance.process_token_elevation_type,
+            process_token_is_elevated: instance.process_token_is_elevated,
+        })
+        .collect()
+}
+
 fn process_token_privilege_differs(subject: &ProcessInstance, parent: &ProcessInstance) -> bool {
     (subject.process_token_elevation_type.is_some()
         && parent.process_token_elevation_type.is_some()
@@ -404,6 +426,62 @@ mod tests {
         assert_eq!(
             instance.started_system_time,
             "2026-12-13T20:30:20.100000000+00:00"
+        );
+    }
+
+    #[test]
+    fn captured_process_instances_expose_observed_lifetimes_as_data() {
+        let mut first_start = process_event(
+            1,
+            42,
+            9,
+            "2026-12-13T20:30:20.1+00:00",
+            "2026-12-13T20:30:20.2+00:00",
+        );
+        first_start.process_token_elevation_type = Some(1);
+        first_start.process_token_is_elevated = Some(false);
+        let events = vec![
+            first_start,
+            process_event(
+                2,
+                42,
+                9,
+                "2026-12-13T20:30:21.1+00:00",
+                "2026-12-13T20:30:21.2+00:00",
+            ),
+            process_event(
+                1,
+                42,
+                10,
+                "2026-12-13T20:30:30.1+00:00",
+                "2026-12-13T20:30:30.2+00:00",
+            ),
+        ];
+        let instances = captured_process_instances(&events);
+        assert_eq!(instances.len(), 2);
+        assert_eq!(instances[0].process_id, 42);
+        assert_eq!(instances[0].sequence_number, Some(9));
+        assert_eq!(
+            instances[0].image_identity.as_deref(),
+            Some(r"c:\fixture\app.exe")
+        );
+        assert_eq!(
+            instances[0].started_system_time,
+            "2026-12-13T20:30:20.100000000+00:00"
+        );
+        assert_eq!(
+            instances[0].ended_system_time.as_deref(),
+            Some("2026-12-13T20:30:21.100000000+00:00")
+        );
+        assert_eq!(instances[0].parent_process_id, Some(7));
+        assert_eq!(instances[0].parent_sequence_number, Some(1));
+        assert_eq!(instances[0].process_token_elevation_type, Some(1));
+        assert_eq!(instances[0].process_token_is_elevated, Some(false));
+        assert_eq!(instances[1].sequence_number, Some(10));
+        assert_eq!(instances[1].ended_system_time, None);
+        assert!(
+            instances.iter().all(|instance| instance.process_id != 7),
+            "parent processes without observed start events are data absence, not inferred instances"
         );
     }
 

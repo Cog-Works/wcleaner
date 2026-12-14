@@ -17,6 +17,7 @@ mod types;
 pub use error::CaptureError;
 pub use hashes::{POST_CAPTURE_FILE_SHA256_METADATA_KEY, attach_post_capture_file_hashes};
 pub use paths::{normalize_path_identity, registry_path_identity};
+pub use processes::captured_process_instances;
 pub use records::{
     captured_change_records, captured_change_records_with_exclusions,
     captured_change_records_with_options,
@@ -35,6 +36,6 @@ pub use types::{
     CaptureRecordProcessScope, CaptureRecordScope, CaptureRecording, CaptureResourceLimits,
     CaptureSessionConfig, CaptureSessionLifecycleEvent, CaptureSessionLifecycleKind,
     CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus, CapturedChangeRecord,
-    CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER, KERNEL_REGISTRY_PROVIDER,
-    ParsedCaptureTrace, ProcessInstanceEvidence,
+    CapturedProcessInstance, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER,
+    KERNEL_REGISTRY_PROVIDER, ParsedCaptureTrace, ProcessInstanceEvidence,
 };
