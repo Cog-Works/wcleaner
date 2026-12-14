@@ -2515,6 +2515,43 @@ pub enum RegistryDeleteError {
     Delete(String),
 }
 
+/// Current OS build number for update-manifest minimum-os evaluation.
+/// Uses ntdll RtlGetVersion because GetVersionExW reports compatibility
+/// version lies (build 9200) for unmanifested processes on modern Windows.
+/// Failure returns None rather than guessing.
+pub fn os_build_number() -> Option<u32> {
+    #[repr(C)]
+    struct RtlOsVersionInfo {
+        os_version_info_size: u32,
+        major_version: u32,
+        minor_version: u32,
+        build_number: u32,
+        platform_id: u32,
+        csd_version: [u16; 128],
+    }
+    type RtlGetVersion = unsafe extern "system" fn(*mut RtlOsVersionInfo) -> i32;
+    // SAFETY: GetModuleHandleW on the already-loaded ntdll never fails;
+    // the out buffer is a valid, correctly sized RTL_OSVERSIONINFOW.
+    unsafe {
+        let wide: Vec<u16> = "ntdll.dll ".encode_utf16().collect();
+        let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let name = windows_sys::s!("RtlGetVersion");
+        let symbol = windows_sys::Win32::System::LibraryLoader::GetProcAddress(module, name);
+        let symbol = symbol?;
+        let rtl_get_version: RtlGetVersion = std::mem::transmute(symbol);
+        let mut info: RtlOsVersionInfo = std::mem::zeroed();
+        info.os_version_info_size = std::mem::size_of::<RtlOsVersionInfo>() as u32;
+        if rtl_get_version(&mut info as *mut _) == 0 && info.build_number > 0 {
+            Some(info.build_number)
+        } else {
+            None
+        }
+    }
+}
+
 fn validate_registry_delete_path(key_path: &str) -> Result<(), RegistryDeleteError> {
     let normalized = key_path.replace('/', "\\").trim_matches('\\').to_string();
     let lower = normalized.to_ascii_lowercase();

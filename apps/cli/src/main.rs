@@ -44,6 +44,10 @@ enum Command {
         #[command(subcommand)]
         command: SettingsCommand,
     },
+    Update {
+        #[command(subcommand)]
+        command: UpdateCommand,
+    },
     Autoruns {
         #[command(subcommand)]
         command: AutorunsCommand,
@@ -320,6 +324,22 @@ impl ServiceStartTypeArg {
             Self::Disabled => wcleaner_windows::SERVICE_START_TYPE_DISABLED,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum UpdateCommand {
+    /// Check for product updates against a signed manifest. Never affects
+    /// offline use; network or manifest failures are reported, never fatal.
+    Check {
+        /// Manifest source: a local file path or an https URL.
+        #[arg(long)]
+        manifest: String,
+
+        /// Expected signer certificate thumbprint (40 hex chars). Required
+        /// until release signing infrastructure ships a baked-in pin.
+        #[arg(long)]
+        signer_thumbprint: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2298,6 +2318,92 @@ fn cli_error_class(code: u8) -> &'static str {
         EXIT_CANCELLED => "cancelled",
         _ => "operational_failure",
     }
+}
+
+fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
+    match command {
+        UpdateCommand::Check {
+            manifest,
+            signer_thumbprint,
+        } => {
+            if signer_thumbprint.len() != 40
+                || !signer_thumbprint
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(target_invalid(
+                    "--signer-thumbprint must be a 40-character hex sha1 thumbprint",
+                ));
+            }
+            let text = if manifest.starts_with("https://") {
+                let agent = ureq::Agent::config_builder()
+                    .timeout_global(Some(std::time::Duration::from_secs(15)))
+                    .build()
+                    .new_agent();
+                let mut response = agent.get(&manifest).call().map_err(|error| {
+                    operational_trace_error(format!("update manifest fetch failed: {error}"))
+                })?;
+                response
+                    .body_mut()
+                    .with_config()
+                    .limit(1024 * 1024 + 16)
+                    .read_to_string()
+                    .map_err(|error| {
+                        operational_trace_error(format!("update manifest read failed: {error}"))
+                    })?
+            } else if manifest.starts_with("http://") {
+                return Err(target_invalid("update manifest url must use https"));
+            } else {
+                std::fs::read_to_string(&manifest).map_err(|error| {
+                    target_invalid(format!("update manifest file unreadable: {error}"))
+                })?
+            };
+            let parsed = wcleaner_core::update::parse_update_manifest(&text)
+                .map_err(|error| target_invalid(format!("update manifest rejected: {error}")))?;
+            // Manifests use release-architecture tokens; Rust uses llvm
+            // target arch names.
+            let architecture = match std::env::consts::ARCH {
+                "x86_64" => "x64",
+                "aarch64" => "arm64",
+                other => other,
+            };
+            let outcome = wcleaner_core::update::evaluate_update(
+                &parsed,
+                env!("CARGO_PKG_VERSION"),
+                architecture,
+                &signer_thumbprint,
+                wcleaner_windows::os_build_number().unwrap_or(0),
+            )
+            .map_err(|error| target_invalid(format!("update evaluation failed: {error}")))?;
+            let json = match &outcome {
+                wcleaner_core::update::UpdateCheckOutcome::UpdateAvailable {
+                    version,
+                    size_bytes,
+                    release_notes_url,
+                } => serde_json::json!({
+                    "outcome": "update_available",
+                    "version": version,
+                    "size_bytes": size_bytes,
+                    "release_notes_url": release_notes_url,
+                    "current_version": env!("CARGO_PKG_VERSION"),
+                }),
+                wcleaner_core::update::UpdateCheckOutcome::AlreadyCurrent { current_version } => {
+                    serde_json::json!({
+                        "outcome": "already_current",
+                        "current_version": current_version,
+                    })
+                }
+                wcleaner_core::update::UpdateCheckOutcome::NoSuitablePackage => {
+                    serde_json::json!({
+                        "outcome": "no_suitable_package",
+                        "current_version": env!("CARGO_PKG_VERSION"),
+                    })
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&json)?);
+        }
+    }
+    Ok(())
 }
 
 fn run_settings_command(command: SettingsCommand) -> anyhow::Result<()> {
@@ -5579,6 +5685,9 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Settings { command } => {
             run_settings_command(command)?;
+        }
+        Command::Update { command } => {
+            run_update_command(command)?;
         }
         Command::Tools {
             command: ToolsCommand::List { match_patterns },
