@@ -170,6 +170,105 @@ impl ProcessInstanceTable {
             }
         }
     }
+
+    pub(crate) fn is_excluded_process(
+        &self,
+        attribution: &CaptureAttribution,
+        process_image_paths: &BTreeSet<String>,
+        process_image_names: &BTreeSet<String>,
+    ) -> bool {
+        if process_image_paths.is_empty() && process_image_names.is_empty() {
+            return false;
+        }
+        let Some(mut current_index) = self.attributed_instance_index(attribution) else {
+            return false;
+        };
+        let mut visited = BTreeSet::new();
+        loop {
+            if !visited.insert(current_index) {
+                return false;
+            }
+            let instance = &self.instances[current_index];
+            if let Some(image_identity) =
+                instance.image_path.as_deref().map(normalize_path_identity)
+            {
+                if process_image_paths.contains(&image_identity) {
+                    return true;
+                }
+                if let Some(file_name) = image_identity.rsplit('\\').next()
+                    && process_image_names.contains(file_name)
+                {
+                    return true;
+                }
+            }
+            let Some(parent_index) = self.parent_instance_index(instance) else {
+                return false;
+            };
+            current_index = parent_index;
+        }
+    }
+
+    fn attributed_instance_index(&self, attribution: &CaptureAttribution) -> Option<usize> {
+        let process_id = attribution.process_id?;
+        let evidence = attribution.process_instance.as_ref()?;
+        let candidates = self
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, instance)| instance.process_id == process_id)
+            .collect::<Vec<_>>();
+        if let Some(sequence_number) = evidence.sequence_number {
+            let exact = candidates
+                .iter()
+                .filter(|(_, instance)| instance.sequence_number == Some(sequence_number))
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>();
+            if exact.len() == 1 {
+                return exact[0].into();
+            }
+        }
+        let matching_evidence = candidates
+            .iter()
+            .filter(|(_, instance)| {
+                instance.started_system_time == evidence.started_system_time
+                    && instance.ended_system_time == evidence.ended_system_time
+            })
+            .map(|(index, _)| *index)
+            .collect::<Vec<_>>();
+        (matching_evidence.len() == 1).then(|| matching_evidence[0])
+    }
+
+    fn parent_instance_index(&self, instance: &ProcessInstance) -> Option<usize> {
+        let parent_process_id = instance.parent_process_id?;
+        let candidates = self
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, parent)| parent.process_id == parent_process_id)
+            .collect::<Vec<_>>();
+        if let Some(parent_sequence_number) = instance.parent_sequence_number {
+            let exact = candidates
+                .iter()
+                .filter(|(_, parent)| parent.sequence_number == Some(parent_sequence_number))
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>();
+            if exact.len() == 1 {
+                return exact[0].into();
+            }
+        }
+        let lifetime_matches = candidates
+            .iter()
+            .filter(|(_, parent)| {
+                parent.started_system_time <= instance.started_system_time
+                    && parent
+                        .ended_system_time
+                        .as_ref()
+                        .is_none_or(|ended| instance.started_system_time <= *ended)
+            })
+            .map(|(index, _)| *index)
+            .collect::<Vec<_>>();
+        (lifetime_matches.len() == 1).then(|| lifetime_matches[0])
+    }
 }
 
 #[cfg(test)]

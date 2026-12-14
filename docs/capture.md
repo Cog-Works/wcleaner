@@ -9,7 +9,7 @@ The crate exposes four groups of functionality:
 - ETW session lifecycle through `CaptureSession::start`, `CaptureSession::pause`, `CaptureSession::resume`, `CaptureSession::stop_and_parse`, and `CaptureSession::cancel`.
 - Journaled session-state inspection through `capture_session_state_path`, `inspect_capture_session_state`, and `cancel_capture_session_state`.
 - tracerpt XML parsing through `parse_tracerpt_xml_detailed`.
-- Data-record conversion through `captured_change_records`.
+- Data-record conversion through `captured_change_records` and monitor-exclusion filtering through `captured_change_records_with_exclusions`.
 - Optional post-capture file hashing through `attach_post_capture_file_hashes`.
 
 `CapturedChangeRecord` values contain normalized target identity, raw provider task/event-id evidence, operation classification, optional rename source identity, normalized event time, free-form metadata, and attribution evidence. Kernel registry tracerpt events normally leave `Task` numeric, so the parser uses the rendered opcode name (`OpenKey`, `SetValueKey`, and similar) as provider-task evidence when the task text is absent or zero. Registry mutation paths are resolved conservatively from explicit `KeyName` data when present, otherwise through successful open/create `KeyObject`/`BaseObject` handle identity observed in the same trace. Relative opens are resolved only when the base object already has a resolved path, and object-to-path identity is dropped when the observed open-handle count returns to zero so a later object-address reuse is not guessed. Mutations whose key object was opened before tracing, was never resolved, or was already closed are omitted rather than guessed. Attribution includes the executing process id plus, only when exactly one observed process lifetime matches, the process sequence number, image path, normalized image identity, exact process start/end times, and parent process evidence. Ambiguous, missing, or outside-lifetime evidence is represented explicitly by `CaptureInstanceCorrelation` instead of guessing.
@@ -17,6 +17,12 @@ The crate exposes four groups of functionality:
 Registry operation classification is deliberately asymmetric. A successful `CreateKey` event with new-key disposition (`1`) is key `Create`; an opened-existing disposition is not creation. `SetValueKey` is normally `Modify` because the event does not prove whether that value existed before capture. The one conservative exception is exact lifetime evidence: when the containing key, or an ancestor of it, was verifiably created earlier in the same capture, values written beneath it could not have pre-existed the capture and are classified as `Create`. Observed deletion of that created key or an ancestor removes the inference unless a later captured create re-establishes it; an unresolved delete-key event conservatively invalidates all currently inferred key creations because capture cannot prove which key was removed. All other value writes remain `Modify` and require review/revalidation.
 
 No record is an executable instruction. File paths, registry paths, value names, image paths, and parent relationships are serialized data only.
+
+## Monitor exclusions
+
+`CaptureRecordExclusions` is an optional record-conversion filter, not an ETW kernel filter. File and registry exclusion roots use normalized exact-or-descendant identity matching, so sibling names sharing a string prefix do not match. A file rename is excluded when either its destination or recoverable source identity is inside an excluded file subtree. Process exclusions accept exact normalized image paths or filename-only image names such as `cmd.exe`; an exact match excludes records attributed to that process and recursively excludes descendants when parent process-id/sequence evidence resolves unambiguously.
+
+Filtering is deliberately conservative. Records with missing process ids, no observed process start, missing event timestamps, outside-lifetime evidence, overlapping lifetimes, or unresolved ancestors are retained rather than guessed into an exclusion. Exclusions also do not change event capture, tracerpt XML content, lost-event accounting, or completeness: the raw ETL/XML artifacts can still contain system-wide events for the excluded process/path. They are a monitor noise/policy control for converted data records, not proof that excluded data was never written to raw capture artifacts. Consumers with privacy requirements must manage raw artifact retention explicitly.
 
 ## Post-capture file hash metadata
 
@@ -73,6 +79,15 @@ Cancellation run:
 
 Post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both real probe modes successfully: the normal run finalized as `complete` with zero lost events/buffers, 606 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions; the cancellation run remained `cancelled` with zero lost events/buffers, 734 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions.
 
+Monitor-exclusion validation on Windows Server 2022 x64 used a real ETW probe with increased test-harness buffering (256 KiB buffers, 32 minimum/128 maximum) and three synthetic subtrees:
+
+- completeness `complete`, zero lost events/buffers, status `finalized`, 7,367 parsed events, and 9,432,096 XML bytes;
+- before filtering there were 7 file records beneath `process-excluded` from a nested `powershell.exe -> wcleaner-capture-probe.exe` writer chain, 2 records beneath `path-excluded`, and 7 records beneath the `included` control subtree;
+- excluding filename `powershell.exe` plus the `path-excluded` file root removed exactly those 9 file-operation records plus the excluded directory-root record itself (10 total) while all 7 included control operations remained, including one post-capture hash;
+- the pre-created `process-excluded` directory record survived because it was created by the unexcluded parent before the excluded process started, confirming that process exclusion is evidence-based rather than a disguised path filter.
+
+Unit evidence additionally covers file/registry sibling-prefix boundaries, exact process image paths, recursive descendant exclusion, and conservative retention of unattributed records.
+
 Pause/resume validation on Windows Server 2022 x64 used a synchronized child process whose lifetime began before the pause and continued after resume:
 
 - completeness `complete`, zero lost events/buffers, status `finalized`, and exactly two journaled lifecycle boundaries (`pause` then `resume`);
@@ -91,4 +106,5 @@ Pause/resume validation on Windows Server 2022 x64 used a synchronized child pro
 - Volume normalization maps DOS drive devices such as `\Device\HarddiskVolumeN` to drive-qualified identities where Windows exposes the mapping. Unmapped devices, mount points, and removable-media edge cases require additional VM qualification.
 - Pause boundaries have nanosecond-precision wall-clock timestamps, but ETW timestamp ordering is still subject to kernel clock granularity and buffered-event ordering. Boundary events are therefore excluded conservatively rather than exact-cut guarantees.
 - Pausing reduces active capture and raw paused-interval data, but pause/resume creates additional ETL artifacts and tracerpt input size; resource limits still apply to the merged exported XML.
+- Exclusions are conversion-time filters only; they do not prevent raw system-wide ETW artifacts from containing excluded process/path events. Product deletion/minimization of raw artifacts and user-facing exclusion options remain product-lane decisions.
 - No product CLI/engine/workflow integration is included here; that remains a separate lane.

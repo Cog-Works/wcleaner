@@ -6,8 +6,8 @@ use crate::paths::{
 use crate::processes::ProcessInstanceTable;
 use crate::time::normalized_capture_system_time;
 use crate::types::{
-    CaptureEvent, CaptureOperation, CaptureRecordScope, CapturedChangeRecord, CapturedTarget,
-    KERNEL_FILE_PROVIDER, KERNEL_REGISTRY_PROVIDER,
+    CaptureEvent, CaptureOperation, CaptureRecordExclusions, CaptureRecordScope,
+    CapturedChangeRecord, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_REGISTRY_PROVIDER,
 };
 
 pub fn captured_change_records(
@@ -15,6 +15,99 @@ pub fn captured_change_records(
     scope: &CaptureRecordScope,
 ) -> Vec<CapturedChangeRecord> {
     let process_instances = ProcessInstanceTable::from_events(events);
+    captured_change_records_with_process_instances(events, scope, &process_instances)
+}
+
+pub fn captured_change_records_with_exclusions(
+    events: &[CaptureEvent],
+    scope: &CaptureRecordScope,
+    exclusions: &CaptureRecordExclusions,
+) -> Vec<CapturedChangeRecord> {
+    let process_instances = ProcessInstanceTable::from_events(events);
+    let records = captured_change_records_with_process_instances(events, scope, &process_instances);
+    if exclusions.file_roots.is_empty()
+        && exclusions.registry_roots.is_empty()
+        && exclusions.process_image_paths.is_empty()
+        && exclusions.process_image_names.is_empty()
+    {
+        return records;
+    }
+    let file_roots = exclusions
+        .file_roots
+        .iter()
+        .map(|root| normalize_path_identity(&root.display().to_string()))
+        .collect::<BTreeSet<_>>();
+    let registry_roots = exclusions
+        .registry_roots
+        .iter()
+        .map(|root| registry_path_identity(root))
+        .collect::<BTreeSet<_>>();
+    let process_image_paths = exclusions
+        .process_image_paths
+        .iter()
+        .map(|path| normalize_path_identity(&path.display().to_string()))
+        .collect::<BTreeSet<_>>();
+    let process_image_names = exclusions
+        .process_image_names
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect::<BTreeSet<_>>();
+    records
+        .into_iter()
+        .filter(|record| {
+            !target_is_excluded(record, &file_roots, &registry_roots)
+                && !process_instances.is_excluded_process(
+                    &record.attribution,
+                    &process_image_paths,
+                    &process_image_names,
+                )
+        })
+        .collect()
+}
+
+fn target_is_excluded(
+    record: &CapturedChangeRecord,
+    file_roots: &BTreeSet<String>,
+    registry_roots: &BTreeSet<String>,
+) -> bool {
+    let file_identity_is_excluded = |identity: &str| {
+        file_roots
+            .iter()
+            .any(|root| relative_path_identity(identity, root).is_some())
+    };
+    let registry_identity_is_excluded = |identity: &str| {
+        registry_roots
+            .iter()
+            .any(|root| strip_registry_root(identity, root).is_some())
+    };
+    if record
+        .source_normalized_path
+        .as_deref()
+        .is_some_and(file_identity_is_excluded)
+    {
+        return true;
+    }
+    match &record.target {
+        CapturedTarget::File {
+            normalized_path, ..
+        } => file_identity_is_excluded(normalized_path),
+        CapturedTarget::RegistryKey {
+            normalized_key_path,
+            ..
+        }
+        | CapturedTarget::RegistryValue {
+            normalized_key_path,
+            ..
+        } => registry_identity_is_excluded(normalized_key_path),
+    }
+}
+
+fn captured_change_records_with_process_instances(
+    events: &[CaptureEvent],
+    scope: &CaptureRecordScope,
+    process_instances: &ProcessInstanceTable,
+) -> Vec<CapturedChangeRecord> {
     let file_root_identity = scope
         .file_root
         .as_ref()
@@ -723,6 +816,193 @@ mod tests {
             r"hkusers\s-1\software\fixture2\child",
             &created
         ));
+    }
+
+    #[test]
+    fn file_and_registry_exclusions_use_identity_boundaries() {
+        let events = vec![
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 30,
+                task: "Create".into(),
+                file_name: Some(r"C:\Fixture\Excluded\file.txt".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 30,
+                task: "Create".into(),
+                file_name: Some(r"C:\Fixture\Included\file.txt".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 30,
+                task: "Create".into(),
+                file_name: Some(r"C:\Fixture\ExcludedSibling\file.txt".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_REGISTRY_PROVIDER.into(),
+                event_id: 5,
+                status: Some(0),
+                key_name: Some(r"\Registry\Machine\Software\Excluded\Child".into()),
+                value_name: Some("Value".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_REGISTRY_PROVIDER.into(),
+                event_id: 5,
+                status: Some(0),
+                key_name: Some(r"\Registry\Machine\Software\Included".into()),
+                value_name: Some("Value".into()),
+                ..CaptureEvent::default()
+            },
+        ];
+        let records = captured_change_records_with_exclusions(
+            &events,
+            &CaptureRecordScope::default(),
+            &CaptureRecordExclusions {
+                file_roots: vec![PathBuf::from(r"C:\Fixture\Excluded")],
+                registry_roots: vec![r"hklm\software\excluded".into()],
+                ..CaptureRecordExclusions::default()
+            },
+        );
+        let file_paths = records
+            .iter()
+            .filter_map(|record| match &record.target {
+                CapturedTarget::File {
+                    normalized_path, ..
+                } => Some(normalized_path.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            file_paths,
+            vec![
+                r"c:\fixture\included\file.txt",
+                r"c:\fixture\excludedsibling\file.txt"
+            ]
+        );
+        let registry_paths = records
+            .iter()
+            .filter_map(|record| match &record.target {
+                CapturedTarget::RegistryValue {
+                    normalized_key_path,
+                    ..
+                } => Some(normalized_key_path.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(registry_paths, vec![r"hklm\software\included"]);
+    }
+
+    #[test]
+    fn process_exclusion_includes_unambiguous_descendant_processes() {
+        let events = vec![
+            detailed_process_start(
+                42,
+                9,
+                7,
+                1,
+                r"C:\Windows\System32\cmd.exe",
+                "2026-12-13T20:30:20.1+00:00",
+            ),
+            detailed_process_start(
+                43,
+                10,
+                42,
+                9,
+                r"C:\Fixture\app.exe",
+                "2026-12-13T20:30:21.1+00:00",
+            ),
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 30,
+                system_time: Some("2026-12-13T20:30:25Z".into()),
+                process_id: Some(43),
+                task: "Create".into(),
+                file_name: Some(r"C:\Fixture\child-output.txt".into()),
+                ..CaptureEvent::default()
+            },
+        ];
+        assert!(
+            captured_change_records_with_exclusions(
+                &events,
+                &CaptureRecordScope::default(),
+                &CaptureRecordExclusions {
+                    process_image_names: vec!["cmd.exe".into()],
+                    ..CaptureRecordExclusions::default()
+                },
+            )
+            .is_empty()
+        );
+        assert!(
+            captured_change_records_with_exclusions(
+                &events,
+                &CaptureRecordScope::default(),
+                &CaptureRecordExclusions {
+                    process_image_paths: vec![PathBuf::from(r"C:\Windows\System32\cmd.exe")],
+                    ..CaptureRecordExclusions::default()
+                },
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            captured_change_records_with_exclusions(
+                &events,
+                &CaptureRecordScope::default(),
+                &CaptureRecordExclusions {
+                    process_image_names: vec!["other.exe".into()],
+                    ..CaptureRecordExclusions::default()
+                },
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn process_exclusion_conservatively_retains_unattributed_records() {
+        let events = vec![CaptureEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            process_id: Some(43),
+            task: "Create".into(),
+            file_name: Some(r"C:\Fixture\child-output.txt".into()),
+            ..CaptureEvent::default()
+        }];
+        let records = captured_change_records_with_exclusions(
+            &events,
+            &CaptureRecordScope::default(),
+            &CaptureRecordExclusions {
+                process_image_names: vec!["cmd.exe".into()],
+                ..CaptureRecordExclusions::default()
+            },
+        );
+        assert_eq!(records.len(), 1);
+    }
+
+    fn detailed_process_start(
+        process_id: u32,
+        sequence_number: u64,
+        parent_process_id: u32,
+        parent_sequence_number: u64,
+        image_name: &str,
+        time: &str,
+    ) -> CaptureEvent {
+        CaptureEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 1,
+            system_time: Some(time.into()),
+            subject_process_id: Some(process_id),
+            parent_process_id: Some(parent_process_id),
+            process_sequence_number: Some(sequence_number),
+            parent_process_sequence_number: Some(parent_sequence_number),
+            process_create_time: Some(time.into()),
+            image_name: Some(image_name.into()),
+            ..CaptureEvent::default()
+        }
     }
 
     fn registry_open(
