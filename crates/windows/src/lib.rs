@@ -2533,7 +2533,7 @@ pub fn os_build_number() -> Option<u32> {
     // SAFETY: GetModuleHandleW on the already-loaded ntdll never fails;
     // the out buffer is a valid, correctly sized RTL_OSVERSIONINFOW.
     unsafe {
-        let wide: Vec<u16> = "ntdll.dll ".encode_utf16().collect();
+        let wide: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
         let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide.as_ptr());
         if module.is_null() {
             return None;
