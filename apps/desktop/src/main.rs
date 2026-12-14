@@ -1168,6 +1168,21 @@ fn execute_hunter_uninstall(pid: u32) -> Result<String, String> {
     execute_vendor_uninstall_entry(&entry)
 }
 
+thread_local! {
+    static FONT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Scale a base font size by the validated UI settings factor. The factor is
+/// set once on the UI thread at startup and never mutated afterwards, so view
+/// closures can read it freely.
+fn scaled_font(base: f64) -> f32 {
+    FONT_SCALE.with(|scale| (base * scale.get()) as f32)
+}
+
+fn set_font_scale(factor: f64) {
+    FONT_SCALE.with(|scale| scale.set(factor));
+}
+
 /// Shell chrome palette (content background, navigation background,
 /// navigation text, card background) driven by the validated UI settings.
 /// High contrast uses pure black/white with maximum luminance separation.
@@ -1242,6 +1257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let offset = cx.ui.signal(0.);
 
             let ui_settings = wcleaner_core::settings::load_settings();
+            set_font_scale(ui_settings.font_scale);
             let palette = palette_for(ui_settings.theme);
             let module = cx
                 .ui
@@ -1309,7 +1325,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .w_full()
                         .px(10.)
                         .py(7.)
-                        .child(text("Refresh inventory").text_size(14.))
+                        .child(text("Refresh inventory").text_size(scaled_font(14.)))
                         .on_click(move || {
                             start_desktop_inventory_load(
                                 &refresh_pool,
@@ -1325,7 +1341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .w_full()
                         .px(10.)
                         .py(7.)
-                        .child(text("Cancel scan").text_size(14.))
+                        .child(text("Cancel scan").text_size(scaled_font(14.)))
                         .on_click(move || {
                             if !cancel_running.with_untracked(|running| *running) {
                                 return;
@@ -1355,7 +1371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .px(10.)
                         .py(7.)
                         .disabled(true)
-                        .child(text("Refresh unavailable").text_size(14.))
+                        .child(text("Refresh unavailable").text_size(scaled_font(14.)))
                 }
             };
 
@@ -1811,7 +1827,7 @@ fn trace_logs_list(
                 .p(8.)
                 .gap(4.)
                 .bg(rgb(palette.card_bg))
-                .child(text(entry.display_name).text_size(16.))
+                .child(text(entry.display_name).text_size(scaled_font(16.)))
                 .child(
                     text(format!(
                         "{} · {} records · automatic {} · review {} · blocked {}",
@@ -1821,7 +1837,7 @@ fn trace_logs_list(
                         entry.review_records,
                         entry.blocked_records
                     ))
-                    .text_size(13.),
+                    .text_size(scaled_font(13.)),
                 )
                 .child(row().gap(10.).items_center().child({
                     // Two-click destructive consent armed on the exact log
@@ -1843,7 +1859,7 @@ fn trace_logs_list(
                                 } else {
                                     "Uninstall traced program"
                                 })
-                                .text_size(13.),
+                                .text_size(scaled_font(13.)),
                             )
                             .on_click(move || {
                                 let id = log_id_click.clone();
@@ -1866,7 +1882,7 @@ fn trace_logs_list(
                             .px(10.)
                             .py(5.)
                             .disabled(true)
-                            .child(text("Uninstall traced program").text_size(13.))
+                            .child(text("Uninstall traced program").text_size(scaled_font(13.)))
                     }
                 }))
         })
@@ -1924,14 +1940,14 @@ fn browser_privacy_list(
                                 "{} · {} · {}",
                                 entry.browser, entry.profile_id, entry.category
                             ))
-                            .text_size(15.),
+                            .text_size(scaled_font(15.)),
                         )
                         .child(
                             text(format!(
                                 "{} entries · reclaimable {} bytes · {} · {}",
                                 entry.entries, entry.reclaimable_bytes, running_note, entry.path
                             ))
-                            .text_size(12.),
+                            .text_size(scaled_font(12.)),
                         ),
                 )
                 .child({
@@ -1955,7 +1971,7 @@ fn browser_privacy_list(
                                 } else {
                                     "Clean"
                                 })
-                                .text_size(13.),
+                                .text_size(scaled_font(13.)),
                             )
                             .on_click(move || {
                                 let key = arm_key.clone();
@@ -1987,7 +2003,7 @@ fn browser_privacy_list(
                             .px(10.)
                             .py(5.)
                             .disabled(true)
-                            .child(text("Clean").text_size(13.))
+                            .child(text("Clean").text_size(scaled_font(13.)))
                     }
                 })
         })
@@ -2018,7 +2034,7 @@ fn module_navigation(
         .gap(8.)
         .bg(rgb(palette.nav_bg))
         .text_color(rgb(palette.nav_text))
-        .child(text("WCleaner").text_size(24.))
+        .child(text("WCleaner").text_size(scaled_font(24.)))
         .child(nav_button(
             selected.clone(),
             DesktopModule::Programs,
@@ -2082,7 +2098,7 @@ fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: &'s
         .w_full()
         .px(10.)
         .py(7.)
-        .child(text(label).text_size(15.))
+        .child(text(label).text_size(scaled_font(15.)))
         .on_click(move || {
             selected.set(module.clone());
         })
@@ -2094,9 +2110,9 @@ fn module_shell(title: &'static str, query: Signal<String>, status: &str, conten
         .h_full()
         .p(16.)
         .gap(12.)
-        .child(text(title).text_size(24.))
+        .child(text(title).text_size(scaled_font(24.)))
         .child(text_input("Search", query).w(420.))
-        .child(text(status.to_string()).text_size(12.))
+        .child(text(status.to_string()).text_size(scaled_font(12.)))
         .child(content)
 }
 
@@ -2150,7 +2166,7 @@ fn inventory_list_filtered(
                     button()
                         .px(10.)
                         .py(5.)
-                        .child(text("Export HTML").text_size(13.))
+                        .child(text("Export HTML").text_size(scaled_font(13.)))
                         .on_click(move || {
                             let rows = wcleaner_exporters::inventory_rows(&export_entries);
 
@@ -2237,7 +2253,7 @@ fn inventory_list_filtered(
                                     } else {
                                         "Uninstall"
                                     })
-                                    .text_size(13.),
+                                    .text_size(scaled_font(13.)),
                                 )
                                 .on_click(move || {
                                     let row_id_click = row_id.clone();
@@ -2323,7 +2339,7 @@ fn browser_extensions_list(
                                     .clone()
                                     .unwrap_or_else(|| entry.extension_id.clone()),
                             )
-                            .text_size(15.),
+                            .text_size(scaled_font(15.)),
                         )
                         .child(
                             text(format!(
@@ -2335,7 +2351,7 @@ fn browser_extensions_list(
                                     .unwrap_or_else(|| entry.profile_id.clone()),
                                 entry.version.clone().unwrap_or_default()
                             ))
-                            .text_size(12.),
+                            .text_size(scaled_font(12.)),
                         ),
                 )
                 .child(
@@ -2347,7 +2363,7 @@ fn browser_extensions_list(
                         "Disabled"
                     })
                     .w(90.)
-                    .text_size(13.),
+                    .text_size(scaled_font(13.)),
                 );
             // Two-click destructive consent, same as Programs rows; removal is
             // only offered for Firefox entries because Chromium Secure
@@ -2368,7 +2384,7 @@ fn browser_extensions_list(
                             } else {
                                 "Remove"
                             })
-                            .text_size(13.),
+                            .text_size(scaled_font(13.)),
                         )
                         .on_click(move || {
                             let row_id_click = row_id.clone();
@@ -2577,13 +2593,13 @@ fn junk_files_list(
                 column()
                     .w_full()
                     .gap(2.)
-                    .child(text(candidate.path).text_size(14.))
+                    .child(text(candidate.path).text_size(scaled_font(14.)))
                     .child(
                         text(format!(
                             "{} · logical {} bytes · reclaimable {} bytes",
                             disposition, candidate.logical_bytes, candidate.reclaimable_bytes
                         ))
-                        .text_size(12.),
+                        .text_size(scaled_font(12.)),
                     ),
             )
         })
@@ -2626,7 +2642,7 @@ fn junk_files_list(
                         } else {
                             format!("Clean {target_count} eligible file(s)")
                         })
-                        .text_size(13.),
+                        .text_size(scaled_font(13.)),
                     )
                     .on_click(move || {
                         let seed_now = seed_click.clone();
@@ -2646,7 +2662,7 @@ fn junk_files_list(
                         );
                     })
             } else {
-                text("Execution unavailable: inventory worker offline").text_size(12.)
+                text("Execution unavailable: inventory worker offline").text_size(scaled_font(12.))
             }
         })
         .children_vec(rows)
@@ -2683,7 +2699,7 @@ fn backup_list(
                     column()
                         .w_full()
                         .gap(2.)
-                        .child(text(backup.source.clone()).text_size(15.))
+                        .child(text(backup.source.clone()).text_size(scaled_font(15.)))
                         .child(
                             text(format!(
                                 "{} · {} · {} · operation {}",
@@ -2692,10 +2708,14 @@ fn backup_list(
                                 backup.verification.clone(),
                                 backup.operation_id.clone()
                             ))
-                            .text_size(12.),
+                            .text_size(scaled_font(12.)),
                         ),
                 )
-                .child(text(backup.backup_id.clone()).w(220.).text_size(12.))
+                .child(
+                    text(backup.backup_id.clone())
+                        .w(220.)
+                        .text_size(scaled_font(12.)),
+                )
                 .child({
                     // Two-click destructive consent: restore overwrites the
                     // live target with backed-up state, so the first click
@@ -2716,7 +2736,7 @@ fn backup_list(
                                 } else {
                                     "Restore"
                                 })
-                                .text_size(13.),
+                                .text_size(scaled_font(13.)),
                             )
                             .on_click(move || {
                                 let row_id = row_for_click.backup_id.clone();
@@ -2740,7 +2760,7 @@ fn backup_list(
                             .px(10.)
                             .py(5.)
                             .disabled(true)
-                            .child(text("Restore").text_size(13.))
+                            .child(text("Restore").text_size(scaled_font(13.)))
                     }
                 })
         })
@@ -2786,13 +2806,13 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
                     column()
                         .w_full()
                         .gap(2.)
-                        .child(text(tool.spec.name).text_size(15.))
+                        .child(text(tool.spec.name).text_size(scaled_font(15.)))
                         .child(
                             text(format!(
                                 "{} · {}",
                                 tool.availability_detail, tool.spec.side_effect
                             ))
-                            .text_size(12.),
+                            .text_size(scaled_font(12.)),
                         ),
                 )
                 .child(
@@ -2892,14 +2912,14 @@ fn autoruns_list(
 
     let mut rows = Vec::new();
 
-    rows.push(text("Startup entries").text_size(15.));
+    rows.push(text("Startup entries").text_size(scaled_font(15.)));
 
     rows.extend(filtered.into_iter().map(|entry| {
         let toggleable = entry.registry_view.is_some();
         let enabled = entry.enabled;
         let enabled_text = text(if enabled { "Enabled" } else { "Disabled" })
             .w(90.)
-            .text_size(13.);
+            .text_size(scaled_font(13.));
         let base = row()
             .w_full()
             .px(10.)
@@ -2910,14 +2930,14 @@ fn autoruns_list(
                 column()
                     .w_full()
                     .gap(2.)
-                    .child(text(entry.name.clone()).text_size(15.))
+                    .child(text(entry.name.clone()).text_size(scaled_font(15.)))
                     .child(
                         text(if let Some(publisher) = entry.publisher.clone() {
                             format!("{publisher} · {}", entry.command)
                         } else {
                             entry.command.clone()
                         })
-                        .text_size(12.),
+                        .text_size(scaled_font(12.)),
                     ),
             )
             .child(enabled_text);
@@ -2927,7 +2947,10 @@ fn autoruns_list(
                 button()
                     .px(10.)
                     .py(5.)
-                    .child(text(if enabled { "Disable" } else { "Enable" }).text_size(13.))
+                    .child(
+                        text(if enabled { "Disable" } else { "Enable" })
+                            .text_size(scaled_font(13.)),
+                    )
                     .on_click(move || {
                         spawn_autoruns_operation(
                             &exec,
@@ -2948,7 +2971,7 @@ fn autoruns_list(
         }
     }));
 
-    rows.push(text("Services").text_size(15.));
+    rows.push(text("Services").text_size(scaled_font(15.)));
 
     rows.extend(filtered_services.into_iter().map(|entry| {
         let protected = wcleaner_windows::service_protection_reason(&entry.name).is_some();
@@ -2962,7 +2985,7 @@ fn autoruns_list(
                 column()
                     .w_full()
                     .gap(2.)
-                    .child(text(entry.display_name.clone()).text_size(15.))
+                    .child(text(entry.display_name.clone()).text_size(scaled_font(15.)))
                     .child(
                         text(format!(
                             "{} · {} · {} · {}",
@@ -2974,7 +2997,7 @@ fn autoruns_list(
                             entry.start_mode,
                             entry.path_name.clone().unwrap_or_default()
                         ))
-                        .text_size(12.),
+                        .text_size(scaled_font(12.)),
                     ),
             )
             .child(
@@ -2984,7 +3007,7 @@ fn autoruns_list(
                     entry.state.clone()
                 })
                 .w(120.)
-                .text_size(13.),
+                .text_size(scaled_font(13.)),
             );
         // Start-type cycling: each click moves one step towards a safer or
         // more available configuration through the journaled engine.
@@ -3019,7 +3042,7 @@ fn autoruns_list(
                 button()
                     .px(10.)
                     .py(5.)
-                    .child(text(caption).text_size(13.))
+                    .child(text(caption).text_size(scaled_font(13.)))
                     .on_click(move || {
                         let entry_operation = entry_for_click.clone();
                         let caption_text = caption_owned.clone();
@@ -3038,7 +3061,7 @@ fn autoruns_list(
         }
     }));
 
-    rows.push(text("Scheduled tasks").text_size(15.));
+    rows.push(text("Scheduled tasks").text_size(scaled_font(15.)));
 
     rows.extend(filtered_tasks.into_iter().map(|entry| {
         let protected =
@@ -3054,14 +3077,14 @@ fn autoruns_list(
                 column()
                     .w_full()
                     .gap(2.)
-                    .child(text(entry.task_name.clone()).text_size(15.))
+                    .child(text(entry.task_name.clone()).text_size(scaled_font(15.)))
                     .child(
                         text(format!(
                             "{} · {}",
                             entry.task_path,
                             entry.author.clone().unwrap_or_default()
                         ))
-                        .text_size(12.),
+                        .text_size(scaled_font(12.)),
                     ),
             )
             .child(
@@ -3071,7 +3094,7 @@ fn autoruns_list(
                     entry.state.clone()
                 })
                 .w(120.)
-                .text_size(13.),
+                .text_size(scaled_font(13.)),
             );
         let disabled = entry.state.to_ascii_lowercase().contains("disabled");
         if let Some(exec) = exec.clone().filter(|_| !protected) {
@@ -3080,7 +3103,10 @@ fn autoruns_list(
                 button()
                     .px(10.)
                     .py(5.)
-                    .child(text(if disabled { "Enable" } else { "Disable" }).text_size(13.))
+                    .child(
+                        text(if disabled { "Enable" } else { "Disable" })
+                            .text_size(scaled_font(13.)),
+                    )
                     .on_click(move || {
                         let entry_operation = entry_for_click.clone();
                         spawn_autoruns_operation(
@@ -3183,14 +3209,14 @@ fn hunter_windows_list(
                     column()
                         .w_full()
                         .gap(2.)
-                        .child(text(entry.title).text_size(15.))
+                        .child(text(entry.title).text_size(scaled_font(15.)))
                         .child(
                             text(
                                 entry
                                     .process_path
                                     .unwrap_or_else(|| "process path unavailable".into()),
                             )
-                            .text_size(12.),
+                            .text_size(scaled_font(12.)),
                         ),
                 )
                 .child(
@@ -3204,7 +3230,7 @@ fn hunter_windows_list(
                         matches
                     })
                     .w(220.)
-                    .text_size(12.),
+                    .text_size(scaled_font(12.)),
                 )
                 .child({
                     // Two-click destructive consent armed on the exact pid;
@@ -3228,7 +3254,7 @@ fn hunter_windows_list(
                                 } else {
                                     "Uninstall"
                                 })
-                                .text_size(13.),
+                                .text_size(scaled_font(13.)),
                             )
                             .on_click(move || {
                                 let key = arm_key.clone();
@@ -3250,7 +3276,7 @@ fn hunter_windows_list(
                             .px(10.)
                             .py(5.)
                             .disabled(true)
-                            .child(text("Uninstall").text_size(13.))
+                            .child(text("Uninstall").text_size(scaled_font(13.)))
                     }
                 })
         })
@@ -3305,10 +3331,14 @@ fn windows_apps_list(
                     column()
                         .w_full()
                         .gap(2.)
-                        .child(text(entry.name.clone()).text_size(15.))
-                        .child(text(entry.package_full_name.clone()).text_size(12.)),
+                        .child(text(entry.name.clone()).text_size(scaled_font(15.)))
+                        .child(text(entry.package_full_name.clone()).text_size(scaled_font(12.))),
                 )
-                .child(text(entry.version.clone()).w(110.).text_size(12.))
+                .child(
+                    text(entry.version.clone())
+                        .w(110.)
+                        .text_size(scaled_font(12.)),
+                )
                 .child(
                     text(if entry.non_removable {
                         "Protected"
@@ -3318,7 +3348,7 @@ fn windows_apps_list(
                         "Removable metadata"
                     })
                     .w(130.)
-                    .text_size(12.),
+                    .text_size(scaled_font(12.)),
                 );
             // Two-click destructive consent, same as the other modules.
             if let Some(exec) = exec.clone().filter(|_| removable) {
@@ -3337,7 +3367,7 @@ fn windows_apps_list(
                             } else {
                                 "Remove"
                             })
-                            .text_size(13.),
+                            .text_size(scaled_font(13.)),
                         )
                         .on_click(move || {
                             let row_id_click = row_id.clone();
@@ -3426,7 +3456,7 @@ fn operation_history_list(
                     column()
                         .w_full()
                         .gap(2.)
-                        .child(text(entry.operation_id).text_size(15.))
+                        .child(text(entry.operation_id).text_size(scaled_font(15.)))
                         .child(
                             text(format!(
                                 "{} · {} · {} items",
@@ -3434,16 +3464,16 @@ fn operation_history_list(
                                 entry.account_scope,
                                 entry.items.len()
                             ))
-                            .text_size(12.),
+                            .text_size(scaled_font(12.)),
                         )
-                        .child(text(format!("states: {state_summary}")).text_size(11.))
-                        .child(text(format!("items: {item_preview}")).text_size(11.)),
+                        .child(text(format!("states: {state_summary}")).text_size(scaled_font(11.)))
+                        .child(text(format!("items: {item_preview}")).text_size(scaled_font(11.))),
                 )
-                .child(text(entry.state).w(120.).text_size(12.))
+                .child(text(entry.state).w(120.).text_size(scaled_font(12.)))
                 .child(
                     text(format!("updated {}", entry.updated_epoch_seconds))
                         .w(150.)
-                        .text_size(12.),
+                        .text_size(scaled_font(12.)),
                 )
         })
         .collect::<Vec<_>>();
