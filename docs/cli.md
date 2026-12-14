@@ -149,6 +149,12 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
   `Automatic` records. `Modify`/`Delete`/`Rename` records of pre-existing state
   are never executed in any mode.
 
+- Post-execution residue verification: every executed target is re-checked on
+  the live machine after the run; `post_execution_residues` lists any that
+  still exist (for example locked files deferred for restart), with registry
+  verification errors conservatively reported as residues rather than assumed
+  gone. Verified live: clean run reported `residue_count: 0`.
+
 Still unverified: real captured installer traces (pending the production
 capture crate) and desktop-UI surfacing of trace logs.
 
