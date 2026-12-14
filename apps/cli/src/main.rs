@@ -2974,7 +2974,7 @@ fn apply_staged_update(
         if let Err(error) = std::fs::create_dir_all(&rollback_root) {
             snapshot_error = Some(format!("rollback directory creation failed: {error}"));
         } else {
-            let mut hashes: Vec<(String, String, u32, Option<String>)> = Vec::new();
+            let mut hashes: Vec<(String, String, u32, Option<String>, u64, u64)> = Vec::new();
             // Directory fidelity: attributes, security descriptors, and
             // timestamps for every directory including the install root,
             // exactly as for files: (rel, attrs, sd_hex, modified, accessed),
@@ -3173,7 +3173,19 @@ fn apply_staged_update(
                                                             .map(|b| format!("{b:02x}"))
                                                             .collect::<String>()
                                                     });
-                                            hashes.push((rel, hex, file_attrs, sd_hex));
+                                                                                        let src_meta = std::fs::symlink_metadata(&path).ok();
+                                            let nanos_of = |result: std::io::Result<std::time::SystemTime>| {
+                                                result
+                                                    .ok()
+                                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                                    .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+                                                    .unwrap_or(0)
+                                            };
+                                            let (fmod, facc) = match &src_meta {
+                                                Some(m) => (nanos_of(m.modified()), nanos_of(m.accessed())),
+                                                None => (0, 0),
+                                            };
+                                            hashes.push((rel, hex, file_attrs, sd_hex, fmod, facc));
                                         }
                                     }
                                     Err(error) => {
@@ -3198,9 +3210,14 @@ fn apply_staged_update(
             if snapshot_error.is_none() {
                 let mut manifest: Vec<serde_json::Value> = hashes
                     .iter()
-                    .map(|(rel, hex, attrs, sd)| {
-                        let mut entry =
-                            serde_json::json!({"path": rel, "sha256": hex, "attributes": attrs});
+                    .map(|(rel, hex, attrs, sd, fmod, facc)| {
+                        let mut entry = serde_json::json!({
+                            "path": rel,
+                            "sha256": hex,
+                            "attributes": attrs,
+                            "modified_ns": fmod,
+                            "accessed_ns": facc,
+                        });
                         if let Some(sd_hex) = sd {
                             entry["security_descriptor"] = serde_json::json!(sd_hex);
                         }
@@ -3231,7 +3248,7 @@ fn apply_staged_update(
                 // Honest ACL degradation: count files whose security descriptor
                 // could not be captured. The snapshot is still restorable, but
                 // the operator must know ACL fidelity is partial rather than exact.
-                acl_uncaptured = hashes.iter().filter(|(_, _, _, sd)| sd.is_none()).count()
+                acl_uncaptured = hashes.iter().filter(|(_, _, _, sd, _, _)| sd.is_none()).count()
                     + snapshot_dirs
                         .iter()
                         .filter(|(_, _, sd, _, _)| sd.is_none())
@@ -3346,6 +3363,59 @@ fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<
         file.sync_all()?;
     }
     std::fs::rename(&tmp, path)
+}
+
+fn apply_file_times_from_manifest(
+    integrity: &[serde_json::Value],
+    rel: &str,
+    target: &std::path::Path,
+) -> anyhow::Result<()> {
+    // File timestamp fidelity comes from the integrity manifest (nanosecond
+    // precision captured at snapshot time), never from the snapshot copy's own
+    // metadata, which copy semantics may have perturbed. Missing keys mean the
+    // snapshot predates file-time fidelity and are skipped. Application is
+    // fail-closed: a file whose times cannot be restored is not exact.
+    let Some(entry) = integrity
+        .iter()
+        .find(|e| e.get("path").and_then(|v| v.as_str()) == Some(rel))
+    else {
+        return Ok(());
+    };
+    let mod_ns = entry
+        .get("modified_ns")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let acc_ns = entry
+        .get("accessed_ns")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if mod_ns == 0 && acc_ns == 0 {
+        return Ok(());
+    }
+    let to_time =
+        |ns: u64| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns));
+    let (Some(mod_t), Some(acc_t)) = (to_time(mod_ns), to_time(acc_ns)) else {
+        return Ok(());
+    };
+    let times = std::fs::FileTimes::new()
+        .set_modified(mod_t)
+        .set_accessed(acc_t);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(target)
+        .map_err(|error| {
+            operational_trace_error(format!(
+                "timestamp handle for {} failed: {error}",
+                target.display()
+            ))
+        })?;
+    file.set_times(times).map_err(|error| {
+        operational_trace_error(format!(
+            "timestamp restore for {} failed: {error}",
+            target.display()
+        ))
+    })?;
+    Ok(())
 }
 
 fn decode_security_descriptor_hex(sd_hex: &str) -> Option<Vec<u8>> {
@@ -3651,24 +3721,12 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     };
                     if already_exact {
                         // Identical bytes do not imply identical metadata:
-                        // timestamps and attributes must still round-trip.
-                        if let Ok(meta) = std::fs::metadata(&path) {
-                            let times = std::fs::FileTimes::new()
-                                .set_accessed(
-                                    meta.accessed().unwrap_or(std::time::SystemTime::now()),
-                                )
-                                .set_modified(
-                                    meta.modified().unwrap_or(std::time::SystemTime::now()),
-                                );
-                            let _ = std::fs::File::options()
-                                .write(true)
-                                .open(&target)
-                                .and_then(|file| file.set_times(times));
-                        }
+                        // timestamps, attributes, and descriptors must round-trip.
                         let rel_text = path
                             .strip_prefix(&snapshot_root)
                             .map(|r| r.to_string_lossy().replace('\\', "/"))
                             .unwrap_or_default();
+                        apply_file_times_from_manifest(&integrity, &rel_text, &target)?;
                         if let Some(attrs) = integrity
                             .iter()
                             .find(|entry| {
@@ -3721,25 +3779,14 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     }
                     match std::fs::copy(&path, &target) {
                         Ok(_) => {
-                            if let Ok(meta) = std::fs::metadata(&path) {
-                                let times = std::fs::FileTimes::new()
-                                    .set_accessed(
-                                        meta.accessed().unwrap_or(std::time::SystemTime::now()),
-                                    )
-                                    .set_modified(
-                                        meta.modified().unwrap_or(std::time::SystemTime::now()),
-                                    );
-                                let _ = std::fs::File::options()
-                                    .write(true)
-                                    .open(&target)
-                                    .and_then(|file| file.set_times(times));
-                            }
+
                             // Attribute fidelity: reinstate read-only/hidden/system
                             // flags recorded in the manifest; copy resets them.
                             let rel_text = path
                                 .strip_prefix(&snapshot_root)
                                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                                 .unwrap_or_default();
+                            apply_file_times_from_manifest(&integrity, &rel_text, &target)?;
                             if let Some(attrs) = integrity
                                 .iter()
                                 .find(|entry| {
