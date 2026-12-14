@@ -664,6 +664,147 @@ fn default_history_database() -> PathBuf {
     }
 }
 
+fn default_trace_library_root() -> PathBuf {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(base).join("WCleaner").join("TraceLibrary")
+    } else {
+        PathBuf::from("wcleaner-trace-library")
+    }
+}
+
+fn trace_scope_root(scope: &wcleaner_tracing::TracePathScope) -> Option<PathBuf> {
+    use wcleaner_tracing::TracePathScope;
+    match scope {
+        TracePathScope::ProgramFiles => std::env::var_os("ProgramFiles").map(PathBuf::from),
+        TracePathScope::ProgramFilesX86 => std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+        TracePathScope::ProgramData => std::env::var_os("ProgramData").map(PathBuf::from),
+        TracePathScope::UserProfile => std::env::var_os("USERPROFILE").map(PathBuf::from),
+        TracePathScope::UserAppData => std::env::var_os("APPDATA").map(PathBuf::from),
+        TracePathScope::UserLocalAppData => std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        TracePathScope::Windows => std::env::var_os("SystemRoot").map(PathBuf::from),
+        TracePathScope::System => {
+            std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32"))
+        }
+        TracePathScope::Other | TracePathScope::Unmapped => None,
+    }
+}
+
+struct TracedUninstallPlan {
+    deletion_targets: Vec<wcleaner_core::CleanupTarget>,
+    automatic_records: Vec<serde_json::Value>,
+    review_records: Vec<serde_json::Value>,
+    blocked_records: Vec<serde_json::Value>,
+    unresolvable_records: Vec<serde_json::Value>,
+}
+
+fn plan_traced_uninstall(log: &wcleaner_trace_library::TraceLog) -> TracedUninstallPlan {
+    use wcleaner_tracing::{NormalizedOperation, NormalizedTarget, ReplayDisposition};
+    let mut plan = TracedUninstallPlan {
+        deletion_targets: Vec::new(),
+        automatic_records: Vec::new(),
+        review_records: Vec::new(),
+        blocked_records: Vec::new(),
+        unresolvable_records: Vec::new(),
+    };
+    for record in &log.normalized_trace.records {
+        let base = serde_json::json!({
+            "sequence": record.sequence,
+            "ownership_confidence": format!("{:?}", record.ownership_confidence),
+            "shared_resource": record.shared_resource,
+            "review_reasons": record.review_reasons.iter().map(|reason| format!("{reason:?}")).collect::<Vec<_>>(),
+        });
+        if record.disposition == ReplayDisposition::Blocked {
+            plan.blocked_records.push(base);
+            continue;
+        }
+        // Only Create records are auto-removable: uninstalling means removing what
+        // the installer created. Modify/Delete/Rename records describe changes to
+        // pre-existing state whose restoration is never automatic.
+        if record.operation != NormalizedOperation::Create {
+            let mut entry = base;
+            entry["reason"] = serde_json::json!(
+                "modify/delete/rename records affect pre-existing state and are never automatically reverted"
+            );
+            plan.review_records.push(entry);
+            continue;
+        }
+        if record.disposition != ReplayDisposition::Automatic {
+            plan.review_records.push(base);
+            continue;
+        }
+        match &record.target {
+            NormalizedTarget::File { path, is_dir } => {
+                let Some(root) = trace_scope_root(&path.scope) else {
+                    let mut entry = base;
+                    entry["reason"] = serde_json::json!(
+                        "path scope does not resolve on this machine; record is data-only and never guessed"
+                    );
+                    plan.unresolvable_records.push(entry);
+                    continue;
+                };
+                if path.relative_path.trim().is_empty()
+                    || path.relative_path.split('/').any(|component| {
+                        component.is_empty() || component == "." || component == ".."
+                    })
+                {
+                    let mut entry = base;
+                    entry["reason"] =
+                        serde_json::json!("relative path failed revalidation on this machine");
+                    plan.blocked_records.push(entry);
+                    continue;
+                }
+                let mut resolved = root.clone();
+                for component in path.relative_path.split('/') {
+                    resolved = resolved.join(component);
+                }
+                let resolved_text = resolved.display().to_string();
+                if *is_dir {
+                    plan.deletion_targets
+                        .push(wcleaner_core::CleanupTarget::Directory {
+                            path: resolved_text.clone(),
+                        });
+                } else {
+                    plan.deletion_targets
+                        .push(wcleaner_core::CleanupTarget::File {
+                            path: resolved_text.clone(),
+                        });
+                }
+                let mut entry = base;
+                entry["resolved_path"] = serde_json::json!(resolved_text);
+                entry["is_dir"] = serde_json::json!(is_dir);
+                plan.automatic_records.push(entry);
+            }
+            NormalizedTarget::RegistryKey { key_path, view } => {
+                plan.deletion_targets
+                    .push(wcleaner_core::CleanupTarget::RegistryKey {
+                        path: key_path.clone(),
+                        view: view.clone(),
+                    });
+                let mut entry = base;
+                entry["key_path"] = serde_json::json!(key_path);
+                plan.automatic_records.push(entry);
+            }
+            NormalizedTarget::RegistryValue {
+                key_path,
+                value_name,
+                view,
+            } => {
+                plan.deletion_targets
+                    .push(wcleaner_core::CleanupTarget::RegistryValue {
+                        key_path: key_path.clone(),
+                        value_name: value_name.clone(),
+                        view: view.clone(),
+                    });
+                let mut entry = base;
+                entry["key_path"] = serde_json::json!(key_path);
+                entry["value_name"] = serde_json::json!(value_name);
+                plan.automatic_records.push(entry);
+            }
+        }
+    }
+    plan
+}
+
 fn resolve_backup_vault(vault: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     let vault = vault.unwrap_or_else(default_backup_vault);
     wcleaner_backup::validate_backup_vault_path(&vault)
@@ -799,6 +940,23 @@ enum TraceCommand {
         before: PathBuf,
         #[arg(long)]
         after: PathBuf,
+    },
+    Logs,
+    PlanUninstall {
+        #[arg(long)]
+        log_id: String,
+        #[arg(long, default_value_os_t = default_trace_library_root())]
+        library: PathBuf,
+    },
+    ExecuteUninstall {
+        #[arg(long)]
+        log_id: String,
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long, default_value_os_t = default_trace_library_root())]
+        library: PathBuf,
     },
 }
 
@@ -5473,6 +5631,90 @@ fn run() -> anyhow::Result<()> {
                 serde_json::from_str(&std::fs::read_to_string(&after)?)?;
             let diff = wcleaner_backup::registry::diff_registry_snapshots(&before, &after);
             println!("{}", serde_json::to_string_pretty(&diff)?);
+        }
+        Command::Trace {
+            command: TraceCommand::Logs,
+        } => {
+            let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
+            let logs = library
+                .list()
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            println!("{}", serde_json::to_string_pretty(&logs)?);
+        }
+        Command::Trace {
+            command: TraceCommand::PlanUninstall { log_id, library },
+        } => {
+            let library = wcleaner_trace_library::TraceLibrary::new(&library);
+            let bytes = library
+                .export_archive(&log_id)
+                .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
+            let log = wcleaner_trace_library::decode_trace_log(&bytes)
+                .map_err(|error| target_invalid(format!("trace log invalid: {error}")))?;
+            let plan = plan_traced_uninstall(&log);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "read_only": true,
+                    "log_id": log.log_id,
+                    "display_name": log.display_name,
+                    "schema_complete_replay": log.normalized_trace.replay,
+                    "automatic_deletion_target_count": plan.deletion_targets.len(),
+                    "automatic_records": plan.automatic_records,
+                    "review_records": plan.review_records,
+                    "blocked_records": plan.blocked_records,
+                    "unresolvable_records": plan.unresolvable_records,
+                    "semantics": "only Create records with Automatic disposition become deletion candidates; modify/delete/rename of pre-existing state is never automatically reverted; trace records are data, revalidated against live machine state before any mutation",
+                }))?
+            );
+        }
+        Command::Trace {
+            command:
+                TraceCommand::ExecuteUninstall {
+                    log_id,
+                    database,
+                    approve,
+                    library,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "traced uninstall execution requires --approve after reviewing the read-only plan output for the exact log",
+                ));
+            }
+            let library = wcleaner_trace_library::TraceLibrary::new(&library);
+            let bytes = library
+                .export_archive(&log_id)
+                .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
+            let log = wcleaner_trace_library::decode_trace_log(&bytes)
+                .map_err(|error| target_invalid(format!("trace log invalid: {error}")))?;
+            let plan = plan_traced_uninstall(&log);
+            if !plan.unresolvable_records.is_empty() || !plan.blocked_records.is_empty() {
+                return Err(blocked_by_state(format!(
+                    "trace log {} has {} blocked and {} unresolvable record(s); execution refused rather than guessing",
+                    log.log_id,
+                    plan.blocked_records.len(),
+                    plan.unresolvable_records.len()
+                )));
+            }
+            if plan.deletion_targets.is_empty() {
+                return Err(target_invalid(
+                    "trace log has no automatic Create-record deletion targets",
+                ));
+            }
+            let report = execute_privileged_file_targets(
+                wcleaner_core::Module::DesktopUninstall,
+                plan.deletion_targets,
+                &database,
+                "traced-uninstall",
+                wcleaner_core::AccountScope::CurrentUser,
+            )?;
+            print_operation_output(&serde_json::json!({
+                "log_id": log.log_id,
+                "display_name": log.display_name,
+                "review_records_not_executed": plan.review_records.len(),
+                "execution": report,
+                "note": "review records require manual inspection; they were not executed",
+            }))?;
         }
         Command::Scan {
             command:

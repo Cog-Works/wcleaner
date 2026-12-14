@@ -45,6 +45,7 @@ wcleaner-exporters = { path = "crates/exporters" }
 wcleaner-fixtures = { path = "crates/fixtures" }
 wcleaner-scanner = { path = "crates/scanner" }
 wcleaner-storage = { path = "crates/storage" }
+wcleaner-trace-library = { path = "crates/trace-library" }
 wcleaner-tracing = { path = "crates/tracing" }
 wcleaner-windows = { path = "crates/windows" }
 

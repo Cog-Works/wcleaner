@@ -4383,6 +4383,8 @@ dependencies = [
  "wcleaner-fixtures",
  "wcleaner-scanner",
  "wcleaner-storage",
+ "wcleaner-trace-library",
+ "wcleaner-tracing",
  "wcleaner-windows",
 ]
 

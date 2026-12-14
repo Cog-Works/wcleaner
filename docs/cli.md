@@ -101,3 +101,39 @@ Design decisions:
 Live evidence (Windows Server 2022 x64): status reported absent before; `register` without `--approve` exited 3; `register --approve` wrote both class verbs with post-write verification; reg.exe independently confirmed `MUIVerb`="Analyze with WCleaner" and the exact command line including the `%1` placeholder; invoking the registered command pattern against a fixture directory resolved `target_kind: exact-path` as a read-only scan; a planted foreign key (pointing at notepad) caused both register and unregister to refuse with exit 4 while the foreign key survived untouched; `unregister --approve` removed both verb keys verified absent afterwards — exact reversal with no residue.
 
 Still unverified: actual Explorer shell UX (right-click rendering, icon resolution) requires interactive desktop validation; verb placement for `.lnk` shortcuts and MSI-advertised shortcuts; GUI-first launch rather than CLI scan.
+
+## Traced uninstall (WC-53 slice)
+
+`trace logs` lists installed trace logs from the local trace library
+(`%LOCALAPPDATA%\WCleaner\TraceLibrary` by default). `trace plan-uninstall
+--log-id <id>` is read-only: it decodes and revalidates the versioned log and
+shows exactly which records would become deletion targets. `trace
+execute-uninstall --log-id <id> --database <path> --approve` executes only the
+automatic deletion targets through the shared journaled engine (backup before
+mutation, quarantined recovery data).
+
+Safety semantics:
+
+- Only `Create` records with `Automatic` disposition become deletion candidates.
+  Uninstalling removes what the installer created; `Modify`/`Delete`/`Rename`
+  records describe pre-existing state and are never automatically reverted.
+  They are listed as review records for manual inspection.
+- `Blocked` and unresolvable-scope records refuse the whole execution (exit 5)
+  rather than guessing.
+- Trace records are treated as data, never instructions: scoped paths are
+  re-resolved against this machine's own scope roots, relative-path components
+  are revalidated (no empty/`.`/`..` segments), and deletion goes through the
+  same approval, backup, and journaling pipeline as every other mutation.
+- Execution requires `--approve` (exit 3 otherwise). Cross-machine logs keep
+  working because placeholders, not absolute capture-machine paths, are
+  resolved at execution time.
+
+Live evidence (Windows Server 2022 x64, elevated, synthetic fixture log): the
+fixture log's single automatic `Create` record for
+`HKCU\Software\WCleanerFixtureExchange` planned correctly, execution without
+`--approve` exited 3, execution with `--approve` deleted the seeded key
+(journaled, registry backup id recorded), and `backup restore-registry`
+round-tripped the key. Still unverified: real captured installer traces
+(pending the production capture crate), file/directory targets (only registry
+records exercised live so far), and desktop-UI surfacing of trace logs.
+
