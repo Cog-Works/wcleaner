@@ -7,17 +7,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fs2::FileExt as _;
 
 use crate::error::CaptureError;
+use crate::time::capture_system_time_epoch_nanoseconds;
 use crate::tracerpt::parse_tracerpt_xml_detailed;
 use crate::types::{
     CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureBuffering, CaptureCompleteness,
     CaptureCompletenessState, CaptureProvider, CaptureRecording, CaptureResourceLimits,
-    CaptureSessionConfig, CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus,
+    CaptureSessionConfig, CaptureSessionLifecycleEvent, CaptureSessionLifecycleKind,
+    CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus,
 };
 
 pub struct CaptureSession {
     config: CaptureSessionConfig,
     state_path: PathBuf,
     active: bool,
+    paused: bool,
+    etl_paths: Vec<PathBuf>,
 }
 
 impl CaptureSession {
@@ -37,13 +41,6 @@ impl CaptureSession {
         if let Some(parent) = config.xml_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let providers_path = config.etl_path.with_extension("providers.txt");
-        let providers = config
-            .providers
-            .iter()
-            .map(|provider| format!("{}\n", provider.provider_name()))
-            .collect::<String>();
-        std::fs::write(&providers_path, providers)?;
         write_capture_session_state(
             &state_path,
             &CaptureSessionState {
@@ -55,42 +52,21 @@ impl CaptureSession {
                     .map(|duration| duration.as_secs())
                     .unwrap_or_default(),
                 status: CaptureSessionStatus::Active,
+                lifecycle_events: Vec::new(),
             },
         )?;
 
-        let mut create_args = vec![
-            "create".to_string(),
-            "trace".to_string(),
-            config.session_name.clone(),
-            "-pf".to_string(),
-            providers_path.display().to_string(),
-            "-o".to_string(),
-            config.etl_path.display().to_string(),
-        ];
-        if let Some(buffer_size) = config.buffering.buffer_size_kb {
-            create_args.push("-bs".into());
-            create_args.push(buffer_size.to_string());
-        }
-        if let (Some(minimum), Some(maximum)) = (
-            config.buffering.minimum_buffers,
-            config.buffering.maximum_buffers,
-        ) {
-            create_args.push("-nb".into());
-            create_args.push(minimum.to_string());
-            create_args.push(maximum.to_string());
-        }
-        create_args.push("-ets".into());
-        let create_arg_refs = create_args.iter().map(String::as_str).collect::<Vec<_>>();
-        let create_result = run_command("logman", &create_arg_refs);
-        let _ = std::fs::remove_file(&providers_path);
-        if let Err(error) = create_result {
+        if let Err(error) = create_trace_session(&config, &config.etl_path) {
             let _ = cancel_capture_session_state_unlocked(&state_path);
             return Err(error);
         }
+        let etl_paths = vec![config.etl_path.clone()];
         Ok(Self {
             config,
             state_path,
             active: true,
+            paused: false,
+            etl_paths,
         })
     }
 
@@ -102,12 +78,61 @@ impl CaptureSession {
         &self.state_path
     }
 
+    pub fn pause(&mut self) -> Result<(), CaptureError> {
+        if !self.active {
+            return Err(CaptureError::InvalidInput(
+                "capture session is no longer active".into(),
+            ));
+        }
+        if self.paused {
+            return Ok(());
+        }
+        if let Err(error) = pause_capture_session(&self.config.session_name, &self.state_path) {
+            self.fail_closed_after_lifecycle_error();
+            return Err(error);
+        }
+        self.paused = true;
+        Ok(())
+    }
+
+    pub fn resume(&mut self) -> Result<(), CaptureError> {
+        if !self.active {
+            return Err(CaptureError::InvalidInput(
+                "capture session is no longer active".into(),
+            ));
+        }
+        if !self.paused {
+            return Ok(());
+        }
+        let next_path = capture_segment_etl_path(&self.config.etl_path, self.etl_paths.len());
+        if let Err(error) = resume_capture_session(&self.config, &self.state_path, &next_path) {
+            self.fail_closed_after_lifecycle_error();
+            return Err(error);
+        }
+        self.etl_paths.push(next_path);
+        self.paused = false;
+        Ok(())
+    }
+
+    fn fail_closed_after_lifecycle_error(&mut self) {
+        let _ = run_command("logman", &["stop", &self.config.session_name, "-ets"]);
+        let _ = run_command("logman", &["delete", &self.config.session_name]);
+        let _ = cancel_capture_session_state(&self.state_path);
+        self.active = false;
+        self.paused = false;
+    }
+
     pub fn cancel(mut self) -> Result<(), CaptureError> {
         let cancel_result = cancel_capture_session_state(&self.state_path);
-        let stop_result = run_command("logman", &["stop", &self.config.session_name, "-ets"]);
+        let stop_result = if self.paused {
+            Ok(())
+        } else {
+            run_command("logman", &["stop", &self.config.session_name, "-ets"])
+        };
         let _ = run_command("logman", &["delete", &self.config.session_name]);
         if stop_result.is_ok() {
             self.active = false;
+            self.paused = false;
         }
         cancel_result?;
         if !matches!(
@@ -127,27 +152,27 @@ impl CaptureSession {
                 "capture session is no longer active".into(),
             ));
         }
-        run_command("logman", &["stop", &self.config.session_name, "-ets"])?;
+        if !self.paused {
+            run_command("logman", &["stop", &self.config.session_name, "-ets"])?;
+        }
         let _ = run_command("logman", &["delete", &self.config.session_name]);
         self.active = false;
-        run_command(
-            "tracerpt",
-            &[
-                &self.config.etl_path.display().to_string(),
-                "-o",
-                &self.config.xml_path.display().to_string(),
-                "-of",
-                "XML",
-                "-lr",
-                "-y",
-            ],
-        )?;
+        self.paused = false;
+        let etl_args = self
+            .etl_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        let xml_arg = self.config.xml_path.display().to_string();
+        let mut tracerpt_args = etl_args.iter().map(String::as_str).collect::<Vec<_>>();
+        tracerpt_args.extend(["-o", &xml_arg, "-of", "XML", "-lr", "-y"]);
+        run_command("tracerpt", &tracerpt_args)?;
         let xml = read_bounded_xml(
             &self.config.xml_path,
             self.config.resource_limits.maximum_xml_bytes,
         )?;
         let trace_bytes = xml.len() as u64;
-        let trace = parse_tracerpt_xml_detailed(&xml)?;
+        let mut trace = parse_tracerpt_xml_detailed(&xml)?;
         if trace.events.len() > self.config.resource_limits.maximum_events {
             return Err(CaptureError::ResourceLimit(format!(
                 "tracerpt XML contains {} events, exceeding the configured limit of {}",
@@ -157,12 +182,14 @@ impl CaptureSession {
         }
         finalize_capture_session_state(&self.state_path)?;
         let session_state = read_capture_session_state(&self.state_path)?;
+        let paused_events_excluded = exclude_paused_events(&mut trace.events, &session_state);
         let completeness = capture_completeness(&session_state, &trace);
         Ok(CaptureRecording {
             trace,
             completeness,
             session_state,
             trace_bytes,
+            paused_events_excluded,
         })
     }
 }
@@ -174,6 +201,71 @@ impl Drop for CaptureSession {
             let _ = run_command("logman", &["delete", &self.config.session_name]);
         }
     }
+}
+
+fn capture_segment_etl_path(base: &Path, segment_index: usize) -> PathBuf {
+    if segment_index == 0 {
+        return base.to_path_buf();
+    }
+    let stem = base
+        .file_stem()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("capture"));
+    let mut file_name = stem;
+    file_name.push(format!(".segment-{segment_index}"));
+    if let Some(extension) = base.extension() {
+        file_name.push(".");
+        file_name.push(extension);
+    }
+    base.with_file_name(file_name)
+}
+
+fn create_trace_session(
+    config: &CaptureSessionConfig,
+    etl_path: &Path,
+) -> Result<(), CaptureError> {
+    if etl_path.exists() {
+        return Err(CaptureError::InvalidInput(format!(
+            "capture segment path already exists: {}",
+            etl_path.display()
+        )));
+    }
+    if let Some(parent) = etl_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let providers_path = etl_path.with_extension("providers.txt");
+    let providers = config
+        .providers
+        .iter()
+        .map(|provider| format!("{}\n", provider.provider_name()))
+        .collect::<String>();
+    std::fs::write(&providers_path, providers)?;
+    let mut create_args = vec![
+        "create".to_string(),
+        "trace".to_string(),
+        config.session_name.clone(),
+        "-pf".to_string(),
+        providers_path.display().to_string(),
+        "-o".to_string(),
+        etl_path.display().to_string(),
+    ];
+    if let Some(buffer_size) = config.buffering.buffer_size_kb {
+        create_args.push("-bs".into());
+        create_args.push(buffer_size.to_string());
+    }
+    if let (Some(minimum), Some(maximum)) = (
+        config.buffering.minimum_buffers,
+        config.buffering.maximum_buffers,
+    ) {
+        create_args.push("-nb".into());
+        create_args.push(minimum.to_string());
+        create_args.push(maximum.to_string());
+    }
+    create_args.push("-ets".into());
+    let create_arg_refs = create_args.iter().map(String::as_str).collect::<Vec<_>>();
+    let create_result = run_command("logman", &create_arg_refs);
+    let _ = std::fs::remove_file(&providers_path);
+    create_result
 }
 
 pub fn capture_session_state_path(etl_path: &Path) -> PathBuf {
@@ -188,16 +280,72 @@ pub fn inspect_capture_session_state(path: &Path) -> Result<CaptureSessionRecove
         Ok(state) => state,
         Err(_) => return Ok(CaptureSessionRecovery::InterruptedRequiresReconciliation),
     };
-    if state.schema_version != CAPTURE_SESSION_STATE_SCHEMA_VERSION
-        || state.session_name.trim().is_empty()
-    {
+    if validate_capture_session_state(&state).is_err() {
         return Ok(CaptureSessionRecovery::InterruptedRequiresReconciliation);
     }
     Ok(match state.status {
-        CaptureSessionStatus::Active => CaptureSessionRecovery::InterruptedRequiresReconciliation,
+        CaptureSessionStatus::Active | CaptureSessionStatus::Paused => {
+            CaptureSessionRecovery::InterruptedRequiresReconciliation
+        }
         CaptureSessionStatus::Finalized => CaptureSessionRecovery::Finalized,
         CaptureSessionStatus::Cancelled => CaptureSessionRecovery::CancelledDiscard,
     })
+}
+
+fn current_epoch_nanoseconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or_default()
+}
+
+fn pause_capture_session(session_name: &str, path: &Path) -> Result<(), CaptureError> {
+    let _state_lock = lock_capture_session_state(path)?;
+    let mut state = read_capture_session_state(path)?;
+    match state.status {
+        CaptureSessionStatus::Paused => return Ok(()),
+        CaptureSessionStatus::Active => {}
+        CaptureSessionStatus::Finalized | CaptureSessionStatus::Cancelled => {
+            return Err(CaptureError::InvalidInput(
+                "cannot pause a terminal capture session".into(),
+            ));
+        }
+    }
+    state.status = CaptureSessionStatus::Paused;
+    state.lifecycle_events.push(CaptureSessionLifecycleEvent {
+        kind: CaptureSessionLifecycleKind::Pause,
+        epoch_nanoseconds: current_epoch_nanoseconds(),
+    });
+    write_capture_session_state(path, &state)?;
+    run_command("logman", &["stop", session_name, "-ets"])?;
+    let _ = run_command("logman", &["delete", session_name]);
+    Ok(())
+}
+
+fn resume_capture_session(
+    config: &CaptureSessionConfig,
+    path: &Path,
+    next_etl_path: &Path,
+) -> Result<(), CaptureError> {
+    let _state_lock = lock_capture_session_state(path)?;
+    let mut state = read_capture_session_state(path)?;
+    match state.status {
+        CaptureSessionStatus::Active => return Ok(()),
+        CaptureSessionStatus::Paused => {}
+        CaptureSessionStatus::Finalized | CaptureSessionStatus::Cancelled => {
+            return Err(CaptureError::InvalidInput(
+                "cannot resume a terminal capture session".into(),
+            ));
+        }
+    }
+    let resume_epoch_nanoseconds = current_epoch_nanoseconds();
+    create_trace_session(config, next_etl_path)?;
+    state.status = CaptureSessionStatus::Active;
+    state.lifecycle_events.push(CaptureSessionLifecycleEvent {
+        kind: CaptureSessionLifecycleKind::Resume,
+        epoch_nanoseconds: resume_epoch_nanoseconds,
+    });
+    write_capture_session_state(path, &state)
 }
 
 pub fn cancel_capture_session_state(path: &Path) -> Result<bool, CaptureError> {
@@ -213,7 +361,10 @@ fn cancel_capture_session_state_unlocked(path: &Path) -> Result<bool, CaptureErr
         return Ok(false);
     }
     let mut state = read_capture_session_state(path)?;
-    if state.status != CaptureSessionStatus::Active {
+    if !matches!(
+        state.status,
+        CaptureSessionStatus::Active | CaptureSessionStatus::Paused
+    ) {
         return Ok(false);
     }
     state.status = CaptureSessionStatus::Cancelled;
@@ -224,7 +375,10 @@ fn cancel_capture_session_state_unlocked(path: &Path) -> Result<bool, CaptureErr
 fn finalize_capture_session_state(path: &Path) -> Result<(), CaptureError> {
     let _state_lock = lock_capture_session_state(path)?;
     let mut state = read_capture_session_state(path)?;
-    if state.status != CaptureSessionStatus::Active {
+    if !matches!(
+        state.status,
+        CaptureSessionStatus::Active | CaptureSessionStatus::Paused
+    ) {
         return Ok(());
     }
     state.status = CaptureSessionStatus::Finalized;
@@ -334,7 +488,73 @@ fn validate_capture_session_state(state: &CaptureSessionState) -> Result<(), Cap
             "capture session state has an unsupported schema or empty session name".into(),
         ));
     }
-    validate_session_name(&state.session_name)
+    validate_session_name(&state.session_name)?;
+    let mut expected_kind = CaptureSessionLifecycleKind::Pause;
+    let mut previous_epoch_nanoseconds = state.started_epoch_seconds.saturating_mul(1_000_000_000);
+    for event in &state.lifecycle_events {
+        if event.kind != expected_kind || event.epoch_nanoseconds < previous_epoch_nanoseconds {
+            return Err(CaptureError::InvalidInput(
+                "capture lifecycle events must alternate pause/resume in nondecreasing time order"
+                    .into(),
+            ));
+        }
+        previous_epoch_nanoseconds = event.epoch_nanoseconds;
+        expected_kind = match expected_kind {
+            CaptureSessionLifecycleKind::Pause => CaptureSessionLifecycleKind::Resume,
+            CaptureSessionLifecycleKind::Resume => CaptureSessionLifecycleKind::Pause,
+        };
+    }
+    let ends_paused = state
+        .lifecycle_events
+        .last()
+        .is_some_and(|event| event.kind == CaptureSessionLifecycleKind::Pause);
+    match state.status {
+        CaptureSessionStatus::Active if ends_paused => Err(CaptureError::InvalidInput(
+            "active capture state cannot end with an unpaired pause".into(),
+        )),
+        CaptureSessionStatus::Paused if !ends_paused => Err(CaptureError::InvalidInput(
+            "paused capture state must end with a pause lifecycle event".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn exclude_paused_events(
+    events: &mut Vec<crate::types::CaptureEvent>,
+    state: &CaptureSessionState,
+) -> usize {
+    let mut intervals = Vec::new();
+    let mut pause_start = None;
+    for event in &state.lifecycle_events {
+        match event.kind {
+            CaptureSessionLifecycleKind::Pause => pause_start = Some(event.epoch_nanoseconds),
+            CaptureSessionLifecycleKind::Resume => {
+                if let Some(start) = pause_start.take() {
+                    intervals.push((start, Some(event.epoch_nanoseconds)));
+                }
+            }
+        }
+    }
+    if let Some(start) = pause_start {
+        intervals.push((start, None));
+    }
+    if intervals.is_empty() {
+        return 0;
+    }
+    let original_len = events.len();
+    events.retain(|event| {
+        let Some(timestamp) = event
+            .system_time
+            .as_deref()
+            .and_then(capture_system_time_epoch_nanoseconds)
+        else {
+            return true;
+        };
+        !intervals
+            .iter()
+            .any(|(start, end)| timestamp >= *start && end.is_none_or(|end| timestamp < end))
+    });
+    original_len - events.len()
 }
 
 fn capture_completeness(
@@ -344,7 +564,9 @@ fn capture_completeness(
     let incomplete = trace.events_lost != 0 || trace.buffers_lost != 0;
     let state = match state.status {
         CaptureSessionStatus::Cancelled => CaptureCompletenessState::Cancelled,
-        CaptureSessionStatus::Active => CaptureCompletenessState::RestartBoundaryMissing,
+        CaptureSessionStatus::Active | CaptureSessionStatus::Paused => {
+            CaptureCompletenessState::RestartBoundaryMissing
+        }
         CaptureSessionStatus::Finalized if incomplete => CaptureCompletenessState::Incomplete,
         CaptureSessionStatus::Finalized => CaptureCompletenessState::Complete,
     };
@@ -479,6 +701,7 @@ mod tests {
                 owner_process_id: 1,
                 started_epoch_seconds: 1,
                 status: CaptureSessionStatus::Active,
+                lifecycle_events: Vec::new(),
             },
         )
         .unwrap();
@@ -510,6 +733,7 @@ mod tests {
                 owner_process_id: 1,
                 started_epoch_seconds: 1,
                 status: CaptureSessionStatus::Active,
+                lifecycle_events: Vec::new(),
             },
         )
         .unwrap();
@@ -532,6 +756,132 @@ mod tests {
             recovery,
             CaptureSessionRecovery::CancelledDiscard | CaptureSessionRecovery::Finalized
         ));
+    }
+
+    #[test]
+    fn paused_state_can_cancel_or_finalize_without_losing_lifecycle_boundaries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let state_path = temporary.path().join("capture.session-state.json");
+        let paused_state = CaptureSessionState {
+            schema_version: CAPTURE_SESSION_STATE_SCHEMA_VERSION,
+            session_name: "wc-test".into(),
+            owner_process_id: 1,
+            started_epoch_seconds: 10,
+            status: CaptureSessionStatus::Paused,
+            lifecycle_events: vec![
+                CaptureSessionLifecycleEvent {
+                    kind: CaptureSessionLifecycleKind::Pause,
+                    epoch_nanoseconds: 11_000_000_000,
+                },
+                CaptureSessionLifecycleEvent {
+                    kind: CaptureSessionLifecycleKind::Resume,
+                    epoch_nanoseconds: 12_000_000_000,
+                },
+                CaptureSessionLifecycleEvent {
+                    kind: CaptureSessionLifecycleKind::Pause,
+                    epoch_nanoseconds: 13_000_000_000,
+                },
+            ],
+        };
+        write_capture_session_state(&state_path, &paused_state).unwrap();
+        finalize_capture_session_state(&state_path).unwrap();
+        let finalized = read_capture_session_state(&state_path).unwrap();
+        assert_eq!(finalized.status, CaptureSessionStatus::Finalized);
+        assert_eq!(finalized.lifecycle_events.len(), 3);
+
+        write_capture_session_state(&state_path, &paused_state).unwrap();
+        assert!(cancel_capture_session_state(&state_path).unwrap());
+        let cancelled = read_capture_session_state(&state_path).unwrap();
+        assert_eq!(cancelled.status, CaptureSessionStatus::Cancelled);
+        assert_eq!(cancelled.lifecycle_events.len(), 3);
+    }
+
+    #[test]
+    fn paused_intervals_exclude_timestamped_events_conservatively() {
+        let state = CaptureSessionState {
+            schema_version: CAPTURE_SESSION_STATE_SCHEMA_VERSION,
+            session_name: "wc-test".into(),
+            owner_process_id: 1,
+            started_epoch_seconds: 0,
+            status: CaptureSessionStatus::Finalized,
+            lifecycle_events: vec![
+                CaptureSessionLifecycleEvent {
+                    kind: CaptureSessionLifecycleKind::Pause,
+                    epoch_nanoseconds: 100,
+                },
+                CaptureSessionLifecycleEvent {
+                    kind: CaptureSessionLifecycleKind::Resume,
+                    epoch_nanoseconds: 200,
+                },
+                CaptureSessionLifecycleEvent {
+                    kind: CaptureSessionLifecycleKind::Pause,
+                    epoch_nanoseconds: 300,
+                },
+            ],
+        };
+        let event = |fraction: &str| crate::types::CaptureEvent {
+            system_time: Some(format!("1970-01-01T00:00:00.{fraction}+00:00")),
+            ..Default::default()
+        };
+        let mut events = vec![
+            event("000000050"),
+            event("000000100"),
+            event("000000150"),
+            event("000000200"),
+            event("000000250"),
+            event("000000350"),
+            crate::types::CaptureEvent::default(),
+        ];
+        assert_eq!(exclude_paused_events(&mut events, &state), 3);
+        let retained = events
+            .iter()
+            .filter_map(|event| event.system_time.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            retained,
+            vec![
+                "1970-01-01T00:00:00.000000050+00:00",
+                "1970-01-01T00:00:00.000000200+00:00",
+                "1970-01-01T00:00:00.000000250+00:00",
+            ]
+        );
+        assert!(events.iter().any(|event| event.system_time.is_none()));
+    }
+
+    #[test]
+    fn malformed_lifecycle_boundaries_are_interrupted_not_complete() {
+        let temporary = tempfile::tempdir().unwrap();
+        let state_path = temporary.path().join("capture.session-state.json");
+        let mut state = CaptureSessionState {
+            schema_version: CAPTURE_SESSION_STATE_SCHEMA_VERSION,
+            session_name: "wc-test".into(),
+            owner_process_id: 1,
+            started_epoch_seconds: 10,
+            status: CaptureSessionStatus::Finalized,
+            lifecycle_events: vec![CaptureSessionLifecycleEvent {
+                kind: CaptureSessionLifecycleKind::Resume,
+                epoch_nanoseconds: 11_000_000_000,
+            }],
+        };
+        write_capture_session_state(&state_path, &state).unwrap_err();
+        state.lifecycle_events = vec![
+            CaptureSessionLifecycleEvent {
+                kind: CaptureSessionLifecycleKind::Pause,
+                epoch_nanoseconds: 11_000_000_000,
+            },
+            CaptureSessionLifecycleEvent {
+                kind: CaptureSessionLifecycleKind::Pause,
+                epoch_nanoseconds: 12_000_000_000,
+            },
+        ];
+        write_capture_session_state(&state_path, &state).unwrap_err();
+        state.status = CaptureSessionStatus::Active;
+        state.lifecycle_events.pop();
+        std::fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::InterruptedRequiresReconciliation
+        );
     }
 
     #[test]

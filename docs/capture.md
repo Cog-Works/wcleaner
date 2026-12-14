@@ -6,7 +6,7 @@
 
 The crate exposes four groups of functionality:
 
-- ETW session lifecycle through `CaptureSession::start`, `CaptureSession::stop_and_parse`, and `CaptureSession::cancel`.
+- ETW session lifecycle through `CaptureSession::start`, `CaptureSession::pause`, `CaptureSession::resume`, `CaptureSession::stop_and_parse`, and `CaptureSession::cancel`.
 - Journaled session-state inspection through `capture_session_state_path`, `inspect_capture_session_state`, and `cancel_capture_session_state`.
 - tracerpt XML parsing through `parse_tracerpt_xml_detailed`.
 - Data-record conversion through `captured_change_records`.
@@ -26,7 +26,11 @@ The helper must run immediately after `stop_and_parse` and before the consuming 
 
 ## Lifecycle and re-entrancy
 
-A capture writes an `Active` session-state marker before starting the ETW trace. A start failure transitions that marker to `Cancelled` because no capture was established. Successful parsing transitions only a still-active marker to `Finalized`; a concurrent or explicit cancellation is never rewritten as finalized. Malformed, missing-schema, or still-active state is reported as `InterruptedRequiresReconciliation`, never as complete.
+A capture writes an `Active` session-state marker before starting the ETW trace. A start failure transitions that marker to `Cancelled` because no capture was established. Successful parsing transitions only a still-active marker to `Finalized`; a concurrent or explicit cancellation is never rewritten as finalized. Malformed, missing-schema, still-active, or still-paused state is reported as `InterruptedRequiresReconciliation`, never as complete.
+
+`pause` and `resume` are idempotent while the session remains active. Pause first journals a nanosecond-precision UTC boundary and then stops the active collector; resume starts a new collector segment at `<original>.segment-N.etl` and journals the resume boundary. `stop_and_parse` passes all segments to tracerpt in order. This segmentation is deliberate: restarting the same file-backed collector path did not produce a parseable continuous log in validation, while independent segment files merge correctly. Events are therefore not written to the capture at all while the collector is paused. As a second layer of defense, parsed events whose timestamps fall inside journaled pause intervals are excluded from `CaptureRecording.trace`; the count is exposed as `paused_events_excluded` because stop/start transitions can race buffered system-wide events. A lifecycle transition error fails closed by stopping/deleting the collector and attempting to journal cancellation rather than continuing with inconsistent state.
+
+Pause boundaries are data that consumers must preserve and surface. A finalized paused capture can be `complete` for the active capture intervals, but it is not evidence about what happened while the user intentionally paused monitoring; automatic replay policy must account for that distinction.
 
 Cooperating capture state transitions are serialized through a sibling `<state>.lock` file. Startup holds that lock across the artifact-exists check, initial journal write, and `logman` create attempt so concurrent cooperating starts cannot both pass the freshness check and overwrite one another's journal; cancellation/finalization lock their read-modify-write transitions. Journal updates are written to a same-directory temporary file and then replace the prior state file, so a writer crash cannot expose partially written JSON. This is cooperative local hardening, not protection against non-cooperating local writers or a power-loss durability guarantee.
 
@@ -41,7 +45,7 @@ Capture paths are deliberately single-use. Starting with an existing state, ETL,
 - `restart-boundary-missing` when the journal still looks active or interrupted;
 - `cancelled` when cancellation was journaled, even if the exported events happen to contain the operations.
 
-The lost-event and lost-buffer counts are preserved alongside the state.
+The lost-event and lost-buffer counts are preserved alongside the state. Independent tracerpt trace-header loss counts are summed rather than taking a maximum, so multi-segment pause/resume captures cannot underreport loss in one segment.
 
 ## Resource limits
 
@@ -67,7 +71,16 @@ Cancellation run:
 - completeness remained `cancelled` and session state remained `cancelled` after stop/export;
 - 654 parsed events and 7 scoped records were still available as evidence, including one post-capture hash, but the capture cannot be mistaken for a complete successful capture.
 
-Post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both real probe modes successfully: the normal run finalized as `complete` with zero lost events/buffers, 618 parsed events, 7 scoped records, and 1 post-capture hash; the cancellation run remained `cancelled` with zero lost events/buffers, 735 parsed events, 7 scoped records, and 1 post-capture hash.
+Post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both real probe modes successfully: the normal run finalized as `complete` with zero lost events/buffers, 606 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions; the cancellation run remained `cancelled` with zero lost events/buffers, 734 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions.
+
+Pause/resume validation on Windows Server 2022 x64 used a synchronized child process whose lifetime began before the pause and continued after resume:
+
+- completeness `complete`, zero lost events/buffers, status `finalized`, and exactly two journaled lifecycle boundaries (`pause` then `resume`);
+- two independent ETL inputs (`capture.etl` and `capture.segment-1.etl`) merged into 1,502,146 XML bytes and 731 parsed events;
+- the before-pause and after-resume target files each produced exactly one `CreateNewFile` and one `Write` record; the synchronized during-pause target produced zero records and zero occurrences in the merged raw XML;
+- `paused_events_excluded` was 438, representing conservative removal of unrelated system-wide events in the stop/start boundary transition rather than target operations;
+- all four before/after records retained the same `unique-process-instance` attribution (process id 8096, sequence 65200) across the segment boundary, proving process lifetime evidence survived merged input parsing;
+- the two surviving created files received post-capture hashes.
 
 ## Current limits
 
@@ -76,4 +89,6 @@ Post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both 
 - File operation classification is ETW evidence plus conservative task/event mapping. Namespace-cache `NameCreate`/`NameDelete` events are not treated as authoritative file creation/deletion by themselves.
 - Registry parsing and records are implemented, but live registry mutation recall has not been validated on the developer machine because real registry mutation tests require a disposable VM.
 - Volume normalization maps DOS drive devices such as `\Device\HarddiskVolumeN` to drive-qualified identities where Windows exposes the mapping. Unmapped devices, mount points, and removable-media edge cases require additional VM qualification.
+- Pause boundaries have nanosecond-precision wall-clock timestamps, but ETW timestamp ordering is still subject to kernel clock granularity and buffered-event ordering. Boundary events are therefore excluded conservatively rather than exact-cut guarantees.
+- Pausing reduces active capture and raw paused-interval data, but pause/resume creates additional ETL artifacts and tracerpt input size; resource limits still apply to the merged exported XML.
 - No product CLI/engine/workflow integration is included here; that remains a separate lane.

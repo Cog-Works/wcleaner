@@ -21,10 +21,10 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedCaptureTrace, Capt
             .unwrap_or(0);
         if event_id == 0 {
             if let Some(events_lost) = event_data_u64(event_node, "EventsLost") {
-                parsed.events_lost = parsed.events_lost.max(events_lost);
+                parsed.events_lost = parsed.events_lost.saturating_add(events_lost);
             }
             if let Some(buffers_lost) = event_data_u64(event_node, "BuffersLost") {
-                parsed.buffers_lost = parsed.buffers_lost.max(buffers_lost);
+                parsed.buffers_lost = parsed.buffers_lost.saturating_add(buffers_lost);
             }
         }
         let provider = child_element(system, "Provider")
@@ -155,13 +155,13 @@ mod tests {
 
     #[test]
     fn parses_file_path_fallback_and_loss_counts() {
-        let xml = r#"<Events><Event><System><Provider Name="Microsoft-Windows-Kernel-File"/><EventID>0</EventID></System><EventData><Data Name="EventsLost">3</Data><Data Name="BuffersLost">2</Data></EventData></Event><Event><System><Provider Name="Microsoft-Windows-Kernel-File"/><EventID>16</EventID><Execution ProcessID="1234"/></System><RenderingInfo><Task>RenamePath</Task></RenderingInfo><EventData><Data Name="FilePath">\Device\HarddiskVolume3\fixture\new.txt</Data></EventData></Event></Events>"#;
+        let xml = r#"<Events><Event><System><Provider Name="Microsoft-Windows-Kernel-File"/><EventID>0</EventID></System><EventData><Data Name="EventsLost">3</Data><Data Name="BuffersLost">2</Data></EventData></Event><Event><System><Provider Name="Microsoft-Windows-Kernel-File"/><EventID>0</EventID></System><EventData><Data Name="EventsLost">4</Data><Data Name="BuffersLost">3</Data></EventData></Event><Event><System><Provider Name="Microsoft-Windows-Kernel-File"/><EventID>16</EventID><Execution ProcessID="1234"/></System><RenderingInfo><Task>RenamePath</Task></RenderingInfo><EventData><Data Name="FilePath">\Device\HarddiskVolume3\fixture\new.txt</Data></EventData></Event></Events>"#;
         let parsed = parse_tracerpt_xml_detailed(xml).unwrap();
-        assert_eq!(parsed.events_lost, 3);
-        assert_eq!(parsed.buffers_lost, 2);
-        assert_eq!(parsed.events[1].task, "RenamePath");
+        assert_eq!(parsed.events_lost, 7);
+        assert_eq!(parsed.buffers_lost, 5);
+        assert_eq!(parsed.events[2].task, "RenamePath");
         assert!(
-            parsed.events[1]
+            parsed.events[2]
                 .file_name
                 .as_deref()
                 .is_some_and(|path| path.ends_with("new.txt"))

@@ -152,8 +152,22 @@ impl CaptureSessionConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum CaptureSessionStatus {
     Active,
+    Paused,
     Finalized,
     Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureSessionLifecycleKind {
+    Pause,
+    Resume,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureSessionLifecycleEvent {
+    pub kind: CaptureSessionLifecycleKind,
+    pub epoch_nanoseconds: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -163,6 +177,8 @@ pub struct CaptureSessionState {
     pub owner_process_id: u32,
     pub started_epoch_seconds: u64,
     pub status: CaptureSessionStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_events: Vec<CaptureSessionLifecycleEvent>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -180,6 +196,7 @@ pub struct CaptureRecording {
     pub completeness: CaptureCompleteness,
     pub session_state: CaptureSessionState,
     pub trace_bytes: u64,
+    pub paused_events_excluded: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

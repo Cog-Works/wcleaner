@@ -28,7 +28,8 @@ pub use types::{
     CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureAttribution, CaptureBuffering,
     CaptureCompleteness, CaptureCompletenessState, CaptureEvent, CaptureInstanceCorrelation,
     CaptureOperation, CaptureProvider, CaptureRecordScope, CaptureRecording, CaptureResourceLimits,
-    CaptureSessionConfig, CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus,
-    CapturedChangeRecord, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER,
-    KERNEL_REGISTRY_PROVIDER, ParsedCaptureTrace, ProcessInstanceEvidence,
+    CaptureSessionConfig, CaptureSessionLifecycleEvent, CaptureSessionLifecycleKind,
+    CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus, CapturedChangeRecord,
+    CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER, KERNEL_REGISTRY_PROVIDER,
+    ParsedCaptureTrace, ProcessInstanceEvidence,
 };
