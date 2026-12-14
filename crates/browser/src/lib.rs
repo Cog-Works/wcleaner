@@ -2495,12 +2495,14 @@ mod tests {
                 profile_id: "profile-a".into(),
                 profile_name: Some("Same display name".into()),
                 root: selected_profile.clone(),
+                cache_root: None,
             },
             BrowserProfileRoot {
                 browser: BrowserKind::Firefox,
                 profile_id: "profile-b".into(),
                 profile_name: Some("Same display name".into()),
                 root: other_profile.clone(),
+                cache_root: None,
             },
         ]);
         assert!(inventory.issues.is_empty());
