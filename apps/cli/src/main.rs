@@ -689,6 +689,24 @@ fn trace_scope_root(scope: &wcleaner_tracing::TracePathScope) -> Option<PathBuf>
     }
 }
 
+fn traced_target_still_present(target: &wcleaner_core::CleanupTarget) -> bool {
+    match target {
+        wcleaner_core::CleanupTarget::File { path }
+        | wcleaner_core::CleanupTarget::Directory { path } => std::path::Path::new(path).exists(),
+        wcleaner_core::CleanupTarget::RegistryKey { path, view } => {
+            // Conservative: a verification error means presence is unknown, so
+            // the target is reported as a residue rather than assumed gone.
+            wcleaner_windows::registry_key_exists(view, path).unwrap_or(true)
+        }
+        wcleaner_core::CleanupTarget::RegistryValue {
+            key_path,
+            value_name,
+            view,
+        } => wcleaner_windows::registry_value_exists(view, key_path, value_name).unwrap_or(true),
+        _ => false,
+    }
+}
+
 struct TracedUninstallPlan {
     deletion_targets: Vec<wcleaner_core::CleanupTarget>,
     automatic_records: Vec<serde_json::Value>,
@@ -5786,6 +5804,7 @@ fn run() -> anyhow::Result<()> {
                     "trace log has no deletion targets for the selected mode/records",
                 ));
             }
+            let post_check_targets = plan.deletion_targets.clone();
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::DesktopUninstall,
                 plan.deletion_targets,
@@ -5793,13 +5812,19 @@ fn run() -> anyhow::Result<()> {
                 "traced-uninstall",
                 wcleaner_core::AccountScope::CurrentUser,
             )?;
+            let residues = post_check_targets
+                .iter()
+                .filter(|target| traced_target_still_present(target))
+                .collect::<Vec<_>>();
             print_operation_output(&serde_json::json!({
                 "log_id": log.log_id,
                 "display_name": log.display_name,
                 "mode": mode,
                 "review_records_not_executed": plan.review_records.len(),
                 "execution": report,
-                "note": "review records require manual inspection; they were not executed",
+                "post_execution_residues": residues,
+                "residue_count": residues.len(),
+                "note": "review records require manual inspection; they were not executed; residues are targets still present after execution (for example locked files deferred for restart)",
             }))?;
         }
         Command::Scan {
