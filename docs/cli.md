@@ -182,10 +182,20 @@ the trace never recorded are moved to review (never executed), and a notice is
 printed whenever reconciliation withdraws targets. Deletion order is
 deepest-first so children are quarantined before parent directories. The
 heuristic scan still runs for reporting, but its candidates are not executed
-when `--traced-log` is given. Verified live on Windows Server 2022 x64 with a
-real ETW capture of a synthetic installer: vendor uninstall completed, all four
-traced install artifacts were removed, and a user-created file inside the
-install directory survived (negative control).
+when `--traced-log` is given. `--traced-mode complete|advanced` (default
+complete) selects the evidence mode; custom per-sequence selection is only
+expressible through `trace execute-uninstall`. Verified live on Windows Server
+2022 x64 with a real ETW capture of a synthetic installer: vendor uninstall
+completed, all four traced install artifacts were removed, and a user-created
+file inside the install directory survived (negative control). With the
+capture-layer registry creation inference, installer-created registry keys and
+values classify as Create/Automatic and are removed automatically too: the
+end-to-end verdicts were execute exit 0, install files removed, the created
+HKCU key removed, user data preserved. Redacted `<UserSid>` identities in
+imported or captured logs are re-resolved to the current session user at
+planning time and translated to hkcu shorthand, which is exactly the per-user
+hive the worker safety boundary accepts; other users' hives can never be
+targeted because resolution only ever substitutes the current user.
 
 ## Free-space privacy wipe (WC-65 slice)
 
