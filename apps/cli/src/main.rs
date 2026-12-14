@@ -1313,6 +1313,17 @@ enum TraceCommand {
         #[arg(long)]
         display_name: String,
     },
+    SetIcon {
+        #[arg(long)]
+        log_id: String,
+        /// Path to a .png or .ico image file. Validated before storage.
+        #[arg(long)]
+        path: String,
+    },
+    ClearIcon {
+        #[arg(long)]
+        log_id: String,
+    },
     Delete {
         #[arg(long)]
         log_id: String,
@@ -6982,6 +6993,40 @@ fn run() -> anyhow::Result<()> {
             let summary = library
                 .rename(&log_id, &display_name)
                 .map_err(|error| target_invalid(format!("rename failed: {error}")))?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Command::Trace {
+            command: TraceCommand::SetIcon { log_id, path },
+        } => {
+            let bytes = std::fs::read(&path)
+                .map_err(|error| target_invalid(format!("icon file unreadable: {error}")))?;
+            let format = match std::path::Path::new(&path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("png") => wcleaner_trace_library::TraceIconFormat::Png,
+                Some("ico") => wcleaner_trace_library::TraceIconFormat::Ico,
+                _ => {
+                    return Err(target_invalid(
+                        "icon path must end in .png or .ico; the library validates content before storage",
+                    ));
+                }
+            };
+            let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
+            let summary = library
+                .set_icon(&log_id, format, &bytes)
+                .map_err(|error| target_invalid(format!("set icon failed: {error}")))?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Command::Trace {
+            command: TraceCommand::ClearIcon { log_id },
+        } => {
+            let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
+            let summary = library
+                .clear_icon(&log_id)
+                .map_err(|error| target_invalid(format!("clear icon failed: {error}")))?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Command::Trace {
