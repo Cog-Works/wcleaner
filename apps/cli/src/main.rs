@@ -53,6 +53,10 @@ enum Command {
         #[command(subcommand)]
         command: UpdateCommand,
     },
+    Diagnostics {
+        #[command(subcommand)]
+        command: DiagnosticsCommand,
+    },
     Autoruns {
         #[command(subcommand)]
         command: AutorunsCommand,
@@ -358,6 +362,23 @@ enum CatalogCommand {
         /// Path to the validated transport config JSON with https mirrors.
         #[arg(long)]
         config: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DiagnosticsCommand {
+    /// Prepare a redacted diagnostic export for review and write it locally.
+    /// Never uploads anything; the operator reviews the exact bytes first.
+    Export {
+        #[arg(long)]
+        output: PathBuf,
+        /// Write only after the operator passes this flag, having reviewed
+        /// the printed export. Without it the review text prints and nothing
+        /// is written.
+        #[arg(long)]
+        confirm_reviewed: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
     },
 }
 
@@ -4172,6 +4193,79 @@ fn run_catalog_refresh(config_path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn run_diagnostics_export(
+    output: &std::path::Path,
+    confirm_reviewed: bool,
+    database: &std::path::Path,
+) -> anyhow::Result<()> {
+    use wcleaner_diagnostics::{
+        DiagnosticApplication, DiagnosticEntry, DiagnosticInput, DiagnosticSection,
+        DiagnosticSystem, prepare_export, write_approved_export,
+    };
+    let generated = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut sections = vec![DiagnosticSection {
+        section_id: "export-notice".into(),
+        title: "Export notice".into(),
+        entries: vec![DiagnosticEntry::Text {
+            label: "boundary".into(),
+            value: "local review export only; no automatic upload or telemetry".into(),
+        }],
+    }];
+    if database.exists()
+        && let Ok(section) =
+            wcleaner_diagnostics::operation_history_section_from_store(database, 100)
+    {
+        sections.push(section);
+    }
+    let input = DiagnosticInput {
+        export_id: format!("diagnostics-{generated}-{}", std::process::id()),
+        generated_epoch_seconds: generated,
+        application: DiagnosticApplication {
+            name: "wcleaner".into(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            commit: None,
+        },
+        system: DiagnosticSystem {
+            os_product: "Windows".into(),
+            os_version: "unknown".into(),
+            os_build: wcleaner_windows::os_build_number().unwrap_or(0),
+            architecture: std::env::consts::ARCH.to_string(),
+            machine_name: std::env::var("COMPUTERNAME").ok(),
+        },
+        user_names: std::env::var("USERNAME").into_iter().collect(),
+        sections,
+    };
+    let prepared = prepare_export(input).map_err(|error| {
+        operational_trace_error(format!("diagnostic export preparation failed: {error}"))
+    })?;
+    println!("{}", prepared.review_text);
+    if !confirm_reviewed {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "outcome": "review_required",
+                "note": "nothing written; review the redacted export above and rerun with --confirm-reviewed to write it",
+            }))?
+        );
+        return Ok(());
+    }
+    write_approved_export(output, &prepared, &prepared.approval()).map_err(|error| {
+        operational_trace_error(format!("diagnostic export write failed: {error}"))
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "outcome": "exported",
+            "path": output.display().to_string(),
+            "note": "local file only; no upload or telemetry occurred",
+        }))?
+    );
+    Ok(())
+}
+
 fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
     match command {
         UpdateCommand::Download {
@@ -7719,6 +7813,15 @@ fn run() -> anyhow::Result<()> {
         Command::Update { command } => {
             run_update_command(command)?;
         }
+        Command::Diagnostics { command } => match command {
+            DiagnosticsCommand::Export {
+                output,
+                confirm_reviewed,
+                database,
+            } => {
+                run_diagnostics_export(&output, confirm_reviewed, &database)?;
+            }
+        },
         Command::Tools {
             command: ToolsCommand::List { match_patterns },
         } => {
