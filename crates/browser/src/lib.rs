@@ -2402,6 +2402,12 @@ mod tests {
         text
     }
 
+    fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        (temp, root)
+    }
+
     fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         fn visit(
             root: &Path,
@@ -2484,9 +2490,9 @@ mod tests {
 
     #[test]
     fn firefox_removal_execution_verifies_exact_profile_isolation_and_before_after_state() {
-        let temp = tempfile::tempdir().unwrap();
-        let selected_profile = temp.path().join("profile-a");
-        let other_profile = temp.path().join("profile-b");
+        let (_temp, temp_root) = canonical_tempdir();
+        let selected_profile = temp_root.join("profile-a");
+        let other_profile = temp_root.join("profile-b");
         let selected_text = write_firefox_profile(&selected_profile, None);
         write_firefox_profile(&other_profile, None);
         let inventory = inventory_browser_profiles(&[
@@ -2532,7 +2538,7 @@ mod tests {
             Some("Same display name")
         );
         let other_before = tree_snapshot(&other_profile);
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
         let outcome = execute_firefox_extension_removal(
             &selected_profile,
             "remove@example.com",
@@ -2569,11 +2575,11 @@ mod tests {
         assert_eq!(outcome.payload_quarantine.len(), 1);
         assert!(!outcome.residue_review.requires_review());
         assert_eq!(
-            std::fs::read(temp.path().join("vault").join("extensions.json.copy")).unwrap(),
+            std::fs::read(temp_root.join("vault").join("extensions.json.copy")).unwrap(),
             selected_text.as_bytes()
         );
         assert_eq!(
-            std::fs::read(temp.path().join("vault").join("test-payload-backup-1")).unwrap(),
+            std::fs::read(temp_root.join("vault").join("test-payload-backup-1")).unwrap(),
             b"target payload"
         );
         assert!(
@@ -2607,13 +2613,13 @@ mod tests {
 
     #[test]
     fn firefox_removal_quarantines_both_packed_and_unpacked_payload_forms() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         let text = write_firefox_profile(&profile, None);
         let unpacked = profile.join("extensions").join("remove@example.com");
         std::fs::create_dir_all(&unpacked).unwrap();
         std::fs::write(unpacked.join("manifest.json"), b"unpacked manifest").unwrap();
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
 
         let outcome = execute_firefox_extension_removal(
             &profile,
@@ -2645,12 +2651,12 @@ mod tests {
 
     #[test]
     fn firefox_removal_refuses_noncanonical_or_redirected_profile_before_mutation() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         let text = write_firefox_profile(&profile, None);
         let original_tree = tree_snapshot(&profile);
-        let noncanonical = temp.path().join("profile").join("..").join("profile");
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let noncanonical = temp_root.join("profile").join("..").join("profile");
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
 
         let error = execute_firefox_extension_removal(
             &noncanonical,
@@ -2665,19 +2671,57 @@ mod tests {
         assert_eq!(delegate.backup_calls, 0);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn firefox_removal_refuses_junctioned_profile_root_before_mutation() {
+        let (temp, temp_root) = canonical_tempdir();
+        let target_profile = temp_root.join("target-profile");
+        let text = write_firefox_profile(&target_profile, None);
+        let original_tree = tree_snapshot(&target_profile);
+        let junction_profile = temp_root.join("junction-profile");
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(temp.path().join("junction-profile"))
+            .arg(temp.path().join("target-profile"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
+
+        let error = execute_firefox_extension_removal(
+            &junction_profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("firefox profile root"), "{error}");
+        assert!(
+            error.contains("redirected") || error.contains("unredirected"),
+            "{error}"
+        );
+        assert_eq!(tree_snapshot(&target_profile), original_tree);
+        assert_eq!(delegate.backup_calls, 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn firefox_removal_refuses_redirected_payload_before_mutation() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         let text = write_firefox_profile(&profile, None);
-        let outside = temp.path().join("outside-payload.xpi");
+        let outside = temp_root.join("outside-payload.xpi");
         std::fs::write(&outside, b"outside payload").unwrap();
         let payload_link = profile.join("extensions").join("remove@example.com.xpi");
         std::fs::remove_file(&payload_link).unwrap();
         std::os::unix::fs::symlink(&outside, &payload_link).unwrap();
         let original_tree = tree_snapshot(&profile);
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
 
         let error = execute_firefox_extension_removal(
             &profile,
@@ -2696,16 +2740,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn firefox_removal_refuses_redirected_extensions_json_before_mutation() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         let text = write_firefox_profile(&profile, None);
-        let outside = temp.path().join("outside-extensions.json");
+        let outside = temp_root.join("outside-extensions.json");
         std::fs::write(&outside, &text).unwrap();
         let metadata_link = profile.join("extensions.json");
         std::fs::remove_file(&metadata_link).unwrap();
         std::os::unix::fs::symlink(&outside, &metadata_link).unwrap();
         let original_tree = tree_snapshot(&profile);
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
 
         let error = execute_firefox_extension_removal(
             &profile,
@@ -2725,14 +2769,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn firefox_staging_file_is_created_without_following_a_preexisting_link() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         let text = write_firefox_profile(&profile, None);
-        let outside = temp.path().join("outside-staging-target.json");
+        let outside = temp_root.join("outside-staging-target.json");
         std::fs::write(&outside, b"outside must survive").unwrap();
         std::os::unix::fs::symlink(&outside, profile.join(".wcleaner-extensions.json.tmp"))
             .unwrap();
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
 
         let outcome = execute_firefox_extension_removal(
             &profile,
@@ -2757,8 +2801,8 @@ mod tests {
 
     #[test]
     fn firefox_removal_refuses_managed_targets_before_mutation() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         std::fs::create_dir_all(profile.join("extensions")).unwrap();
         let text = serde_json::json!({
             "schemaVersion":35,
@@ -2771,7 +2815,7 @@ mod tests {
             b"managed payload",
         )
         .unwrap();
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
         let error = execute_firefox_extension_removal(
             &profile,
             "managed@example.com",
@@ -2795,11 +2839,11 @@ mod tests {
 
     #[test]
     fn firefox_removal_rejects_changed_hash_backup_failure_and_traversal_ids_before_mutation() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         let text = write_firefox_profile(&profile, None);
         let original_tree = tree_snapshot(&profile);
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
         let changed = execute_firefox_extension_removal(
             &profile,
             "remove@example.com",
@@ -2850,11 +2894,11 @@ mod tests {
 
     #[test]
     fn firefox_payload_quarantine_failure_is_reported_as_uncertain_not_success() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         let text = write_firefox_profile(&profile, None);
         let original_tree = tree_snapshot(&profile);
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
         delegate.fail_payload = true;
         let outcome = execute_firefox_extension_removal(
             &profile,
@@ -2889,15 +2933,15 @@ mod tests {
         );
 
         let backup_bytes =
-            std::fs::read(temp.path().join("vault").join("extensions.json.copy")).unwrap();
+            std::fs::read(temp_root.join("vault").join("extensions.json.copy")).unwrap();
         std::fs::write(profile.join("extensions.json"), backup_bytes).unwrap();
         assert_eq!(tree_snapshot(&profile), original_tree);
     }
 
     #[test]
     fn firefox_extension_metadata_references_are_reported_for_separate_residue_review() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         let text = write_firefox_profile(&profile, None);
         let preferences = serde_json::json!({
             "remove@example.com":{"permissions":["internal:privateBrowsingAllowed"],"origins":[]},
@@ -2915,7 +2959,7 @@ mod tests {
         .to_string();
         std::fs::write(profile.join("extension-preferences.json"), &preferences).unwrap();
         std::fs::write(profile.join("extension-settings.json"), &settings).unwrap();
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
         let outcome = execute_firefox_extension_removal(
             &profile,
             "remove@example.com",
@@ -2943,8 +2987,8 @@ mod tests {
 
     #[test]
     fn firefox_post_mutation_tampering_is_uncertain_and_not_reported_as_verified() {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let (_temp, temp_root) = canonical_tempdir();
+        let profile = temp_root.join("profile");
         let text = write_firefox_profile(&profile, None);
         let tampered = serde_json::json!({
             "schemaVersion":35,
@@ -2952,7 +2996,7 @@ mod tests {
             "otherBrowserState":{"schema":"changed"}
         })
         .to_string();
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 0]);
         delegate.tamper_extensions_json = Some(tampered);
         let outcome = execute_firefox_extension_removal(
             &profile,
@@ -2982,12 +3026,12 @@ mod tests {
 
     #[test]
     fn firefox_running_browser_blocks_or_marks_completion_uncertain() {
-        let temp = tempfile::tempdir().unwrap();
-        let blocked_profile = temp.path().join("blocked");
+        let (_temp, temp_root) = canonical_tempdir();
+        let blocked_profile = temp_root.join("blocked");
         let blocked_text = write_firefox_profile(&blocked_profile, None);
         let blocked_before = tree_snapshot(&blocked_profile);
         let mut blocked_delegate =
-            TestFirefoxRemovalDelegate::new(temp.path().join("vault-blocked"), [1]);
+            TestFirefoxRemovalDelegate::new(temp_root.join("vault-blocked"), [1]);
         let error = execute_firefox_extension_removal(
             &blocked_profile,
             "remove@example.com",
@@ -2998,9 +3042,9 @@ mod tests {
         assert!(error.contains("firefox is running"));
         assert_eq!(tree_snapshot(&blocked_profile), blocked_before);
 
-        let uncertain_profile = temp.path().join("uncertain");
+        let uncertain_profile = temp_root.join("uncertain");
         let uncertain_text = write_firefox_profile(&uncertain_profile, None);
-        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 2]);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp_root.join("vault"), [0, 2]);
         let outcome = execute_firefox_extension_removal(
             &uncertain_profile,
             "remove@example.com",
@@ -3020,11 +3064,11 @@ mod tests {
                 .any(|uncertainty| uncertainty.contains("firefox started or was still running"))
         );
 
-        let unavailable_before_profile = temp.path().join("unavailable-before");
+        let unavailable_before_profile = temp_root.join("unavailable-before");
         let unavailable_before_text = write_firefox_profile(&unavailable_before_profile, None);
         let unavailable_before_tree = tree_snapshot(&unavailable_before_profile);
         let mut unavailable_before_delegate =
-            TestFirefoxRemovalDelegate::new(temp.path().join("vault-unavailable-before"), [0, 0]);
+            TestFirefoxRemovalDelegate::new(temp_root.join("vault-unavailable-before"), [0, 0]);
         unavailable_before_delegate.fail_running_calls.insert(1);
         let error = execute_firefox_extension_removal(
             &unavailable_before_profile,
@@ -3039,10 +3083,10 @@ mod tests {
             unavailable_before_tree
         );
 
-        let unavailable_after_profile = temp.path().join("unavailable-after");
+        let unavailable_after_profile = temp_root.join("unavailable-after");
         let unavailable_after_text = write_firefox_profile(&unavailable_after_profile, None);
         let mut unavailable_after_delegate =
-            TestFirefoxRemovalDelegate::new(temp.path().join("vault-unavailable-after"), [0, 0]);
+            TestFirefoxRemovalDelegate::new(temp_root.join("vault-unavailable-after"), [0, 0]);
         unavailable_after_delegate.fail_running_calls.insert(2);
         let outcome = execute_firefox_extension_removal(
             &unavailable_after_profile,
