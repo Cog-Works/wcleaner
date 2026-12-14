@@ -39,6 +39,8 @@ pub struct CaptureEvent {
     pub image_name: Option<String>,
     pub status: Option<u32>,
     pub disposition: Option<u32>,
+    pub key_object: Option<String>,
+    pub base_object: Option<String>,
     pub base_name: Option<String>,
     pub relative_name: Option<String>,
     pub key_name: Option<String>,

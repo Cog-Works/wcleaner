@@ -38,9 +38,15 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedCaptureTrace, Capt
         let thread_id = execution
             .and_then(|node| node.attribute("ThreadID"))
             .and_then(|text| text.parse::<u32>().ok());
-        let task = child_element(event_node, "RenderingInfo")
-            .and_then(|node| child_text(node, "Task"))
-            .or_else(|| child_text(system, "Task"))
+        let rendered_task =
+            child_element(event_node, "RenderingInfo").and_then(|node| child_text(node, "Task"));
+        let system_task = child_text(system, "Task");
+        let rendered_opcode =
+            child_element(event_node, "RenderingInfo").and_then(|node| child_text(node, "Opcode"));
+        let task = rendered_task
+            .or(system_task)
+            .filter(|text| !text.trim().is_empty() && text.trim() != "0")
+            .or(rendered_opcode)
             .unwrap_or_else(|| "0".into())
             .trim()
             .to_string();
@@ -79,6 +85,10 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedCaptureTrace, Capt
             image_name: event_data_text(event_node, "ImageName"),
             status: event_data_status(event_node, "Status"),
             disposition: event_data_status(event_node, "Disposition"),
+            key_object: event_data_text(event_node, "KeyObject")
+                .map(|value| value.trim().to_ascii_lowercase()),
+            base_object: event_data_text(event_node, "BaseObject")
+                .map(|value| value.trim().to_ascii_lowercase()),
             base_name: event_data_text(event_node, "BaseName"),
             relative_name: event_data_text(event_node, "RelativeName"),
             key_name: event_data_text(event_node, "KeyName"),
@@ -155,6 +165,18 @@ mod tests {
                 .file_name
                 .as_deref()
                 .is_some_and(|path| path.ends_with("new.txt"))
+        );
+    }
+
+    #[test]
+    fn registry_opcode_names_and_object_identity_are_parsed() {
+        let xml = r#"<Events><Event><System><Provider Name="Microsoft-Windows-Kernel-Registry"/><EventID>5</EventID><Task>0</Task><Opcode>36</Opcode><Execution ProcessID="42" ThreadID="7"/></System><EventData><Data Name="KeyObject">0xFFFFAAAABBBBCCCC</Data><Data Name="Status">0x0</Data><Data Name="KeyName"></Data><Data Name="ValueName">InstallDir</Data></EventData><RenderingInfo><Opcode>SetValueKey</Opcode></RenderingInfo></Event></Events>"#;
+        let parsed = parse_tracerpt_xml_detailed(xml).unwrap();
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.events[0].task, "SetValueKey");
+        assert_eq!(
+            parsed.events[0].key_object.as_deref(),
+            Some("0xffffaaaabbbbcccc")
         );
     }
 }

@@ -23,6 +23,8 @@ pub fn captured_change_records(
     let mut records = Vec::new();
     let mut names_by_file_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut names_by_file_object = BTreeMap::new();
+    let mut registry_key_paths: BTreeMap<String, String> = BTreeMap::new();
+    let mut registry_open_handles: BTreeMap<String, usize> = BTreeMap::new();
 
     for (event_index, event) in events.iter().enumerate() {
         if event.provider == KERNEL_FILE_PROVIDER {
@@ -81,7 +83,25 @@ pub fn captured_change_records(
             if event.status != Some(0) {
                 continue;
             }
-            let Some((operation, key_path, value_name)) = registry_mutation(event) else {
+            match event.event_id {
+                1 | 2 => note_registry_key_open(
+                    event,
+                    &mut registry_key_paths,
+                    &mut registry_open_handles,
+                ),
+                13 => {
+                    note_registry_key_close(
+                        event,
+                        &mut registry_key_paths,
+                        &mut registry_open_handles,
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+            let Some((operation, key_path, value_name)) =
+                registry_mutation(event, &registry_key_paths)
+            else {
                 continue;
             };
             let normalized_key_path = registry_path_identity(&key_path);
@@ -156,28 +176,69 @@ fn file_operation(event: &CaptureEvent) -> Option<CaptureOperation> {
     }
 }
 
-fn registry_mutation(event: &CaptureEvent) -> Option<(CaptureOperation, String, Option<String>)> {
+fn registry_mutation(
+    event: &CaptureEvent,
+    registry_key_paths: &BTreeMap<String, String>,
+) -> Option<(CaptureOperation, String, Option<String>)> {
     match event.event_id {
         1 => {
             if event.disposition != Some(1) {
                 return None;
             }
-            registry_create_key_path(event).map(|path| (CaptureOperation::Create, path, None))
+            registry_opened_key_path(event, registry_key_paths)
+                .map(|path| (CaptureOperation::Create, path, None))
         }
-        3 => event
-            .key_name
-            .as_ref()
-            .filter(|key| !key.trim().is_empty())
-            .map(|key| (CaptureOperation::Delete, key.clone(), None)),
-        5 => registry_value_parts(event)
+        3 => registry_event_key_path(event, registry_key_paths)
+            .map(|key| (CaptureOperation::Delete, key, None)),
+        5 => registry_value_parts(event, registry_key_paths)
             .map(|(key, value)| (CaptureOperation::Modify, key, Some(value))),
-        6 => registry_value_parts(event)
+        6 => registry_value_parts(event, registry_key_paths)
             .map(|(key, value)| (CaptureOperation::Delete, key, Some(value))),
         _ => None,
     }
 }
 
-fn registry_create_key_path(event: &CaptureEvent) -> Option<String> {
+fn note_registry_key_open(
+    event: &CaptureEvent,
+    registry_key_paths: &mut BTreeMap<String, String>,
+    registry_open_handles: &mut BTreeMap<String, usize>,
+) {
+    let Some(key_object) = registry_object_identity(event.key_object.as_deref()) else {
+        return;
+    };
+    *registry_open_handles.entry(key_object.clone()).or_insert(0) += 1;
+    if let Some(path) = registry_opened_key_path(event, registry_key_paths) {
+        registry_key_paths.insert(key_object, registry_path_identity(&path));
+    }
+}
+
+fn note_registry_key_close(
+    event: &CaptureEvent,
+    registry_key_paths: &mut BTreeMap<String, String>,
+    registry_open_handles: &mut BTreeMap<String, usize>,
+) {
+    let Some(key_object) = registry_object_identity(event.key_object.as_deref()) else {
+        return;
+    };
+    let Some(open_count) = registry_open_handles.get_mut(&key_object) else {
+        return;
+    };
+    *open_count = open_count.saturating_sub(1);
+    if *open_count == 0 {
+        registry_open_handles.remove(&key_object);
+        registry_key_paths.remove(&key_object);
+    }
+}
+
+fn registry_object_identity(value: Option<&str>) -> Option<String> {
+    let value = value?.trim().to_ascii_lowercase();
+    (!value.is_empty() && value != "0x0" && value != "0").then_some(value)
+}
+
+fn registry_opened_key_path(
+    event: &CaptureEvent,
+    registry_key_paths: &BTreeMap<String, String>,
+) -> Option<String> {
     let relative = event.relative_name.as_deref()?.trim();
     if relative.is_empty() {
         return None;
@@ -185,22 +246,48 @@ fn registry_create_key_path(event: &CaptureEvent) -> Option<String> {
     if relative.to_lowercase().starts_with("\\registry\\") {
         return Some(relative.to_string());
     }
-    let base = event.base_name.as_deref()?.trim();
-    if base.is_empty() {
-        return None;
+    if let Some(base) = event
+        .base_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+    {
+        return Some(combine_registry_path(base, relative));
     }
-    Some(format!(
+    let base_object = registry_object_identity(event.base_object.as_deref())?;
+    let base = registry_key_paths.get(&base_object)?;
+    Some(combine_registry_path(base, relative))
+}
+
+fn combine_registry_path(base: &str, relative: &str) -> String {
+    format!(
         "{}\\{}",
         base.trim_end_matches('\\'),
         relative.trim_start_matches('\\')
-    ))
+    )
 }
 
-fn registry_value_parts(event: &CaptureEvent) -> Option<(String, String)> {
-    let key = event.key_name.as_deref()?.trim();
-    if key.is_empty() {
-        return None;
-    }
+fn registry_event_key_path(
+    event: &CaptureEvent,
+    registry_key_paths: &BTreeMap<String, String>,
+) -> Option<String> {
+    event
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            registry_object_identity(event.key_object.as_deref())
+                .and_then(|key_object| registry_key_paths.get(&key_object).cloned())
+        })
+}
+
+fn registry_value_parts(
+    event: &CaptureEvent,
+    registry_key_paths: &BTreeMap<String, String>,
+) -> Option<(String, String)> {
+    let key = registry_event_key_path(event, registry_key_paths)?;
     let value = event.value_name.as_deref().unwrap_or("").trim();
     let value = if value.is_empty() { "(Default)" } else { value };
     Some((key.trim_end_matches('\\').to_string(), value.to_string()))
@@ -386,5 +473,88 @@ mod tests {
                 scoped_relative_path: Some("fixture".into()),
             }
         );
+    }
+
+    #[test]
+    fn registry_value_paths_are_correlated_through_open_key_objects() {
+        let events = vec![
+            registry_open("root-object", None, r"\REGISTRY\USER\S-1-5-21-100", 0),
+            registry_open("software-object", Some("root-object"), "Software", 0),
+            registry_open("fixture-object", Some("software-object"), "FxTracedApp", 0),
+            CaptureEvent {
+                provider: KERNEL_REGISTRY_PROVIDER.into(),
+                event_id: 5,
+                status: Some(0),
+                key_object: Some("0xfffffixture-object".into()),
+                key_name: Some(String::new()),
+                value_name: Some("InstallDir".into()),
+                ..CaptureEvent::default()
+            },
+        ];
+        let records = captured_change_records(
+            &events,
+            &CaptureRecordScope {
+                file_root: None,
+                registry_root: Some(r"hkusers\s-1-5-21-100\software\fxtracedapp".into()),
+            },
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].operation, CaptureOperation::Modify);
+        assert_eq!(
+            records[0].target,
+            CapturedTarget::RegistryValue {
+                normalized_key_path: r"hkusers\s-1-5-21-100\software\fxtracedapp".into(),
+                value_name: "InstallDir".into(),
+                scoped_relative_path: Some(String::new()),
+            }
+        );
+    }
+
+    #[test]
+    fn closed_registry_key_objects_do_not_leave_stale_path_identity() {
+        let open = registry_open(
+            "fixture-object",
+            None,
+            r"\REGISTRY\USER\S-1-5-21-100\Software\FxTracedApp",
+            0,
+        );
+        let close = CaptureEvent {
+            event_id: 13,
+            key_object: open.key_object.clone(),
+            base_object: None,
+            base_name: None,
+            relative_name: None,
+            ..open.clone()
+        };
+        let set_value = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 5,
+            status: Some(0),
+            key_object: open.key_object.clone(),
+            value_name: Some("InstallDir".into()),
+            ..CaptureEvent::default()
+        };
+        let records =
+            captured_change_records(&[open, close, set_value], &CaptureRecordScope::default());
+        assert!(records.is_empty());
+    }
+
+    fn registry_open(
+        key_object: &str,
+        base_object: Option<&str>,
+        relative_name: &str,
+        disposition: u32,
+    ) -> CaptureEvent {
+        CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 2,
+            status: Some(0),
+            disposition: Some(disposition),
+            key_object: Some(format!("0xffff{key_object}")),
+            base_object: base_object.map(|object| format!("0xffff{object}")),
+            base_name: Some(String::new()),
+            relative_name: Some(relative_name.into()),
+            ..CaptureEvent::default()
+        }
     }
 }
