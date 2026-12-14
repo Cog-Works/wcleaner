@@ -18,6 +18,7 @@ wcleaner-scanner.workspace = true
 wcleaner-storage.workspace = true
 wcleaner-catalog.workspace = true
 wcleaner-catalog-matching.workspace = true
+wcleaner-catalog-transport.workspace = true
 wcleaner-trace-library.workspace = true
 wcleaner-tracing.workspace = true
 wcleaner-windows.workspace = true

@@ -698,7 +698,7 @@ mod tests {
                 provider: KERNEL_FILE_PROVIDER.into(),
                 event_id: 10,
                 task: "NameCreate".into(),
-                file_name: Some(r"C:\Fixtureefore.txt".into()),
+                file_name: Some(r"C:\Fixture\Before.txt".into()),
                 file_key: Some("key".into()),
                 ..CaptureEvent::default()
             },
@@ -706,7 +706,7 @@ mod tests {
                 provider: KERNEL_FILE_PROVIDER.into(),
                 event_id: 11,
                 task: "NameDelete".into(),
-                file_name: Some(r"C:\Fixtureefore.txt".into()),
+                file_name: Some(r"C:\Fixture\Before.txt".into()),
                 file_key: Some("key".into()),
                 ..CaptureEvent::default()
             },

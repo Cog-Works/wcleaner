@@ -349,6 +349,16 @@ enum CatalogCommand {
         #[arg(long)]
         architecture: Option<String>,
     },
+
+    /// Download the newest signed catalog from the configured mirrors into
+    /// the offline cache. Signature, expiry, and rollback validation happen
+    /// before installation; a failed refresh never damages the existing
+    /// usable cache. Offline use is unaffected by refresh failure.
+    Refresh {
+        /// Path to the validated transport config JSON with https mirrors.
+        #[arg(long)]
+        config: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2834,6 +2844,9 @@ fn catalog_trust_store_path() -> std::path::PathBuf {
 
 fn run_catalog_command(command: CatalogCommand) -> anyhow::Result<()> {
     match command {
+        CatalogCommand::Refresh { config } => {
+            run_catalog_refresh(&config)?;
+        }
         CatalogCommand::Search {
             name,
             version,
@@ -2892,6 +2905,56 @@ fn run_catalog_command(command: CatalogCommand) -> anyhow::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn run_catalog_refresh(config_path: &str) -> anyhow::Result<()> {
+    let config = wcleaner_catalog_transport::load_transport_config(config_path)
+        .map_err(|error| target_invalid(format!("catalog transport config rejected: {error}")))?;
+    let trust_path = catalog_trust_store_path();
+    let keys = wcleaner_catalog::load_trusted_key_store(&trust_path).map_err(|error| {
+        target_invalid(format!(
+            "catalog trust store unavailable at {}: {error}",
+            trust_path.display()
+        ))
+    })?;
+    let tls_config = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .tls_config(tls_config)
+        .build()
+        .new_agent();
+    let mut transport = wcleaner_catalog_transport::UreqTransport::new(agent);
+    if let Some(rate) = config.max_download_bytes_per_second {
+        transport = transport.with_bandwidth_limit(rate);
+    }
+    let mut downloader = wcleaner_catalog_transport::CatalogDownloader::new(transport);
+    if let (Some(max_index), Some(max_bundle)) = (config.max_index_bytes, config.max_bundle_bytes) {
+        downloader = downloader.with_limits(max_index, max_bundle);
+    }
+    let cache = wcleaner_catalog::CatalogCache::new(catalog_cache_root());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mirrors: Vec<&str> = config.mirrors.iter().map(|m| m.as_str()).collect();
+    let report = downloader
+        .download_and_install_from_mirrors(&mirrors, &cache, &keys, now)
+        .map_err(|error| {
+            operational_trace_error(format!(
+                "catalog refresh failed: {error}; existing offline cache is unchanged"
+            ))
+        })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "outcome": "refreshed",
+            "report": format!("{report:?}"),
+        }))?
+    );
     Ok(())
 }
 
