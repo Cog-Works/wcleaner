@@ -132,6 +132,26 @@ impl CaptureProvider {
             Self::Registry => KERNEL_REGISTRY_PROVIDER,
         }
     }
+
+    pub(crate) fn provider_keywords(self) -> u64 {
+        match self {
+            // FileName is required for file-key/path identity correlation;
+            // Create exposes object-to-path names, while Write/Delete/Rename/
+            // CreateNewFile are the mutation evidence consumed by records.rs.
+            // The broader FileIO/OperationEnd keywords add cleanup/query/read/
+            // operation-end noise that the conservative correlator does not use.
+            Self::File => 0x0000_0000_0000_1e90,
+            // Process start/stop events carry process lifetime, image, parent,
+            // sequence, and token evidence. Thread/image-load/priority/job
+            // events are not consumed and dominate unrelated system noise.
+            Self::Process => 0x0000_0000_0000_0010,
+            // Open/Create/Close maintain key-object identity; DeleteKey,
+            // SetValue, and DeleteValue are the mutation evidence consumed by
+            // records.rs. Query/enumerate/security/flush events are read-only
+            // or unsupported noise for install capture.
+            Self::Registry => 0x0000_0000_0000_7301,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

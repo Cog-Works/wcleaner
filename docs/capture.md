@@ -71,6 +71,8 @@ These limits bound capture XML input and in-memory event expansion during parsin
 
 `CaptureBuffering::default()` is an evidence-informed production starting point: 128 KiB ETW buffers with 32 minimum and 512 maximum buffers. This maps to logman `-bs 128 -nb 32 512`. The 32 minimum buffers reserve about 4 MiB before capture; the maximum permits growth to about 64 MiB of buffer capacity under sustained load. The 128/32/512 shape was selected because the WC-06 5,000-file concurrent synthetic measurement completed without event loss using those explicit settings, while default-shaped kernel buffering repeatedly lost events under similar load. This is a loss-reduction policy, not a completeness guarantee: heavy installer or system load can still exhaust buffers, and any nonzero loss remains an incomplete capture. Callers can override any field, or use `CaptureBuffering::system_default()` to leave logman/ETW system defaults unconfigured.
 
+Provider keywords are also minimized to the event families consumed by capture conversion rather than enabling every kernel-provider keyword: file uses `0x1e90` (filename, create/open object naming, write, delete-path, rename/set-link-path, create-new-file), process uses `0x10` (process lifetime), and registry uses `0x7301` (open/create/close key identity plus delete-key/set-value/delete-value mutations). This materially reduces unrelated system noise, ETL/XML size, parsing cost, and diagnostic privacy exposure. It is not machine-scope isolation: raw captures can still contain matching mutation events from unrelated processes anywhere on the system, so consumers must continue to filter scope conservatively and protect raw artifacts.
+
 ## Real ETW validation
 
 Validated on Windows Server 2022 x64 with `wcleaner-capture-probe`, which starts a capture, spawns a child copy of itself after ETW starts, and performs synthetic create/write/rename/delete operations in a disposable temporary directory.
@@ -78,7 +80,7 @@ Validated on Windows Server 2022 x64 with `wcleaner-capture-probe`, which starts
 Normal run:
 
 - completeness `complete`, zero lost events/buffers;
-- 587 parsed events, 6 scoped records, 755,660 XML bytes;
+- 89 parsed events, 6 scoped records, 124,253 XML bytes;
 - two `CreateNewFile` creates, two correlated `Write` modifications, one `RenamePath` rename with source identity, and one `DeletePath` delete;
 - one remaining created file carried `post_capture_file_sha256` `ef8bfbff5b29225933d6110db9255f052cc8a57d4178abaa669517b5fae97043`, matching the SHA-256 of the probe's persistent content; the renamed-away create and deleted rename destination correctly had no hash;
 - all 6 records had `unique-process-instance` attribution with process id, sequence number, exact start/end times, image path/identity, and parent process evidence.
@@ -87,13 +89,13 @@ Cancellation run:
 
 - cancellation was written after child operations while the capture was still active;
 - completeness remained `cancelled` and session state remained `cancelled` after stop/export;
-- 654 parsed events and 7 scoped records were still available as evidence, including one post-capture hash, but the capture cannot be mistaken for a complete successful capture.
+- 113 parsed events and 6 scoped records were still available as evidence, including one post-capture hash, but the capture cannot be mistaken for a complete successful capture.
 
-Post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both real probe modes successfully: the normal run finalized as `complete` with zero lost events/buffers, 606 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions; the cancellation run remained `cancelled` with zero lost events/buffers, 734 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions.
+Before provider minimization, post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both real probe modes successfully: the normal run finalized as `complete` with zero lost events/buffers, 606 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions; the cancellation run remained `cancelled` with zero lost events/buffers, 734 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions.
 
 Monitor-exclusion validation on Windows Server 2022 x64 used a real ETW probe with the production default buffering policy and three synthetic subtrees:
 
-- completeness `complete`, zero lost events/buffers, status `finalized`, 7,104 parsed events, and 9,102,406 XML bytes;
+- completeness `complete`, zero lost events/buffers, status `finalized`, 1,001 parsed events, and 1,432,378 XML bytes;
 - before filtering there were 17 scoped-target records: 6 beneath `process-excluded` from a nested `powershell.exe -> wcleaner-capture-probe.exe` writer chain, 2 beneath the `path-excluded` file, 6 beneath the `included` control subtree, and 3 directory-root creates;
 - excluding filename `powershell.exe` plus the `path-excluded` file root removed exactly 9 records: the 6 nested-writer operations, the 2 operations on the excluded file, and the excluded directory-root record itself;
 - all 6 included control file operations plus the included directory root remained, including one post-capture hash;
@@ -103,7 +105,7 @@ Unit evidence additionally covers file/registry sibling-prefix boundaries, exact
 
 Process-scope validation on Windows Server 2022 x64 used a real ETW probe with the production default buffering policy in which `powershell.exe` spawned a probe process that spawned the actual writer beneath `process-scope`, while an unrelated writer concurrently wrote 80 distinct files beneath `outside-scope`:
 
-- completeness `complete`, zero lost events/buffers, 12,268 parsed events, and five observed process instances all carrying token evidence;
+- completeness `complete`, zero lost events/buffers, 2,078 parsed events, and five observed process instances all carrying token evidence;
 - raw process evidence confirmed the exact nested `powershell.exe -> probe supervisor -> writer` chain, and the unrelated writer overlapped the nested writer's lifetime;
 - before process-scope filtering there were 328 scoped-target records: 6 nested-writer lifecycle records beneath `process-scope` and 322 unrelated records beneath `outside-scope` (the noise writer's rapid create/write/rename/delete lifecycle plus its persistent file);
 - process-tree scope rooted at the observed `powershell.exe` process retained exactly the 6 nested-writer records and removed all 322 unrelated concurrent-write records;
@@ -114,15 +116,17 @@ This probe validates nested process-tree membership, rapid operation capture und
 
 Unit evidence additionally covers root-only versus tree inclusion, no-observed-root and ambiguous-PID-reuse fail-closed behavior, and exclusion of descendants whose parent evidence is outside the root tree.
 
-Production-buffer validation on Windows Server 2022 x64 used the product `trace capture-run` path with file/process/registry providers and a synthetic installer that remained alive for about eight seconds after writing. Live `logman` inspection showed the active session using 128 KiB buffers; the completed capture had zero lost events/buffers across 59,740 system-wide events and produced the expected 7 scoped records with 2 post-capture hashes. A separate approximately fifteen-second variant reached 187,764,433 tracerpt XML bytes and correctly failed closed at the configured 134,217,728-byte XML resource limit. Together these probes show that the buffering policy reduced loss in the measured workload but does not remove the need for provider/scope minimization, bounded capture duration, and XML/ETL resource limits.
+Production-buffer validation before keyword minimization on Windows Server 2022 x64 used the product `trace capture-run` path with file/process/registry providers and a synthetic installer that remained alive for about eight seconds after writing. Live `logman` inspection showed the active session using 128 KiB buffers; the completed capture had zero lost events/buffers across 59,740 system-wide events and produced the expected 7 scoped records with 2 post-capture hashes. A separate approximately fifteen-second variant reached 187,764,433 tracerpt XML bytes and correctly failed closed at the configured 134,217,728-byte XML resource limit. Together these probes showed that buffering reduced loss in the measured workload but did not remove the need for provider/scope minimization, bounded capture duration, and XML/ETL resource limits.
+
+Provider-minimization validation on the same platform repeated the approximately fifteen-second product capture with live `logman` inspection confirming file `0x1e90`, process `0x10`, registry `0x7301`, and 128 KiB buffers. The capture completed with zero lost events/buffers across 18,028 system-wide events and still produced the expected 7 scoped records with 2 post-capture hashes instead of exceeding the XML resource limit. A quick mixed file+HKCU capture completed zero-loss with 680 events, 5 automatic file records, 2 review registry records, and 2 hashes. In the production-default probes above, keyword minimization reduced the normal probe from 587 to 89 parsed events and the concurrent process-scope probe from 12,268 to 2,078 parsed events while preserving the same record-level outcomes. These are paired implementation-validation data points on one VM, not throughput guarantees.
 
 Pause/resume validation on Windows Server 2022 x64 used a synchronized child process whose lifetime began before the pause and continued after resume:
 
 - completeness `complete`, zero lost events/buffers, status `finalized`, and exactly two journaled lifecycle boundaries (`pause` then `resume`);
-- two independent ETL inputs (`capture.etl` and `capture.segment-1.etl`) merged into 1,502,146 XML bytes and 731 parsed events;
+- two independent ETL inputs (`capture.etl` and `capture.segment-1.etl`) merged into 263,174 XML bytes and 121 parsed events;
 - the before-pause and after-resume target files each produced exactly one `CreateNewFile` and one `Write` record; the synchronized during-pause target produced zero records and zero occurrences in the merged raw XML;
-- `paused_events_excluded` was 438, representing conservative removal of unrelated system-wide events in the stop/start boundary transition rather than target operations;
-- all four before/after records retained the same `unique-process-instance` attribution (process id 8096, sequence 65200) across the segment boundary, proving process lifetime evidence survived merged input parsing;
+- `paused_events_excluded` was 68, representing conservative removal of unrelated system-wide events in the stop/start boundary transition rather than target operations;
+- all four before/after records retained the same `unique-process-instance` attribution (process id 7856, sequence 77627) across the segment boundary, proving process lifetime evidence survived merged input parsing;
 - the two surviving created files received post-capture hashes.
 
 ## Current limits

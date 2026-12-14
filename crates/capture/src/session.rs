@@ -237,7 +237,13 @@ fn create_trace_session(
     let providers = config
         .providers
         .iter()
-        .map(|provider| format!("{}\n", provider.provider_name()))
+        .map(|provider| {
+            format!(
+                "{} 0x{:x}\n",
+                provider.provider_name(),
+                provider.provider_keywords()
+            )
+        })
         .collect::<String>();
     std::fs::write(&providers_path, providers)?;
     let mut create_args = vec![
@@ -696,6 +702,13 @@ mod tests {
         assert_eq!(buffering.minimum_buffers, Some(32));
         assert_eq!(buffering.maximum_buffers, Some(512));
         validate_capture_buffering(&buffering).expect("production buffering defaults");
+    }
+
+    #[test]
+    fn capture_provider_keywords_are_minimized_to_consumed_event_families() {
+        assert_eq!(CaptureProvider::File.provider_keywords(), 0x1e90);
+        assert_eq!(CaptureProvider::Process.provider_keywords(), 0x10);
+        assert_eq!(CaptureProvider::Registry.provider_keywords(), 0x7301);
     }
 
     #[test]
