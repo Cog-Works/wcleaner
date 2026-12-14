@@ -1978,12 +1978,37 @@ pub struct VolumeSpaceInfo {
     pub total_bytes: u64,
 }
 
-/// Read-only volume identity and free-space probe used by free-space privacy
-/// wipe planning. Network volumes are never supported for wiping; removable
-/// media require explicit opt-in because validation targets disposable fixed
-/// volumes only.
-pub fn volume_space_info(drive_root: &str) -> Result<VolumeSpaceInfo, String> {
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct SecureErasureDeviceInfo {
+    pub drive_root: String,
+    pub drive_type: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SecureErasureTargetError {
+    #[error("secure erasure of Windows system paths is forbidden")]
+    WindowsSystemPath,
+    #[error("secure erasure of redirected/network paths is forbidden")]
+    RedirectedPath,
+    #[error("secure erasure of user data requires an explicitly approved user-data operation")]
+    UserDataApprovalRequired,
+    #[error(
+        "secure erasure of a volume root is forbidden; select a specific disposable file or folder"
+    )]
+    VolumeRoot,
+    #[error(
+        "secure erasure target path is ambiguous; use a canonical absolute drive-letter path without dot segments, alternate-stream separators, trailing dot/space components, or reserved device names"
+    )]
+    AmbiguousPath,
+    #[error("secure erasure target device type is ambiguous or unavailable: {0}")]
+    AmbiguousDevice(String),
+    #[error("secure erasure target device type {0} is unsupported")]
+    UnsupportedDevice(String),
+    #[error("secure erasure target ancestry could not be validated: {0}")]
+    TargetProbeFailed(String),
+}
+
+fn normalized_drive_root(drive_root: &str) -> Result<String, String> {
     let normalized = drive_root.trim().trim_end_matches('\\');
     if normalized.len() != 2
         || !normalized.ends_with(':')
@@ -1996,8 +2021,17 @@ pub fn volume_space_info(drive_root: &str) -> Result<VolumeSpaceInfo, String> {
             "drive root must be a simple drive letter like C:, got {drive_root:?}"
         ));
     }
+    Ok(normalized.to_string())
+}
+
+fn drive_type_for_root(drive_root: &str) -> Result<(String, &'static str), String> {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    let normalized = normalized_drive_root(drive_root)?;
     let root_text = format!("{normalized}\\");
     let wide: Vec<u16> = root_text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a null-terminated UTF-16 buffer that outlives the
+    // synchronous call.
     let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
     let type_name = match drive_type {
         0 => "unknown",
@@ -2012,9 +2046,332 @@ pub fn volume_space_info(drive_root: &str) -> Result<VolumeSpaceInfo, String> {
     if type_name == "invalid" || type_name == "unknown" {
         return Err(format!("drive {normalized} is not a valid volume"));
     }
+    Ok((normalized, type_name))
+}
+
+fn dos_device_mapping(drive_root: &str) -> Result<String, String> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    let normalized = normalized_drive_root(drive_root)?;
+    let name_wide = normalized
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut target = vec![0u16; 1024];
+    // SAFETY: `name_wide` is null-terminated UTF-16 and `target` is writable
+    // for the exact element capacity passed to the synchronous API. Only the
+    // first null-terminated returned string is read.
+    let length = unsafe { QueryDosDeviceW(name_wide.as_ptr(), target.as_mut_ptr(), 1024) };
+    if length == 0 || length as usize >= target.len() {
+        return Err(format!(
+            "drive device mapping for {normalized} is unavailable"
+        ));
+    }
+    let raw = &target[..length as usize];
+    let end = raw.iter().position(|unit| *unit == 0).unwrap_or(raw.len());
+    let mapping = String::from_utf16_lossy(&raw[..end]).to_ascii_lowercase();
+    if mapping.is_empty() {
+        Err(format!(
+            "drive device mapping for {normalized} is unavailable"
+        ))
+    } else {
+        Ok(mapping)
+    }
+}
+
+fn windows_directory_path() -> Option<String> {
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+
+    let mut buffer = [0u16; 1024];
+    // SAFETY: `buffer` is valid writable UTF-16 storage whose exact length is
+    // passed to the API; only the returned in-bounds initialized prefix is read.
+    let length = unsafe { GetWindowsDirectoryW(Some(&mut buffer)) } as usize;
+    if length == 0 || length >= buffer.len() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&buffer[..length]))
+    }
+}
+
+fn normalized_same_or_child(path: &str, root: &str) -> bool {
+    let path = wcleaner_core::normalize_path(path);
+    let root = wcleaner_core::normalize_path(root);
+    !root.is_empty() && (path == root || path.starts_with(&format!("{root}\\")))
+}
+
+fn long_path_name(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+    let input = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut output = vec![0u16; 32768];
+    // SAFETY: `input` is null-terminated UTF-16 and `output` is writable for
+    // the exact element capacity passed to the synchronous API. Only the
+    // returned in-bounds initialized prefix is read.
+    let length =
+        unsafe { GetLongPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) };
+    if length == 0 || length as usize >= output.len() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+            &output[..length as usize],
+        )))
+    }
+}
+
+fn secure_erasure_long_path_identity(
+    path: &std::path::Path,
+) -> Result<String, SecureErasureTargetError> {
+    let mut missing_components = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata_is_reparse_point(&metadata) => {
+                return Ok(path.display().to_string());
+            }
+            Ok(_) => {
+                let mut long = if cursor.parent().is_none() {
+                    cursor.clone()
+                } else {
+                    let Some(long) = long_path_name(&cursor) else {
+                        return Err(SecureErasureTargetError::TargetProbeFailed(format!(
+                            "long-path resolution failed for {}",
+                            cursor.display()
+                        )));
+                    };
+                    long
+                };
+                for component in missing_components.iter().rev() {
+                    long.push(component);
+                }
+                return long.into_os_string().into_string().map_err(|_| {
+                    SecureErasureTargetError::TargetProbeFailed(
+                        "resolved long path is not valid Unicode".into(),
+                    )
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(component) = cursor.file_name().map(|name| name.to_os_string()) else {
+                    return Err(SecureErasureTargetError::TargetProbeFailed(format!(
+                        "no existing ancestor found for {}",
+                        path.display()
+                    )));
+                };
+                missing_components.push(component);
+                if !cursor.pop() {
+                    return Err(SecureErasureTargetError::TargetProbeFailed(format!(
+                        "no existing ancestor found for {}",
+                        path.display()
+                    )));
+                }
+            }
+            Err(error) => {
+                return Err(SecureErasureTargetError::TargetProbeFailed(format!(
+                    "metadata probe failed for {}: {error}",
+                    cursor.display()
+                )));
+            }
+        }
+    }
+}
+
+fn invalid_secure_erasure_component(component: &str) -> bool {
+    if component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.encode_utf16().count() > 255
+        || component.ends_with(['.', ' '])
+        || component.chars().any(|character| {
+            character.is_control() || matches!(character, '<' | '>' | '"' | '|' | '?' | '*' | ':')
+        })
+    {
+        return true;
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn secure_erasure_user_data_path(path: &str) -> bool {
+    let normalized = wcleaner_core::normalize_path(path);
+    ["documents", "desktop", "downloads"].iter().any(|name| {
+        normalized.contains(&format!("\\{name}\\")) || normalized.ends_with(&format!("\\{name}"))
+    })
+}
+
+fn metadata_is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    use std::os::windows::fs::MetadataExt as _;
+    metadata.file_type().is_symlink()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn reparse_point_in_path_ancestry(path: &std::path::Path) -> std::io::Result<bool> {
+    let ancestors = path.ancestors().skip(1).collect::<Vec<_>>();
+    for ancestor in ancestors.into_iter().rev() {
+        if ancestor.parent().is_none() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata_is_reparse_point(&metadata) => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// Link-aware absence probe for secure erasure. Unlike `Path::exists`, this
+/// does not follow reparse points or symlinks, so a dangling link is still
+/// treated as an existing redirected target for `inspect_secure_erasure_target`
+/// to reject rather than as a successful no-op.
+pub fn secure_erasure_target_is_absent(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Validate the path shape, protected-root policy, and local volume type for a
+/// secure-erasure target. This probe is read-only and deliberately fails closed:
+/// fixed, removable, and RAM-disk volumes may be reviewed, while network,
+/// redirected, unknown, invalid, or otherwise unsupported devices are refused.
+pub fn validate_secure_erasure_target(
+    path: &str,
+    allow_user_data: bool,
+) -> Result<SecureErasureDeviceInfo, SecureErasureTargetError> {
+    let normalized = path.replace('/', "\\");
+    if normalized.is_empty() || normalized.contains('\0') {
+        return Err(SecureErasureTargetError::AmbiguousPath);
+    }
+    if normalized.starts_with("\\\\") {
+        return Err(SecureErasureTargetError::RedirectedPath);
+    }
+    if normalized.starts_with('\\') {
+        return Err(SecureErasureTargetError::AmbiguousPath);
+    }
+
+    let mut characters = normalized.chars();
+    let drive_letter = characters.next().unwrap_or_default();
+    let colon = characters.next().unwrap_or_default();
+    let separator = characters.next().unwrap_or_default();
+    if !drive_letter.is_ascii_alphabetic() || colon != ':' || separator != '\\' {
+        return Err(SecureErasureTargetError::AmbiguousPath);
+    }
+    if normalized.trim_end_matches('\\').len() == 2 {
+        return Err(SecureErasureTargetError::VolumeRoot);
+    }
+    if normalized[3..]
+        .split('\\')
+        .any(invalid_secure_erasure_component)
+    {
+        return Err(SecureErasureTargetError::AmbiguousPath);
+    }
+    let drive_root = format!("{}:", drive_letter.to_ascii_uppercase());
+    let (drive_root, drive_type) =
+        drive_type_for_root(&drive_root).map_err(SecureErasureTargetError::AmbiguousDevice)?;
+    let device = match drive_type {
+        "fixed" | "removable" | "ramdisk" => SecureErasureDeviceInfo {
+            drive_root,
+            drive_type: drive_type.into(),
+        },
+        "network" => return Err(SecureErasureTargetError::RedirectedPath),
+        other => {
+            return Err(SecureErasureTargetError::UnsupportedDevice(
+                other.to_string(),
+            ));
+        }
+    };
+    let device_mapping = dos_device_mapping(&device.drive_root)
+        .map_err(SecureErasureTargetError::AmbiguousDevice)?;
+    if device_mapping.starts_with("\\??\\")
+        || device_mapping.starts_with("\\device\\lanmanredirector")
+        || device_mapping.starts_with("\\device\\mup")
+    {
+        return Err(SecureErasureTargetError::RedirectedPath);
+    }
+
+    let path_object = std::path::Path::new(&normalized);
+    if reparse_point_in_path_ancestry(path_object)
+        .map_err(|error| SecureErasureTargetError::TargetProbeFailed(error.to_string()))?
+    {
+        return Err(SecureErasureTargetError::RedirectedPath);
+    }
+    let identity = secure_erasure_long_path_identity(path_object)?;
+    let windows_root = windows_directory_path().ok_or_else(|| {
+        SecureErasureTargetError::TargetProbeFailed(
+            "Windows directory could not be resolved".into(),
+        )
+    })?;
+    if normalized_same_or_child(&identity, &windows_root) {
+        return Err(SecureErasureTargetError::WindowsSystemPath);
+    }
+
+    match wcleaner_core::evaluate_path(&identity, &[]) {
+        wcleaner_core::PathDisposition::ReviewOnly(
+            wcleaner_core::ProtectionReason::WindowsRoot,
+        ) => return Err(SecureErasureTargetError::WindowsSystemPath),
+        wcleaner_core::PathDisposition::ReviewOnly(
+            wcleaner_core::ProtectionReason::RedirectedPath,
+        ) => return Err(SecureErasureTargetError::RedirectedPath),
+        wcleaner_core::PathDisposition::ReviewOnly(
+            wcleaner_core::ProtectionReason::UserDocuments,
+        ) if !allow_user_data => {
+            return Err(SecureErasureTargetError::UserDataApprovalRequired);
+        }
+        _ => {}
+    }
+    if !allow_user_data && secure_erasure_user_data_path(&identity) {
+        return Err(SecureErasureTargetError::UserDataApprovalRequired);
+    }
+    Ok(device)
+}
+
+/// Read-only volume identity and free-space probe used by free-space privacy
+/// wipe planning. Network volumes are never supported for wiping; removable
+/// media require explicit opt-in because validation targets disposable fixed
+/// volumes only.
+pub fn volume_space_info(drive_root: &str) -> Result<VolumeSpaceInfo, String> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let (normalized, type_name) = drive_type_for_root(drive_root)?;
+    let root_text = format!("{normalized}\\");
+    let wide: Vec<u16> = root_text.encode_utf16().chain(std::iter::once(0)).collect();
     let mut free_bytes: u64 = 0;
     let mut total_bytes: u64 = 0;
     let mut total_free: u64 = 0;
+    // SAFETY: `wide` is a null-terminated UTF-16 buffer that outlives the
+    // synchronous call, and the three output pointers reference valid writable
+    // u64 values.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
