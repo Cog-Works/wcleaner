@@ -1121,11 +1121,45 @@ fn run_command_with_working_set_limit(
     args: &[&str],
     maximum_working_set_bytes: u64,
 ) -> Result<(), CaptureError> {
-    let mut child = Command::new(program)
+    run_command_with_working_set_limit_inner(program, args, maximum_working_set_bytes, &[])
+}
+
+fn run_command_with_working_set_limit_inner(
+    program: &str,
+    args: &[&str],
+    maximum_working_set_bytes: u64,
+    environment: &[(&str, &str)],
+) -> Result<(), CaptureError> {
+    #[cfg(windows)]
+    let conversion_job = ConversionWorkingSetJob::create(maximum_working_set_bytes)?;
+    let mut command_builder = Command::new(program);
+    command_builder
         .args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    for (key, value) in environment {
+        command_builder.env(key, value);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+        command_builder.creation_flags(CREATE_SUSPENDED);
+    }
+    let mut child = command_builder.spawn()?;
+    #[cfg(windows)]
+    if let Err(error) = conversion_job.assign_child(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    #[cfg(windows)]
+    if let Err(error) = resume_suspended_child_main_thread(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     let mut stdout = child
         .stdout
         .take()
@@ -1146,9 +1180,28 @@ fn run_command_with_working_set_limit(
     });
     let command = format!("{program} {}", args.join(" "));
     loop {
+        #[cfg(windows)]
+        if conversion_job.memory_limit_signaled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(CaptureError::ResourceLimit(format!(
+                "{command} exceeded the OS-enforced conversion memory limit of {maximum_working_set_bytes} bytes"
+            )));
+        }
         if let Some(status) = child.try_wait()? {
+            #[cfg(windows)]
+            let os_memory_limit_exceeded = conversion_job.memory_limit_signaled();
+            #[cfg(not(windows))]
+            let os_memory_limit_exceeded = false;
             let _ = stdout_reader.join();
             let stderr_bytes = stderr_reader.join().unwrap_or_default();
+            if os_memory_limit_exceeded {
+                return Err(CaptureError::ResourceLimit(format!(
+                    "{command} exceeded the OS-enforced conversion memory limit of {maximum_working_set_bytes} bytes"
+                )));
+            }
             if status.success() {
                 return Ok(());
             }
@@ -1182,6 +1235,200 @@ fn run_command_with_working_set_limit(
             }
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+fn resume_suspended_child_main_thread(process_id: u32) -> Result<(), CaptureError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: every Windows handle opened here is closed before returning.
+    // `entry` is valid writable THREADENTRY32 storage whose dwSize field is
+    // initialized as required by the Toolhelp API.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut entry = THREADENTRY32::default();
+        entry.dwSize = std::mem::size_of_val(&entry) as u32;
+        let mut thread_id = None;
+        if Thread32First(snapshot, &mut entry) != 0 {
+            loop {
+                if entry.th32OwnerProcessID == process_id {
+                    thread_id = Some(entry.th32ThreadID);
+                    break;
+                }
+                if Thread32Next(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        let Some(thread_id) = thread_id else {
+            return Err(
+                std::io::Error::other("suspended conversion child thread not found").into(),
+            );
+        };
+        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id);
+        if thread.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let previous_suspend_count = ResumeThread(thread);
+        let resume_error = (previous_suspend_count == u32::MAX).then(std::io::Error::last_os_error);
+        let _ = CloseHandle(thread);
+        if let Some(error) = resume_error {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct ConversionWorkingSetJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    completion_port: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl ConversionWorkingSetJob {
+    fn create(maximum_working_set_bytes: u64) -> Result<Self, CaptureError> {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::IO::CreateIoCompletionPort;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOB_OBJECT_LIMIT_WORKINGSET, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+
+        let maximum_working_set = usize::try_from(maximum_working_set_bytes)
+            .unwrap_or(usize::MAX)
+            .max(1024 * 1024);
+        // SAFETY: the job object and completion port created here are either
+        // configured and owned by the returned RAII wrapper or closed before
+        // returning the error. All information structures are valid for the
+        // exact size passed to SetInformationJobObject.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let completion_port =
+                CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1);
+            if completion_port.is_null() {
+                let error = std::io::Error::last_os_error();
+                let _ = CloseHandle(handle);
+                return Err(error.into());
+            }
+            let association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: std::ptr::null_mut(),
+                CompletionPort: completion_port,
+            };
+            if SetInformationJobObject(
+                handle,
+                JobObjectAssociateCompletionPortInformation,
+                (&association as *const JOBOBJECT_ASSOCIATE_COMPLETION_PORT).cast(),
+                std::mem::size_of_val(&association) as u32,
+            ) == 0
+            {
+                let error = std::io::Error::last_os_error();
+                let _ = CloseHandle(completion_port);
+                let _ = CloseHandle(handle);
+                return Err(error.into());
+            }
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_WORKINGSET
+                | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // Windows rejects zero or very small working-set minima. The
+            // one-MiB floor does not weaken enforcement for useful
+            // capture limits; stricter sub-MiB test limits remain enforced by
+            // the polling watchdog even though the OS object cannot express
+            // them exactly.
+            info.BasicLimitInformation.MinimumWorkingSetSize = 1024 * 1024;
+            info.BasicLimitInformation.MaximumWorkingSetSize = maximum_working_set;
+            info.ProcessMemoryLimit = maximum_working_set;
+            if SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32,
+            ) == 0
+            {
+                let error = std::io::Error::last_os_error();
+                let _ = CloseHandle(completion_port);
+                let _ = CloseHandle(handle);
+                return Err(error.into());
+            }
+            Ok(Self {
+                handle,
+                completion_port,
+            })
+        }
+    }
+
+    fn assign_child(&self, child: &std::process::Child) -> Result<(), CaptureError> {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let process = child.as_handle().as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        // SAFETY: both handles are valid for the duration of this call. The
+        // child handle is borrowed from the live Child and is not closed here;
+        // the job remains owned by self.
+        unsafe {
+            if AssignProcessToJobObject(self.handle, process) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        Ok(())
+    }
+
+    fn memory_limit_signaled(&self) -> bool {
+        use windows_sys::Win32::System::IO::{GetQueuedCompletionStatus, OVERLAPPED};
+
+        const JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT: u32 = 9;
+
+        let mut signaled = false;
+        loop {
+            let mut message = 0u32;
+            let mut completion_key = 0usize;
+            let mut overlapped: *mut OVERLAPPED = std::ptr::null_mut();
+            // SAFETY: the completion port is owned by self and all output
+            // pointers reference valid local storage for the duration of the
+            // nonblocking query.
+            let result = unsafe {
+                GetQueuedCompletionStatus(
+                    self.completion_port,
+                    &mut message,
+                    &mut completion_key,
+                    &mut overlapped,
+                    0,
+                )
+            };
+            if result == 0 {
+                return signaled;
+            }
+            if message == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT {
+                signaled = true;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConversionWorkingSetJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: self owns both handles and drops each exactly once.
+        unsafe {
+            let _ = CloseHandle(self.completion_port);
+            let _ = CloseHandle(self.handle);
+        }
     }
 }
 
@@ -1636,6 +1883,43 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CaptureError::ResourceLimit(_)));
         run_command_with_working_set_limit("cmd", &["/c", "exit", "0"], u64::MAX).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conversion_memory_eater_helper() {
+        if std::env::var_os("WCLEANER_CONVERSION_MEMORY_EATER").is_none() {
+            return;
+        }
+        let mut chunks = Vec::new();
+        for _ in 0..64 {
+            chunks.push(Vec::<u8>::with_capacity(1024 * 1024));
+            thread::sleep(Duration::from_millis(5));
+        }
+        std::hint::black_box(&chunks);
+        thread::sleep(Duration::from_secs(5));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conversion_job_object_reports_hard_memory_limit() {
+        let executable = std::env::current_exe().unwrap();
+        let program = executable.to_str().unwrap();
+        let error = run_command_with_working_set_limit_inner(
+            program,
+            &[
+                "session::tests::conversion_memory_eater_helper",
+                "--exact",
+                "--nocapture",
+            ],
+            16 * 1024 * 1024,
+            &[("WCLEANER_CONVERSION_MEMORY_EATER", "1")],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, CaptureError::ResourceLimit(message) if message.contains("OS-enforced")),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
