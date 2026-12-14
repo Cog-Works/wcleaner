@@ -3402,22 +3402,6 @@ fn system_time_to_ticks(time: std::time::SystemTime) -> u64 {
     ticks.min(u64::MAX as u128) as u64
 }
 
-fn ticks_to_system_time(ticks: u64) -> Option<std::time::SystemTime> {
-    // No clamping: a tick value outside the representable SystemTime range is
-    // malformed metadata that must degrade visibly, never silently snap to a
-    // wrong year-2554-ish timestamp.
-    let ticks = ticks as u128;
-    if ticks >= FILETIME_UNIX_OFFSET_TICKS {
-        let nanos = (ticks - FILETIME_UNIX_OFFSET_TICKS).checked_mul(100)?;
-        let nanos = u64::try_from(nanos).ok()?;
-        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(nanos))
-    } else {
-        let nanos = (FILETIME_UNIX_OFFSET_TICKS - ticks).checked_mul(100)?;
-        let nanos = u64::try_from(nanos).ok()?;
-        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_nanos(nanos))
-    }
-}
-
 /// Applies manifest-carrying file timestamps exactly.
 ///
 /// Returns Ok(true) when times were applied (or no times exist in the
@@ -3464,30 +3448,13 @@ fn apply_file_times_from_manifest(
     if mod_ns == 0 && acc_ns == 0 {
         return Ok(true);
     }
-    let (Some(mod_t), Some(acc_t)) = (ticks_to_system_time(mod_ns), ticks_to_system_time(acc_ns))
-    else {
-        // Values outside the representable range are malformed-value metadata,
-        // degraded like malformed types rather than silently skipped.
-        return Ok(false);
-    };
-    let times = std::fs::FileTimes::new()
-        .set_modified(mod_t)
-        .set_accessed(acc_t);
-    let file = std::fs::File::options()
-        .write(true)
-        .open(target)
-        .map_err(|error| {
-            operational_trace_error(format!(
-                "timestamp handle for {} failed: {error}",
-                target.display()
-            ))
-        })?;
-    file.set_times(times).map_err(|error| {
-        operational_trace_error(format!(
-            "timestamp restore for {} failed: {error}",
-            target.display()
-        ))
-    })?;
+    // Direct FILETIME application: the full tick range is valid filesystem
+    // state (year-3000 restores exactly rather than degrading), and there is
+    // no SystemTime conversion window to lose. Only non-u64 metadata types
+    // count as malformed; representable-but-wrong values are exact restoration
+    // or a verification mismatch elsewhere, never malformed metadata.
+    wcleaner_windows::set_file_times_filetime(&target.to_string_lossy(), mod_ns, acc_ns)
+        .map_err(operational_trace_error)?;
     Ok(true)
 }
 
@@ -3724,6 +3691,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             .unwrap_or_default();
         let mut restore_acl_failures = 0usize;
         let mut restore_time_malformed = 0usize;
+        let mut restore_time_mismatch = 0usize;
         let snapshot_root = std::path::PathBuf::from(snapshot);
         deferred.retain(|(target, kind)| {
             if kind == "delete" {
@@ -3874,45 +3842,59 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             .map(|exe| exe == target)
                             .unwrap_or(false);
                         let times_exact = if is_running_image {
-                            // Application is impossible for the running image,
-                            // but fidelity must still be verified, not assumed:
-                            // compare live times against the manifest and count
-                            // degradation both for malformed metadata and for
-                            // valid-but-wrong timestamps that cannot be corrected
-                            // in place.
-                            if let Ok(false) =
-                                apply_file_times_from_manifest(&integrity, &rel_text, &target)
-                            {
-                                restore_time_malformed += 1;
-                            }
-                            let manifest_entry = integrity.iter().find(|entry| {
-                                entry.get("path").and_then(|v| v.as_str())
-                                    == Some(rel_text.as_str())
-                            });
-                            let live_ticks = std::fs::symlink_metadata(&target).ok().map(|meta| {
-                                (
-                                    meta.modified().ok().map(system_time_to_ticks).unwrap_or(0),
-                                    meta.accessed().ok().map(system_time_to_ticks).unwrap_or(0),
-                                )
-                            });
-                            if let (Some(entry), Some((live_mod, live_acc))) =
-                                (manifest_entry, live_ticks)
-                            {
-                                let want_mod = entry
-                                    .get("modified_ticks")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                let want_acc = entry
-                                    .get("accessed_ticks")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                if want_mod > 0 && live_mod != want_mod
-                                    || want_acc > 0 && live_acc != want_acc
-                                {
+                            // FILE_WRITE_ATTRIBUTES is metadata-class access,
+                            // not content write — Windows usually grants it on
+                            // the running image, so attempt exact restoration
+                            // first. Only if the open/apply genuinely fails do
+                            // we fall back to verification: metadata type
+                            // corruption counts as malformed, while valid
+                            // manifest values whose live times cannot be
+                            // corrected count as a fidelity MISMATCH — a
+                            // distinct diagnostic class, never conflated.
+                            match apply_file_times_from_manifest(&integrity, &rel_text, &target) {
+                                Ok(true) => true,
+                                Ok(false) => {
                                     restore_time_malformed += 1;
+                                    true
+                                }
+                                Err(_) => {
+                                    let manifest_entry = integrity.iter().find(|entry| {
+                                        entry.get("path").and_then(|v| v.as_str())
+                                            == Some(rel_text.as_str())
+                                    });
+                                    let live_ticks =
+                                        std::fs::symlink_metadata(&target).ok().map(|meta| {
+                                            (
+                                                meta.modified()
+                                                    .ok()
+                                                    .map(system_time_to_ticks)
+                                                    .unwrap_or(0),
+                                                meta.accessed()
+                                                    .ok()
+                                                    .map(system_time_to_ticks)
+                                                    .unwrap_or(0),
+                                            )
+                                        });
+                                    if let (Some(entry), Some((live_mod, live_acc))) =
+                                        (manifest_entry, live_ticks)
+                                    {
+                                        let want_mod = entry
+                                            .get("modified_ticks")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0);
+                                        let want_acc = entry
+                                            .get("accessed_ticks")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0);
+                                        if want_mod > 0 && live_mod != want_mod
+                                            || want_acc > 0 && live_acc != want_acc
+                                        {
+                                            restore_time_mismatch += 1;
+                                        }
+                                    }
+                                    true
                                 }
                             }
-                            true
                         } else {
                             apply_file_times_from_manifest(&integrity, &rel_text, &target)
                                 .unwrap_or(false)
@@ -4444,37 +4426,16 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 restore_time_malformed += 1;
             }
             if mod_ns > 0 || acc_ns > 0 {
-                // Overflow-proof conversion: corrupt huge values must never
-                // panic recovery; they are malformed metadata.
-                let to_time = ticks_to_system_time;
-                match (to_time(mod_ns), to_time(acc_ns)) {
-                    (Some(mod_t), Some(acc_t)) => {
-                        let times = std::fs::FileTimes::new()
-                            .set_modified(mod_t)
-                            .set_accessed(acc_t);
-                        // Directories only open for metadata mutation with
-                        // FILE_FLAG_BACKUP_SEMANTICS; failures are fail-closed,
-                        // never ignored.
-                        use std::os::windows::fs::OpenOptionsExt as _;
-                        let file = std::fs::OpenOptions::new()
-                            .write(true)
-                            .custom_flags(0x02000000)
-                            .open(&target)
-                            .map_err(|error| {
-                                operational_trace_error(format!(
-                                    "directory timestamp handle for {} failed: {error}",
-                                    target.display()
-                                ))
-                            })?;
-                        file.set_times(times).map_err(|error| {
-                            operational_trace_error(format!(
-                                "directory timestamp restore for {} failed: {error}",
-                                target.display()
-                            ))
-                        })?;
-                    }
-                    _ => restore_time_malformed += 1,
-                }
+                // Direct FILETIME application: the full tick range is valid
+                // directory state, and backup-semantics handles cover both
+                // files and directories through one path. Malformed means
+                // non-u64 metadata only.
+                wcleaner_windows::set_file_times_filetime(
+                    &target.to_string_lossy(),
+                    mod_ns,
+                    acc_ns,
+                )
+                .map_err(operational_trace_error)?;
             }
             if let Some(sd_hex) = entry.get("security_descriptor").and_then(|v| v.as_str()) {
                 match decode_security_descriptor_hex(sd_hex) {
@@ -4542,9 +4503,10 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             .unwrap_or(0);
         let acl_malformed = restore_acl_failures as u64;
         let time_malformed = restore_time_malformed as u64;
-        let acl_note = if acl_uncaptured + acl_malformed + time_malformed > 0 {
+        let time_mismatch = restore_time_mismatch as u64;
+        let acl_note = if acl_uncaptured + acl_malformed + time_malformed + time_mismatch > 0 {
             serde_json::json!(format!(
-                "WARNING: {acl_uncaptured} uncapturable + {acl_malformed} malformed security descriptor(s) + {time_malformed} malformed timestamp metadata; fidelity is partial"
+                "WARNING: {acl_uncaptured} uncapturable + {acl_malformed} malformed security descriptor(s) + {time_malformed} malformed timestamp metadata + {time_mismatch} timestamp fidelity mismatch(es); fidelity is partial"
             ))
         } else {
             serde_json::json!(null)
@@ -4557,29 +4519,32 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         // Both degradation classes type the outcome: uncapturable descriptors
         // are a fidelity limitation the operator must see in the machine-
         // readable result, not only in a warning string.
-        let typed_outcome = if (acl_malformed > 0 || acl_uncaptured > 0 || time_malformed > 0)
-            && deferred.is_empty()
-        {
-            "restored_with_warnings"
-        } else {
-            base_outcome
-        };
-        if acl_uncaptured + acl_malformed + time_malformed > 0 {
+        let typed_outcome =
+            if (acl_malformed > 0 || acl_uncaptured > 0 || time_malformed > 0 || time_mismatch > 0)
+                && deferred.is_empty()
+            {
+                "restored_with_warnings"
+            } else {
+                base_outcome
+            };
+        if acl_uncaptured + acl_malformed + time_malformed + time_mismatch > 0 {
             // Durable audit: the journal is deleted on completion, so the
             // degradation record is appended to a recovery audit log first.
             if let Some(parent) = std::path::Path::new(snapshot).parent() {
                 let audit = serde_json::json!({
-                    "epoch_seconds": std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0),
-                    "target_version": target_version,
-                    "outcome": typed_outcome,
-                    "acl_uncaptured": acl_uncaptured,
-                    "acl_malformed": acl_malformed,
-                    "time_malformed": time_malformed,
-                    "files_restored": restored,
-                });
+                        "epoch_seconds": std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                        "target_version": target_version,
+                        "outcome": typed_outcome,
+                        "acl_uncaptured": acl_uncaptured,
+                        "acl_malformed": acl_malformed,
+                        "time_malformed": time_malformed,
+                "time_mismatch": time_mismatch,
+                        "time_mismatch": time_mismatch,
+                        "files_restored": restored,
+                    });
                 // Fail-closed: an audit that cannot be written means the
                 // degradation record would vanish with the journal. Refuse
                 // before deletion so the journal survives for retry.

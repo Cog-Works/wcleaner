@@ -1504,6 +1504,110 @@ pub fn process_identity(process_id: u32) -> Option<ProcessIdentity> {
     }
 }
 
+/// Apply file timestamps directly as FILETIME ticks. FILETIME covers the
+/// full filesystem-representable range (1601 through 30827+); converting
+/// through `SystemTime` would silently lose anything outside its nanos-since-
+/// epoch window, so restoration must not round-trip through Rust time types.
+/// The same handle carries backup semantics, so directories and files share
+/// this path.
+pub fn set_file_times_filetime(
+    path: &str,
+    modified_ticks: u64,
+    accessed_ticks: u64,
+) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
+    };
+    let wide = wide_null(path);
+    // SAFETY: CreateFileW returns an owned handle or INVALID_HANDLE_VALUE;
+    // a valid handle is closed exactly once before return. The FILETIME
+    // pointers reference live stack values for the duration of the call.
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            FILE_WRITE_ATTRIBUTES,
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        );
+        if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "open for timestamp restoration failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let split = |ticks: u64| FILETIME {
+            dwLowDateTime: (ticks & 0xffff_ffff) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let modified = split(modified_ticks);
+        let accessed = split(accessed_ticks);
+        let ok = SetFileTime(handle, std::ptr::null(), &accessed, &modified);
+        let error = if ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        CloseHandle(handle);
+        match error {
+            Some(e) => Err(format!("SetFileTime failed: {e}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Kernel-owned recovery mutex. Unlike a pid-carrying lock file, ownership is
+/// atomic at creation (the kernel admits exactly one creator) and liveness is
+/// exact: when the holder process dies, its handle closes and the mutex is
+/// released no matter how it died. There is no stale state to reclaim and no
+/// window where a contender can misread ownership.
+pub struct RecoveryMutex {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl RecoveryMutex {
+    /// Attempt to acquire the named recovery mutex. Ok(Some) means this
+    /// process owns recovery; Ok(None) means another live process holds it.
+    pub fn try_acquire(name: &str) -> Result<Option<Self>, String> {
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let wide = wide_null(name);
+        // SAFETY: CreateMutexW returns an owned kernel handle or null. When
+        // ERROR_ALREADY_EXISTS the returned handle references the existing
+        // mutex owned by another process; we close it immediately so ownership
+        // never transfers to this process.
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return Err(format!(
+                    "recovery mutex creation failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+                return Ok(None);
+            }
+            Ok(Some(Self { handle }))
+        }
+    }
+}
+
+impl Drop for RecoveryMutex {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this guard and closed exactly once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
 /// True when the pid refers to a process that has not exited. Opening the
 /// handle alone is insufficient — a dead process object persists while any
 /// handle references it — so the exit code is authoritative.
