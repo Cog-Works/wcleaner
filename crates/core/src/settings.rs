@@ -63,6 +63,14 @@ pub struct UiSettings {
     /// command-line or control content into the scheduled task.
     #[serde(default)]
     pub update_signer_thumbprint: String,
+
+    /// Desktop modules hidden from the navigation tab layout. Each entry
+    /// must be a known module id; duplicates, unknown ids, hiding every
+    /// module, or hiding the configured start module are validation errors.
+    /// Hiding modules never deletes data or disables functionality; the
+    /// settings module itself can never be hidden.
+    #[serde(default)]
+    pub hidden_modules: Vec<String>,
 }
 
 fn default_font_scale() -> f64 {
@@ -90,6 +98,7 @@ impl Default for UiSettings {
             update_checks_enabled: false,
             update_manifest_url: String::new(),
             update_signer_thumbprint: String::new(),
+            hidden_modules: Vec::new(),
         }
     }
 }
@@ -162,6 +171,32 @@ impl UiSettings {
                 "unknown start module {:?}; expected one of {}",
                 self.start_module,
                 KNOWN_MODULE_IDS.join(", ")
+            ));
+        }
+        let mut seen_hidden = std::collections::BTreeSet::new();
+        for module in &self.hidden_modules {
+            if !KNOWN_MODULE_IDS.contains(&module.as_str()) {
+                return Err(format!(
+                    "unknown hidden module {:?}; expected one of {}",
+                    module,
+                    KNOWN_MODULE_IDS.join(", ")
+                ));
+            }
+            if !seen_hidden.insert(module.as_str()) {
+                return Err(format!("duplicate hidden module {module:?}"));
+            }
+        }
+        if self.hidden_modules.len() >= KNOWN_MODULE_IDS.len() {
+            return Err("hiding every module is not a valid layout".into());
+        }
+        if self
+            .hidden_modules
+            .iter()
+            .any(|module| module == &self.start_module)
+        {
+            return Err(format!(
+                "start module {:?} cannot be hidden",
+                self.start_module
             ));
         }
         Ok(())

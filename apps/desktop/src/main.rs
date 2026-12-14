@@ -1266,6 +1266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let offset = cx.ui.signal(0.);
 
             let ui_settings = wcleaner_core::settings::load_settings();
+            let hidden_modules: Rc<Vec<String>> = Rc::new(ui_settings.hidden_modules.clone());
             set_font_scale(ui_settings.font_scale);
             let palette = palette_for(ui_settings.theme);
             let language: Rc<str> = Rc::from(ui_settings.language.as_str());
@@ -1489,6 +1490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         module.clone(),
                         refresh_control,
                         language.clone(),
+                        hidden_modules.clone(),
                     ))
                     .child(switch(
                         move || {
@@ -2135,77 +2137,61 @@ fn module_navigation(
     refresh_control: View,
 
     language: Rc<str>,
+
+    hidden_modules: Rc<Vec<String>>,
 ) -> View {
     use wcleaner_core::resources::tr;
-    column()
+    // (module, settings-id, resource key) in canonical tab order. Hidden
+    // modules are skipped at build time; settings is never hideable.
+    let entries: [(DesktopModule, &str, &str); 11] = [
+        (DesktopModule::Programs, "programs", "nav.programs"),
+        (DesktopModule::Hunter, "hunter", "nav.hunter"),
+        (
+            DesktopModule::WindowsApps,
+            "windows-apps",
+            "nav.windows-apps",
+        ),
+        (
+            DesktopModule::OperationHistory,
+            "history",
+            "nav.operation-history",
+        ),
+        (
+            DesktopModule::BrowserExtensions,
+            "browser-extensions",
+            "nav.browser-extensions",
+        ),
+        (
+            DesktopModule::BrowserCleaner,
+            "browser-cleaner",
+            "nav.browser-cleaner",
+        ),
+        (DesktopModule::Backups, "backups", "nav.backups"),
+        (DesktopModule::JunkFiles, "junk-files", "nav.junk-files"),
+        (DesktopModule::Tools, "windows-tools", "nav.windows-tools"),
+        (DesktopModule::Autoruns, "autoruns", "nav.autoruns"),
+        (DesktopModule::TraceLogs, "trace-logs", "nav.trace-logs"),
+    ];
+    let mut nav = column()
         .w(220.)
         .h_full()
         .p(16.)
         .gap(8.)
         .bg(rgb(palette.nav_bg))
         .text_color(rgb(palette.nav_text))
-        .child(text("WCleaner").text_size(scaled_font(24.)))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::Programs,
-            tr(&language, "nav.programs"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::Hunter,
-            tr(&language, "nav.hunter"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::WindowsApps,
-            tr(&language, "nav.windows-apps"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::OperationHistory,
-            tr(&language, "nav.operation-history"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::BrowserExtensions,
-            tr(&language, "nav.browser-extensions"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::BrowserCleaner,
-            tr(&language, "nav.browser-cleaner"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::Backups,
-            tr(&language, "nav.backups"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::JunkFiles,
-            tr(&language, "nav.junk-files"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::Tools,
-            tr(&language, "nav.windows-tools"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::Autoruns,
-            tr(&language, "nav.autoruns"),
-        ))
-        .child(nav_button(
-            selected.clone(),
-            DesktopModule::TraceLogs,
-            tr(&language, "nav.trace-logs"),
-        ))
-        .child(nav_button(
-            selected,
-            DesktopModule::Settings,
-            tr(&language, "nav.settings"),
-        ))
-        .child(refresh_control)
+        .child(text("WCleaner").text_size(scaled_font(24.)));
+    for (module, id, key) in entries {
+        if hidden_modules.iter().any(|hidden| hidden == id) {
+            continue;
+        }
+        nav = nav.child(nav_button(selected.clone(), module, tr(&language, key)));
+    }
+    nav.child(nav_button(
+        selected,
+        DesktopModule::Settings,
+        tr(&language, "nav.settings"),
+    ))
+    .child(refresh_control)
 }
 
 fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: String) -> View {
