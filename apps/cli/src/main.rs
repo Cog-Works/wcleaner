@@ -385,6 +385,25 @@ enum UpdateCommand {
     /// Inspect the update journal for interrupted upgrades and report the
     /// recovery state. Never mutates the system.
     Recover {},
+
+    /// Enable, disable, or inspect the scheduled update check registered in
+    /// Windows Task Scheduler. Enabling requires an https manifest URL, which
+    /// is persisted in validated settings as the consent record.
+    Schedule {
+        /// enable, disable, or status
+        #[arg(long)]
+        action: String,
+
+        /// https update manifest URL; required for enable.
+        #[arg(long)]
+        manifest: Option<String>,
+    },
+
+    /// Entry point used by the Windows scheduled task. Reads the manifest
+    /// URL and signer thumbprint from validated settings and performs the
+    /// check. Never prints interactive prompts; failures exit non-zero but
+    /// never affect offline use.
+    RunScheduled {},
 }
 
 #[derive(Subcommand)]
@@ -2521,6 +2540,133 @@ fn stage_update_package(
     }))
 }
 
+const UPDATE_TASK_NAME: &str = "WCleanerUpdateCheck";
+
+fn run_scheduled_update_check() -> anyhow::Result<serde_json::Value> {
+    let settings = wcleaner_core::settings::load_settings();
+    if !settings.update_checks_enabled {
+        return Ok(serde_json::json!({
+            "outcome": "skipped",
+            "reason": "update checks disabled in settings",
+        }));
+    }
+    if settings.update_manifest_url.is_empty() || settings.update_signer_thumbprint.is_empty() {
+        return Err(target_invalid(
+            "scheduled update check requires manifest url and signer thumbprint in settings",
+        ));
+    }
+    let text = fetch_update_manifest_text(&settings.update_manifest_url)?;
+    let parsed = wcleaner_core::update::parse_update_manifest(&text)
+        .map_err(|error| target_invalid(format!("update manifest rejected: {error}")))?;
+    let architecture = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let outcome = wcleaner_core::update::evaluate_update(
+        &parsed,
+        env!("CARGO_PKG_VERSION"),
+        architecture,
+        &settings.update_signer_thumbprint.to_ascii_lowercase(),
+        wcleaner_windows::os_build_number().unwrap_or(0),
+    );
+    let outcome = outcome
+        .map_err(|error| operational_trace_error(format!("update evaluation failed: {error}")))?;
+    Ok(serde_json::json!({
+        "outcome": "checked",
+        "result": format!("{outcome:?}"),
+    }))
+}
+
+fn manage_update_schedule(
+    action: &str,
+    manifest: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut settings = wcleaner_core::settings::load_settings();
+    match action {
+        "enable" => {
+            let url = manifest
+                .ok_or_else(|| target_invalid("schedule enable requires --manifest https url"))?;
+            if !url.starts_with("https://") {
+                return Err(target_invalid("scheduled update manifest must use https"));
+            }
+            settings.update_manifest_url = url.to_string();
+            settings.update_checks_enabled = true;
+            wcleaner_core::settings::save_settings(&settings).map_err(|error| {
+                operational_trace_error(format!("settings save failed: {error}"))
+            })?;
+            // The scheduled task runs `update run-scheduled` which reads the
+            // manifest URL and signer thumbprint from validated settings, so
+            // no user-controlled content ever reaches the task command line
+            // beyond the resolved exe path.
+            let exe = std::env::current_exe().map_err(|error| {
+                operational_trace_error(format!("current exe resolution failed: {error}"))
+            })?;
+            let command_line = format!("{} update run-scheduled", exe.display());
+            let output = std::process::Command::new("schtasks")
+                .args([
+                    "/create",
+                    "/tn",
+                    UPDATE_TASK_NAME,
+                    "/sc",
+                    "daily",
+                    "/f",
+                    "/tr",
+                ])
+                .arg(&command_line)
+                .output()
+                .map_err(|error| {
+                    operational_trace_error(format!("schtasks launch failed: {error}"))
+                })?;
+            if !output.status.success() {
+                return Err(operational_trace_error(format!(
+                    "schtasks create failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            Ok(serde_json::json!({
+                "outcome": "scheduled",
+                "task": UPDATE_TASK_NAME,
+                "manifest": url,
+                "note": "daily check registered; offline use is unaffected because failures are non-fatal",
+            }))
+        }
+        "disable" => {
+            settings.update_checks_enabled = false;
+            wcleaner_core::settings::save_settings(&settings).map_err(|error| {
+                operational_trace_error(format!("settings save failed: {error}"))
+            })?;
+            let output = std::process::Command::new("schtasks")
+                .args(["/delete", "/tn", UPDATE_TASK_NAME, "/f"])
+                .output()
+                .map_err(|error| {
+                    operational_trace_error(format!("schtasks launch failed: {error}"))
+                })?;
+            Ok(serde_json::json!({
+                "outcome": "disabled",
+                "task_removed": output.status.success(),
+            }))
+        }
+        "status" => {
+            let output = std::process::Command::new("schtasks")
+                .args(["/query", "/tn", UPDATE_TASK_NAME])
+                .output()
+                .map_err(|error| {
+                    operational_trace_error(format!("schtasks launch failed: {error}"))
+                })?;
+            Ok(serde_json::json!({
+                "outcome": "status",
+                "enabled_in_settings": settings.update_checks_enabled,
+                "manifest": settings.update_manifest_url,
+                "task_registered": output.status.success(),
+            }))
+        }
+        other => Err(target_invalid(format!(
+            "unknown schedule action {other:?}; expected enable, disable, or status"
+        ))),
+    }
+}
+
 fn update_journal_path() -> std::path::PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -2672,6 +2818,14 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
         }
         UpdateCommand::Recover {} => {
             let outcome = recover_update_journal()?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        UpdateCommand::Schedule { action, manifest } => {
+            let outcome = manage_update_schedule(&action, manifest.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        UpdateCommand::RunScheduled {} => {
+            let outcome = run_scheduled_update_check()?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         UpdateCommand::Check {

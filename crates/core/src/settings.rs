@@ -46,6 +46,23 @@ pub struct UiSettings {
 
     #[serde(default)]
     pub confirm_before_destructive: bool,
+
+    /// Whether scheduled update checks are enabled. The schedule itself is
+    /// registered with Windows Task Scheduler; this flag is the user-visible
+    /// consent record. Default false: update checks never happen silently.
+    #[serde(default)]
+    pub update_checks_enabled: bool,
+
+    /// https URL of the signed update manifest used by scheduled and manual
+    /// checks. Empty means unconfigured; must be https or empty.
+    #[serde(default)]
+    pub update_manifest_url: String,
+
+    /// Expected signer certificate thumbprint (40 hex) for update packages.
+    /// Empty means unconfigured. Validated as hex so it can never carry
+    /// command-line or control content into the scheduled task.
+    #[serde(default)]
+    pub update_signer_thumbprint: String,
 }
 
 fn default_font_scale() -> f64 {
@@ -70,6 +87,9 @@ impl Default for UiSettings {
             start_module: default_start_module(),
             minimize_to_tray: false,
             confirm_before_destructive: true,
+            update_checks_enabled: false,
+            update_manifest_url: String::new(),
+            update_signer_thumbprint: String::new(),
         }
     }
 }
@@ -112,6 +132,30 @@ impl UiSettings {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-');
         if !lang_ok {
             return Err(format!("invalid language tag {:?}", self.language));
+        }
+        if !self.update_signer_thumbprint.is_empty() {
+            let thumb_ok = self.update_signer_thumbprint.len() == 40
+                && self
+                    .update_signer_thumbprint
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit());
+            if !thumb_ok {
+                return Err("update signer thumbprint must be 40 hex chars or empty".into());
+            }
+        }
+        if !self.update_manifest_url.is_empty() {
+            let url_ok = self.update_manifest_url.len() <= 2048
+                && self.update_manifest_url.starts_with("https://")
+                && self
+                    .update_manifest_url
+                    .chars()
+                    .all(|c| c.is_ascii_graphic());
+            if !url_ok {
+                return Err(format!(
+                    "update manifest url must be a single-token https url, got {:?}",
+                    self.update_manifest_url
+                ));
+            }
         }
         if !KNOWN_MODULE_IDS.contains(&self.start_module.as_str()) {
             return Err(format!(
