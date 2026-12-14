@@ -274,6 +274,7 @@ impl CaptureSession {
             self.config
                 .resource_limits
                 .maximum_conversion_working_set_bytes,
+            self.config.resource_limits.maximum_conversion_milliseconds,
             &self.config.xml_path,
             self.config.resource_limits.maximum_xml_bytes,
         ) {
@@ -1080,9 +1081,10 @@ fn validate_capture_resource_limits(limits: &CaptureResourceLimits) -> Result<()
         || limits.maximum_events == 0
         || limits.maximum_etl_bytes == 0
         || limits.maximum_conversion_working_set_bytes == 0
+        || limits.maximum_conversion_milliseconds == 0
     {
         return Err(CaptureError::InvalidInput(
-            "capture XML byte, event, ETL byte, and conversion working-set resource limits must be greater than zero"
+            "capture XML byte, event, ETL byte, conversion working-set, and conversion time resource limits must be greater than zero"
                 .into(),
         ));
     }
@@ -1161,13 +1163,21 @@ fn run_command_with_working_set_limit(
     args: &[&str],
     maximum_working_set_bytes: u64,
 ) -> Result<(), CaptureError> {
-    run_command_with_working_set_limit_inner(program, args, maximum_working_set_bytes, &[], None)
+    run_command_with_working_set_limit_inner(
+        program,
+        args,
+        maximum_working_set_bytes,
+        u64::MAX,
+        &[],
+        None,
+    )
 }
 
 fn run_command_with_conversion_output_limit(
     program: &str,
     args: &[&str],
     maximum_working_set_bytes: u64,
+    maximum_conversion_milliseconds: u64,
     output_path: &Path,
     maximum_output_bytes: u64,
 ) -> Result<(), CaptureError> {
@@ -1175,6 +1185,7 @@ fn run_command_with_conversion_output_limit(
         program,
         args,
         maximum_working_set_bytes,
+        maximum_conversion_milliseconds,
         &[],
         Some((output_path, maximum_output_bytes)),
     )
@@ -1184,6 +1195,7 @@ fn run_command_with_working_set_limit_inner(
     program: &str,
     args: &[&str],
     maximum_working_set_bytes: u64,
+    maximum_conversion_milliseconds: u64,
     environment: &[(&str, &str)],
     output_limit: Option<(&Path, u64)>,
 ) -> Result<(), CaptureError> {
@@ -1236,7 +1248,18 @@ fn run_command_with_working_set_limit_inner(
         bytes
     });
     let command = format!("{program} {}", args.join(" "));
+    let started = std::time::Instant::now();
+    let maximum_conversion_duration = Duration::from_millis(maximum_conversion_milliseconds);
     loop {
+        if started.elapsed() >= maximum_conversion_duration {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(CaptureError::ResourceLimit(format!(
+                "{command} exceeded the configured conversion time limit of {maximum_conversion_milliseconds} ms"
+            )));
+        }
         #[cfg(windows)]
         if conversion_job.memory_limit_signaled() {
             let _ = child.kill();
@@ -1941,6 +1964,12 @@ mod tests {
             validate_capture_config(&config),
             Err(CaptureError::InvalidInput(message)) if message.contains("resource limits")
         ));
+        config.resource_limits.maximum_conversion_working_set_bytes = 1;
+        config.resource_limits.maximum_conversion_milliseconds = 0;
+        assert!(matches!(
+            validate_capture_config(&config),
+            Err(CaptureError::InvalidInput(message)) if message.contains("resource limits")
+        ));
     }
 
     #[test]
@@ -1954,6 +1983,7 @@ mod tests {
             limits.maximum_conversion_working_set_bytes,
             512 * 1024 * 1024
         );
+        assert_eq!(limits.maximum_conversion_milliseconds, 15 * 60 * 1000);
     }
 
     #[cfg(windows)]
@@ -1963,6 +1993,23 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CaptureError::ResourceLimit(_)));
         run_command_with_working_set_limit("cmd", &["/c", "exit", "0"], u64::MAX).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conversion_time_limit_stops_a_running_child() {
+        let error = run_command_with_working_set_limit_inner(
+            "cmd",
+            &["/c", "timeout", "/t", "5"],
+            u64::MAX,
+            1,
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, CaptureError::ResourceLimit(message) if message.contains("conversion time limit"))
+        );
     }
 
     #[cfg(windows)]
@@ -2014,6 +2061,7 @@ mod tests {
                 "--nocapture",
             ],
             u64::MAX,
+            u64::MAX,
             &[("WCLEANER_CONVERSION_OUTPUT_WRITER", &output_path_text)],
             Some((&output_path, 4096)),
         )
@@ -2040,6 +2088,7 @@ mod tests {
                 "--nocapture",
             ],
             16 * 1024 * 1024,
+            u64::MAX,
             &[("WCLEANER_CONVERSION_MEMORY_EATER", "1")],
             None,
         )

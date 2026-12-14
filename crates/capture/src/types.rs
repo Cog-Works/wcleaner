@@ -115,6 +115,10 @@ pub struct CaptureResourceLimits {
     /// conversion process itself rather than only the XML artifact it emits.
     #[serde(default = "default_maximum_conversion_working_set_bytes")]
     pub maximum_conversion_working_set_bytes: u64,
+    /// Maximum wall-clock time tracerpt may spend converting before the capture
+    /// is stopped and journalled as resource-limited/cancelled.
+    #[serde(default = "default_maximum_conversion_milliseconds")]
+    pub maximum_conversion_milliseconds: u64,
 }
 
 fn default_maximum_etl_bytes() -> u64 {
@@ -125,6 +129,10 @@ fn default_maximum_conversion_working_set_bytes() -> u64 {
     512 * 1024 * 1024
 }
 
+fn default_maximum_conversion_milliseconds() -> u64 {
+    15 * 60 * 1000
+}
+
 impl Default for CaptureResourceLimits {
     fn default() -> Self {
         Self {
@@ -132,6 +140,7 @@ impl Default for CaptureResourceLimits {
             maximum_events: 1_000_000,
             maximum_etl_bytes: default_maximum_etl_bytes(),
             maximum_conversion_working_set_bytes: default_maximum_conversion_working_set_bytes(),
+            maximum_conversion_milliseconds: default_maximum_conversion_milliseconds(),
         }
     }
 }
