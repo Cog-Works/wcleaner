@@ -632,7 +632,16 @@ fn validate_registry_key(key_path: &str) -> Result<(), TraceValidationError> {
         r"HKEY_USERS\<USERSID>\",
     ]
     .iter()
-    .find_map(|prefix| normalized.strip_prefix(prefix));
+    .find_map(|prefix| normalized.strip_prefix(prefix))
+    .or_else(|| {
+        ["HKU\\", "HKEY_USERS\\"]
+            .iter()
+            .find_map(|prefix| normalized.strip_prefix(prefix))
+            .and_then(|remainder| {
+                let first_component = remainder.split('\\').next().unwrap_or_default();
+                (!is_sid_component(first_component)).then_some(remainder)
+            })
+    });
     let Some(remainder) = remainder else {
         return Err(invalid());
     };
@@ -644,6 +653,15 @@ fn validate_registry_key(key_path: &str) -> Result<(), TraceValidationError> {
         return Err(invalid());
     }
     Ok(())
+}
+
+fn is_sid_component(component: &str) -> bool {
+    component.strip_prefix("S-1-").is_some_and(|remainder| {
+        !remainder.is_empty()
+            && remainder
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '-')
+    })
 }
 
 fn contains_unredacted_identity(value: &serde_json::Value) -> bool {
@@ -1351,6 +1369,9 @@ mod tests {
             format!("HKCU{}{}Software", char::from(92), char::from(92)),
             r"HKCU\Software\..".to_string(),
             format!(r"HKCU\Software\{}", '\u{7}'),
+            r"HKU\S-1-5-21-100-200-300-1001\Software\Fixture".to_string(),
+            r"HKEY_USERS\S-1-5-80-123456789-123456789-123456789-123456789\Software\Fixture"
+                .to_string(),
             long_key_component,
         ] {
             let mut malformed = normalized.clone();
@@ -1373,6 +1394,13 @@ mod tests {
             view: RegistryView::X64,
         };
         validate_normalized_trace(&valid_registry, 100_000).unwrap();
+
+        let mut valid_custom_hive = normalized.clone();
+        valid_custom_hive.records[0].target = NormalizedTarget::RegistryKey {
+            key_path: r"HKEY_USERS\WCHiveProbe\Software\Fixture".into(),
+            view: RegistryView::X64,
+        };
+        validate_normalized_trace(&valid_custom_hive, 100_000).unwrap();
     }
 
     #[test]
