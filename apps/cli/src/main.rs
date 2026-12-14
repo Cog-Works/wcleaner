@@ -3411,7 +3411,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         let mut reparse_restored = 0usize;
         for entry in &integrity {
             let rel = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if entry.get("reparse").and_then(|v| v.as_str()) != Some("junction") {
+            let reparse_kind = entry.get("reparse").and_then(|v| v.as_str());
+            if !matches!(reparse_kind, Some("junction") | Some("symlink")) {
                 continue;
             }
             let target_text = entry.get("target").and_then(|v| v.as_str()).unwrap_or("");
@@ -3431,7 +3432,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 if link.exists() {
                     let _ = std::fs::remove_dir_all(&link);
                 }
-                if wcleaner_windows::create_junction(&link, target_text).is_ok() {
+                let is_junction = reparse_kind == Some("junction");
+                if wcleaner_windows::create_reparse_link(&link, target_text, is_junction).is_ok() {
                     reparse_restored += 1;
                 }
             }

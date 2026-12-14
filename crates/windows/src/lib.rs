@@ -2608,6 +2608,14 @@ pub fn reparse_point_target(path: &std::path::Path) -> Result<(bool, String), St
 }
 
 pub fn create_junction(link: &std::path::Path, target: &str) -> Result<(), String> {
+    create_reparse_link(link, target, true)
+}
+
+pub fn create_reparse_link(
+    link: &std::path::Path,
+    target: &str,
+    junction: bool,
+) -> Result<(), String> {
     let link_text = link.display().to_string();
     if link_text.len() > 1024 || target.len() > 1024 {
         return Err("junction input too long".to_string());
@@ -2619,8 +2627,9 @@ pub fn create_junction(link: &std::path::Path, target: &str) -> Result<(), Strin
     }
     let escaped_link = link_text.replace('\'', "''");
     let escaped_target = target.replace('\'', "''");
+    let item_type = if junction { "Junction" } else { "SymbolicLink" };
     let script = format!(
-        "New-Item -ItemType Junction -Path '{escaped_link}' -Target '{escaped_target}' -Force | Out-Null"
+        "New-Item -ItemType {item_type} -Path '{escaped_link}' -Target '{escaped_target}' -Force | Out-Null"
     );
     let output = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
