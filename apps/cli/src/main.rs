@@ -3413,6 +3413,21 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     })?;
                     stack.push((path, target));
                 } else if path.is_file() {
+                    // Byte-exactness is the goal, not copying for its own sake:
+                    // if the target already matches the snapshot bytes (for
+                    // example a boot-time replacement already landed), skip the
+                    // copy entirely. Without this, the locked running image
+                    // would re-fail its copy on every recovery and the deferred
+                    // entry could never clear even after a successful boot.
+                    let already_exact = match (std::fs::read(&path), std::fs::read(&target)) {
+                        (Ok(snapshot_bytes), Ok(target_bytes)) => snapshot_bytes == target_bytes,
+                        _ => false,
+                    };
+                    if already_exact {
+                        restored += 1;
+                        deferred.retain(|(d, _)| d != &target.display().to_string());
+                        continue;
+                    }
                     match std::fs::copy(&path, &target) {
                         Ok(_) => {
                             if let Ok(meta) = std::fs::metadata(&path) {
