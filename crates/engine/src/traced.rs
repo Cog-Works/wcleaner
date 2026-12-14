@@ -63,6 +63,33 @@ pub fn reconcile_traced_targets(
             _ => None,
         })
         .collect();
+    // Pre-pass: files whose content no longer matches the capture-time hash
+    // (or cannot be read) reconcile into review and must never be deleted -
+    // including silently through recursive deletion of a parent directory
+    // target. Their paths are protective content for every enclosing
+    // directory check below.
+    let mut protected_files: HashSet<String> = HashSet::new();
+    for (index, target) in targets.iter().enumerate() {
+        let record = records.get(index);
+        if let wcleaner_core::CleanupTarget::File { path } = target {
+            let capture_hash = record
+                .and_then(|entry| entry.get("post_capture_file_sha256"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            if let Some(expected) = capture_hash {
+                let path_buf = std::path::Path::new(path);
+                if path_buf.is_file() {
+                    let mismatched = match sha256_file_hex(path_buf) {
+                        Some(actual) => !actual.eq_ignore_ascii_case(&expected),
+                        None => true,
+                    };
+                    if mismatched {
+                        protected_files.insert(path.to_lowercase());
+                    }
+                }
+            }
+        }
+    }
     let mut kept = Vec::new();
     let mut reviews = Vec::new();
     for (index, target) in targets.iter().enumerate() {
@@ -111,7 +138,8 @@ pub fn reconcile_traced_targets(
                         {
                             if entry.file_type().is_file() {
                                 let text = entry.path().display().to_string().to_lowercase();
-                                if !traced_files.contains(&text) {
+                                if !traced_files.contains(&text) || protected_files.contains(&text)
+                                {
                                     untraced.push(entry.path().display().to_string());
                                     if untraced.len() >= 8 {
                                         break;
@@ -125,7 +153,7 @@ pub fn reconcile_traced_targets(
                             reviews.push(serde_json::json!({
                                 "target": path,
                                 "reason": "directory_contains_untraced_files",
-                                "detail": "traced target is a live directory holding files the trace never recorded creating; manual review required rather than deleting unknown data",
+                                "detail": "traced target is a live directory holding files the trace never recorded creating or content reconciled as user-modified; manual review required rather than deleting protected data",
                                 "untraced_examples": untraced,
                             }));
                         }
@@ -146,7 +174,7 @@ pub fn reconcile_traced_targets(
                     {
                         if entry.file_type().is_file() {
                             let text = entry.path().display().to_string().to_lowercase();
-                            if !traced_files.contains(&text) {
+                            if !traced_files.contains(&text) || protected_files.contains(&text) {
                                 untraced.push(entry.path().display().to_string());
                                 if untraced.len() >= 8 {
                                     break;
