@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fs2::FileExt as _;
 
 use crate::error::CaptureError;
+use crate::paths::snapshot_volume_device_map;
 use crate::time::capture_system_time_epoch_nanoseconds;
 use crate::tracerpt::parse_tracerpt_xml_detailed;
 use crate::types::{
@@ -53,6 +54,7 @@ impl CaptureSession {
                     .unwrap_or_default(),
                 status: CaptureSessionStatus::Active,
                 lifecycle_events: Vec::new(),
+                volume_device_map: snapshot_volume_device_map(),
             },
         )?;
 
@@ -184,10 +186,12 @@ impl CaptureSession {
         let session_state = read_capture_session_state(&self.state_path)?;
         let paused_events_excluded = exclude_paused_events(&mut trace.events, &session_state);
         let completeness = capture_completeness(&session_state, &trace);
+        let volume_device_map = session_state.volume_device_map.clone();
         Ok(CaptureRecording {
             trace,
             completeness,
             session_state,
+            volume_device_map,
             trace_bytes,
             paused_events_excluded,
         })
@@ -800,6 +804,7 @@ mod tests {
                 started_epoch_seconds: 1,
                 status: CaptureSessionStatus::Active,
                 lifecycle_events: Vec::new(),
+                volume_device_map: Default::default(),
             },
         )
         .unwrap();
@@ -832,6 +837,7 @@ mod tests {
                 started_epoch_seconds: 1,
                 status: CaptureSessionStatus::Active,
                 lifecycle_events: Vec::new(),
+                volume_device_map: Default::default(),
             },
         )
         .unwrap();
@@ -866,6 +872,7 @@ mod tests {
             owner_process_id: 1,
             started_epoch_seconds: 10,
             status: CaptureSessionStatus::Paused,
+            volume_device_map: Default::default(),
             lifecycle_events: vec![
                 CaptureSessionLifecycleEvent {
                     kind: CaptureSessionLifecycleKind::Pause,
@@ -902,6 +909,7 @@ mod tests {
             owner_process_id: 1,
             started_epoch_seconds: 0,
             status: CaptureSessionStatus::Finalized,
+            volume_device_map: Default::default(),
             lifecycle_events: vec![
                 CaptureSessionLifecycleEvent {
                     kind: CaptureSessionLifecycleKind::Pause,
@@ -956,6 +964,7 @@ mod tests {
             owner_process_id: 1,
             started_epoch_seconds: 10,
             status: CaptureSessionStatus::Finalized,
+            volume_device_map: Default::default(),
             lifecycle_events: vec![CaptureSessionLifecycleEvent {
                 kind: CaptureSessionLifecycleKind::Resume,
                 epoch_nanoseconds: 11_000_000_000,

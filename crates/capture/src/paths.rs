@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 /// Resolve short-name (8.3) and link components in the longest existing
 /// ancestor of a local path for identity comparison. Capture events may
@@ -30,11 +29,19 @@ pub fn canonicalize_path_for_identity(path: &std::path::Path) -> std::path::Path
 /// path through symbolic links: capture records must identify the namespace
 /// path that was mutated, not a symlink target the capture did not mutate.
 pub fn canonical_file_identity(path: &str) -> String {
-    let normalized = normalize_path_identity(path);
-    long_path_for_identity(&normalized)
+    let volume_map = snapshot_volume_device_map();
+    canonical_file_identity_with_volume_map(path, &volume_map)
 }
 
-fn long_path_for_identity(path: &str) -> String {
+pub fn canonical_file_identity_with_volume_map(
+    path: &str,
+    volume_map: &BTreeMap<String, String>,
+) -> String {
+    let normalized = normalize_path_identity_with_volume_map(path, volume_map);
+    long_path_for_identity(&normalized, volume_map)
+}
+
+fn long_path_for_identity(path: &str, volume_map: &BTreeMap<String, String>) -> String {
     let mut missing = Vec::new();
     let mut cursor = std::path::PathBuf::from(path);
     loop {
@@ -42,14 +49,17 @@ fn long_path_for_identity(path: &str) -> String {
             for component in missing.iter().rev() {
                 long.push(component);
             }
-            return normalize_path_identity(&long.display().to_string());
+            return normalize_path_identity_with_volume_map(
+                &long.display().to_string(),
+                volume_map,
+            );
         }
         let Some(component) = cursor.file_name().map(|name| name.to_os_string()) else {
-            return normalize_path_identity(path);
+            return normalize_path_identity_with_volume_map(path, volume_map);
         };
         missing.push(component);
         if !cursor.pop() {
-            return normalize_path_identity(path);
+            return normalize_path_identity_with_volume_map(path, volume_map);
         }
     }
 }
@@ -84,12 +94,20 @@ fn get_long_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 pub fn normalize_path_identity(path: &str) -> String {
+    let volume_map = snapshot_volume_device_map();
+    normalize_path_identity_with_volume_map(path, &volume_map)
+}
+
+pub fn normalize_path_identity_with_volume_map(
+    path: &str,
+    volume_map: &BTreeMap<String, String>,
+) -> String {
     let mut normalized = path.replace('/', "\\").to_ascii_lowercase();
     if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
         normalized = rest.to_string();
     }
     if normalized.starts_with("\\device\\harddiskvolume") {
-        for (device, drive) in volume_device_map() {
+        for (device, drive) in volume_map {
             let Some(rest) = normalized.strip_prefix(device) else {
                 continue;
             };
@@ -103,7 +121,16 @@ pub fn normalize_path_identity(path: &str) -> String {
 }
 
 pub fn relative_path_identity(path: &str, root_identity: &str) -> Option<String> {
-    let normalized = normalize_path_identity(path);
+    let volume_map = snapshot_volume_device_map();
+    relative_path_identity_with_volume_map(path, root_identity, &volume_map)
+}
+
+pub fn relative_path_identity_with_volume_map(
+    path: &str,
+    root_identity: &str,
+    volume_map: &BTreeMap<String, String>,
+) -> Option<String> {
+    let normalized = normalize_path_identity_with_volume_map(path, volume_map);
     if normalized == root_identity {
         return Some(String::new());
     }
@@ -232,9 +259,12 @@ fn current_user_sid() -> Option<String> {
     None
 }
 
-fn volume_device_map() -> &'static BTreeMap<String, String> {
-    static MAP: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-    MAP.get_or_init(build_volume_device_map)
+/// Capture the current kernel-device-to-namespace mount mapping. Callers that
+/// correlate a trace must pass the snapshot recorded with that trace rather
+/// than re-reading this at parse time: a volume may be detached or remounted
+/// before conversion.
+pub fn snapshot_volume_device_map() -> BTreeMap<String, String> {
+    build_volume_device_map()
 }
 
 #[cfg(windows)]

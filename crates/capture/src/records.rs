@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::paths::{
-    canonical_file_identity, canonicalize_path_for_identity, normalize_path_identity,
-    registry_path_identity, registry_scope_identity, relative_path_identity, strip_registry_root,
+    canonical_file_identity_with_volume_map, canonicalize_path_for_identity,
+    normalize_path_identity_with_volume_map, registry_path_identity, registry_scope_identity,
+    relative_path_identity_with_volume_map, snapshot_volume_device_map, strip_registry_root,
 };
 use crate::processes::ProcessInstanceTable;
 use crate::time::normalized_capture_system_time;
@@ -22,8 +23,8 @@ pub fn captured_change_records(
     events: &[CaptureEvent],
     scope: &CaptureRecordScope,
 ) -> Vec<CapturedChangeRecord> {
-    let process_instances = ProcessInstanceTable::from_events(events);
-    captured_change_records_with_process_instances(events, scope, &process_instances).records
+    captured_change_records_with_options(events, scope, &CaptureRecordConversionOptions::default())
+        .records
 }
 
 pub fn captured_change_records_with_exclusions(
@@ -37,6 +38,7 @@ pub fn captured_change_records_with_exclusions(
         &CaptureRecordConversionOptions {
             exclusions: exclusions.clone(),
             process_scope: None,
+            volume_device_map: None,
         },
     )
     .records
@@ -47,9 +49,17 @@ pub fn captured_change_records_with_options(
     scope: &CaptureRecordScope,
     options: &CaptureRecordConversionOptions,
 ) -> CaptureRecordConversion {
+    let volume_map = options
+        .volume_device_map
+        .clone()
+        .unwrap_or_else(snapshot_volume_device_map);
     let process_instances = ProcessInstanceTable::from_events(events);
-    let extraction =
-        captured_change_records_with_process_instances(events, scope, &process_instances);
+    let extraction = captured_change_records_with_process_instances(
+        events,
+        scope,
+        &process_instances,
+        &volume_map,
+    );
     let unresolved_registry_mutation_events = extraction.unresolved_registry_mutation_events;
     let unresolved_file_mutation_events = extraction.unresolved_file_mutation_events;
     let records = extraction.records;
@@ -59,7 +69,10 @@ pub fn captured_change_records_with_options(
         .file_roots
         .iter()
         .map(|root| {
-            normalize_path_identity(&canonicalize_path_for_identity(root).display().to_string())
+            normalize_path_identity_with_volume_map(
+                &canonicalize_path_for_identity(root).display().to_string(),
+                &volume_map,
+            )
         })
         .collect::<BTreeSet<_>>();
     let registry_roots = exclusions
@@ -70,7 +83,9 @@ pub fn captured_change_records_with_options(
     let process_image_paths = exclusions
         .process_image_paths
         .iter()
-        .map(|path| normalize_path_identity(&path.display().to_string()))
+        .map(|path| {
+            normalize_path_identity_with_volume_map(&path.display().to_string(), &volume_map)
+        })
         .collect::<BTreeSet<_>>();
     let process_image_names = exclusions
         .process_image_names
@@ -81,7 +96,7 @@ pub fn captured_change_records_with_options(
     let records = records
         .into_iter()
         .filter(|record| {
-            !target_is_excluded(record, &file_roots, &registry_roots)
+            !target_is_excluded(record, &file_roots, &registry_roots, &volume_map)
                 && !process_instances.is_excluded_process(
                     &record.attribution,
                     &process_image_paths,
@@ -138,11 +153,12 @@ fn target_is_excluded(
     record: &CapturedChangeRecord,
     file_roots: &BTreeSet<String>,
     registry_roots: &BTreeSet<String>,
+    volume_map: &BTreeMap<String, String>,
 ) -> bool {
     let file_identity_is_excluded = |identity: &str| {
-        file_roots
-            .iter()
-            .any(|root| relative_path_identity(identity, root).is_some())
+        file_roots.iter().any(|root| {
+            relative_path_identity_with_volume_map(identity, root, volume_map).is_some()
+        })
     };
     let registry_identity_is_excluded = |identity: &str| {
         registry_roots
@@ -175,9 +191,13 @@ fn captured_change_records_with_process_instances(
     events: &[CaptureEvent],
     scope: &CaptureRecordScope,
     process_instances: &ProcessInstanceTable,
+    volume_map: &BTreeMap<String, String>,
 ) -> CaptureRecordExtraction {
     let file_root_identity = scope.file_root.as_ref().map(|root| {
-        normalize_path_identity(&canonicalize_path_for_identity(root).display().to_string())
+        normalize_path_identity_with_volume_map(
+            &canonicalize_path_for_identity(root).display().to_string(),
+            volume_map,
+        )
     });
     let registry_root_identity = scope.registry_root.as_deref().map(registry_scope_identity);
     let mut records = Vec::new();
@@ -229,15 +249,18 @@ fn captured_change_records_with_process_instances(
                 unresolved_file_mutation_events += 1;
                 continue;
             };
-            let normalized_path = canonical_file_identity(file_name);
+            let normalized_path = canonical_file_identity_with_volume_map(file_name, volume_map);
             if normalized_path.starts_with("\\device\\") || normalized_path.starts_with("device\\")
             {
                 unresolved_file_mutation_events += 1;
             }
             let scoped_relative_path = match &file_root_identity {
                 Some(root_identity) => {
-                    let Some(relative) = relative_path_identity(&normalized_path, root_identity)
-                    else {
+                    let Some(relative) = relative_path_identity_with_volume_map(
+                        &normalized_path,
+                        root_identity,
+                        volume_map,
+                    ) else {
                         continue;
                     };
                     Some(relative)
@@ -257,7 +280,9 @@ fn captured_change_records_with_process_instances(
                     .system_time
                     .as_deref()
                     .and_then(normalized_capture_system_time),
-                source_normalized_path: rename_source.as_deref().map(canonical_file_identity),
+                source_normalized_path: rename_source
+                    .as_deref()
+                    .map(|path| canonical_file_identity_with_volume_map(path, volume_map)),
                 attribution: process_instances.attribution(event),
                 metadata: BTreeMap::new(),
             });
@@ -1094,6 +1119,51 @@ mod tests {
         );
         assert_eq!(conversion.records.len(), 2);
         assert_eq!(conversion.unresolved_file_mutation_events, 2);
+    }
+
+    #[test]
+    fn capture_time_volume_snapshot_resolves_device_paths_after_detachment() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mount_identity = root
+            .path()
+            .display()
+            .to_string()
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        let file_name = r"\Device\HarddiskVolume999\fixture.txt".to_string();
+        let mut volume_device_map = BTreeMap::new();
+        volume_device_map.insert(r"\device\harddiskvolume999".to_string(), mount_identity);
+        let write = CaptureEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 16,
+            task: "Write".into(),
+            file_name: Some(file_name),
+            ..CaptureEvent::default()
+        };
+        let conversion = captured_change_records_with_options(
+            &[write],
+            &CaptureRecordScope {
+                file_root: Some(root.path().to_path_buf()),
+                registry_root: None,
+            },
+            &CaptureRecordConversionOptions {
+                volume_device_map: Some(volume_device_map),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert_eq!(conversion.records.len(), 1);
+        assert_eq!(conversion.unresolved_file_mutation_events, 0);
+        let CapturedTarget::File {
+            normalized_path,
+            scoped_relative_path,
+        } = &conversion.records[0].target
+        else {
+            panic!("expected file target");
+        };
+        assert!(!normalized_path.starts_with("device\\"));
+        assert!(!normalized_path.starts_with("\\device\\"));
+        assert!(normalized_path.ends_with("fixture.txt"));
+        assert_eq!(scoped_relative_path.as_deref(), Some("fixture.txt"));
     }
 
     #[test]

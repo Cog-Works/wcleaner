@@ -16,7 +16,11 @@ mod types;
 
 pub use error::CaptureError;
 pub use hashes::{POST_CAPTURE_FILE_SHA256_METADATA_KEY, attach_post_capture_file_hashes};
-pub use paths::{normalize_path_identity, registry_path_identity, registry_scope_identity};
+pub use paths::{
+    canonical_file_identity, canonical_file_identity_with_volume_map, normalize_path_identity,
+    normalize_path_identity_with_volume_map, registry_path_identity, registry_scope_identity,
+    relative_path_identity, relative_path_identity_with_volume_map, snapshot_volume_device_map,
+};
 pub use processes::captured_process_instances;
 pub use records::{
     captured_change_records, captured_change_records_with_exclusions,

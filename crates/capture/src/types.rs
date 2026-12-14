@@ -223,6 +223,11 @@ pub struct CaptureSessionState {
     pub status: CaptureSessionStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_events: Vec<CaptureSessionLifecycleEvent>,
+    /// Kernel-device to namespace mount identity captured before trace start.
+    /// Conversion must use this snapshot rather than the machine's parse-time
+    /// mounts because captured volumes may be detached or remounted first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volume_device_map: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -239,8 +244,21 @@ pub struct CaptureRecording {
     pub trace: ParsedCaptureTrace,
     pub completeness: CaptureCompleteness,
     pub session_state: CaptureSessionState,
+    /// Kernel-device to namespace mount identity captured before trace start.
+    /// Pass this through conversion options when converting `trace.events`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volume_device_map: BTreeMap<String, String>,
     pub trace_bytes: u64,
     pub paused_events_excluded: usize,
+}
+
+impl CaptureRecording {
+    pub fn record_conversion_options(&self) -> CaptureRecordConversionOptions {
+        CaptureRecordConversionOptions {
+            volume_device_map: Some(self.volume_device_map.clone()),
+            ..CaptureRecordConversionOptions::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -365,6 +383,11 @@ pub struct CaptureRecordConversionOptions {
     pub exclusions: CaptureRecordExclusions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_scope: Option<CaptureRecordProcessScope>,
+    /// Capture-time kernel-device to namespace mount identity. When absent,
+    /// conversion conservatively uses the machine's current mounts; callers
+    /// converting a `CaptureRecording` should always pass its snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_device_map: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -7,7 +7,7 @@ use wcleaner_capture::{
     CaptureProvider, CaptureRecordConversionOptions, CaptureRecordExclusions,
     CaptureRecordProcessScope, CaptureSession, CaptureSessionConfig, CapturedChangeRecord,
     attach_post_capture_file_hashes, cancel_capture_session_state, capture_session_state_path,
-    captured_change_records, captured_change_records_with_options, captured_process_instances,
+    captured_change_records_with_options, captured_process_instances,
     inspect_capture_session_state, reconcile_interrupted_capture_session,
 };
 
@@ -257,7 +257,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_root: Some(args.root.clone()),
         registry_root: registry_root.clone(),
     };
-    let unfiltered_records = captured_change_records(&recording.trace.events, &scope);
+    let conversion_options = recording.record_conversion_options();
+    let unfiltered_records =
+        captured_change_records_with_options(&recording.trace.events, &scope, &conversion_options)
+            .records;
     let unfiltered_record_count = unfiltered_records.len();
     let unfiltered_target_paths = unfiltered_records
         .iter()
@@ -277,7 +280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     process_image_names: vec!["powershell.exe".into()],
                     ..CaptureRecordExclusions::default()
                 },
-                ..CaptureRecordConversionOptions::default()
+                ..conversion_options.clone()
             },
         );
         unresolved_file_mutation_events = conversion.unresolved_file_mutation_events;
@@ -293,7 +296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     root_process_id,
                     include_descendants: true,
                 }),
-                ..CaptureRecordConversionOptions::default()
+                ..conversion_options.clone()
             },
         );
         let root_only_conversion = captured_change_records_with_options(
@@ -304,7 +307,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     root_process_id,
                     include_descendants: false,
                 }),
-                ..CaptureRecordConversionOptions::default()
+                ..conversion_options.clone()
             },
         );
         process_scope_root_only = Some((
@@ -323,7 +326,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let conversion = captured_change_records_with_options(
             &recording.trace.events,
             &scope,
-            &CaptureRecordConversionOptions::default(),
+            &conversion_options,
         );
         unresolved_file_mutation_events = conversion.unresolved_file_mutation_events;
         unresolved_registry_mutation_events = conversion.unresolved_registry_mutation_events;
@@ -352,6 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "trace_bytes": recording.trace_bytes,
             "paused_events_excluded": recording.paused_events_excluded,
             "event_count": recording.trace.events.len(),
+            "volume_device_count": recording.volume_device_map.len(),
             "process_instance_count": process_instances.len(),
             "process_instances_with_image": process_instances_with_image,
             "process_instances_with_token_evidence": process_instances_with_token_evidence,
@@ -398,7 +402,7 @@ fn run_detached_volume_probe(
     let conversion = captured_change_records_with_options(
         &recording.trace.events,
         &scope,
-        &CaptureRecordConversionOptions::default(),
+        &recording.record_conversion_options(),
     );
     println!(
         "{}",
@@ -406,6 +410,7 @@ fn run_detached_volume_probe(
             "artifact_root": artifact_root,
             "completeness": recording.completeness,
             "event_count": recording.trace.events.len(),
+            "volume_device_count": recording.volume_device_map.len(),
             "record_count": conversion.records.len(),
             "unresolved_file_mutation_events": conversion.unresolved_file_mutation_events,
             "unresolved_registry_mutation_events": conversion.unresolved_registry_mutation_events,
@@ -470,7 +475,7 @@ fn run_preopen_registry_probe(root: &std::path::Path) -> Result<(), Box<dyn std:
     let conversion = captured_change_records_with_options(
         &recording.trace.events,
         &scope,
-        &CaptureRecordConversionOptions::default(),
+        &recording.record_conversion_options(),
     );
     let unresolved_registry_mutation_events = conversion.unresolved_registry_mutation_events;
     let records = conversion.records;

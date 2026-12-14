@@ -7808,34 +7808,19 @@ fn run() -> anyhow::Result<()> {
                     root_process_id: pid,
                     include_descendants: scope_include_descendants,
                 });
-            let use_options = process_scope.is_some()
-                || !exclusions.file_roots.is_empty()
-                || !exclusions.registry_roots.is_empty()
-                || !exclusions.process_image_names.is_empty();
-            let scope_report;
-            let mut unresolved_registry_mutations = 0usize;
-            let mut unresolved_file_mutations = 0usize;
-            let mut records = if use_options {
-                let conversion = wcleaner_capture::captured_change_records_with_options(
-                    &recording.trace.events,
-                    &scope,
-                    &wcleaner_capture::CaptureRecordConversionOptions {
-                        exclusions: exclusions.clone(),
-                        process_scope,
-                    },
-                );
-                scope_report = conversion.process_scope;
-                if conversion.unresolved_file_mutation_events > 0 {
-                    unresolved_file_mutations = conversion.unresolved_file_mutation_events;
-                }
-                if conversion.unresolved_registry_mutation_events > 0 {
-                    unresolved_registry_mutations = conversion.unresolved_registry_mutation_events;
-                }
-                conversion.records
-            } else {
-                scope_report = None;
-                wcleaner_capture::captured_change_records(&recording.trace.events, &scope)
-            };
+            let conversion = wcleaner_capture::captured_change_records_with_options(
+                &recording.trace.events,
+                &scope,
+                &wcleaner_capture::CaptureRecordConversionOptions {
+                    exclusions: exclusions.clone(),
+                    process_scope,
+                    ..recording.record_conversion_options()
+                },
+            );
+            let scope_report = conversion.process_scope;
+            let unresolved_file_mutations = conversion.unresolved_file_mutation_events;
+            let unresolved_registry_mutations = conversion.unresolved_registry_mutation_events;
+            let mut records = conversion.records;
             let hashed_records = wcleaner_capture::attach_post_capture_file_hashes(&mut records);
             let (trace_records, mut conversion_notes, skipped_unscoped) =
                 convert_captured_records(&records, &scope_root, installer_pid);
