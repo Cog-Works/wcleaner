@@ -213,11 +213,15 @@ pub fn registry_path_identity(path: &str) -> String {
         ("hkey_local_machine", "hklm"),
         ("hkey_users\\", "hkusers\\"),
         ("hkey_users", "hkusers"),
+        ("hku\\", "hkusers\\"),
+        ("hku", "hkusers"),
     ] {
         if identity == replacement {
             return replacement.trim_end_matches('\\').to_string();
         }
-        if let Some(rest) = identity.strip_prefix(prefix) {
+        if prefix.ends_with('\\')
+            && let Some(rest) = identity.strip_prefix(prefix)
+        {
             return format!("{}{}", replacement, rest);
         }
     }
@@ -565,6 +569,18 @@ mod tests {
         assert_eq!(
             registry_scope_identity(r"HKEY_CURRENT_USER\Software\Fixture"),
             format!("hkusers\\{}\\software\\fixture", sid.to_lowercase())
+        );
+    }
+
+    #[test]
+    fn registry_identity_expands_users_hive_aliases() {
+        assert_eq!(
+            registry_path_identity(r"HKU\S-1-5-21-100\Software\Fixture"),
+            r"hkusers\s-1-5-21-100\software\fixture"
+        );
+        assert_eq!(
+            registry_path_identity(r"HKEY_USERS\S-1-5-21-100\Software\Fixture"),
+            r"hkusers\s-1-5-21-100\software\fixture"
         );
     }
 

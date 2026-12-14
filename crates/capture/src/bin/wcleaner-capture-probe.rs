@@ -47,6 +47,10 @@ struct Args {
     hardlink: bool,
     #[arg(long)]
     preopen_registry: bool,
+    #[arg(long)]
+    external_registry: bool,
+    #[arg(long)]
+    external_registry_root: Option<String>,
     #[arg(long, hide = true)]
     detached_volume_wait: bool,
     #[arg(long, hide = true)]
@@ -138,6 +142,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.preopen_registry {
         run_preopen_registry_probe(&args.root)?;
+        return Ok(());
+    }
+    if args.external_registry {
+        run_external_registry_probe(
+            &args.root,
+            &args
+                .external_registry_root
+                .clone()
+                .ok_or("external registry probe requires --external-registry-root")?,
+            args.maximum_xml_bytes,
+        )?;
         return Ok(());
     }
 
@@ -553,6 +568,68 @@ fn run_transient_volume_probe(
             "event_count": recording.trace.events.len(),
             "volume_device_count": recording.volume_device_map.len(),
             "volume_device_conflicts": recording.volume_device_map_conflicts,
+            "record_count": conversion.records.len(),
+            "unresolved_file_mutation_events": conversion.unresolved_file_mutation_events,
+            "unresolved_registry_mutation_events": conversion.unresolved_registry_mutation_events,
+            "records": conversion.records,
+        })
+    );
+    Ok(())
+}
+
+fn run_external_registry_probe(
+    root: &std::path::Path,
+    registry_root: &str,
+    maximum_xml_bytes: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(root)?;
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let artifact_root = root.to_path_buf();
+    let ready_path = artifact_root.join("capture-ready");
+    let done_path = artifact_root.join("external-done");
+    let session_name = format!("wcxreg-{}-{unique}", std::process::id());
+    let mut config = CaptureSessionConfig::file_system(
+        session_name,
+        artifact_root.join("capture.etl"),
+        artifact_root.join("capture.xml"),
+    );
+    config.providers = vec![CaptureProvider::Process, CaptureProvider::Registry];
+    if let Some(maximum_xml_bytes) = maximum_xml_bytes {
+        config.resource_limits.maximum_xml_bytes = maximum_xml_bytes;
+    }
+    let session = CaptureSession::start(config)?;
+    std::fs::write(&ready_path, b"ready")?;
+    let mut done = false;
+    for _ in 0..12000 {
+        if done_path.exists() {
+            done = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !done {
+        let _ = session.cancel();
+        return Err("timed out waiting for the external registry writer".into());
+    }
+    let recording = session.stop_and_parse()?;
+    let scope = wcleaner_capture::CaptureRecordScope {
+        file_root: None,
+        registry_root: Some(registry_root.to_string()),
+    };
+    let conversion = captured_change_records_with_options(
+        &recording.trace.events,
+        &scope,
+        &recording.record_conversion_options(),
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "artifact_root": artifact_root,
+            "capture_ready_path": ready_path,
+            "done_path": done_path,
+            "registry_root": registry_root,
+            "completeness": recording.completeness,
+            "event_count": recording.trace.events.len(),
             "record_count": conversion.records.len(),
             "unresolved_file_mutation_events": conversion.unresolved_file_mutation_events,
             "unresolved_registry_mutation_events": conversion.unresolved_registry_mutation_events,
