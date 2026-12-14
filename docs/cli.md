@@ -10,7 +10,7 @@ Implemented:
 
 Explicit gaps:
 
-- Traced-program exports do not exist because the traced program library is not implemented yet.
+- Traced-program exports exist through `trace export` (ZIP and HTML); the remaining export gap is format breadth beyond those two.
 - Wildcard matching covers the installed-inventory string metadata listed above, but not numeric/size fields or traced-program metadata.
 - Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package.
 - Paging exists. Machine-readable exit codes are implemented for the categories below but do not yet cover every command-specific failure. Destructive CLI operations and parity comparison against the reference manual remain incomplete.
