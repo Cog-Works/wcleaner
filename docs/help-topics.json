@@ -322,7 +322,9 @@
         "windows history",
         "privacy",
         "jump lists",
-        "file mru"
+        "file mru",
+        "common dialog history",
+        "temporary files"
       ],
       "destructive": true,
       "requires_elevation": false,

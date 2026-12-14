@@ -37,3 +37,4 @@ walkdir.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+windows-registry = "0.101.0"

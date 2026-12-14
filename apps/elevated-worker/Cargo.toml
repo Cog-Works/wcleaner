@@ -24,4 +24,6 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+wcleaner-engine.workspace = true
 wcleaner-storage.workspace = true
+windows-registry = "0.101.0"

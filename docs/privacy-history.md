@@ -1,40 +1,78 @@
-# Windows and Office history cleaner foundations
+# Windows and Office history cleaner
 
-Implemented:
+## Implemented scope
 
-- Read-only Windows category measurement for recent files, automatic/custom jump lists, and Windows error-report storage.
-- Read-only Office category measurement for Office Recent and roaming Office metadata when present.
-- Shared bounded traversal, no link following, hard-link-aware byte accounting, issue reporting, exact direct-child target fingerprints, and explicit `content_enumerated: true` output.
+Windows and Office privacy-history cleanup is implemented as a read-only scan followed by one explicitly approved, category-scoped cleanup. Both commands are **current-user** operations: they use the current user's `APPDATA`/`LOCALAPPDATA`/`TEMP` paths and the current user's `HKCU` history keys. They do not enumerate or load other users' registry hives.
 
-Verified locally in read-only mode on Windows Server 2022: Windows recent/jump-list categories were measured; the machine had no Office categories, which correctly produced an empty list.
+Windows scan categories are:
 
-Explicit gaps:
+| Category | Location | Cleanup behavior |
+| --- | --- | --- |
+| `recent-files` | `%APPDATA%\Microsoft\Windows\Recent` | Delete reviewed direct-child history entries, preserving the container. |
+| `automatic-jump-lists` | `%APPDATA%\Microsoft\Windows\Recent\AutomaticDestinations` | Delete reviewed direct-child jump-list history files, preserving the container. |
+| `custom-jump-lists` | `%APPDATA%\Microsoft\Windows\Recent\CustomDestinations` | Delete reviewed direct-child jump-list history files, preserving the container. |
+| `common-dialog-open-save` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU` and legacy `OpenSaveMRU` | Back up and delete exact registry values in the root and extension subkeys. Keys and extension subkeys remain. |
+| `common-dialog-last-visited` | `ComDlg32\LastVisitedPidlMRU`, `LastVisitedPidlMRULegacy`, and `LastVisitedMRU` when present | Back up and delete exact registry values. Keys remain. |
+| `windows-error-reports` | `%LOCALAPPDATA%\Microsoft\Windows\WER` | Delete reviewed direct-child report data, preserving the container. |
+| `windows-temp-files` | `%TEMP%` | Delete reviewed direct-child temporary files/directories, preserving the container. |
+| `crash-dumps` | `%LOCALAPPDATA%\CrashDumps` | Delete reviewed direct-child crash dump files, preserving the container. |
 
-- zgx UI, negative-control proof, locked-file handling, and complete application-running coverage remain incomplete. CLI deletion/consent, exact target selection, operation history, and Office process blocking exist.
-- Windows event logs, Prefetch, thumbnail/icon caches, shell bags, activity timeline, typed paths, RunMRU, and Office version-specific registry/file locations are not yet covered.
-- Office measurement requires fixture VMs with real supported Office versions before coverage can be claimed.
+Office scan categories are:
 
-`windows-history clean --category ... --database ... --approve --approval-fingerprint ...` now deletes one explicitly selected Windows privacy category through the journaled backup-before-delete engine. It fails closed without approval and treats an absent category as a no-op. Locally verified: omitting approval fails before worker launch, database mutation, backup creation, or deletion. Office cleanup is now narrow and category-specific; populated-profile behavior and disposable rollback validation remain open. Real destructive round-trips still require disposable fixtures.
+- `office-recent`: `%APPDATA%\Microsoft\Office\Recent` direct-child history entries.
+- `file-mru`: exact `Item <number>` values in supported Office `File MRU` registry keys. Configuration values such as `Max Display` are enumerated in diagnostics but are not cleanup targets.
 
-Office scan output is now structured as precise file categories plus `registry_mru_keys` for versioned application `File MRU` keys, with counts only and no value/path content. The overbroad whole-`Microsoft\Office` measurement was removed. On the local Windows Server 2022 machine without Office data, both sets were empty; real installed Office profiles and their cleanup remain unverified.
+Office File MRU discovery covers direct application keys and account-scoped `User MRU\<account>` / `UserMRU\<account>` keys. Cleanup is deliberately limited to Word, Excel, PowerPoint, and Access for versions whose File MRU layout is in scope:
 
-`office-history clean` now supports `office-recent` (clears directory contents while preserving the container) and `file-mru` (backs up and deletes exact File MRU registry values across discovered Office versions/apps). Both require `--approve` and the category's scan-emitted SHA-256 `--approval-fingerprint`; missing approval or a changed target set fails before worker launch or mutation, and empty local Office data is an explicit `already_clear` no-op. File paths/value contents are not printed. Synthetic Office 16.0 Word File MRU positive/negative-control evidence now exists below; real installed Office profiles, Outlook/parallel-version coverage, cross-user fixtures, and restore validation remain unverified.
+| Registry version | Office release family | Cleanup status |
+| --- | --- | --- |
+| 10.0 | Office XP | Inventory only; legacy layout not validated for cleanup. |
+| 11.0 | Office 2003 | Inventory only; legacy layout not validated for cleanup. |
+| 12.0 | Office 2007 | In scope, pending real-application validation. |
+| 14.0 | Office 2010 | In scope, pending real-application validation. |
+| 15.0 | Office 2013 | In scope, pending real-application validation. |
+| 16.0 | Office 2016/2019/2021/2024/Microsoft 365 | In scope, including account-scoped User MRU discovery, pending real-application validation. |
 
-Office scans now report running Office process IDs, and cleanup refuses to run when WinWord/Excel/PowerPoint/Outlook/OneNote/Access/Visio/Project processes are present, with a second check immediately before execution. Local evidence: no Office processes were running and the empty cleanup remained `already_clear`; locked-file behavior still needs a populated disposable fixture.
+Office scans also inventory machine-wide installation evidence in both registry views: per-application `InstallRoot` evidence and Click-to-Run `Inventory\Office\16.0` package/product evidence. This inventory distinguishes registry versions and evidence, but it does not claim to distinguish every retail product name inside the shared 16.0 family. Outlook, OneNote, Visio, Project, and legacy-version data can appear in inventory, but their MRU data is outside the cleanup target set unless explicitly listed in the supported application/version scope above. `office_detected` and `office_detection_status` make the missing-Office no-op state explicit.
 
-Windows and Office scans now bind exact reviewed target sets to cleanup through SHA-256 approval fingerprints. Windows file categories fingerprint direct-child file/directory targets; Office `office-recent` uses the same file-set binding and `file-mru` fingerprints exact registry key/value targets. `windows-history scan` emitted fingerprints for all three local categories; `office-history scan` enumerated zero local MRU targets and still emitted the deterministic empty-set fingerprint. Wrong-fingerprint negative controls exited `3` before worker launch or mutation for both Windows and Office cleanup. Correct-fingerprint destructive evidence now exists for the selected Windows Recent-file fixture and synthetic Office File MRU fixture below; broader cross-user/restart fixture round-trips remain intentionally unverified.
+## Preview, selection, and retention warnings
 
-Windows and Office scans now accept optional `--category` plus repeatable exact `--cleanup-target <identity>` selections. A category-specific read-only scan emits target identity previews and the fingerprint for the selected subset; cleanup rescans and requires every selection to match exactly one current target before mutation. Omitting `--category` with selections exits target-invalid because Windows/Office scans otherwise combine independent target sets. Synthetic APPDATA evidence on Windows Server 2022 x64: two Recent-file targets produced one full-set fingerprint, selecting only `one.lnk` produced one selected target and a different fingerprint, and omitting `--category` exited 4 as structured `target_invalid`. Exact-selection destructive evidence now exists for the Windows Recent-file fixture below; broader Office exact-selection and restart validation remains disposable-fixture-only.
+Scans are read-only and emit structured JSON with category identity, presence, account scope, target counts, exact target identity previews, approval fingerprints, truncation/issue state, exclusions, and category-specific retention warnings. Registry value contents and document paths stored inside those values are not printed.
 
-Windows and Office privacy scans now wire the shared Ctrl-C cancellation token into bounded file scanning. Scan JSON includes per-category `cancelled` state and is printed before exit classification, so cancellation produces machine-readable partial evidence followed by exit 6 rather than a false success. Synthetic APPDATA read-only evidence after the change still exited 0 with `cancelled: false` and one approved target. Cancellation cannot stop a single in-flight filesystem metadata operation, only traversal between entries.
+Registry dialog target enumeration has a hard 20,000-value safety bound. If enumeration is incomplete or inaccessible, the scan reports the issue and emits no usable approval fingerprint; cleanup independently refuses incomplete enumeration. `--max-entries` remains a file traversal/preview bound, not permission to mutate unreviewed registry data.
 
+`--category` selects exactly one category. Repeatable `--cleanup-target <identity>` selects a subset inside that category; using it without `--category` exits as `target_invalid` because the reviewed target set would be ambiguous. Cleanup recomputes the current target set and requires the scan-emitted SHA-256 target-set fingerprint. A wrong or stale fingerprint exits before worker launch or mutation.
 
-## Live selected-target cleanup evidence (Windows Server 2022 x64)
+File-backed target selection is conservative. `desktop.ini`, symlinks/reparse points, Windows/system locations, user Documents/Desktop/Downloads locations, non-regular filesystem objects, and files with protected user document/media/archive extensions are excluded rather than guessed. A directory that cannot be fully reviewed within the bounded depth/entry limit, contains redirected links, or contains protected document/media data is excluded as a whole. These exclusions are visible in scan output.
 
-A synthetic `.lnk` fixture seeded into the real per-user `Recent` folder was cleaned through the real elevated worker using exact-target selection: scan with `--category recent-files --cleanup-target <exact identity>` produced the approval fingerprint; clean with the same selection completed exactly 1 item. Post-state verified independently: the fixture was removed while `AutomaticDestinations`, `CustomDestinations`, and `desktop.ini` in the same folder survived untouched — proving selection precision inside a live system directory with real usage noise present.
+Cleanup runs through the journaled engine and typed elevated-worker operations. File targets are backed up and quarantined before removal. Registry values are backed up individually before deletion. Locked or otherwise unavailable items are not forced open or deleted: the item fails, the operation is journaled as failed rather than successful, and later items are not silently represented as completed. Office cleanup is also blocked while known Office application processes are running, with a second check immediately before execution.
 
-Negative-path evidence collected in the same session: `--cleanup-target` without `--category` exits 4 (`target_invalid`) because the reviewed target set would be ambiguous.
+For hermetic end-to-end tests, the CLI has a hidden `--registry-fixture-root` test seam. It is constrained to subkeys of `HKCU\Software\WCleaner\Fixtures` and only redirects the registry namespaces used by these privacy scans; it does not accept arbitrary file paths or broaden worker authority.
 
-A synthetic HKCU Office 16.0 Word `File MRU` fixture with two `Item` values plus `Max Display` was scanned as exact registry-value targets and cleaned through the real worker. Cleanup deleted the MRU item values while the containing `File MRU` key structure and sibling `Word\Security` marker survived unchanged. Fixtures were removed afterward.
+## Evidence already collected
 
-Still unverified: jump-list content semantics (these fixtures are synthetic files, not real jump-list binary structure), locked-file behavior inside live privacy categories, real installed Office versions/profiles, Outlook/parallel-version coverage, cross-user synthetic histories, missing-Office behavior beyond empty-host no-op evidence, and locked-item behavior.
+Previous live Windows Server 2022 x64 evidence remains valid for the narrower original implementation:
+
+- A synthetic `.lnk` fixture in the real per-user Recent folder was selected by exact target identity and cleaned through the real elevated worker. The fixture was removed while `AutomaticDestinations`, `CustomDestinations`, and `desktop.ini` in the same folder survived.
+- A synthetic HKCU Office 16.0 Word `File MRU` fixture with two `Item` values plus `Max Display` was scanned and cleaned. The MRU item values were deleted while the containing key structure and a sibling `Word\Security` marker survived.
+- Wrong-fingerprint negative controls exited 3 before worker launch or mutation. `--cleanup-target` without `--category` exited 4.
+- Scans wire the shared Ctrl-C cancellation token into bounded file scanning and print partial machine-readable state before cancellation classification.
+
+New hermetic end-to-end tests were added in this change:
+
+- `apps/cli/tests/privacy_history.rs` drives the real CLI binary against temporary user-profile trees and constrained synthetic HKCU fixture namespaces. It covers distinct Windows selectors, common-dialog Open/Save and LastVisited scans, exact target selection, missing Office reporting, Office install/version/account inventory, parallel-version and unsupported-version filtering, preservation of non-history `Max Display` values in the target set, protected-document and `desktop.ini` exclusions, sibling-profile scan isolation, retention warnings, valid missing-Office no-op cleanup without worker launch, registry-fixture confinement, and wrong-fingerprint refusal before mutation.
+- `apps/elevated-worker/tests/privacy_history.rs` drives the real `execute_plan` engine entry point with the real elevated-worker binary over its authenticated typed IPC protocol. It covers deletion of selected synthetic Office MRU values across direct, account-scoped, and parallel-version keys while unsupported Outlook/legacy values, the unselected `office-recent` category, and a sibling synthetic user namespace survive; selected temporary-file/directory deletion while unselected recent/jump-list/dialog categories, protected documents, shell metadata, sibling-user files, and original documents survive; and a locked executable remaining in place while the engine journals failure rather than success.
+
+On this Linux development host those Windows-only tests were cross-compiled successfully for `x86_64-pc-windows-gnu` with `cargo test --no-run`, but they could not be executed here. They must be run by Windows CI or a Windows VM before being counted as runtime evidence. The valid CLI cleanup path still includes the production ShellExecute/UAC worker launch; the engine tests deliberately use the real worker and protocol without exercising interactive elevation.
+
+## Explicit gaps and non-goals
+
+Still unverified or out of scope:
+
+- Real multi-user Windows accounts and separate `HKEY_USERS` hives. Current tests prove sibling synthetic namespaces/profile trees are not touched, but a multi-user VM is still required for the full cross-user acceptance criterion.
+- Real Office-generated File MRU artifacts, real Click-to-Run/MSI combinations, Outlook data semantics, and side-by-side installed Office versions on a VM.
+- Runtime execution of the new tests, restore round-trips for the new file/registry backups, and valid production CLI cleanup through an interactive UAC launch.
+- Jump-list binary semantics. Synthetic files prove target precision, not interpretation of real jump-list containers.
+- Forensic decoding of ComDlg32 binary PIDL data. The cleaner treats values in the dedicated dialog-history keys as history metadata without parsing or displaying their contents.
+- RunMRU, typed paths, shell bags, thumbnail/icon caches, activity timeline, event logs, Prefetch, Recycle Bin, and network/cloud activity. These are not silently included in the Office/Windows history categories.
+- Cleanup is a point-in-time privacy action, not a prevention or anti-forensics mode. Windows, Office, installers, and applications can recreate history or temporary data after cleanup.

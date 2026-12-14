@@ -1384,6 +1384,55 @@ impl wcleaner_scanner::RegistryProvider for WindowsRegistryProvider {
     }
 }
 
+pub fn registry_subkey_names_if_present(
+    view: &RegistryView,
+    key_path: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let key = match open_registry_path_raw(view, key_path, false) {
+        Ok(key) => key,
+        Err(error) if registry_error_is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    key.keys()
+        .map(|keys| keys.collect())
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+pub fn registry_value_names_if_present(
+    view: &RegistryView,
+    key_path: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let key = match open_registry_path_raw(view, key_path, false) {
+        Ok(key) => key,
+        Err(error) if registry_error_is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let values = key.values().map_err(|error| error.to_string())?;
+    Ok(Some(values.map(|(name, _)| name).collect()))
+}
+
+pub fn registry_string_value_if_present(
+    view: &RegistryView,
+    key_path: &str,
+    value_name: &str,
+) -> Result<Option<String>, String> {
+    let key = match open_registry_path_raw(view, key_path, false) {
+        Ok(key) => key,
+        Err(error) if registry_error_is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let values = key.values().map_err(|error| error.to_string())?;
+    for (name, value) in values {
+        if name.eq_ignore_ascii_case(value_name) {
+            return String::try_from(value)
+                .map(Some)
+                .map_err(|error| format!("registry value is not a string: {error}"));
+        }
+    }
+    Ok(None)
+}
+
 fn open_registry_path(view: &RegistryView, key_path: &str) -> Result<Key, String> {
     let normalized = key_path
         .replace('/', "\\")
@@ -3315,7 +3364,6 @@ pub fn delete_registry_value(
 }
 
 fn registry_error_is_not_found(error: &windows_result::Error) -> bool {
-    // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND=2) and ERROR_PATH_NOT_FOUND=3.
     matches!(error.code().0, -2147024894 | -2147024893)
 }
 
@@ -7038,11 +7086,279 @@ fn windows_tool_uses_console(program: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct OfficeVersionSupport {
+    pub office_version: String,
+    pub release_label: String,
+    pub file_mru_layout_supported: bool,
+    pub support_detail: String,
+}
+
+fn office_version_support_entry(
+    office_version: &str,
+    release_label: &str,
+    file_mru_layout_supported: bool,
+    support_detail: &str,
+) -> OfficeVersionSupport {
+    OfficeVersionSupport {
+        office_version: office_version.into(),
+        release_label: release_label.into(),
+        file_mru_layout_supported,
+        support_detail: support_detail.into(),
+    }
+}
+
+pub fn office_version_support_matrix() -> Vec<OfficeVersionSupport> {
+    vec![
+        office_version_support_entry(
+            "10.0",
+            "Office XP",
+            false,
+            "legacy Office layout is inventoried only; its MRU format is not validated for cleanup",
+        ),
+        office_version_support_entry(
+            "11.0",
+            "Office 2003",
+            false,
+            "legacy Office layout is inventoried only; its MRU format is not validated for cleanup",
+        ),
+        office_version_support_entry(
+            "12.0",
+            "Office 2007",
+            true,
+            "File MRU layout is in cleaner scope; real-application validation is still required",
+        ),
+        office_version_support_entry(
+            "14.0",
+            "Office 2010",
+            true,
+            "File MRU layout is in cleaner scope; real-application validation is still required",
+        ),
+        office_version_support_entry(
+            "15.0",
+            "Office 2013",
+            true,
+            "File MRU layout is in cleaner scope; real-application validation is still required",
+        ),
+        office_version_support_entry(
+            "16.0",
+            "Office 2016/2019/2021/2024/Microsoft 365",
+            true,
+            "File MRU and account-scoped User MRU layouts are in cleaner scope; real-application validation is still required",
+        ),
+    ]
+}
+
+fn office_version_support(office_version: &str) -> OfficeVersionSupport {
+    office_version_support_matrix()
+        .into_iter()
+        .find(|entry| entry.office_version == office_version)
+        .unwrap_or_else(|| {
+            office_version_support_entry(
+                office_version,
+                "unrecognized Office version",
+                false,
+                "unrecognized Office versions are inventoried only and are never cleaned by default",
+            )
+        })
+}
+
+pub fn office_supported_mru_applications() -> &'static [&'static str] {
+    &["Word", "Excel", "PowerPoint", "Access"]
+}
+
+pub fn office_application_supported(application: &str) -> bool {
+    office_supported_mru_applications()
+        .iter()
+        .any(|supported| application.eq_ignore_ascii_case(supported))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct OfficeMruRegistryKey {
     pub key_path: String,
     pub office_version: String,
     pub application: String,
+    pub account_identity: Option<String>,
     pub value_count: usize,
+    pub history_value_count: usize,
+    pub non_history_value_count: usize,
+    pub supported_version: bool,
+    pub supported_application: bool,
+    pub support_detail: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct OfficeInstallationInventoryEntry {
+    pub registry_view: String,
+    pub office_version: String,
+    pub release_label: String,
+    pub file_mru_layout_supported: bool,
+    pub support_detail: String,
+    pub install_root_applications: Vec<String>,
+    pub click_to_run_package_version: Option<String>,
+    pub click_to_run_product_release_ids: Vec<String>,
+    pub evidence: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct OfficeInstallationInventoryReport {
+    pub installations: Vec<OfficeInstallationInventoryEntry>,
+    pub issues: Vec<String>,
+}
+
+fn sort_dedupe_strings(values: &mut Vec<String>) {
+    values.sort_by_key(|value| value.to_ascii_lowercase());
+    values.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+}
+
+fn office_installation_entry(
+    registry_view: &RegistryView,
+    office_version: &str,
+) -> OfficeInstallationInventoryEntry {
+    let support = office_version_support(office_version);
+    OfficeInstallationInventoryEntry {
+        registry_view: format!("{registry_view:?}"),
+        office_version: office_version.into(),
+        release_label: support.release_label,
+        file_mru_layout_supported: support.file_mru_layout_supported,
+        support_detail: support.support_detail,
+        install_root_applications: Vec::new(),
+        click_to_run_package_version: None,
+        click_to_run_product_release_ids: Vec::new(),
+        evidence: Vec::new(),
+    }
+}
+
+fn update_office_installation_entry(
+    entries: &mut std::collections::BTreeMap<(String, String), OfficeInstallationInventoryEntry>,
+    registry_view: &RegistryView,
+    office_version: &str,
+    update: impl FnOnce(&mut OfficeInstallationInventoryEntry),
+) {
+    let key = (format!("{registry_view:?}"), office_version.to_string());
+    let entry = entries
+        .entry(key)
+        .or_insert_with(|| office_installation_entry(registry_view, office_version));
+    update(entry);
+    sort_dedupe_strings(&mut entry.install_root_applications);
+    sort_dedupe_strings(&mut entry.click_to_run_product_release_ids);
+    sort_dedupe_strings(&mut entry.evidence);
+}
+
+pub fn inventory_office_installations() -> OfficeInstallationInventoryReport {
+    inventory_office_installations_under(r"HKLM\Software\Microsoft\Office")
+}
+
+pub fn inventory_office_installations_under(
+    machine_base_path: &str,
+) -> OfficeInstallationInventoryReport {
+    let mut entries = std::collections::BTreeMap::new();
+    let mut issues = Vec::new();
+    for registry_view in [RegistryView::X64, RegistryView::X86] {
+        match registry_subkey_names_if_present(&registry_view, machine_base_path) {
+            Ok(Some(versions)) => {
+                for office_version in versions {
+                    if !office_version
+                        .chars()
+                        .next()
+                        .is_some_and(|character| character.is_ascii_digit())
+                    {
+                        continue;
+                    }
+                    for application in [
+                        "Word",
+                        "Excel",
+                        "PowerPoint",
+                        "Access",
+                        "Outlook",
+                        "OneNote",
+                        "Visio",
+                        "Project",
+                        "Common",
+                    ] {
+                        let install_root_path = format!(
+                            r"{machine_base_path}\{office_version}\{application}\InstallRoot"
+                        );
+                        match registry_string_value_if_present(
+                            &registry_view,
+                            &install_root_path,
+                            "Path",
+                        ) {
+                            Ok(Some(_)) => update_office_installation_entry(
+                                &mut entries,
+                                &registry_view,
+                                &office_version,
+                                |entry| {
+                                    entry.install_root_applications.push(application.into());
+                                    entry.evidence.push(format!("install-root:{application}"));
+                                },
+                            ),
+                            Ok(None) => {}
+                            Err(error) => issues.push(format!(
+                                "{install_root_path} unreadable during Office inventory: {error}"
+                            )),
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => issues.push(format!(
+                "{machine_base_path} unreadable in {registry_view:?} Office inventory: {error}"
+            )),
+        }
+
+        let inventory_key = format!(r"{machine_base_path}\ClickToRun\Inventory\Office\16.0");
+        let package_version = match registry_string_value_if_present(
+            &registry_view,
+            &inventory_key,
+            "OfficePackageVersion",
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                issues.push(format!(
+                    "{inventory_key} OfficePackageVersion unreadable: {error}"
+                ));
+                None
+            }
+        };
+        let product_release_ids = match registry_string_value_if_present(
+            &registry_view,
+            &inventory_key,
+            "OfficeProductReleaseIds",
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                issues.push(format!(
+                    "{inventory_key} OfficeProductReleaseIds unreadable: {error}"
+                ));
+                None
+            }
+        };
+        if package_version.is_some() || product_release_ids.is_some() {
+            let package_version = package_version.clone();
+            let product_release_ids = product_release_ids
+                .map(|value| {
+                    value
+                        .split([',', ';'])
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            update_office_installation_entry(&mut entries, &registry_view, "16.0", |entry| {
+                entry.click_to_run_package_version = package_version;
+                entry.click_to_run_product_release_ids = product_release_ids;
+                entry.evidence.push("click-to-run-inventory".into());
+            });
+        }
+    }
+    let installations = entries.into_values().collect();
+    issues.sort();
+    issues.dedup();
+    OfficeInstallationInventoryReport {
+        installations,
+        issues,
+    }
 }
 
 pub fn office_processes_running() -> Vec<RunningProcess> {
@@ -7066,46 +7382,106 @@ pub fn office_processes_running() -> Vec<RunningProcess> {
         .collect()
 }
 
-pub fn office_mru_value_names(key_path: &str) -> Result<Vec<String>, String> {
-    let key =
-        open_registry_path(&RegistryView::X64, key_path).map_err(|error| error.to_string())?;
-    let values = key.values().map_err(|error| error.to_string())?;
-    Ok(values.map(|(name, _)| name).collect())
+fn office_file_mru_value_is_history(value_name: &str) -> bool {
+    let normalized = value_name.trim().to_ascii_lowercase();
+    let Some(remainder) = normalized.strip_prefix("item") else {
+        return false;
+    };
+    let digits = remainder.trim_start();
+    !digits.is_empty() && digits.chars().all(|character| character.is_ascii_digit())
 }
 
-pub fn discover_office_mru_registry_keys() -> Vec<OfficeMruRegistryKey> {
-    let base_path = r"HKCU\Software\Microsoft\Office";
-    let Ok(base) = open_registry_path(&RegistryView::X64, base_path) else {
-        return Vec::new();
+pub fn office_mru_value_names(key_path: &str) -> Result<Vec<String>, String> {
+    Ok(registry_value_names_if_present(&RegistryView::X64, key_path)?.unwrap_or_default())
+}
+
+pub fn office_mru_history_value_names(key_path: &str) -> Result<Vec<String>, String> {
+    let mut names = office_mru_value_names(key_path)?
+        .into_iter()
+        .filter(|name| office_file_mru_value_is_history(name))
+        .collect::<Vec<_>>();
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    Ok(names)
+}
+
+fn append_office_file_mru_key(
+    results: &mut Vec<OfficeMruRegistryKey>,
+    file_mru_path: String,
+    office_version: &str,
+    application: &str,
+    account_identity: Option<String>,
+) -> Result<(), String> {
+    let Some(value_names) = registry_value_names_if_present(&RegistryView::X64, &file_mru_path)?
+    else {
+        return Ok(());
     };
-    let Ok(versions) = base.keys() else {
-        return Vec::new();
-    };
+    let history_value_count = value_names
+        .iter()
+        .filter(|name| office_file_mru_value_is_history(name))
+        .count();
+    let support = office_version_support(office_version);
+    results.push(OfficeMruRegistryKey {
+        key_path: file_mru_path,
+        office_version: office_version.into(),
+        application: application.into(),
+        account_identity,
+        value_count: value_names.len(),
+        history_value_count,
+        non_history_value_count: value_names.len().saturating_sub(history_value_count),
+        supported_version: support.file_mru_layout_supported,
+        supported_application: office_application_supported(application),
+        support_detail: support.support_detail,
+    });
+    Ok(())
+}
+
+pub fn discover_office_mru_registry_keys() -> Result<Vec<OfficeMruRegistryKey>, String> {
+    discover_office_mru_registry_keys_under(r"HKCU\Software\Microsoft\Office")
+}
+
+pub fn discover_office_mru_registry_keys_under(
+    base_path: &str,
+) -> Result<Vec<OfficeMruRegistryKey>, String> {
+    let versions =
+        registry_subkey_names_if_present(&RegistryView::X64, base_path)?.unwrap_or_default();
     let mut results = Vec::new();
     for version in versions {
         let version_path = format!(r"{base_path}\{version}");
-        let Ok(version_key) = open_registry_path(&RegistryView::X64, &version_path) else {
-            continue;
-        };
-        let Ok(applications) = version_key.keys() else {
+        let Some(applications) =
+            registry_subkey_names_if_present(&RegistryView::X64, &version_path)?
+        else {
             continue;
         };
         for application in applications {
-            let file_mru_path = format!(r"{version_path}\{application}\File MRU");
-            let Ok(file_mru) = open_registry_path(&RegistryView::X64, &file_mru_path) else {
-                continue;
-            };
-            let value_count = file_mru.values().map(|values| values.count()).unwrap_or(0);
-            results.push(OfficeMruRegistryKey {
-                key_path: file_mru_path,
-                office_version: version.clone(),
-                application,
-                value_count,
-            });
+            append_office_file_mru_key(
+                &mut results,
+                format!(r"{version_path}\{application}\File MRU"),
+                &version,
+                &application,
+                None,
+            )?;
+            for user_mru_leaf in ["User MRU", "UserMRU"] {
+                let user_mru_path = format!(r"{version_path}\{application}\{user_mru_leaf}");
+                let Some(accounts) =
+                    registry_subkey_names_if_present(&RegistryView::X64, &user_mru_path)?
+                else {
+                    continue;
+                };
+                for account in accounts {
+                    append_office_file_mru_key(
+                        &mut results,
+                        format!(r"{user_mru_path}\{account}\File MRU"),
+                        &version,
+                        &application,
+                        Some(account),
+                    )?;
+                }
+            }
         }
     }
     results.sort_by_key(|key| key.key_path.to_lowercase());
-    results
+    results.dedup_by(|left, right| left.key_path.eq_ignore_ascii_case(&right.key_path));
+    Ok(results)
 }
 
 pub struct WindowsSecurityMetadataIo;
