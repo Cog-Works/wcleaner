@@ -816,6 +816,101 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
     ))
 }
 
+fn completed_operation_detail(
+    database: &std::path::Path,
+    operation_id: &str,
+    detail_key: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let store = wcleaner_storage::ReadOnlyStore::open_existing(database)
+        .map_err(|error| format!("operation history unavailable: {error}"))?;
+    let Some(record) = store
+        .operation_history_record(operation_id)
+        .map_err(|error| format!("operation history record unavailable: {error}"))?
+    else {
+        return Ok(None);
+    };
+    for item in record.items {
+        if item.state != "completed" {
+            continue;
+        }
+        let payload: serde_json::Value = serde_json::from_str(&item.payload_json)
+            .map_err(|error| format!("operation history payload is malformed: {error}"))?;
+        if let Some(detail) = payload
+            .get("result")
+            .and_then(|result| result.get(detail_key))
+        {
+            return Ok(Some(detail.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn firefox_extension_completion_message(
+    operation_id: &str,
+    extension_id: &str,
+    profile_id: &str,
+) -> String {
+    let detail = match completed_operation_detail(
+        &desktop_history_database(),
+        operation_id,
+        "firefox_extension_removal",
+    ) {
+        Ok(Some(detail)) => detail,
+        Ok(None) => {
+            return format!(
+                "extension {extension_id} execution finished, but no completion evidence was recorded; review operation {operation_id} before assuming removal"
+            );
+        }
+        Err(error) => {
+            return format!(
+                "extension {extension_id} execution finished, but completion evidence is unavailable ({error}); review operation {operation_id} before assuming removal"
+            );
+        }
+    };
+    let completion = detail
+        .get("completion")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unavailable");
+    let mut message = match completion {
+        "verified" => format!(
+            "extension {extension_id} removal verified in Firefox profile {profile_id}; before/after state matched the approved result"
+        ),
+        "verified_with_residue" => format!(
+            "extension {extension_id} metadata removal verified in Firefox profile {profile_id}, but separate residue review is required"
+        ),
+        "uncertain" => format!(
+            "extension {extension_id} removal completion is uncertain in Firefox profile {profile_id}; do not treat it as verified"
+        ),
+        other => format!(
+            "extension {extension_id} execution finished with unavailable completion state {other:?}; review operation {operation_id}"
+        ),
+    };
+    let uncertainties = detail
+        .get("completion_uncertainties")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !uncertainties.is_empty() {
+        message.push_str(&format!(" Uncertainties: {}.", uncertainties.join("; ")));
+    }
+    if detail
+        .get("residue_review_required")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        message.push_str(
+            " Residue review is separate and required before calling the browser profile clean.",
+        );
+    }
+    message.push_str(" Firefox Sync or enterprise policy can reinstall the extension.");
+    message
+}
+
 /// Firefox extension removal through the shared journaled engine. Discovery
 /// is repeated at execution time and the target binds the exact
 /// extensions.json hash, so a changed profile is never mutated. Chromium is
@@ -835,7 +930,7 @@ fn execute_firefox_extension_removal(stable_id: &str) -> Result<String, String> 
     let extension = matches[0];
     if extension.browser != wcleaner_browser::BrowserKind::Firefox {
         return Err(
-            "only Firefox extension removal is supported; Chromium Secure Preferences is tamper-signed"
+            "only Firefox extension removal is supported; Chromium Secure Preferences is tamper-signed, package-backed Edge uninstall is not implemented, and IE removal is unvalidated"
                 .into(),
         );
     }
@@ -843,7 +938,10 @@ fn execute_firefox_extension_removal(stable_id: &str) -> Result<String, String> 
         return Err("extension is managed or policy-controlled; removal is refused".into());
     }
     let running =
-        wcleaner_windows::browser_processes_running(&wcleaner_browser::BrowserKind::Firefox);
+        wcleaner_windows::try_browser_processes_running(&wcleaner_browser::BrowserKind::Firefox)
+            .map_err(|error| {
+                format!("firefox running-process state is unavailable; removal is refused: {error}")
+            })?;
     if !running.is_empty() {
         return Err(format!(
             "firefox is running in {} process(es); close it before extension removal",
@@ -870,20 +968,19 @@ fn execute_firefox_extension_removal(stable_id: &str) -> Result<String, String> 
         extension_id: extension.extension_id.clone(),
         expected_extensions_json_sha256: expected_hash,
     };
-    execute_single_autoruns_target(
+    let operation_id = execute_single_autoruns_target(
         wcleaner_core::Module::BrowserExtensions,
         target,
         AccountScope::CurrentUser,
         "desktop-extension-removal",
         &extension.stable_id,
         true,
-    )
-    .map(|_| {
-        format!(
-            "extension {} removed from Firefox profile {}; verify browser state",
-            extension.extension_id, extension.profile_id
-        )
-    })
+    )?;
+    Ok(firefox_extension_completion_message(
+        &operation_id,
+        &extension.extension_id,
+        &extension.profile_id,
+    ))
 }
 
 /// Store app removal through the shared journaled engine. Rediscovery at
