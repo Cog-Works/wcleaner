@@ -1327,13 +1327,20 @@ impl wcleaner_scanner::RegistryProvider for WindowsRegistryProvider {
 }
 
 fn open_registry_path(view: &RegistryView, key_path: &str) -> Result<Key, String> {
-    let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
+    let normalized = key_path
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .replacen("hkey_local_machine\\", "hklm\\", 1)
+        .replacen("hkey_current_user\\", "hkcu\\", 1);
     let (root, relative) = if let Some(relative) = normalized.strip_prefix("hklm\\") {
         (LOCAL_MACHINE, relative)
     } else if let Some(relative) = normalized.strip_prefix("hkcu\\") {
         (CURRENT_USER, relative)
     } else {
-        return Err("registry path must start with HKLM or HKCU".into());
+        return Err(
+            "registry path must start with HKLM/HKEY_LOCAL_MACHINE or HKCU/HKEY_CURRENT_USER"
+                .into(),
+        );
     };
     let mut options = root.options();
     options.read();
@@ -2514,7 +2521,10 @@ fn validate_registry_delete_path(key_path: &str) -> Result<(), RegistryDeleteErr
     let Some((root, relative)) = lower.split_once('\\') else {
         return Err(RegistryDeleteError::UnsafePath(key_path.into()));
     };
-    if root != "hklm" && root != "hkcu" {
+    if !matches!(
+        root,
+        "hklm" | "hkcu" | "hkey_local_machine" | "hkey_current_user"
+    ) {
         return Err(RegistryDeleteError::UnsafePath(key_path.into()));
     }
     let components = relative.split('\\').filter(|part| !part.is_empty()).count();
@@ -2622,7 +2632,11 @@ fn open_registry_path_raw(
     key_path: &str,
     write: bool,
 ) -> windows_registry::Result<Key> {
-    let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
+    let normalized = key_path
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .replacen("hkey_local_machine\\", "hklm\\", 1)
+        .replacen("hkey_current_user\\", "hkcu\\", 1);
     let (root, relative) = if let Some(relative) = normalized.strip_prefix("hklm\\") {
         (LOCAL_MACHINE, relative)
     } else if let Some(relative) = normalized.strip_prefix("hkcu\\") {
@@ -2630,7 +2644,7 @@ fn open_registry_path_raw(
     } else {
         return Err(windows_result::Error::new(
             windows_result::HRESULT(-2147024809),
-            "registry path must start with HKLM or HKCU",
+            "registry path must start with HKLM/HKEY_LOCAL_MACHINE or HKCU/HKEY_CURRENT_USER",
         ));
     };
     let mut options = root.options();
@@ -2647,15 +2661,18 @@ fn open_registry_path_raw(
 
 fn registry_root_parts(key_path: &str) -> Result<(&'static windows_registry::Key, String), String> {
     let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
-    if normalized.starts_with("hklm\\") {
-        let (_, relative) = normalized.split_once('\\').unwrap();
+    let aliased = normalized
+        .replacen("hkey_local_machine\\", "hklm\\", 1)
+        .replacen("hkey_current_user\\", "hkcu\\", 1);
+    if aliased.starts_with("hklm\\") {
+        let (_, relative) = aliased.split_once('\\').unwrap();
         return Ok((LOCAL_MACHINE, relative.to_string()));
     }
-    if normalized.starts_with("hkcu\\") {
-        let (_, relative) = normalized.split_once('\\').unwrap();
+    if aliased.starts_with("hkcu\\") {
+        let (_, relative) = aliased.split_once('\\').unwrap();
         return Ok((CURRENT_USER, relative.to_string()));
     }
-    Err("registry path must start with HKLM or HKCU".into())
+    Err("registry path must start with HKLM/HKEY_LOCAL_MACHINE or HKCU/HKEY_CURRENT_USER".into())
 }
 
 fn registry_view_access(view: &RegistryView) -> u32 {
@@ -6779,6 +6796,26 @@ mod registry_encoding_tests {
             ));
         }
         validate_registry_delete_path(r"HKCU\Software\Vendor\Fixture").unwrap();
+    }
+
+    #[test]
+    fn registry_paths_accept_full_hive_aliases_from_normalized_traces() {
+        validate_registry_delete_path(r"HKEY_LOCAL_MACHINE\software\7-zip").unwrap();
+        validate_registry_delete_path(r"HKEY_CURRENT_USER\Software\Vendor\Fixture").unwrap();
+        for path in [
+            r"HKEY_LOCAL_MACHINE\Software",
+            r"HKEY_LOCAL_MACHINE\System\CurrentControlSet",
+            r"HKEY_USERS\S-1-5-18\Software\Vendor",
+        ] {
+            assert!(matches!(
+                validate_registry_delete_path(path),
+                Err(RegistryDeleteError::UnsafePath(_))
+            ));
+        }
+        let (_root, relative) = registry_root_parts(r"HKEY_LOCAL_MACHINE\software\7-zip").unwrap();
+        assert_eq!(relative, r"software\7-zip");
+        let (_root, relative) = registry_root_parts(r"HKEY_CURRENT_USER\Software\Vendor").unwrap();
+        assert_eq!(relative, r"software\vendor");
     }
 
     #[test]
