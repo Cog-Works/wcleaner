@@ -6342,6 +6342,16 @@ fn run() -> anyhow::Result<()> {
             let log = wcleaner_trace_library::decode_trace_log(&bytes)
                 .map_err(|error| target_invalid(format!("trace log invalid: {error}")))?;
             let plan = plan_traced_uninstall(&log, "complete", &[]);
+            let capture_incomplete_records = log
+                .normalized_trace
+                .records
+                .iter()
+                .filter(|record| {
+                    record
+                        .review_reasons
+                        .contains(&wcleaner_tracing::ReviewReason::CaptureIncomplete)
+                })
+                .count();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -6349,6 +6359,12 @@ fn run() -> anyhow::Result<()> {
                     "log_id": log.log_id,
                     "display_name": log.display_name,
                     "schema_complete_replay": log.normalized_trace.replay,
+                    "capture_incomplete_records": capture_incomplete_records,
+                    "capture_incomplete_warning": if capture_incomplete_records > 0 {
+                        "capture was incomplete: coverage is partial, but captured records remain accurate evidence; complete mode refuses them, advanced/custom may execute them after review"
+                    } else {
+                        ""
+                    },
                     "automatic_deletion_target_count": plan.deletion_targets.len(),
                     "automatic_records": plan.automatic_records,
                     "review_records": plan.review_records,
