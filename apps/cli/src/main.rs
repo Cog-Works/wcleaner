@@ -1142,6 +1142,35 @@ struct TracedUninstallPlan {
     unresolvable_records: Vec<serde_json::Value>,
 }
 
+/// Redacted trace logs store the capturing user's SID as `<UserSid>` so the
+/// log is portable data, never machine-specific instructions. Before a
+/// registry record can become a deletion target on this machine the placeholder
+/// must be re-resolved to a concrete SID: the capture's own user_sid when the
+/// log carries it, falling back to the current user.
+fn unredact_registry_identity(identity: &str, capture_user_sid: Option<&str>) -> String {
+    let sid = capture_user_sid
+        .map(str::to_string)
+        .or_else(wcleaner_windows::current_user_sid);
+    let Some(sid) = sid else {
+        return identity.to_string();
+    };
+    let mut result = identity.to_string();
+    for form in ["<UserSid>", "<usersid>", "<USERSID>"] {
+        result = result.replace(form, &sid);
+    }
+    // The worker's registry safety boundary accepts only hkcu/hklm shorthand
+    // roots. A redacted per-user record resolved to this user's own SID is
+    // exactly the hkcu hive, so translate rather than weakening validation.
+    // SIDs of other users never appear here: resolution only ever substitutes
+    // the current session user.
+    let hku_prefix = format!("hkey_users\\{sid}\\").to_lowercase();
+    if result.to_lowercase().starts_with(&hku_prefix) {
+        let rest = &result[hku_prefix.len()..];
+        result = format!("hkcu\\{rest}");
+    }
+    result
+}
+
 fn plan_traced_uninstall(
     log: &wcleaner_trace_library::TraceLog,
     mode: &str,
@@ -1236,13 +1265,16 @@ fn plan_traced_uninstall(
                 plan.automatic_records.push(entry);
             }
             NormalizedTarget::RegistryKey { key_path, view } => {
+                // Trace libraries are per-user, so a redacted `<UserSid>`
+                // component resolves to the user running this uninstall.
+                let resolved_key = unredact_registry_identity(key_path, None);
                 plan.deletion_targets
                     .push(wcleaner_core::CleanupTarget::RegistryKey {
-                        path: key_path.clone(),
+                        path: resolved_key.clone(),
                         view: view.clone(),
                     });
                 let mut entry = base;
-                entry["key_path"] = serde_json::json!(key_path);
+                entry["key_path"] = serde_json::json!(resolved_key);
                 plan.automatic_records.push(entry);
             }
             NormalizedTarget::RegistryValue {
@@ -1250,14 +1282,15 @@ fn plan_traced_uninstall(
                 value_name,
                 view,
             } => {
+                let resolved_key = unredact_registry_identity(key_path, None);
                 plan.deletion_targets
                     .push(wcleaner_core::CleanupTarget::RegistryValue {
-                        key_path: key_path.clone(),
+                        key_path: resolved_key.clone(),
                         value_name: value_name.clone(),
                         view: view.clone(),
                     });
                 let mut entry = base;
-                entry["key_path"] = serde_json::json!(key_path);
+                entry["key_path"] = serde_json::json!(resolved_key);
                 entry["value_name"] = serde_json::json!(value_name);
                 plan.automatic_records.push(entry);
             }
@@ -1675,6 +1708,8 @@ enum UninstallCommand {
         selected_cleanup_targets: Vec<String>,
         #[arg(long)]
         traced_log: Option<String>,
+        #[arg(long, default_value = "complete")]
+        traced_mode: String,
     },
     ExecuteVendor {
         #[arg(long, required = true)]
@@ -3076,6 +3111,7 @@ fn run() -> anyhow::Result<()> {
                     search_locations,
                     selected_cleanup_targets,
                     traced_log,
+                    traced_mode,
                 },
         } => {
             if !approve {
@@ -3220,7 +3256,12 @@ fn run() -> anyhow::Result<()> {
                     .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
                 let log = wcleaner_trace_library::decode_trace_log(&bytes)
                     .map_err(|error| target_invalid(format!("trace log invalid: {error}")))?;
-                let traced = plan_traced_uninstall(&log, "complete", &[]);
+                if !["complete", "advanced"].contains(&traced_mode.as_str()) {
+                    return Err(target_invalid(format!(
+                        "integrated traced mode must be complete or advanced: {traced_mode} (custom sequence selection is only available through trace execute-uninstall)"
+                    )));
+                }
+                let traced = plan_traced_uninstall(&log, &traced_mode, &[]);
                 let (mut traced_targets, traced_reviews) =
                     reconcile_traced_targets(&traced.deletion_targets, &traced.automatic_records);
                 // Deepest paths first: quarantining a parent directory before
