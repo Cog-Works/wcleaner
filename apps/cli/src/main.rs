@@ -3173,16 +3173,25 @@ fn apply_staged_update(
                                                             .map(|b| format!("{b:02x}"))
                                                             .collect::<String>()
                                                     });
-                                                                                        let src_meta = std::fs::symlink_metadata(&path).ok();
-                                            let nanos_of = |result: std::io::Result<std::time::SystemTime>| {
-                                                result
-                                                    .ok()
-                                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                                    .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
-                                                    .unwrap_or(0)
-                                            };
+                                            let src_meta = std::fs::symlink_metadata(&path).ok();
+                                            let nanos_of =
+                                                |result: std::io::Result<std::time::SystemTime>| {
+                                                    result
+                                                        .ok()
+                                                        .and_then(|t| {
+                                                            t.duration_since(std::time::UNIX_EPOCH)
+                                                                .ok()
+                                                        })
+                                                        .map(|d| {
+                                                            d.as_nanos().min(u64::MAX as u128)
+                                                                as u64
+                                                        })
+                                                        .unwrap_or(0)
+                                                };
                                             let (fmod, facc) = match &src_meta {
-                                                Some(m) => (nanos_of(m.modified()), nanos_of(m.accessed())),
+                                                Some(m) => {
+                                                    (nanos_of(m.modified()), nanos_of(m.accessed()))
+                                                }
                                                 None => (0, 0),
                                             };
                                             hashes.push((rel, hex, file_attrs, sd_hex, fmod, facc));
@@ -3248,7 +3257,10 @@ fn apply_staged_update(
                 // Honest ACL degradation: count files whose security descriptor
                 // could not be captured. The snapshot is still restorable, but
                 // the operator must know ACL fidelity is partial rather than exact.
-                acl_uncaptured = hashes.iter().filter(|(_, _, _, sd, _, _)| sd.is_none()).count()
+                acl_uncaptured = hashes
+                    .iter()
+                    .filter(|(_, _, _, sd, _, _)| sd.is_none())
+                    .count()
                     + snapshot_dirs
                         .iter()
                         .filter(|(_, _, sd, _, _)| sd.is_none())
@@ -3392,8 +3404,7 @@ fn apply_file_times_from_manifest(
     if mod_ns == 0 && acc_ns == 0 {
         return Ok(());
     }
-    let to_time =
-        |ns: u64| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns));
+    let to_time = |ns: u64| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns));
     let (Some(mod_t), Some(acc_t)) = (to_time(mod_ns), to_time(acc_ns)) else {
         return Ok(());
     };
@@ -3726,39 +3737,44 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             .strip_prefix(&snapshot_root)
                             .map(|r| r.to_string_lossy().replace('\\', "/"))
                             .unwrap_or_default();
-                        apply_file_times_from_manifest(&integrity, &rel_text, &target)?;
-                        if let Some(attrs) = integrity
-                            .iter()
-                            .find(|entry| {
-                                entry.get("path").and_then(|v| v.as_str())
-                                    == Some(rel_text.as_str())
-                            })
-                            .and_then(|entry| entry.get("attributes"))
-                            .and_then(|v| v.as_u64())
-                        {
-                            wcleaner_windows::set_file_attributes(&target, attrs as u32).map_err(
-                                |error| {
-                                    operational_trace_error(format!(
-                                        "attribute restore for {} failed: {error}",
-                                        target.display()
-                                    ))
-                                },
-                            )?;
-                        }
-                        // ACL fidelity applies on the skip path too: identical
-                        // bytes say nothing about the security descriptor.
-                        if let Some(sd_hex) = integrity
-                            .iter()
-                            .find(|entry| {
-                                entry.get("path").and_then(|v| v.as_str())
-                                    == Some(rel_text.as_str())
-                            })
-                            .and_then(|entry| entry.get("security_descriptor"))
-                            .and_then(|v| v.as_str())
-                        {
-                            match decode_security_descriptor_hex(sd_hex) {
-                                Some(sd_bytes) => {
-                                    wcleaner_windows::apply_security_descriptor_bytes(
+                        // A file whose bytes match but whose times cannot be
+                        // written (classically the locked running image) is not
+                        // exact: fall through to the copy path, which either
+                        // rewrites and retries or defers to boot replacement.
+                        let times_exact =
+                            apply_file_times_from_manifest(&integrity, &rel_text, &target).is_ok();
+                        if times_exact {
+                            if let Some(attrs) = integrity
+                                .iter()
+                                .find(|entry| {
+                                    entry.get("path").and_then(|v| v.as_str())
+                                        == Some(rel_text.as_str())
+                                })
+                                .and_then(|entry| entry.get("attributes"))
+                                .and_then(|v| v.as_u64())
+                            {
+                                wcleaner_windows::set_file_attributes(&target, attrs as u32)
+                                    .map_err(|error| {
+                                        operational_trace_error(format!(
+                                            "attribute restore for {} failed: {error}",
+                                            target.display()
+                                        ))
+                                    })?;
+                            }
+                            // ACL fidelity applies on the skip path too: identical
+                            // bytes say nothing about the security descriptor.
+                            if let Some(sd_hex) = integrity
+                                .iter()
+                                .find(|entry| {
+                                    entry.get("path").and_then(|v| v.as_str())
+                                        == Some(rel_text.as_str())
+                                })
+                                .and_then(|entry| entry.get("security_descriptor"))
+                                .and_then(|v| v.as_str())
+                            {
+                                match decode_security_descriptor_hex(sd_hex) {
+                                    Some(sd_bytes) => {
+                                        wcleaner_windows::apply_security_descriptor_bytes(
                                         &target, &sd_bytes,
                                     )
                                     .map_err(|error| {
@@ -3767,19 +3783,19 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                             target.display()
                                         ))
                                     })?;
+                                    }
+                                    // Malformed snapshot metadata degrades fidelity;
+                                    // it must surface exactly like an uncapturable ACL.
+                                    None => restore_acl_failures += 1,
                                 }
-                                // Malformed snapshot metadata degrades fidelity;
-                                // it must surface exactly like an uncapturable ACL.
-                                None => restore_acl_failures += 1,
                             }
+                            restored += 1;
+                            deferred.retain(|(d, _)| d != &target.display().to_string());
+                            continue;
                         }
-                        restored += 1;
-                        deferred.retain(|(d, _)| d != &target.display().to_string());
-                        continue;
                     }
                     match std::fs::copy(&path, &target) {
                         Ok(_) => {
-
                             // Attribute fidelity: reinstate read-only/hidden/system
                             // flags recorded in the manifest; copy resets them.
                             let rel_text = path
@@ -3874,6 +3890,18 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                     })?;
                                     std::fs::copy(&path, &boot_stage).map_err(|error| {
                                         format!("boot staging copy failed: {error}")
+                                    })?;
+                                    // Boot replacement is the completion mechanism for
+                                    // locked files, so the staged copy must carry exact
+                                    // manifest times; otherwise post-boot verification
+                                    // would re-defer forever.
+                                    let rel = path
+                                        .strip_prefix(&snapshot_root)
+                                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                        .unwrap_or_default();
+                                    apply_file_times_from_manifest(&integrity, &rel, &boot_stage)
+                                        .map_err(|error| {
+                                        format!("boot staging timestamp failed: {error}")
                                     })?;
                                     Ok(boot_stage.clone())
                                 })();
