@@ -197,3 +197,38 @@ file (4 MiB, prior naming) was recovered and reported on the next run.
 Disposable-volume multi-pass validation on truly disposable media remains
 outstanding per acceptance criteria.
 
+## Capture-run install tracing (WC-50/WC-53 integration slice)
+
+`trace capture-run --log-id <id> --display-name <name> --scope-root <dir>
+[--registry-scope <hive\path>] [--product-id <id>] --installer <exe> [args...]`
+starts a journaled ETW capture session, launches the installer, waits for it,
+stops and parses the capture, converts scoped records into a validated
+normalized trace (deduplicated, post-capture SHA-256 hashes attached,
+attribution evidence preserved as metadata), and installs it as an immutable
+trace-library log ready for `trace plan-uninstall` / `trace execute-uninstall`.
+
+Conversion honesty rules:
+
+- File records outside `--scope-root` are excluded (counted, never guessed).
+  Kernel paths that lost drive-letter mapping are ambiguous evidence and are
+  excluded rather than resolved against the wrong volume.
+- Registry records are included only inside `--registry-scope`; `HKCU` is
+  translated through the current user SID for kernel-identity matching, and
+  hive forms are canonicalized to portable `HKEY_USERS`/SID-redacted form.
+- Rename destinations convert to created artifacts (correct for uninstall);
+  the source path is kept as metadata evidence.
+- Capture completeness propagates: incomplete/cancelled captures mark every
+  record for review through the normalization pipeline.
+
+Live evidence (Windows Server 2022 x64, elevated, synthetic Rust installer):
+a real kernel ETW capture (1,867 events) of an installer writing two files,
+a directory tree, and a registry value produced a validated log with exact
+file Creates as automatic targets and write-modify records correctly marked
+`MissingBeforeState` review items. `trace execute-uninstall` then removed
+every automatic target with zero residues while leaving review-only records
+unexecuted. Known gap under coordination with the capture lane: scoped
+kernel registry extraction did not yield records in the conversion even
+though the installer wrote inside the scope — file tracing is unaffected.
+Resource-breach cancellation semantics and nested/elevated installer
+qualification remain capture-layer validation items.
+

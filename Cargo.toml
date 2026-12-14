@@ -37,6 +37,7 @@ rust-version = "1.100"
 [workspace.dependencies]
 wcleaner-backup = { path = "crates/backup" }
 wcleaner-browser = { path = "crates/browser" }
+wcleaner-capture = { path = "crates/capture" }
 wcleaner-catalog = { path = "crates/catalog" }
 wcleaner-catalog-matching = { path = "crates/catalog-matching" }
 wcleaner-catalog-pipeline = { path = "crates/catalog-pipeline" }

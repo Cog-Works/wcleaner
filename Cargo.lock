@@ -4392,6 +4392,7 @@ dependencies = [
  "walkdir",
  "wcleaner-backup",
  "wcleaner-browser",
+ "wcleaner-capture",
  "wcleaner-core",
  "wcleaner-engine",
  "wcleaner-exporters",

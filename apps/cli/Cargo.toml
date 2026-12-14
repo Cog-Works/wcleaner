@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 wcleaner-backup.workspace = true
 wcleaner-browser.workspace = true
+wcleaner-capture.workspace = true
 wcleaner-core.workspace = true
 wcleaner-engine.workspace = true
 wcleaner-exporters.workspace = true

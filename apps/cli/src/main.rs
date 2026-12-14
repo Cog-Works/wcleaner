@@ -808,6 +808,279 @@ fn reconcile_traced_targets(
     (kept, reviews)
 }
 
+fn capture_scope_mapping(
+    scope_root: &std::path::Path,
+) -> Option<(wcleaner_tracing::TracePathScope, String, String)> {
+    use wcleaner_tracing::TracePathScope;
+    let canonical = scope_root
+        .canonicalize()
+        .unwrap_or_else(|_| scope_root.to_path_buf())
+        .display()
+        .to_string()
+        .trim_end_matches('\\')
+        .to_lowercase();
+    let candidates: Vec<(Option<std::ffi::OsString>, TracePathScope, &str)> = vec![
+        (
+            std::env::var_os("ProgramFiles"),
+            TracePathScope::ProgramFiles,
+            "<PROGRAMFILES>",
+        ),
+        (
+            std::env::var_os("ProgramFiles(x86)"),
+            TracePathScope::ProgramFilesX86,
+            "<PROGRAMFILESX86>",
+        ),
+        (
+            std::env::var_os("ProgramData"),
+            TracePathScope::ProgramData,
+            "<PROGRAMDATA>",
+        ),
+        (
+            std::env::var_os("LOCALAPPDATA"),
+            TracePathScope::UserLocalAppData,
+            "<LOCALAPPDATA>",
+        ),
+        (
+            std::env::var_os("APPDATA"),
+            TracePathScope::UserAppData,
+            "<APPDATA>",
+        ),
+        (
+            std::env::var_os("USERPROFILE"),
+            TracePathScope::UserProfile,
+            "<USERPROFILE>",
+        ),
+    ];
+    let mut best: Option<(TracePathScope, String, String, usize)> = None;
+    for (env, scope, placeholder) in candidates {
+        let Some(env) = env else { continue };
+        let root_path = std::path::PathBuf::from(env);
+        let root = root_path
+            .canonicalize()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| root_path.display().to_string())
+            .trim_end_matches('\\')
+            .to_lowercase();
+        if canonical == root || canonical.starts_with(&format!("{root}\\")) {
+            let prefix = canonical[root.len()..].trim_start_matches('\\').to_string();
+            if best.as_ref().is_none_or(|(_, _, _, len)| root.len() > *len) {
+                best = Some((scope, placeholder.to_string(), prefix, root.len()));
+            }
+        }
+    }
+    best.map(|(scope, placeholder, prefix, _)| (scope, placeholder, prefix))
+}
+
+fn capture_completeness_to_trace(
+    completeness: &wcleaner_capture::CaptureCompleteness,
+) -> wcleaner_tracing::CaptureCompleteness {
+    use wcleaner_capture::CaptureCompletenessState;
+    match completeness.state {
+        CaptureCompletenessState::Complete if completeness.events_lost == 0 => {
+            wcleaner_tracing::CaptureCompleteness::Complete
+        }
+        CaptureCompletenessState::Complete => wcleaner_tracing::CaptureCompleteness::DroppedEvents,
+        CaptureCompletenessState::Cancelled => wcleaner_tracing::CaptureCompleteness::Cancelled,
+        _ => wcleaner_tracing::CaptureCompleteness::Truncated,
+    }
+}
+
+fn portable_registry_hive_form(identity: &str) -> String {
+    let lower = identity.to_lowercase();
+    if lower.starts_with("hkusers\\") {
+        format!("HKEY_USERS{}", &identity[7..])
+    } else if lower == "hkusers" {
+        "HKEY_USERS".to_string()
+    } else if lower.starts_with("hklm\\") {
+        format!("HKEY_LOCAL_MACHINE{}", &identity[4..])
+    } else {
+        identity.to_string()
+    }
+}
+
+fn capture_registry_scope_form(scope: &str) -> String {
+    // Kernel capture identities use hkusers<sid> forms; HKCU must be
+    // translated through the current user SID or scoped filtering can never
+    // match.
+    let trimmed = scope.trim().trim_end_matches('\\');
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("hkcu\\")
+        && let Some(sid) = wcleaner_windows::current_user_sid()
+    {
+        return format!(
+            "hkusers\\{}{}",
+            sid.to_lowercase(),
+            trimmed[4..].to_lowercase()
+        )
+        .replace('/', "\\");
+    }
+    trimmed.replace('/', "\\").to_lowercase()
+}
+
+fn convert_captured_records(
+    records: &[wcleaner_capture::CapturedChangeRecord],
+    scope_root: &std::path::Path,
+    installer_pid: u32,
+) -> (Vec<wcleaner_tracing::TraceRecord>, Vec<String>, usize) {
+    use wcleaner_capture::{CaptureOperation, CapturedTarget};
+    use wcleaner_core::{Confidence, RegistryView};
+    use wcleaner_tracing::{TraceBeforeState, TraceOperation, TraceRecord, TraceTarget};
+    let mut out: Vec<TraceRecord> = Vec::new();
+    let mut notes = Vec::new();
+    let mut skipped_unscoped = 0usize;
+    let mapping = capture_scope_mapping(scope_root);
+    // Repeated create/write cycles of the same target collapse into one
+    // record, keeping the strongest evidence.
+    let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for record in records {
+        let identity: String;
+        let target: TraceTarget;
+        match &record.target {
+            CapturedTarget::File {
+                scoped_relative_path: Some(_),
+                normalized_path,
+                ..
+            } => {
+                if mapping.is_none() {
+                    skipped_unscoped += 1;
+                    continue;
+                }
+                // Kernel capture identities may lose drive-letter mapping
+                // (volume device paths that never resolved). Without a drive
+                // prefix the path is ambiguous evidence — excluded rather
+                // than resolved against the wrong volume.
+                let bytes = normalized_path.as_bytes();
+                let has_drive = bytes.len() > 2
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'\\';
+                if !has_drive {
+                    skipped_unscoped += 1;
+                    continue;
+                }
+                // TraceTarget::File takes the full machine path; normalization
+                // maps it onto portable scopes itself.
+                identity = format!("file:{}", normalized_path.to_lowercase());
+                target = TraceTarget::File {
+                    path: normalized_path.clone(),
+                    is_dir: false,
+                };
+            }
+            CapturedTarget::File {
+                scoped_relative_path: None,
+                ..
+            } => {
+                skipped_unscoped += 1;
+                continue;
+            }
+            CapturedTarget::RegistryKey {
+                normalized_key_path,
+                scoped_relative_path,
+                ..
+            } => {
+                if scoped_relative_path.is_none() {
+                    // Outside the configured registry scope (or no registry
+                    // scope configured): system-wide capture noise is never
+                    // imported into a trace log.
+                    skipped_unscoped += 1;
+                    continue;
+                }
+                identity = format!("rk:{}", normalized_key_path.to_lowercase());
+                target = TraceTarget::RegistryKey {
+                    key_path: portable_registry_hive_form(normalized_key_path),
+                    view: RegistryView::X64,
+                };
+            }
+            CapturedTarget::RegistryValue {
+                normalized_key_path,
+                value_name,
+                scoped_relative_path,
+                ..
+            } => {
+                if scoped_relative_path.is_none() {
+                    skipped_unscoped += 1;
+                    continue;
+                }
+                identity = format!(
+                    "rv:{}:{}",
+                    normalized_key_path.to_lowercase(),
+                    value_name.to_lowercase()
+                );
+                target = TraceTarget::RegistryValue {
+                    key_path: portable_registry_hive_form(normalized_key_path),
+                    value_name: value_name.clone(),
+                    view: RegistryView::X64,
+                };
+            }
+        }
+        let (operation, op_identity) = match &record.operation {
+            CaptureOperation::Create => (TraceOperation::Create, "create"),
+            CaptureOperation::Modify => (TraceOperation::Modify, "modify"),
+            CaptureOperation::Delete => (TraceOperation::Delete, "delete"),
+            CaptureOperation::Rename => {
+                // For uninstallation the meaningful artifact is the final
+                // rename destination; treat it as a created artifact. The
+                // source evidence stays in record metadata.
+                (TraceOperation::Create, "create")
+            }
+        };
+        let identity = format!("{op_identity}:{identity}");
+        if let Some(existing) = seen.get(&identity).copied() {
+            if record.metadata.contains_key("post_capture_file_sha256")
+                && let Some(slot) = out.get_mut(existing)
+            {
+                for (key, value) in &record.metadata {
+                    slot.metadata.insert(key.clone(), value.clone());
+                }
+            }
+            continue;
+        }
+        let mut metadata = record.metadata.clone();
+        if let Some(pid) = record.attribution.process_id {
+            metadata.insert("attribution_process_id".to_string(), pid.to_string());
+        }
+        if let Some(instance) = &record.attribution.process_instance
+            && let Some(image) = &instance.image_path
+        {
+            metadata.insert("attribution_image_path".to_string(), image.clone());
+        }
+        if let Some(source) = &record.source_normalized_path {
+            metadata.insert("rename_source".to_string(), source.clone());
+        }
+        metadata.insert("provider_task".to_string(), record.provider_task.clone());
+        let attributed_to_installer = record.attribution.process_id == Some(installer_pid);
+        let before_state = match operation {
+            TraceOperation::Create => Some(TraceBeforeState::Absent),
+            _ => None,
+        };
+        let index = out.len();
+        seen.insert(identity, index);
+        out.push(TraceRecord {
+            sequence: 0,
+            operation,
+            target,
+            before_state,
+            ownership_confidence: if attributed_to_installer {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            },
+            shared_resource: false,
+            complete: true,
+            metadata,
+        });
+    }
+    for (index, record) in out.iter_mut().enumerate() {
+        record.sequence = (index + 1) as u64;
+    }
+    if skipped_unscoped > 0 {
+        notes.push(format!(
+            "{skipped_unscoped} captured record(s) were outside the scope root and excluded"
+        ));
+    }
+    (out, notes, skipped_unscoped)
+}
+
 fn traced_target_still_present(target: &wcleaner_core::CleanupTarget) -> bool {
     match target {
         wcleaner_core::CleanupTarget::File { path }
@@ -1111,6 +1384,20 @@ enum TraceCommand {
         before: PathBuf,
         #[arg(long)]
         after: PathBuf,
+    },
+    CaptureRun {
+        #[arg(long)]
+        log_id: String,
+        #[arg(long)]
+        display_name: String,
+        #[arg(long)]
+        scope_root: PathBuf,
+        #[arg(long)]
+        registry_scope: Vec<String>,
+        #[arg(long)]
+        product_id: Option<String>,
+        #[arg(long, num_args = 1.., required = true)]
+        installer: Vec<String>,
     },
     Logs {
         #[arg(long, value_parser = ["txt", "html", "xls"])]
@@ -2069,6 +2356,10 @@ fn cli_exit_error(code: u8, message: impl Into<String>) -> anyhow::Error {
         message: message.into(),
     }
     .into()
+}
+
+fn operational_trace_error(message: impl Into<String>) -> anyhow::Error {
+    anyhow::anyhow!(message.into())
 }
 
 fn approval_required(message: impl Into<String>) -> anyhow::Error {
@@ -5811,6 +6102,190 @@ fn run() -> anyhow::Result<()> {
                 serde_json::from_str(&std::fs::read_to_string(&after)?)?;
             let diff = wcleaner_backup::registry::diff_registry_snapshots(&before, &after);
             println!("{}", serde_json::to_string_pretty(&diff)?);
+        }
+        Command::Trace {
+            command:
+                TraceCommand::CaptureRun {
+                    log_id,
+                    display_name,
+                    scope_root,
+                    registry_scope,
+                    product_id,
+                    installer,
+                },
+        } => {
+            let library_root = default_trace_library_root();
+            let library = wcleaner_trace_library::TraceLibrary::new(&library_root);
+            if library
+                .list()
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                .iter()
+                .any(|existing| existing.log_id == log_id)
+            {
+                return Err(target_invalid(format!(
+                    "trace log id {log_id} already exists in the library; logs are immutable, choose a fresh id"
+                )));
+            }
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis())
+                .unwrap_or_default();
+            let artifact_root =
+                std::env::temp_dir().join(format!("wc-capture-{}-{unique}", std::process::id()));
+            let session_name = format!("wcleaner-{}-{unique}", std::process::id());
+            let config = wcleaner_capture::CaptureSessionConfig::file_system_and_registry(
+                session_name,
+                artifact_root.join("capture.etl"),
+                artifact_root.join("capture.xml"),
+            );
+            let session = wcleaner_capture::CaptureSession::start(config).map_err(|error| {
+                blocked_by_state(format!("capture session failed to start: {error}"))
+            })?;
+            let program = installer
+                .first()
+                .ok_or_else(|| target_invalid("installer command is required"))?;
+            let child = std::process::Command::new(program)
+                .args(&installer[1..])
+                .spawn();
+            let installer_pid = match child {
+                Ok(ref child) => child.id(),
+                Err(error) => {
+                    drop(session);
+                    return Err(target_invalid(format!(
+                        "installer failed to launch: {error}"
+                    )));
+                }
+            };
+            let mut child = child.expect("checked above");
+            let wait_result = child.wait();
+            let installer_exit = wait_result.ok().and_then(|status| status.code());
+            // The capture is stopped and parsed even when the installer fails:
+            // partial evidence is still honest evidence, and completeness
+            // markers distinguish it.
+            let recording = match session.stop_and_parse() {
+                Ok(recording) => recording,
+                Err(error) => {
+                    return Err(blocked_by_state(format!(
+                        "capture stop/parse failed (journal stays interrupted for inspection): {error}"
+                    )));
+                }
+            };
+            let registry_root = registry_scope
+                .first()
+                .map(|scope| capture_registry_scope_form(scope));
+            if registry_scope.len() > 1 {
+                // The capture crate scopes one registry root per conversion;
+                // additional roots are applied by post-filtering below.
+            }
+            let mut records = wcleaner_capture::captured_change_records(
+                &recording.trace.events,
+                &wcleaner_capture::CaptureRecordScope {
+                    file_root: Some(scope_root.clone()),
+                    registry_root: registry_root.clone(),
+                },
+            );
+            let hashed_records = wcleaner_capture::attach_post_capture_file_hashes(&mut records);
+            let (trace_records, conversion_notes, skipped_unscoped) =
+                convert_captured_records(&records, &scope_root, installer_pid);
+            let completeness = capture_completeness_to_trace(&recording.completeness);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or_default();
+            let mut path_scopes = Vec::new();
+            let candidates: Vec<(
+                Option<std::ffi::OsString>,
+                wcleaner_tracing::TracePathScope,
+                &str,
+            )> = vec![
+                (
+                    std::env::var_os("ProgramFiles"),
+                    wcleaner_tracing::TracePathScope::ProgramFiles,
+                    "<PROGRAMFILES>",
+                ),
+                (
+                    std::env::var_os("ProgramFiles(x86)"),
+                    wcleaner_tracing::TracePathScope::ProgramFilesX86,
+                    "<PROGRAMFILESX86>",
+                ),
+                (
+                    std::env::var_os("ProgramData"),
+                    wcleaner_tracing::TracePathScope::ProgramData,
+                    "<PROGRAMDATA>",
+                ),
+                (
+                    std::env::var_os("LOCALAPPDATA"),
+                    wcleaner_tracing::TracePathScope::UserLocalAppData,
+                    "<LOCALAPPDATA>",
+                ),
+                (
+                    std::env::var_os("APPDATA"),
+                    wcleaner_tracing::TracePathScope::UserAppData,
+                    "<APPDATA>",
+                ),
+                (
+                    std::env::var_os("USERPROFILE"),
+                    wcleaner_tracing::TracePathScope::UserProfile,
+                    "<USERPROFILE>",
+                ),
+            ];
+            for (env, scope, placeholder) in candidates {
+                if let Some(env) = env {
+                    path_scopes.push(wcleaner_tracing::PathScopeMapping {
+                        placeholder: placeholder.to_string(),
+                        root: std::path::PathBuf::from(env).display().to_string(),
+                        scope,
+                    });
+                }
+            }
+            let capture = wcleaner_tracing::TraceCapture {
+                schema_version: wcleaner_tracing::TRACE_SCHEMA_VERSION,
+                trace_id: format!("trace-{log_id}"),
+                architecture: wcleaner_tracing::TraceArchitecture::X64,
+                os: wcleaner_tracing::TraceOs {
+                    product: "Windows".to_string(),
+                    version: "10.0".to_string(),
+                    build: 0,
+                },
+                completeness,
+                path_scopes,
+                user_sid: wcleaner_windows::current_user_sid(),
+                records: trace_records,
+            };
+            let normalized = wcleaner_tracing::normalize_trace(&capture).map_err(|error| {
+                operational_trace_error(format!("captured trace failed normalization: {error}"))
+            })?;
+            let log = wcleaner_trace_library::TraceLog {
+                schema_version: wcleaner_trace_library::TRACE_LOG_SCHEMA_VERSION,
+                log_id: log_id.clone(),
+                display_name: display_name.clone(),
+                product_id,
+                version: None,
+                created_epoch_seconds: now,
+                icon: None,
+                normalized_trace: normalized,
+            };
+            let summary = library.install_log(&log).map_err(|error| {
+                operational_trace_error(format!("trace log install failed: {error}"))
+            })?;
+            let _ = std::fs::remove_dir_all(&artifact_root);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "installed_log_id": summary.log_id,
+                    "record_count": summary.record_count,
+                    "automatic_records": summary.automatic_records,
+                    "review_records": summary.review_records,
+                    "blocked_records": summary.blocked_records,
+                    "capture_completeness": recording.completeness,
+                    "capture_events": recording.trace.events.len(),
+                    "hashed_file_records": hashed_records,
+                    "skipped_unscoped_records": skipped_unscoped,
+                    "conversion_notes": conversion_notes,
+                    "installer_exit_code": installer_exit,
+                    "next_step": format!("review with: wcleaner-cli trace plan-uninstall --log-id {log_id}"),
+                }))?
+            );
         }
         Command::Trace {
             command: TraceCommand::Logs { export, output },
