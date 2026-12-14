@@ -64,6 +64,15 @@ pub struct UiSettings {
     #[serde(default)]
     pub update_signer_thumbprint: String,
 
+    /// ed25519 verifying key hex pinned for signed update manifests.
+    /// Empty means no verifying key is configured.
+    #[serde(default)]
+    pub update_verifying_key: String,
+
+    /// Key id expected on signed update manifests.
+    #[serde(default)]
+    pub update_key_id: String,
+
     /// Desktop modules hidden from the navigation tab layout. Each entry
     /// must be a known module id; duplicates, unknown ids, hiding every
     /// module, or hiding the configured start module are validation errors.
@@ -98,6 +107,8 @@ impl Default for UiSettings {
             update_checks_enabled: false,
             update_manifest_url: String::new(),
             update_signer_thumbprint: String::new(),
+            update_verifying_key: String::new(),
+            update_key_id: String::new(),
             hidden_modules: Vec::new(),
         }
     }
@@ -141,6 +152,25 @@ impl UiSettings {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-');
         if !lang_ok {
             return Err(format!("invalid language tag {:?}", self.language));
+        }
+        if !self.update_verifying_key.is_empty() {
+            let key_ok = self.update_verifying_key.len() == 64
+                && self
+                    .update_verifying_key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit());
+            if !key_ok {
+                return Err("update verifying key must be 64 hex chars or empty".into());
+            }
+        }
+        if !self.update_key_id.is_empty()
+            && (self.update_key_id.len() > 64
+                || !self
+                    .update_key_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            return Err("update key id must be <=64 ascii alphanumeric or hyphen".into());
         }
         if !self.update_signer_thumbprint.is_empty() {
             let thumb_ok = self.update_signer_thumbprint.len() == 40

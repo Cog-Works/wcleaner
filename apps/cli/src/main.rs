@@ -374,6 +374,21 @@ enum UpdateCommand {
         /// until release signing infrastructure ships a baked-in pin.
         #[arg(long)]
         signer_thumbprint: String,
+
+        /// Key id of the pinned update signing key. Required with
+        /// --update-verifying-key when the manifest is a signed wrapper;
+        /// bare unsigned manifests are rejected unless explicitly allowed.
+        #[arg(long)]
+        update_key_id: Option<String>,
+
+        /// Pinned ed25519 verifying key hex for update manifests.
+        #[arg(long)]
+        update_verifying_key: Option<String>,
+
+        /// Accept a bare unsigned manifest. Never acceptable in production:
+        /// unsigned manifests are attacker-replaceable metadata.
+        #[arg(long)]
+        allow_unsigned_manifest: bool,
     },
 
     /// Download the selected update package into the local staging directory
@@ -387,6 +402,18 @@ enum UpdateCommand {
         /// Expected signer certificate thumbprint (40 hex chars).
         #[arg(long)]
         signer_thumbprint: String,
+
+        /// Key id of the pinned update signing key.
+        #[arg(long)]
+        update_key_id: Option<String>,
+
+        /// Pinned ed25519 verifying key hex for update manifests.
+        #[arg(long)]
+        update_verifying_key: Option<String>,
+
+        /// Accept a bare unsigned manifest. Never acceptable in production.
+        #[arg(long)]
+        allow_unsigned_manifest: bool,
     },
 
     /// Apply a previously staged and verified update package. The staged
@@ -462,6 +489,27 @@ enum UpdateCommand {
     /// check. Never prints interactive prompts; failures exit non-zero but
     /// never affect offline use.
     RunScheduled {},
+
+    /// Producer-side: sign an update manifest with an ed25519 seed, or print
+    /// the verifying key for a seed with --print-verifying-key. The seed is
+    /// signing infrastructure and must never ship with the client.
+    SignManifest {
+        /// Bare manifest JSON file to sign.
+        #[arg(long)]
+        manifest: Option<String>,
+
+        /// File containing the 32-byte ed25519 seed hex.
+        #[arg(long)]
+        signing_key_file: String,
+
+        /// Key id embedded in the signed wrapper.
+        #[arg(long)]
+        key_id: Option<String>,
+
+        /// Only print the verifying key hex for the seed.
+        #[arg(long)]
+        print_verifying_key: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2434,6 +2482,43 @@ fn cli_error_class(code: u8) -> &'static str {
     }
 }
 
+struct UpdateManifestTrust {
+    key_id: Option<String>,
+    verifying_key: Option<String>,
+    allow_unsigned: bool,
+}
+
+/// Resolve an update manifest document into a validated manifest, enforcing
+/// the signature trust chain. Signed wrappers must verify against the pinned
+/// key; bare unsigned manifests are rejected unless the operator explicitly
+/// overrides, because unsigned manifests are attacker-replaceable metadata.
+fn resolve_update_manifest(
+    source: &str,
+    trust: &UpdateManifestTrust,
+) -> anyhow::Result<wcleaner_core::update::UpdateManifest> {
+    let text = fetch_update_manifest_text(source)?;
+    if wcleaner_core::update::is_signed_update_manifest(&text) {
+        let key_id = trust
+            .key_id
+            .as_deref()
+            .ok_or_else(|| target_invalid("signed update manifest requires --update-key-id"))?;
+        let verifying_key = trust.verifying_key.as_deref().ok_or_else(|| {
+            target_invalid("signed update manifest requires --update-verifying-key")
+        })?;
+        return wcleaner_core::update::verify_signed_update_manifest(&text, key_id, verifying_key)
+            .map_err(|error| {
+                operational_trace_error(format!("signed update manifest rejected: {error}"))
+            });
+    }
+    if !trust.allow_unsigned {
+        return Err(target_invalid(
+            "update manifest is unsigned; refusing to trust attacker-replaceable metadata (use a signed manifest or explicit --allow-unsigned-manifest for development)",
+        ));
+    }
+    wcleaner_core::update::parse_update_manifest(&text)
+        .map_err(|error| target_invalid(format!("update manifest rejected: {error}")))
+}
+
 fn fetch_update_manifest_text(source: &str) -> anyhow::Result<String> {
     if source.starts_with("https://") {
         let agent = ureq::Agent::config_builder()
@@ -2468,6 +2553,7 @@ fn fetch_update_manifest_text(source: &str) -> anyhow::Result<String> {
 fn select_update_package(
     source: &str,
     signer_thumbprint: &str,
+    trust: &UpdateManifestTrust,
 ) -> anyhow::Result<(
     wcleaner_core::update::UpdateManifest,
     wcleaner_core::update::UpdatePackage,
@@ -2481,9 +2567,7 @@ fn select_update_package(
             "--signer-thumbprint must be a 40-character hex sha1 thumbprint",
         ));
     }
-    let text = fetch_update_manifest_text(source)?;
-    let parsed = wcleaner_core::update::parse_update_manifest(&text)
-        .map_err(|error| target_invalid(format!("update manifest rejected: {error}")))?;
+    let parsed = resolve_update_manifest(source, trust)?;
     let architecture = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -2528,9 +2612,10 @@ fn select_update_package(
 fn stage_update_package(
     source: &str,
     signer_thumbprint: &str,
+    trust: &UpdateManifestTrust,
 ) -> anyhow::Result<serde_json::Value> {
     use sha2::Digest;
-    let (_manifest, package) = select_update_package(source, signer_thumbprint)?;
+    let (_manifest, package) = select_update_package(source, signer_thumbprint, trust)?;
     let staging_root = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -2606,8 +2691,27 @@ fn run_scheduled_update_check() -> anyhow::Result<serde_json::Value> {
         ));
     }
     let text = fetch_update_manifest_text(&settings.update_manifest_url)?;
-    let parsed = wcleaner_core::update::parse_update_manifest(&text)
-        .map_err(|error| target_invalid(format!("update manifest rejected: {error}")))?;
+    let parsed = if wcleaner_core::update::is_signed_update_manifest(&text) {
+        if settings.update_verifying_key.is_empty() || settings.update_key_id.is_empty() {
+            return Err(target_invalid(
+                "signed update manifest requires pinned update_verifying_key and update_key_id in settings",
+            ));
+        }
+        wcleaner_core::update::verify_signed_update_manifest(
+            &text,
+            &settings.update_key_id,
+            &settings.update_verifying_key,
+        )
+        .map_err(|error| {
+            operational_trace_error(format!("signed update manifest rejected: {error}"))
+        })?
+    } else {
+        // Scheduled checks run unattended: unsigned manifests are never
+        // acceptable there because nobody is present to judge the override.
+        return Err(target_invalid(
+            "scheduled update check refuses unsigned update manifests",
+        ));
+    };
     let architecture = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -3142,8 +3246,16 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
         UpdateCommand::Download {
             manifest,
             signer_thumbprint,
+            update_key_id,
+            update_verifying_key,
+            allow_unsigned_manifest,
         } => {
-            let staged = stage_update_package(&manifest, &signer_thumbprint)?;
+            let trust = UpdateManifestTrust {
+                key_id: update_key_id,
+                verifying_key: update_verifying_key,
+                allow_unsigned: allow_unsigned_manifest,
+            };
+            let staged = stage_update_package(&manifest, &signer_thumbprint, &trust)?;
             println!("{}", serde_json::to_string_pretty(&staged)?);
         }
         UpdateCommand::Apply {
@@ -3181,10 +3293,47 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             let outcome = run_scheduled_update_check()?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
+        UpdateCommand::SignManifest {
+            manifest,
+            signing_key_file,
+            key_id,
+            print_verifying_key,
+        } => {
+            let seed = std::fs::read_to_string(&signing_key_file)
+                .map_err(|error| target_invalid(format!("signing key file unreadable: {error}")))?;
+            if print_verifying_key {
+                let hex = wcleaner_core::update::update_verifying_key_hex(seed.trim())
+                    .map_err(|error| target_invalid(format!("invalid signing seed: {error}")))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "verifying_key": hex,
+                    }))?
+                );
+            } else {
+                let manifest_path =
+                    manifest.ok_or_else(|| target_invalid("signing requires --manifest"))?;
+                let key_id = key_id.ok_or_else(|| target_invalid("signing requires --key-id"))?;
+                let document = std::fs::read_to_string(&manifest_path)
+                    .map_err(|error| target_invalid(format!("manifest unreadable: {error}")))?;
+                let signed =
+                    wcleaner_core::update::sign_update_manifest(&document, &key_id, seed.trim())
+                        .map_err(|error| target_invalid(format!("signing failed: {error}")))?;
+                println!("{}", serde_json::to_string_pretty(&signed)?);
+            }
+        }
         UpdateCommand::Check {
             manifest,
             signer_thumbprint,
+            update_key_id,
+            update_verifying_key,
+            allow_unsigned_manifest,
         } => {
+            let trust = UpdateManifestTrust {
+                key_id: update_key_id,
+                verifying_key: update_verifying_key,
+                allow_unsigned: allow_unsigned_manifest,
+            };
             if signer_thumbprint.len() != 40
                 || !signer_thumbprint
                     .bytes()
@@ -3194,31 +3343,7 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                     "--signer-thumbprint must be a 40-character hex sha1 thumbprint",
                 ));
             }
-            let text = if manifest.starts_with("https://") {
-                let agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(std::time::Duration::from_secs(15)))
-                    .build()
-                    .new_agent();
-                let mut response = agent.get(&manifest).call().map_err(|error| {
-                    operational_trace_error(format!("update manifest fetch failed: {error}"))
-                })?;
-                response
-                    .body_mut()
-                    .with_config()
-                    .limit(1024 * 1024 + 16)
-                    .read_to_string()
-                    .map_err(|error| {
-                        operational_trace_error(format!("update manifest read failed: {error}"))
-                    })?
-            } else if manifest.starts_with("http://") {
-                return Err(target_invalid("update manifest url must use https"));
-            } else {
-                std::fs::read_to_string(&manifest).map_err(|error| {
-                    target_invalid(format!("update manifest file unreadable: {error}"))
-                })?
-            };
-            let parsed = wcleaner_core::update::parse_update_manifest(&text)
-                .map_err(|error| target_invalid(format!("update manifest rejected: {error}")))?;
+            let parsed = resolve_update_manifest(&manifest, &trust)?;
             // Manifests use release-architecture tokens; Rust uses llvm
             // target arch names.
             let architecture = match std::env::consts::ARCH {

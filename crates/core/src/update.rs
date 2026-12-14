@@ -345,3 +345,125 @@ mod tests {
         assert_eq!(outcome, UpdateCheckOutcome::NoSuitablePackage);
     }
 }
+
+/// Signed wrapper for an update manifest. The signature covers the exact
+/// bytes of `manifest_json`, so no canonicalization ambiguity exists: what
+/// the producer signed is byte-identical to what the client verifies.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedUpdateManifest {
+    pub schema_version: u32,
+    /// Exact update manifest JSON bytes as a string. This is the signed
+    /// content; it must itself parse as a valid update manifest.
+    pub manifest_json: String,
+    /// Key identifier the operator pins in their trust configuration.
+    pub key_id: String,
+    /// ed25519 signature over the UTF-8 bytes of manifest_json, lowercase hex.
+    pub signature_hex: String,
+}
+
+pub const SIGNED_UPDATE_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Sign a manifest document. Producer-side tooling; the signing key must
+/// never ship with the client or live in the web application.
+pub fn sign_update_manifest(
+    manifest_json: &str,
+    key_id: &str,
+    signing_seed_hex: &str,
+) -> Result<SignedUpdateManifest, String> {
+    use ring::signature::KeyPair as _;
+    // The payload must be a valid manifest before it is ever signed: a
+    // producer typo must not become a validly signed invalid artifact.
+    parse_update_manifest(manifest_json)?;
+    let seed = decode_hex(signing_seed_hex)?;
+    let seed: [u8; 32] = seed
+        .try_into()
+        .map_err(|bytes: Vec<u8>| format!("signing seed must be 32 bytes, got {}", bytes.len()))?;
+    let key_pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed)
+        .map_err(|_| "invalid ed25519 signing seed".to_string())?;
+    let _ = key_pair.public_key();
+    if key_id.is_empty()
+        || key_id.len() > 64
+        || !key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("key id must be 1..=64 ascii alphanumeric or hyphen characters".into());
+    }
+    let signature = key_pair.sign(manifest_json.as_bytes());
+    Ok(SignedUpdateManifest {
+        schema_version: SIGNED_UPDATE_MANIFEST_SCHEMA_VERSION,
+        manifest_json: manifest_json.to_string(),
+        key_id: key_id.to_string(),
+        signature_hex: encode_hex(signature.as_ref()),
+    })
+}
+
+/// Derive the verifying key (public key hex) for a signing seed, so operators
+/// can pin it in client trust configuration.
+pub fn update_verifying_key_hex(signing_seed_hex: &str) -> Result<String, String> {
+    use ring::signature::KeyPair as _;
+    let seed = decode_hex(signing_seed_hex)?;
+    let seed: [u8; 32] = seed
+        .try_into()
+        .map_err(|bytes: Vec<u8>| format!("signing seed must be 32 bytes, got {}", bytes.len()))?;
+    let key_pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed)
+        .map_err(|_| "invalid ed25519 signing seed".to_string())?;
+    Ok(encode_hex(key_pair.public_key().as_ref()))
+}
+
+/// Verify a signed update manifest against a pinned verifying key. Fails
+/// closed: any structural, key-id, or signature mismatch rejects the entire
+/// document; there is no partial trust.
+pub fn verify_signed_update_manifest(
+    signed_json: &str,
+    expected_key_id: &str,
+    verifying_key_hex: &str,
+) -> Result<UpdateManifest, String> {
+    if signed_json.len() > 1024 * 1024 {
+        return Err("signed update manifest exceeds 1 MiB".into());
+    }
+    let signed: SignedUpdateManifest = serde_json::from_str(signed_json)
+        .map_err(|error| format!("invalid signed update manifest json: {error}"))?;
+    if signed.schema_version != SIGNED_UPDATE_MANIFEST_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported signed update manifest schema version {}",
+            signed.schema_version
+        ));
+    }
+    if signed.key_id != expected_key_id {
+        return Err(format!(
+            "update manifest signed by unknown key {:?}",
+            signed.key_id
+        ));
+    }
+    let verifying_bytes = decode_hex(verifying_key_hex)?;
+    let signature_bytes = decode_hex(&signed.signature_hex)?;
+    let public_key =
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, verifying_bytes);
+    public_key
+        .verify(signed.manifest_json.as_bytes(), &signature_bytes)
+        .map_err(|_| "update manifest signature verification failed".to_string())?;
+    parse_update_manifest(&signed.manifest_json)
+}
+
+/// True when the document looks like a signed wrapper rather than a bare
+/// manifest. Detection only; verification is the exclusive trust decision.
+pub fn is_signed_update_manifest(document: &str) -> bool {
+    document.contains("\"manifest_json\"") && document.contains("\"signature_hex\"")
+}
+
+fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
+    let value = value.trim();
+    if !value.len().is_multiple_of(2) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid hex encoding".into());
+    }
+    Ok((0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).unwrap())
+        .collect())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
