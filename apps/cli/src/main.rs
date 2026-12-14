@@ -767,7 +767,42 @@ fn reconcile_traced_targets(
                         kept.push(target.clone());
                     }
                 } else {
-                    kept.push(target.clone());
+                    let path_buf = std::path::Path::new(path);
+                    if path_buf.is_dir() {
+                        // Capture records do not always distinguish directories
+                        // from files; a traced "file" target that is a live
+                        // directory must be held to directory semantics so
+                        // untraced user data inside it is never deleted.
+                        let mut untraced = Vec::new();
+                        for entry in walkdir::WalkDir::new(path_buf)
+                            .max_depth(8)
+                            .into_iter()
+                            .take(5000)
+                            .flatten()
+                        {
+                            if entry.file_type().is_file() {
+                                let text = entry.path().display().to_string().to_lowercase();
+                                if !traced_files.contains(&text) {
+                                    untraced.push(entry.path().display().to_string());
+                                    if untraced.len() >= 8 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if untraced.is_empty() {
+                            kept.push(target.clone());
+                        } else {
+                            reviews.push(serde_json::json!({
+                                "target": path,
+                                "reason": "directory_contains_untraced_files",
+                                "detail": "traced target is a live directory holding files the trace never recorded creating; manual review required rather than deleting unknown data",
+                                "untraced_examples": untraced,
+                            }));
+                        }
+                    } else {
+                        kept.push(target.clone());
+                    }
                 }
             }
             wcleaner_core::CleanupTarget::Directory { path } => {
@@ -1638,6 +1673,8 @@ enum UninstallCommand {
         search_locations: Vec<PathBuf>,
         #[arg(long = "cleanup-target")]
         selected_cleanup_targets: Vec<String>,
+        #[arg(long)]
+        traced_log: Option<String>,
     },
     ExecuteVendor {
         #[arg(long, required = true)]
@@ -3038,6 +3075,7 @@ fn run() -> anyhow::Result<()> {
                     all_user_profiles,
                     search_locations,
                     selected_cleanup_targets,
+                    traced_log,
                 },
         } => {
             if !approve {
@@ -3169,12 +3207,55 @@ fn run() -> anyhow::Result<()> {
                     "post-uninstall scan was cancelled; cleanup mutation was not started",
                 ));
             }
-            let automatic_cleanup_targets =
-                wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
-            let cleanup_targets = select_automatic_cleanup_targets(
-                &automatic_cleanup_targets,
-                &selected_cleanup_targets,
-            )?;
+            let mut automatic_cleanup_target_count = 0usize;
+            let cleanup_targets = if let Some(log_id) = &traced_log {
+                // Traced uninstall integration: precise capture records replace
+                // heuristic leftover guessing. Every record is reconciled
+                // against live state; review/blocked/unresolvable records are
+                // never executed here — inspect them with trace plan-uninstall.
+                let library =
+                    wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
+                let bytes = library
+                    .export_archive(log_id)
+                    .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
+                let log = wcleaner_trace_library::decode_trace_log(&bytes)
+                    .map_err(|error| target_invalid(format!("trace log invalid: {error}")))?;
+                let traced = plan_traced_uninstall(&log, "complete", &[]);
+                let (mut traced_targets, traced_reviews) =
+                    reconcile_traced_targets(&traced.deletion_targets, &traced.automatic_records);
+                // Deepest paths first: quarantining a parent directory before
+                // its children would make the child operations meaningless.
+                traced_targets.sort_by_key(|target| {
+                    let text = match target {
+                        wcleaner_core::CleanupTarget::File { path }
+                        | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
+                        wcleaner_core::CleanupTarget::RegistryKey { path, .. } => path.clone(),
+                        wcleaner_core::CleanupTarget::RegistryValue { key_path, .. } => {
+                            key_path.clone()
+                        }
+                        _ => String::new(),
+                    };
+                    std::cmp::Reverse(text.matches('\\').count())
+                });
+                if !traced_reviews.is_empty() {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "traced_cleanup_notice": "some traced targets were reconciled into review and will not be executed",
+                            "reconciled_count": traced_reviews.len(),
+                        }))?
+                    );
+                }
+                traced_targets
+            } else {
+                let automatic_cleanup_targets =
+                    wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report);
+                automatic_cleanup_target_count = automatic_cleanup_targets.len();
+                select_automatic_cleanup_targets(
+                    &automatic_cleanup_targets,
+                    &selected_cleanup_targets,
+                )?
+            };
             let cleanup_target_count = cleanup_targets.len();
             let selected_target_identities = cleanup_targets
                 .iter()
@@ -3229,7 +3310,7 @@ fn run() -> anyhow::Result<()> {
                     "skipped_search_locations": skipped_search_locations,
                     "file_candidates": file_report.candidates.len(),
                     "registry_candidates": registry_report.candidates.len(),
-                    "automatic_target_count": automatic_cleanup_targets.len(),
+                    "automatic_target_count": automatic_cleanup_target_count,
                     "selected_target_count": cleanup_target_count,
                     "selected_target_identities": selected_target_identities,
                     "automatic_targets_executed": cleanup_executed,
