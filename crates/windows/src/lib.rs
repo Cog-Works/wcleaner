@@ -2611,52 +2611,82 @@ pub fn create_junction(link: &std::path::Path, target: &str) -> Result<(), Strin
     create_reparse_link(link, target, true, true)
 }
 
-/// Create a junction or symlink exactly. `target_is_dir` selects the directory
-/// form for symlinks; Windows treats file and directory symlinks as different
-/// objects, so round-tripping without the distinction corrupts fidelity.
-/// Implemented through cmd mklink because it is the canonical shell-free
-/// link-creation surface: /J for junctions, /D for directory symlinks, bare
-/// for file symlinks.
+/// Create a junction or symlink exactly. Symlinks go through CreateSymbolicLinkW
+/// directly - no shell, no command line, so every legal path character round-
+/// trips exactly. Junctions use the PowerShell New-Item surface with single-
+/// quote doubling, which is exact for all legal path characters.
 pub fn create_reparse_link(
     link: &std::path::Path,
     target: &str,
     junction: bool,
     target_is_dir: bool,
 ) -> Result<(), String> {
-    let link_text = link.display().to_string();
-    if link_text.len() > 1024 || target.len() > 1024 {
-        return Err("link input too long".to_string());
-    }
-    for text in [link_text.as_str(), target] {
-        if text.contains('\n') || text.contains('\r') || text.contains('&') || text.contains('|') {
-            // & and | are cmd metacharacters; rejecting them keeps the
-            // invocation non-evaluative even before quoting.
-            return Err("link input rejected".to_string());
-        }
-    }
     if junction && !target_is_dir {
         return Err("junctions are always directory links".to_string());
     }
-    // cmd builtin; arguments are double-quoted. The junction/symlink target
-    // need not exist for mklink /D or bare mklink (dead-target links are
-    // legitimate round-trip state).
-    let flag = if junction {
-        "/J "
-    } else if target_is_dir {
-        "/D "
-    } else {
-        ""
+    if junction {
+        return create_junction_inner(link, target);
+    }
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Storage::FileSystem::{
+        CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_DIRECTORY, SYMBOLIC_LINK_FLAGS,
     };
-    let command_line = format!("mklink {}\"{}\" \"{}\"", flag, link_text, target);
-    let output = std::process::Command::new("cmd")
-        .args(["/c", &command_line])
+    use windows::core::PCWSTR;
+    let link_wide: Vec<u16> = link
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = if target_is_dir {
+        SYMBOLIC_LINK_FLAG_DIRECTORY
+    } else {
+        SYMBOLIC_LINK_FLAGS(0)
+    };
+    let ok = unsafe {
+        CreateSymbolicLinkW(
+            PCWSTR(link_wide.as_ptr()),
+            PCWSTR(target_wide.as_ptr()),
+            flags,
+        )
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "CreateSymbolicLinkW failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+fn create_junction_inner(link: &std::path::Path, target: &str) -> Result<(), String> {
+    let link_text = link.display().to_string();
+    if link_text.len() > 1024 || target.len() > 1024 {
+        return Err("junction input too long".to_string());
+    }
+    for text in [link_text.as_str(), target] {
+        if text.contains('\n') || text.contains('\r') {
+            return Err("junction input rejected".to_string());
+        }
+    }
+    let escaped_link = link_text.replace('\'', "''");
+    let escaped_target = target.replace('\'', "''");
+    let script = format!(
+        "New-Item -ItemType Junction -Path '{escaped_link}' -Target '{escaped_target}' -Force | Out-Null"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
         .output()
-        .map_err(|error| format!("link creation spawn failed: {error}"))?;
+        .map_err(|error| format!("junction creation spawn failed: {error}"))?;
     if output.status.success() {
         Ok(())
     } else {
         Err(format!(
-            "link creation failed: {}",
+            "junction creation failed: {}",
             String::from_utf8_lossy(&output.stderr)
         ))
     }

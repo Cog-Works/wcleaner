@@ -2975,8 +2975,16 @@ fn apply_staged_update(
                                             .map(|r| r.to_string_lossy().replace('\\', "/"))
                                             .unwrap_or_default();
                                         // Directory-vs-file fidelity is captured from the link itself.
-                                        let target_is_dir = std::fs::metadata(&path)
-                                            .map(|meta| meta.is_dir())
+                                        // FILE_ATTRIBUTE_DIRECTORY on the link
+                                        // itself distinguishes directory links
+                                        // regardless of target liveness; target-
+                                        // following metadata misclassifies dead
+                                        // directory links as file links.
+                                        let target_is_dir = std::fs::symlink_metadata(&path)
+                                            .map(|meta| {
+                                                use std::os::windows::fs::MetadataExt as _;
+                                                meta.file_attributes() & 0x10 != 0
+                                            })
                                             .unwrap_or(false);
                                         reparse_records.push((
                                             rel,
@@ -3209,13 +3217,27 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         .to_string();
     let current = env!("CARGO_PKG_VERSION");
     if current == target_version {
-        // The upgrade completed: clear the journal so recovery is idempotent.
-        let _ = std::fs::remove_file(&journal_path);
-        return Ok(serde_json::json!({
-            "outcome": "upgrade_completed",
-            "version": target_version,
-            "note": "running version matches journaled target; journal cleared",
-        }));
+        // Version equality is NOT proof of completion: an installer interrupted
+        // after replacing the executable but before later payload files leaves
+        // the version string matching while the install is incomplete. Only an
+        // explicit completion marker written by the installer at the very end
+        // of a successful upgrade may clear the journal; anything else falls
+        // through to restore.
+        let completed = journal
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(|state| state == "upgrade_completed")
+            .unwrap_or(false);
+        if completed {
+            let _ = std::fs::remove_file(&journal_path);
+            return Ok(serde_json::json!({
+                "outcome": "upgrade_completed",
+                "version": target_version,
+                "note": "installer-recorded completion marker present; journal cleared",
+            }));
+        }
+        // Fall through: version match without a completion marker is an
+        // interrupted upgrade and must be restorable.
     }
     if restore {
         if !confirm {
@@ -3356,10 +3378,14 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     operational_trace_error(format!("restore traversal entry failed: {error}"))
                 })?;
                 let path = entry.path();
-                if path
-                    .file_name()
-                    .map(|n| n == "snapshot-integrity.json")
-                    .unwrap_or(false)
+                // Only the root-level manifest is metadata; a product file
+                // legitimately named snapshot-integrity.json inside a nested
+                // directory must round-trip like any other file.
+                if src_dir == snapshot_root
+                    && path
+                        .file_name()
+                        .map(|n| n == "snapshot-integrity.json")
+                        .unwrap_or(false)
                 {
                     continue;
                 }
@@ -3426,8 +3452,14 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 // integrity-verified snapshot incomplete. Stage a
                                 // dedicated boot copy inside the rollback root and
                                 // schedule the move from there instead.
+                                // Boot staging is recovery metadata, never snapshot
+                                // content: it lives beside the snapshot root, not
+                                // inside it, so restore traversal never copies or
+                                // removes it as install state.
                                 let boot_stage = std::path::Path::new(snapshot)
-                                    .join("boot-staging")
+                                    .parent()
+                                    .map(|root| root.join("boot-staging"))
+                                    .unwrap_or_else(|| std::path::PathBuf::from("boot-staging"))
                                     .join(path.file_name().unwrap_or_default());
                                 let staged = (|| -> Result<std::path::PathBuf, String> {
                                     let parent = boot_stage.parent().ok_or("no parent")?;
@@ -3495,7 +3527,11 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     // remove_dir on a reparse link removes only the link;
                     // contents are never traversed. Failure is fail-closed:
                     // a half-restored link must never pass silently.
-                    if let Err(error) = std::fs::remove_dir(&link) {
+                    // remove_dir alone cannot remove file symlinks; try both,
+                    // exactly as introduced-link removal does.
+                    let removal =
+                        std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+                    if let Err(error) = removal {
                         return Err(operational_trace_error(format!(
                             "reparse link removal for {} failed: {error}",
                             link.display()
@@ -3523,7 +3559,23 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 // the captured target before restore may report success.
                 match wcleaner_windows::reparse_point_target(&link) {
                     Ok((_, verified)) if verified == target_text => {
-                        reparse_restored += 1;
+                        // Target text alone is insufficient: the link type must
+                        // also match, because file and directory links are
+                        // different objects with different semantics.
+                        let verified_is_dir = std::fs::symlink_metadata(&link)
+                            .map(|meta| {
+                                use std::os::windows::fs::MetadataExt as _;
+                                meta.file_attributes() & 0x10 != 0
+                            })
+                            .unwrap_or(false);
+                        if verified_is_dir == target_is_dir {
+                            reparse_restored += 1;
+                        } else {
+                            return Err(operational_trace_error(format!(
+                                "reparse link type verification for {} failed: directory={verified_is_dir}, expected {target_is_dir}",
+                                link.display()
+                            )));
+                        }
                     }
                     other => {
                         return Err(operational_trace_error(format!(
@@ -3556,8 +3608,22 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         let mut scan: Vec<std::path::PathBuf> = vec![install_dir.clone()];
         let mut install_dirs: Vec<std::path::PathBuf> = Vec::new();
         while let Some(dir) = scan.pop() {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
+            // Fail-closed scan: an unreadable install-tree directory means
+            // introduced content cannot be assessed, and silently skipping it
+            // would report a cleaner rollback than actually happened.
+            let entries = std::fs::read_dir(&dir).map_err(|error| {
+                operational_trace_error(format!(
+                    "introduced-state scan of {} failed: {error}",
+                    dir.display()
+                ))
+            })?;
+            {
+                for entry in entries {
+                    let entry = entry.map_err(|error| {
+                        operational_trace_error(format!(
+                            "introduced-state scan entry failed: {error}"
+                        ))
+                    })?;
                     let path = entry.path();
                     // Never delete through reparse points: a junction planted
                     // in the install tree must not reach outside it.
@@ -3664,6 +3730,12 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         // locked file is outstanding, the journal persists so a later
         // invocation can complete the restore.
         if deferred.is_empty() {
+            // Deterministic staging cleanup: once nothing remains deferred,
+            // the staged boot copies have either been consumed by the boot or
+            // are no longer needed; both cases are terminal.
+            if let Some(root) = std::path::Path::new(snapshot).parent() {
+                let _ = std::fs::remove_dir_all(root.join("boot-staging"));
+            }
             let _ = std::fs::remove_file(&journal_path);
         } else {
             let mut updated = journal.clone();
