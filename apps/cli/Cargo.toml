@@ -38,3 +38,4 @@ walkdir.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 windows-registry = "0.101.0"
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }

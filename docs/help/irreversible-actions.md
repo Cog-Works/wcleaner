@@ -34,7 +34,7 @@ The CLI exposes a narrow irreversible secure-deletion workflow for a specificall
 wcleaner-cli secure-delete --path <PATH> --scan-only
 ```
 
-Review the exact target type, size/content summary, pass count, approval fingerprint, and policy blockers. If the target is absent, the command reports that explicitly; do not treat absence as proof that it was erased.
+Review the exact target type, size/content summary, local drive type, pass count, approval fingerprint, and policy blockers. If the target is absent on a supported unambiguous local device, the command reports that explicitly; do not treat absence as proof that it was erased.
 
 Mutation requires the unchanged review fingerprint plus explicit irreversible consent:
 
@@ -42,7 +42,7 @@ Mutation requires the unchanged review fingerprint plus explicit irreversible co
 wcleaner-cli secure-delete --path <PATH> --passes 1 --confirm-irreversible --approval-fingerprint <FINGERPRINT> --database wcleaner-history.db
 ```
 
-Targets inside protected user-data locations additionally require `--allow-user-data`. Windows system paths and redirected/network paths are rejected. If content, type, or tree state changes after review, the fingerprint check fails before mutation; run `--scan-only` again rather than reusing the old fingerprint.
+Targets inside protected user-data locations additionally require `--allow-user-data`. Windows system paths, volume roots, redirected/network paths (including reparse-point ancestry and substituted drive aliases), non-canonical drive-relative, dot-segment, alternate-stream, trailing-dot/space, or reserved-device-name paths, unknown or unavailable devices, and unsupported media are rejected. If content, type, or tree state changes after review, the fingerprint check fails before mutation; run `--scan-only` again rather than reusing the old fingerprint.
 
 The operation intentionally creates no recoverable backup. Output states that recovery is unavailable and that overwriting is not a physical-erasure guarantee.
 

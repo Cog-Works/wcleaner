@@ -1012,29 +1012,12 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             expected_fingerprint,
             ..
         } => (|| -> Result<serde_json::Value, String> {
-            match wcleaner_core::evaluate_path(path, &[]) {
-                wcleaner_core::PathDisposition::ReviewOnly(
-                    wcleaner_core::ProtectionReason::WindowsRoot,
-                ) => {
-                    return Err("secure erasure of Windows system paths is forbidden".into());
-                }
-                wcleaner_core::PathDisposition::ReviewOnly(
-                    wcleaner_core::ProtectionReason::RedirectedPath,
-                ) => {
-                    return Err("secure erasure of redirected/network paths is forbidden".into());
-                }
-                wcleaner_core::PathDisposition::ReviewOnly(
-                    wcleaner_core::ProtectionReason::UserDocuments,
-                ) if !allow_user_data => {
-                    return Err(
-                        "secure erasure of user data requires an explicitly approved user-data operation"
-                            .into(),
-                    );
-                }
-                _ => {}
-            }
+            wcleaner_windows::validate_secure_erasure_target(path, *allow_user_data)
+                .map_err(|error| error.to_string())?;
             let target_path = std::path::Path::new(path);
-            if !target_path.exists() {
+            if wcleaner_windows::secure_erasure_target_is_absent(target_path)
+                .map_err(|error| error.to_string())?
+            {
                 return Ok(serde_json::json!({
                     "status_detail": "already_absent",
                     "path": path,

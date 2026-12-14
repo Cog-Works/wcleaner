@@ -4429,6 +4429,7 @@ dependencies = [
  "wcleaner-tracing",
  "wcleaner-windows",
  "windows-registry",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

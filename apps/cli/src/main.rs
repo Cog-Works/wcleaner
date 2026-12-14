@@ -124,7 +124,7 @@ enum Command {
         allow_user_data: bool,
         #[arg(long)]
         scan_only: bool,
-        #[arg(long, required_unless_present = "scan_only")]
+        #[arg(long)]
         approval_fingerprint: Option<String>,
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
@@ -11372,37 +11372,32 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "secure deletion pass count must be between 1 and 7",
                 ));
             }
-            let path_string = path.display().to_string();
-            match wcleaner_core::evaluate_path(&path_string, &[]) {
-                wcleaner_core::PathDisposition::ReviewOnly(
-                    wcleaner_core::ProtectionReason::WindowsRoot,
-                ) => {
-                    return Err(target_invalid(
-                        "secure deletion of Windows system paths is forbidden",
-                    ));
-                }
-                wcleaner_core::PathDisposition::ReviewOnly(
-                    wcleaner_core::ProtectionReason::RedirectedPath,
-                ) => {
-                    return Err(target_invalid(
-                        "secure deletion of redirected/network paths is forbidden",
-                    ));
-                }
-                wcleaner_core::PathDisposition::ReviewOnly(
-                    wcleaner_core::ProtectionReason::UserDocuments,
-                ) if !allow_user_data => {
+            let Some(path_string) = path.as_os_str().to_str().map(str::to_owned) else {
+                return Err(target_invalid(
+                    "secure deletion target path is ambiguous because it is not valid Unicode",
+                ));
+            };
+            let device = match wcleaner_windows::validate_secure_erasure_target(
+                &path_string,
+                allow_user_data,
+            ) {
+                Ok(device) => device,
+                Err(wcleaner_windows::SecureErasureTargetError::UserDataApprovalRequired) => {
                     return Err(approval_required(
                         "secure deletion inside user data also requires --allow-user-data",
                     ));
                 }
-                _ => {}
-            }
-            if !path.exists() {
+                Err(error) => return Err(target_invalid(error.to_string())),
+            };
+            if wcleaner_windows::secure_erasure_target_is_absent(&path)
+                .map_err(|error| target_invalid(error.to_string()))?
+            {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "status": "already_absent",
                         "path": path,
+                        "device": &device,
                         "irreversible": true,
                     }))?
                 );
@@ -11416,6 +11411,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "preview": preview,
+                        "device": device,
                         "scan_only": true,
                         "mutation_enabled": false,
                         "irreversible_if_confirmed": true,
@@ -11425,7 +11421,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            let approval_fingerprint = approval_fingerprint.unwrap_or_default();
+            let Some(approval_fingerprint) = approval_fingerprint else {
+                return Err(approval_required(
+                    "secure deletion requires --approval-fingerprint from the matching --scan-only review",
+                ));
+            };
             if approval_fingerprint != preview.fingerprint {
                 return Err(approval_required(
                     "secure deletion target changed since review; rerun --scan-only and pass the new approval fingerprint",
