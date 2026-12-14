@@ -40,6 +40,10 @@ enum Command {
         #[command(subcommand)]
         command: ToolsCommand,
     },
+    Settings {
+        #[command(subcommand)]
+        command: SettingsCommand,
+    },
     Autoruns {
         #[command(subcommand)]
         command: AutorunsCommand,
@@ -316,6 +320,20 @@ impl ServiceStartTypeArg {
             Self::Disabled => wcleaner_windows::SERVICE_START_TYPE_DISABLED,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum SettingsCommand {
+    /// Print the effective UI settings (validated).
+    Show,
+
+    /// Export settings to a JSON file for backup or transfer.
+    Export { path: String },
+
+    /// Import settings from a JSON file. The schema contains no approval or
+    /// consent fields, so imported preferences can never grant prior consent;
+    /// invalid documents are rejected without touching existing settings.
+    Import { path: String },
 }
 
 #[derive(Subcommand)]
@@ -2255,6 +2273,45 @@ fn cli_error_class(code: u8) -> &'static str {
         EXIT_CANCELLED => "cancelled",
         _ => "operational_failure",
     }
+}
+
+fn run_settings_command(command: SettingsCommand) -> anyhow::Result<()> {
+    match command {
+        SettingsCommand::Show => {
+            println!(
+                "{}",
+                wcleaner_core::settings::serialize_settings(
+                    &wcleaner_core::settings::load_settings()
+                )
+                .map_err(|error| anyhow::anyhow!(error))?
+            );
+        }
+        SettingsCommand::Export { path } => {
+            let settings = wcleaner_core::settings::load_settings();
+            let document =
+                wcleaner_core::settings::serialize_settings(&settings).map_err(|error| {
+                    target_invalid(format!("settings serialization failed: {error}"))
+                })?;
+            std::fs::write(&path, document).map_err(|error| {
+                target_invalid(format!("cannot write settings export {path}: {error}"))
+            })?;
+            println!("{}", serde_json::json!({"exported": true, "path": path}));
+        }
+        SettingsCommand::Import { path } => {
+            let document = std::fs::read_to_string(&path).map_err(|error| {
+                target_invalid(format!("cannot read settings import {path}: {error}"))
+            })?;
+            let settings = wcleaner_core::settings::parse_settings(&document)
+                .map_err(|error| target_invalid(format!("invalid settings import: {error}")))?;
+            wcleaner_core::settings::save_settings(&settings)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            println!(
+                "{}",
+                serde_json::json!({"imported": true, "theme": format!("{:?}", settings.theme)})
+            );
+        }
+    }
+    Ok(())
 }
 
 fn main() -> std::process::ExitCode {
@@ -5494,6 +5551,9 @@ fn run() -> anyhow::Result<()> {
                 "removed": true,
                 "execution": report,
             }))?;
+        }
+        Command::Settings { command } => {
+            run_settings_command(command)?;
         }
         Command::Tools {
             command: ToolsCommand::List { match_patterns },

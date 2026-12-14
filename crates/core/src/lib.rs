@@ -1,3 +1,4 @@
+pub mod settings;
 use serde::{Deserialize, Serialize};
 
 pub type OperationId = String;

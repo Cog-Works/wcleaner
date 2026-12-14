@@ -1168,6 +1168,59 @@ fn execute_hunter_uninstall(pid: u32) -> Result<String, String> {
     execute_vendor_uninstall_entry(&entry)
 }
 
+/// Shell chrome palette (content background, navigation background,
+/// navigation text, card background) driven by the validated UI settings.
+/// High contrast uses pure black/white with maximum luminance separation.
+#[derive(Clone, Copy)]
+struct ShellPalette {
+    content_bg: u32,
+
+    nav_bg: u32,
+
+    nav_text: u32,
+
+    card_bg: u32,
+}
+
+fn palette_for(theme: wcleaner_core::settings::Theme) -> ShellPalette {
+    match theme {
+        wcleaner_core::settings::Theme::Light => ShellPalette {
+            content_bg: 0xf4f6f8,
+            nav_bg: 0x101820,
+            nav_text: 0xf4f7fa,
+            card_bg: 0x1b2733,
+        },
+        wcleaner_core::settings::Theme::Dark => ShellPalette {
+            content_bg: 0x161c22,
+            nav_bg: 0x0a0e12,
+            nav_text: 0xe8edf2,
+            card_bg: 0x232d38,
+        },
+        wcleaner_core::settings::Theme::HighContrast => ShellPalette {
+            content_bg: 0xffffff,
+            nav_bg: 0x000000,
+            nav_text: 0xffffff,
+            card_bg: 0x000000,
+        },
+    }
+}
+
+fn desktop_module_from_id(id: &str) -> DesktopModule {
+    match id {
+        "hunter" => DesktopModule::Hunter,
+        "autoruns" => DesktopModule::Autoruns,
+        "windows-apps" => DesktopModule::WindowsApps,
+        "browser-extensions" => DesktopModule::BrowserExtensions,
+        "browser-cleaner" => DesktopModule::BrowserCleaner,
+        "junk-files" => DesktopModule::JunkFiles,
+        "backups" => DesktopModule::Backups,
+        "trace-logs" => DesktopModule::TraceLogs,
+        "windows-tools" => DesktopModule::Tools,
+        "history" => DesktopModule::OperationHistory,
+        _ => DesktopModule::Programs,
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1188,7 +1241,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let offset = cx.ui.signal(0.);
 
-            let module = cx.ui.signal(DesktopModule::Programs);
+            let ui_settings = wcleaner_core::settings::load_settings();
+            let palette = palette_for(ui_settings.theme);
+            let module = cx
+                .ui
+                .signal(desktop_module_from_id(&ui_settings.start_module));
 
             let query = cx.ui.signal(String::new());
 
@@ -1320,8 +1377,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 row()
                     .w_full()
                     .h_full()
-                    .bg(rgb(0xf4f6f8))
-                    .child(module_navigation(module.clone(), refresh_control))
+                    .bg(rgb(palette.content_bg))
+                    .child(module_navigation(palette, module.clone(), refresh_control))
                     .child(switch(
                         move || {
                             (
@@ -1450,6 +1507,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 query.clone(),
                                 &status,
                                 trace_logs_list(
+                                    palette,
                                     data.trace_logs.clone(),
                                     &search,
                                     content_exec.clone(),
@@ -1718,6 +1776,8 @@ fn inventory_entries() -> Vec<InstallEntry> {
 }
 
 fn trace_logs_list(
+    palette: ShellPalette,
+
     entries: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
 
     search: &str,
@@ -1750,7 +1810,7 @@ fn trace_logs_list(
                 .w_full()
                 .p(8.)
                 .gap(4.)
-                .bg(rgb(0x1b2733))
+                .bg(rgb(palette.card_bg))
                 .child(text(entry.display_name).text_size(16.))
                 .child(
                     text(format!(
@@ -1944,14 +2004,20 @@ fn browser_privacy_list(
         .children_vec(rows)
 }
 
-fn module_navigation(selected: Signal<DesktopModule>, refresh_control: View) -> View {
+fn module_navigation(
+    palette: ShellPalette,
+
+    selected: Signal<DesktopModule>,
+
+    refresh_control: View,
+) -> View {
     column()
         .w(220.)
         .h_full()
         .p(16.)
         .gap(8.)
-        .bg(rgb(0x101820))
-        .text_color(rgb(0xf4f7fa))
+        .bg(rgb(palette.nav_bg))
+        .text_color(rgb(palette.nav_text))
         .child(text("WCleaner").text_size(24.))
         .child(nav_button(
             selected.clone(),

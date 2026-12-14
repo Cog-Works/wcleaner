@@ -1,0 +1,222 @@
+//! Validated user-interface settings shared by the CLI and desktop app.
+//! Settings are strictly cosmetic and navigational: the schema deliberately
+//! contains no approval, consent, fingerprint, or cleanup-scope fields, so an
+//! imported preferences file can never grant prior consent or widen the scope
+//! of any destructive operation. Unknown fields, out-of-range values, and
+//! malformed documents are hard errors - a corrupt settings file falls back to
+//! defaults rather than guessing.
+
+use serde::{Deserialize, Serialize};
+
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+    HighContrast,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiSettings {
+    pub schema_version: u32,
+
+    #[serde(default)]
+    pub theme: Theme,
+
+    /// Font scaling factor clamped to 0.75..=2.0; values outside the range are
+    /// a validation error on import rather than silently clamped.
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f64,
+
+    /// BCP-47-ish language tag for UI resources; only ASCII alphanumeric and
+    /// hyphen, 2..=16 chars. Resources for unknown tags fall back to English.
+    #[serde(default = "default_language")]
+    pub language: String,
+
+    /// Desktop module shown at startup; must be a known module id.
+    #[serde(default = "default_start_module")]
+    pub start_module: String,
+
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+
+    #[serde(default)]
+    pub confirm_before_destructive: bool,
+}
+
+fn default_font_scale() -> f64 {
+    1.0
+}
+
+fn default_language() -> String {
+    "en".to_string()
+}
+
+fn default_start_module() -> String {
+    "programs".to_string()
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        UiSettings {
+            schema_version: SETTINGS_SCHEMA_VERSION,
+            theme: Theme::Light,
+            font_scale: 1.0,
+            language: default_language(),
+            start_module: default_start_module(),
+            minimize_to_tray: false,
+            confirm_before_destructive: true,
+        }
+    }
+}
+
+pub const KNOWN_MODULE_IDS: &[&str] = &[
+    "programs",
+    "hunter",
+    "autoruns",
+    "windows-apps",
+    "browser-extensions",
+    "browser-cleaner",
+    "junk-files",
+    "backups",
+    "trace-logs",
+    "windows-tools",
+    "history",
+];
+
+impl UiSettings {
+    /// Validate every field. Returns Err with a precise reason on the first
+    /// violation; import paths must surface this to the user and write nothing.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SETTINGS_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported settings schema version {}",
+                self.schema_version
+            ));
+        }
+        if !(0.75..=2.0).contains(&self.font_scale) || !self.font_scale.is_finite() {
+            return Err(format!(
+                "font_scale {} outside supported range 0.75..=2.0",
+                self.font_scale
+            ));
+        }
+        let lang_ok = !self.language.is_empty()
+            && self.language.len() <= 16
+            && self
+                .language
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !lang_ok {
+            return Err(format!("invalid language tag {:?}", self.language));
+        }
+        if !KNOWN_MODULE_IDS.contains(&self.start_module.as_str()) {
+            return Err(format!(
+                "unknown start module {:?}; expected one of {}",
+                self.start_module,
+                KNOWN_MODULE_IDS.join(", ")
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_settings(document: &str) -> Result<UiSettings, String> {
+    let settings: UiSettings = serde_json::from_str(document)
+        .map_err(|error| format!("invalid settings JSON: {error}"))?;
+    settings.validate()?;
+    Ok(settings)
+}
+
+pub fn serialize_settings(settings: &UiSettings) -> Result<String, String> {
+    serde_json::to_string_pretty(settings).map_err(|error| error.to_string())
+}
+
+pub fn settings_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::Path::new(&base)
+            .join("WCleaner")
+            .join("settings.json")
+    })
+}
+
+/// Load persisted settings; missing file yields defaults, corrupt or invalid
+/// content yields defaults rather than a partial or guessed configuration.
+pub fn load_settings() -> UiSettings {
+    let Some(path) = settings_path() else {
+        return UiSettings::default();
+    };
+    let Ok(document) = std::fs::read_to_string(path) else {
+        return UiSettings::default();
+    };
+    parse_settings(&document).unwrap_or_default()
+}
+
+pub fn save_settings(settings: &UiSettings) -> Result<(), String> {
+    settings.validate()?;
+    let path = settings_path().ok_or("LOCALAPPDATA is unavailable")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(path, serialize_settings(settings)?).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_validate() {
+        UiSettings::default().validate().unwrap();
+    }
+
+    #[test]
+    fn round_trip_preserves_fields() {
+        let settings = UiSettings {
+            theme: Theme::Dark,
+            font_scale: 1.5,
+            start_module: "junk-files".into(),
+            ..UiSettings::default()
+        };
+        let parsed = parse_settings(&serialize_settings(&settings).unwrap()).unwrap();
+        assert_eq!(parsed.theme, Theme::Dark);
+        assert_eq!(parsed.font_scale, 1.5);
+        assert_eq!(parsed.start_module, "junk-files");
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let document = r#"{"schema_version":1,"font_scale":1.0,"language":"en","start_module":"programs","minimize_to_tray":false,"confirm_before_destructive":true,"theme":"light","approval_fingerprint":"abc"}"#;
+        assert!(parse_settings(document).is_err());
+    }
+
+    #[test]
+    fn rejects_out_of_range_font_scale() {
+        let settings = UiSettings {
+            font_scale: 3.0,
+            ..UiSettings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_module() {
+        let settings = UiSettings {
+            start_module: "shell".into(),
+            ..UiSettings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_bad_language_tag() {
+        let settings = UiSettings {
+            language: "en; drop table".into(),
+            ..UiSettings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+}
