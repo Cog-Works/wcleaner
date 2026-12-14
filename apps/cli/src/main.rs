@@ -3420,7 +3420,28 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 // locked running image: schedule the
                                 // replacement at boot, before any process can
                                 // lock it again.
-                                match wcleaner_windows::schedule_boot_file_replace(&path, &target) {
+                                // MoveFileEx moves rather than copies: scheduling
+                                // the replacement directly from the snapshot would
+                                // consume the snapshot file at boot and leave the
+                                // integrity-verified snapshot incomplete. Stage a
+                                // dedicated boot copy inside the rollback root and
+                                // schedule the move from there instead.
+                                let boot_stage = std::path::Path::new(snapshot)
+                                    .join("boot-staging")
+                                    .join(path.file_name().unwrap_or_default());
+                                let staged = (|| -> Result<std::path::PathBuf, String> {
+                                    let parent = boot_stage.parent().ok_or("no parent")?;
+                                    std::fs::create_dir_all(parent).map_err(|error| {
+                                        format!("boot staging directory failed: {error}")
+                                    })?;
+                                    std::fs::copy(&path, &boot_stage).map_err(|error| {
+                                        format!("boot staging copy failed: {error}")
+                                    })?;
+                                    Ok(boot_stage.clone())
+                                })();
+                                match staged.and_then(|source| {
+                                    wcleaner_windows::schedule_boot_file_replace(&source, &target)
+                                }) {
                                     Ok(()) => {
                                         boot_scheduled.push(target.display().to_string());
                                     }
