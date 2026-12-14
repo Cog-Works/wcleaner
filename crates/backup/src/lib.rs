@@ -708,13 +708,7 @@ pub fn backup_file_copy(
     };
     let manifest_path = root.join("copy-manifest.json");
     if manifest_path.exists() {
-        let existing: FileCopyBackup = serde_json::from_str(&fs::read_to_string(&manifest_path)?)
-            .map_err(|_| BackupError::InvalidManifest)?;
-        let stored = fs::read(root.join(&existing.file_name))?;
-        if stable_hex_digest(&stored) != existing.sha256 {
-            return Err(BackupError::InvalidManifest);
-        }
-        return Ok(existing);
+        return load_file_copy_backup(vault, &backup_id).map(|(existing, _)| existing);
     }
     let staging = vault.join(format!(".copy-staging-{backup_id}"));
     if staging.exists() {
@@ -740,10 +734,18 @@ pub fn backup_file_copy(
     Ok(record)
 }
 
-pub fn restore_file_copy_backup(
+fn valid_file_copy_file_name(file_name: &str) -> bool {
+    !file_name.is_empty()
+        && !matches!(file_name, "." | "..")
+        && !file_name
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+}
+
+fn load_file_copy_backup(
     vault: &Path,
     backup_id: &str,
-) -> Result<std::path::PathBuf, BackupError> {
+) -> Result<(FileCopyBackup, Vec<u8>), BackupError> {
     validate_backup_id(backup_id)?;
     let root = file_copy_root(vault, backup_id);
     let manifest_path = root.join("copy-manifest.json");
@@ -752,10 +754,25 @@ pub fn restore_file_copy_backup(
     }
     let record: FileCopyBackup = serde_json::from_str(&fs::read_to_string(&manifest_path)?)
         .map_err(|_| BackupError::InvalidManifest)?;
-    let stored = fs::read(root.join(&record.file_name))?;
-    if stable_hex_digest(&stored) != record.sha256 {
+    if record.backup_id != backup_id || !valid_file_copy_file_name(&record.file_name) {
         return Err(BackupError::InvalidManifest);
     }
+    let stored = fs::read(root.join(&record.file_name))?;
+    if stable_hex_digest(&stored) != record.sha256 || stored.len() as u64 != record.bytes {
+        return Err(BackupError::InvalidManifest);
+    }
+    Ok((record, stored))
+}
+
+pub fn read_file_copy_backup(vault: &Path, backup_id: &str) -> Result<Vec<u8>, BackupError> {
+    load_file_copy_backup(vault, backup_id).map(|(_, stored)| stored)
+}
+
+pub fn restore_file_copy_backup(
+    vault: &Path,
+    backup_id: &str,
+) -> Result<std::path::PathBuf, BackupError> {
+    let (record, stored) = load_file_copy_backup(vault, backup_id)?;
     let destination = std::path::PathBuf::from(&record.source_path);
     fs::write(&destination, &stored)?;
     Ok(destination)
@@ -779,23 +796,9 @@ pub fn list_file_copy_backups(
             continue;
         }
         let backup_id = entry.file_name().to_string_lossy().into_owned();
-        let manifest_path = entry.path().join("copy-manifest.json");
-        let parsed = fs::read_to_string(&manifest_path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<FileCopyBackup>(&text).ok());
-        match parsed {
-            Some(record) => {
-                let stored = entry.path().join(&record.file_name);
-                let valid = fs::read(&stored)
-                    .map(|bytes| stable_hex_digest(&bytes) == record.sha256)
-                    .unwrap_or(false);
-                if valid {
-                    backups.push(record);
-                } else {
-                    corrupt.push(backup_id);
-                }
-            }
-            None => corrupt.push(backup_id),
+        match load_file_copy_backup(vault, &backup_id) {
+            Ok((record, _)) => backups.push(record),
+            Err(_) => corrupt.push(backup_id),
         }
     }
     backups.sort_by_key(|record| record.created_epoch_seconds);
@@ -1457,6 +1460,10 @@ mod tests {
         };
         let record = backup_file_copy(&source, &vault, "op-1", &target, 100).unwrap();
         assert!(record.bytes > 0);
+        assert_eq!(
+            read_file_copy_backup(&vault, &record.backup_id).unwrap(),
+            b"{\"addons\":[]}"
+        );
         std::fs::write(&source, b"corrupted").unwrap();
         let restored = restore_file_copy_backup(&vault, &record.backup_id).unwrap();
         assert_eq!(std::fs::read(&restored).unwrap(), b"{\"addons\":[]}");

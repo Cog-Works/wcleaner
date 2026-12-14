@@ -92,7 +92,8 @@ The same machine-readable failure classification now applies to secure erasure, 
 `autoruns task-add` registers a validated at-logon scheduled task through the approval pipeline; creation never overwrites an existing task and reversal is exact unregistering.
 `autoruns service-add` creates a validated Win32 own-process service through the approval pipeline; creation never overwrites an existing service and reversal is exact deletion.
 `autoruns service-remove` and `autoruns task-remove` delete exact approved services/tasks after journaling their configuration or definition XML for recovery.
-`browser extension-remove` removes one exact approved Firefox extension with copy backup, atomic extensions.json replacement, post-mutation verification, and payload quarantine; Chromium removal is refused because Secure Preferences is tamper-signed.
+`browser extension-plan` is read-only and reports exact profile/record scope, managed/policy state, running-browser evidence or process-enumeration errors, blockers, and a machine-readable direct-removal versus uninstall-plus-residue-review assessment.
+`browser extension-remove` removes one exact approved profile-owned Firefox extension with copy backup, atomic extensions.json replacement, exact before/after verification, payload quarantine, separate residue evidence, and machine-readable `verified`/`verified_with_residue`/`uncertain` completion. Chromium removal is refused because Secure Preferences is tamper-signed; managed/policy extensions, running browsers, redirected profiles, uncertain process state, and out-of-profile payloads are refused or reported rather than silently mutated.
 
 
 ## Shell integration (Explorer context-menu verbs, WC-34 slice)

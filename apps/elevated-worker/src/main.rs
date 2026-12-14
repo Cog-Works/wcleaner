@@ -20,6 +20,59 @@ impl wcleaner_backup::DiskSpaceProbe for WorkerDiskSpaceProbe {
     }
 }
 
+struct WorkerFirefoxExtensionRemovalDelegate<'a> {
+    vault: &'a std::path::Path,
+    operation_id: &'a str,
+    backup_target: &'a CleanupTarget,
+    now_epoch_seconds: u64,
+}
+
+impl wcleaner_browser::FirefoxExtensionRemovalDelegate
+    for WorkerFirefoxExtensionRemovalDelegate<'_>
+{
+    fn backup_extensions_json(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<wcleaner_browser::FirefoxExtensionJsonBackup, String> {
+        let backup = wcleaner_backup::backup_file_copy(
+            path,
+            self.vault,
+            self.operation_id,
+            self.backup_target,
+            self.now_epoch_seconds,
+        )
+        .map_err(|error| format!("extensions.json backup failed before mutation: {error}"))?;
+        let contents = wcleaner_backup::read_file_copy_backup(self.vault, &backup.backup_id)
+            .map_err(|error| {
+                format!("extensions.json backup verification failed before mutation: {error}")
+            })?;
+        Ok(wcleaner_browser::FirefoxExtensionJsonBackup {
+            backup_id: backup.backup_id,
+            contents,
+        })
+    }
+
+    fn quarantine_payload(&mut self, path: &std::path::Path) -> Result<String, String> {
+        let payload_target = firefox_payload_backup_target(path);
+        wcleaner_backup::quarantine_path_with_security(
+            path,
+            self.vault,
+            self.operation_id,
+            &payload_target,
+            self.now_epoch_seconds,
+            &WorkerDiskSpaceProbe,
+            Some(&wcleaner_windows::WindowsSecurityMetadataIo),
+        )
+        .map(|manifest| manifest.backup_id)
+        .map_err(|error| error.to_string())
+    }
+
+    fn running_firefox_processes(&mut self) -> Result<usize, String> {
+        wcleaner_windows::try_browser_processes_running(&wcleaner_browser::BrowserKind::Firefox)
+            .map(|processes| processes.len())
+    }
+}
+
 static BACKUP_VAULT_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 fn backup_vault_path() -> std::path::PathBuf {
@@ -39,6 +92,12 @@ fn file_target_for_path(path: &str) -> CleanupTarget {
         CleanupTarget::Directory { path: path.into() }
     } else {
         CleanupTarget::File { path: path.into() }
+    }
+}
+
+fn firefox_payload_backup_target(path: &std::path::Path) -> CleanupTarget {
+    CleanupTarget::File {
+        path: path.display().to_string(),
     }
 }
 
@@ -265,6 +324,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::RemoveStartupEntry { .. }
             | PrivilegedOperation::RemoveStartupFolderEntry { .. }
             | PrivilegedOperation::CleanBrowserProfileCategory { .. }
+            | PrivilegedOperation::RemoveFirefoxExtension { .. }
             | PrivilegedOperation::RemoveInstallListing { .. }
             | PrivilegedOperation::RenameInstallListing { .. }
     );
@@ -1464,99 +1524,40 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             extension_id,
             expected_extensions_json_sha256,
         } => (|| -> Result<serde_json::Value, String> {
-            let running = wcleaner_windows::browser_processes_running(
-                &wcleaner_browser::BrowserKind::Firefox,
-            );
-            if !running.is_empty() {
-                return Err(format!(
-                    "firefox is running in {} process(es); close it before extension removal",
-                    running.len()
-                ));
-            }
-            let root = std::path::Path::new(profile_root);
-            let extensions_json_path = root.join("extensions.json");
-            let current_text = std::fs::read_to_string(&extensions_json_path)
-                .map_err(|error| format!("extensions.json unreadable before mutation: {error}"))?;
-            let current_hash = wcleaner_core::approval_fingerprint(current_text.as_bytes());
-            if current_hash != *expected_extensions_json_sha256 {
-                return Err(
-                    "extensions.json changed since approval; removal refused without new review"
-                        .into(),
-                );
-            }
-            let plan = wcleaner_browser::plan_firefox_extension_removal(&current_text, extension_id)?;
-            let backup_target = wcleaner_core::CleanupTarget::FirefoxExtensionRemoval {
-                browser: "firefox".into(),
-                profile_id: String::new(),
-                profile_root: profile_root.clone(),
-                extension_id: extension_id.clone(),
-                expected_extensions_json_sha256: expected_extensions_json_sha256.clone(),
-            };
-            let json_backup = wcleaner_backup::backup_file_copy(
-                &extensions_json_path,
-                &vault,
+            let backup_target = request
+                .plan
+                .targets
+                .iter()
+                .find(|target| {
+                    matches!(
+                        target,
+                        CleanupTarget::FirefoxExtensionRemoval {
+                            profile_root: approved_root,
+                            extension_id: approved_id,
+                            expected_extensions_json_sha256: approved_hash,
+                            ..
+                        } if approved_root.eq_ignore_ascii_case(profile_root)
+                            && approved_id == extension_id
+                            && approved_hash == expected_extensions_json_sha256
+                    )
+                })
+                .ok_or_else(|| {
+                    "approved firefox extension target is missing from the operation plan".to_string()
+                })?;
+            let mut delegate = WorkerFirefoxExtensionRemovalDelegate {
+                vault: &vault,
                 operation_id,
-                &backup_target,
-                request.now_epoch_seconds,
-            )
-            .map_err(|error| format!("extensions.json backup failed before mutation: {error}"))?;
-            let staging = root.join(".wcleaner-extensions.json.tmp");
-            std::fs::write(&staging, &plan.updated_extensions_json)
-                .map_err(|error| format!("failed to stage updated extensions.json: {error}"))?;
-            std::fs::rename(&staging, &extensions_json_path)
-                .map_err(|error| format!("failed to replace extensions.json: {error}"))?;
-            let verify_text = std::fs::read_to_string(&extensions_json_path)
-                .map_err(|error| format!("extensions.json unreadable after mutation: {error}"))?;
-            wcleaner_browser::verify_firefox_extension_removal(
-                &verify_text,
+                backup_target,
+                now_epoch_seconds: request.now_epoch_seconds,
+            };
+            let execution = wcleaner_browser::execute_firefox_extension_removal(
+                std::path::Path::new(profile_root),
                 extension_id,
-                &plan.remaining_extension_ids,
+                expected_extensions_json_sha256,
+                &mut delegate,
             )?;
-            let mut quarantined = Vec::new();
-            let mut payload_warnings = Vec::new();
-            for candidate in
-                wcleaner_browser::firefox_extension_payload_candidates(root, extension_id)
-            {
-                if !candidate.exists() {
-                    continue;
-                }
-                if candidate.parent() != Some(root.join("extensions").as_path()) {
-                    payload_warnings.push(format!(
-                        "refusing payload outside the profile extensions directory: {}",
-                        candidate.display()
-                    ));
-                    continue;
-                }
-                match wcleaner_backup::quarantine_path(
-                    &candidate,
-                    &vault,
-                    operation_id,
-                    &backup_target,
-                    request.now_epoch_seconds,
-                    &WorkerDiskSpaceProbe,
-                ) {
-                    Ok(manifest) => quarantined.push(serde_json::json!({
-                        "path": candidate.display().to_string(),
-                        "backup_id": manifest.backup_id,
-                    })),
-                    Err(error) => payload_warnings.push(format!(
-                        "payload {} was not quarantined: {error}",
-                        candidate.display()
-                    )),
-                }
-            }
             Ok(serde_json::json!({
-                "firefox_extension_removal": {
-                    "extension_id": extension_id,
-                    "profile_root": profile_root,
-                    "removed_from_extensions_json": true,
-                    "other_extensions_unchanged": true,
-                    "extensions_json_copy_backup_id": json_backup.backup_id,
-                    "payload_quarantine": quarantined,
-                    "payload_warnings": payload_warnings,
-                    "sync_note": "Firefox Sync or policy-controlled reinstalls are outside the removal guarantee; review sync state separately",
-                    "reversal": "restore extensions.json from the copy backup and restore quarantined payload files through the backup manager"
-                }
+                "firefox_extension_removal": execution
             }))
         })(),
         PrivilegedOperation::RunMonitoredInstallerCapture { spec, .. } => {
@@ -1925,6 +1926,30 @@ mod tests {
             "unexpected error: {error}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn firefox_payload_backup_targets_do_not_share_backup_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let extensions = temp.path().join("extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        let packed = extensions.join("remove@example.com.xpi");
+        std::fs::write(&packed, b"packed").unwrap();
+        let unpacked = extensions.join("remove@example.com");
+        std::fs::create_dir_all(&unpacked).unwrap();
+
+        let packed_target = firefox_payload_backup_target(&packed);
+        let unpacked_target = firefox_payload_backup_target(&unpacked);
+        assert_ne!(
+            wcleaner_storage::operation_item_key(&packed_target).unwrap(),
+            wcleaner_storage::operation_item_key(&unpacked_target).unwrap()
+        );
+        std::fs::remove_dir_all(&unpacked).unwrap();
+        assert_eq!(
+            wcleaner_storage::operation_item_key(&unpacked_target).unwrap(),
+            wcleaner_storage::operation_item_key(&firefox_payload_backup_target(&unpacked))
+                .unwrap()
+        );
     }
 
     #[test]

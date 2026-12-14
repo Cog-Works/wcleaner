@@ -2169,6 +2169,34 @@ fn execute_privileged_file_targets(
     )?)
 }
 
+fn completed_operation_detail(
+    database: &std::path::Path,
+    operation_id: &str,
+    detail_key: &str,
+) -> Result<Option<serde_json::Value>, anyhow::Error> {
+    let store = wcleaner_storage::ReadOnlyStore::open_existing(database)
+        .map_err(|error| anyhow::anyhow!("operation history unavailable: {error}"))?;
+    let Some(record) = store
+        .operation_history_record(operation_id)
+        .map_err(|error| anyhow::anyhow!("operation history record unavailable: {error}"))?
+    else {
+        return Ok(None);
+    };
+    for item in record.items {
+        if item.state != "completed" {
+            continue;
+        }
+        let payload: serde_json::Value = serde_json::from_str(&item.payload_json)?;
+        if let Some(detail) = payload
+            .get("result")
+            .and_then(|result| result.get(detail_key))
+        {
+            return Ok(Some(detail.clone()));
+        }
+    }
+    Ok(None)
+}
+
 fn windows_privacy_category_definitions() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         ("recent-files", "APPDATA", r"Microsoft\Windows\Recent"),
@@ -7692,7 +7720,7 @@ fn run() -> anyhow::Result<()> {
             let extension = matches[0];
             if extension.browser != wcleaner_browser::BrowserKind::Firefox {
                 return Err(target_invalid(
-                    "only Firefox extension removal is currently supported; Chromium Secure Preferences is tamper-signed and direct editing is unsafe",
+                    "only Firefox extension removal is currently supported; Chromium Secure Preferences is tamper-signed, package-backed Edge uninstall is not implemented, and IE removal is unvalidated",
                 ));
             }
             if extension.managed_or_policy {
@@ -7700,9 +7728,14 @@ fn run() -> anyhow::Result<()> {
                     "extension is managed or policy-controlled; removal is refused",
                 ));
             }
-            let running = wcleaner_windows::browser_processes_running(
+            let running = wcleaner_windows::try_browser_processes_running(
                 &wcleaner_browser::BrowserKind::Firefox,
-            );
+            )
+            .map_err(|error| {
+                blocked_by_state(format!(
+                    "firefox running-process state is unavailable; removal is refused: {error}"
+                ))
+            })?;
             if !running.is_empty() {
                 return Err(blocked_by_state(format!(
                     "firefox is running in {} process(es); close it before extension removal",
@@ -7744,12 +7777,31 @@ fn run() -> anyhow::Result<()> {
                 "firefox-extension-removal",
                 wcleaner_core::AccountScope::CurrentUser,
             )?;
+            let removal_result = match completed_operation_detail(
+                &database,
+                &report.operation_id,
+                "firefox_extension_removal",
+            ) {
+                Ok(Some(detail)) => serde_json::json!({
+                    "status": "recorded",
+                    "detail": detail,
+                }),
+                Ok(None) => serde_json::json!({
+                    "status": "unavailable",
+                    "detail": "no completed firefox_extension_removal worker payload was found in local history"
+                }),
+                Err(error) => serde_json::json!({
+                    "status": "unavailable",
+                    "error": error.to_string(),
+                }),
+            };
             print_operation_output(&serde_json::json!({
                 "stable_id": stable_id,
                 "extension_id": extension.extension_id,
                 "profile_id": extension.profile_id,
                 "profile_isolation": "only the exact approved profile record and payload paths are in scope; other profiles and extensions are unchanged",
                 "execution": report,
+                "removal_result": removal_result,
             }))?;
         }
         Command::Browser {
@@ -7769,8 +7821,21 @@ fn run() -> anyhow::Result<()> {
                 )));
             }
             let extension = matches[0];
-            let running = wcleaner_windows::browser_processes_running(&extension.browser);
+            let removal_assessment = wcleaner_browser::assess_browser_extension_removal(extension);
+            let (running, process_state_error) =
+                match wcleaner_windows::try_browser_processes_running(&extension.browser) {
+                    Ok(running) => (running, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+            let browser_running = if process_state_error.is_some() {
+                None
+            } else {
+                Some(!running.is_empty())
+            };
             let mut blockers = Vec::new();
+            if process_state_error.is_some() {
+                blockers.push("browser-process-state-unavailable");
+            }
             if extension.managed_or_policy {
                 blockers.push("managed-or-policy-controlled");
             }
@@ -7778,8 +7843,8 @@ fn run() -> anyhow::Result<()> {
                 blockers.push("browser-running");
             }
             if matches!(
-                extension.browser,
-                wcleaner_browser::BrowserKind::InternetExplorer
+                removal_assessment.support,
+                wcleaner_browser::BrowserExtensionRemovalSupport::Unsupported
             ) {
                 blockers.push("unsupported-browser");
             }
@@ -7816,7 +7881,9 @@ fn run() -> anyhow::Result<()> {
                     "read_only": true,
                     "mutation_enabled": false,
                     "extension": extension,
-                    "browser_running": !running.is_empty(),
+                    "removal_assessment": removal_assessment,
+                    "browser_running": browser_running,
+                    "browser_process_state_error": process_state_error,
                     "running_process_ids": running.iter().map(|process| process.process_id).collect::<Vec<_>>(),
                     "blockers": blockers,
                     "proposed_scope": {
@@ -11157,6 +11224,62 @@ mod tests {
         let second = cli_cancellation_token().unwrap();
         assert!(!first.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!second.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn completed_operation_detail_extracts_exact_worker_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("history.db");
+        let target = wcleaner_core::CleanupTarget::FirefoxExtensionRemoval {
+            browser: "firefox".into(),
+            profile_id: "profile-one".into(),
+            profile_root: r"C:\Users\Fixture\Firefox\Profiles\profile-one".into(),
+            extension_id: "remove@example.com".into(),
+            expected_extensions_json_sha256: "a".repeat(64),
+        };
+        let plan = wcleaner_core::OperationPlan {
+            id: "op-firefox-extension".into(),
+            module: wcleaner_core::Module::BrowserExtensions,
+            account_scope: wcleaner_core::AccountScope::CurrentUser,
+            scan_intensity: None,
+            targets: vec![target.clone()],
+            requested_by_sid: "S-1-5-18".into(),
+            created_epoch_seconds: 1,
+        };
+        let mut store = wcleaner_storage::Store::open(&database).unwrap();
+        store
+            .record_operation(&plan, wcleaner_storage::OperationState::Running, 1)
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &target,
+                wcleaner_storage::OperationItemState::Completed,
+                &serde_json::json!({
+                    "result": {
+                        "firefox_extension_removal": {
+                            "completion": "uncertain",
+                            "completion_uncertainties": ["injected uncertainty"]
+                        }
+                    }
+                }),
+                2,
+            )
+            .unwrap();
+        drop(store);
+
+        let detail = completed_operation_detail(&database, &plan.id, "firefox_extension_removal")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.get("completion").and_then(serde_json::Value::as_str),
+            Some("uncertain")
+        );
+        assert!(
+            completed_operation_detail(&database, &plan.id, "missing_detail")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

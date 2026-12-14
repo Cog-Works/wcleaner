@@ -1836,20 +1836,41 @@ pub struct RunningProcess {
     pub executable_path: Option<String>,
 }
 
-pub fn enumerate_running_processes() -> Vec<RunningProcess> {
+fn process_snapshot_error_is_end(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32)
+}
+
+pub fn try_enumerate_running_processes() -> Result<Vec<RunningProcess>, String> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp;
+    // SAFETY: the snapshot handle is either invalid and rejected before use or
+    // owned by this function and closed exactly once on every return path. The
+    // PROCESSENTRY32W buffer is correctly sized, outlives each synchronous
+    // ToolHelp call, and is reinitialized before reuse.
     unsafe {
         let snapshot = ToolHelp::CreateToolhelp32Snapshot(ToolHelp::TH32CS_SNAPPROCESS, 0);
-        if snapshot.is_null() {
-            return Vec::new();
+        if snapshot.is_null() || snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "process snapshot failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
+        let close_snapshot = |handle| {
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        };
         let mut processes = Vec::new();
         let mut entry = ToolHelp::PROCESSENTRY32W {
             dwSize: std::mem::size_of::<ToolHelp::PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut has_entry = ToolHelp::Process32FirstW(snapshot, &mut entry) != 0;
-        while has_entry {
+        if ToolHelp::Process32FirstW(snapshot, &mut entry) == 0 {
+            let error = std::io::Error::last_os_error();
+            close_snapshot(snapshot);
+            if process_snapshot_error_is_end(&error) {
+                return Ok(processes);
+            }
+            return Err(format!("process snapshot read failed: {error}"));
+        }
+        loop {
             let end = entry
                 .szExeFile
                 .iter()
@@ -1864,14 +1885,25 @@ pub fn enumerate_running_processes() -> Vec<RunningProcess> {
                 dwSize: std::mem::size_of::<ToolHelp::PROCESSENTRY32W>() as u32,
                 ..Default::default()
             };
-            has_entry = ToolHelp::Process32NextW(snapshot, &mut entry) != 0;
+            if ToolHelp::Process32NextW(snapshot, &mut entry) == 0 {
+                let error = std::io::Error::last_os_error();
+                close_snapshot(snapshot);
+                if process_snapshot_error_is_end(&error) {
+                    return Ok(processes);
+                }
+                return Err(format!("process snapshot iteration failed: {error}"));
+            }
         }
-        windows_sys::Win32::Foundation::CloseHandle(snapshot);
-        processes
     }
 }
 
-pub fn browser_processes_running(browser: &wcleaner_browser::BrowserKind) -> Vec<RunningProcess> {
+pub fn enumerate_running_processes() -> Vec<RunningProcess> {
+    try_enumerate_running_processes().unwrap_or_default()
+}
+
+pub fn try_browser_processes_running(
+    browser: &wcleaner_browser::BrowserKind,
+) -> Result<Vec<RunningProcess>, String> {
     let executable = match browser {
         wcleaner_browser::BrowserKind::Chrome => "chrome.exe",
         wcleaner_browser::BrowserKind::Edge => "msedge.exe",
@@ -1879,10 +1911,14 @@ pub fn browser_processes_running(browser: &wcleaner_browser::BrowserKind) -> Vec
         wcleaner_browser::BrowserKind::Opera => "opera.exe",
         wcleaner_browser::BrowserKind::InternetExplorer => "iexplore.exe",
     };
-    enumerate_running_processes()
+    Ok(try_enumerate_running_processes()?
         .into_iter()
         .filter(|process| process.executable_name.eq_ignore_ascii_case(executable))
-        .collect()
+        .collect())
+}
+
+pub fn browser_processes_running(browser: &wcleaner_browser::BrowserKind) -> Vec<RunningProcess> {
+    try_browser_processes_running(browser).unwrap_or_default()
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -7588,6 +7624,16 @@ mod registry_encoding_tests {
         assert!(
             order_store_app_removal_batch(&entries, std::slice::from_ref(&framework)).is_err(),
             "framework removal alone must reject the installed dependent app"
+        );
+    }
+
+    #[test]
+    fn fallible_process_enumeration_contains_the_current_process() {
+        let processes = try_enumerate_running_processes().unwrap();
+        assert!(
+            processes
+                .iter()
+                .any(|process| process.process_id == std::process::id())
         );
     }
 

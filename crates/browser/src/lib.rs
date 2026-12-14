@@ -1225,6 +1225,102 @@ where
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserExtensionRemovalWorkflow {
+    DirectRemoval,
+    UninstallPlusResidueReview,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserExtensionRemovalSupport {
+    Implemented,
+    RefusedManagedOrPolicy,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BrowserExtensionRemovalAssessment {
+    pub workflow: BrowserExtensionRemovalWorkflow,
+    pub support: BrowserExtensionRemovalSupport,
+    pub reasons: Vec<String>,
+    pub uncertainties: Vec<String>,
+}
+
+pub fn assess_browser_extension_removal(
+    extension: &BrowserExtension,
+) -> BrowserExtensionRemovalAssessment {
+    let workflow = match extension.browser {
+        BrowserKind::Edge => BrowserExtensionRemovalWorkflow::UninstallPlusResidueReview,
+        BrowserKind::Chrome
+        | BrowserKind::Opera
+        | BrowserKind::Firefox
+        | BrowserKind::InternetExplorer => BrowserExtensionRemovalWorkflow::DirectRemoval,
+    };
+    let mut reasons = Vec::new();
+    let mut uncertainties = vec![
+        "browser sync, extension-store policy, or enterprise policy can reinstall an extension outside the local removal guarantee".into(),
+        "browser must remain closed through mutation and post-mutation verification".into(),
+    ];
+    let support = if extension.managed_or_policy {
+        reasons.push(
+            "managed or policy-controlled extensions are never mutated by the removal workflow"
+                .into(),
+        );
+        BrowserExtensionRemovalSupport::RefusedManagedOrPolicy
+    } else {
+        match extension.browser {
+            BrowserKind::Firefox => {
+                if removable_firefox_location(extension.install_location.as_deref()) {
+                    reasons.push("Firefox direct removal is implemented only for profile-owned regular extensions".into());
+                    uncertainties.push(
+                        "extension-settings, extension-preferences, startup-cache, and sync residue require explicit post-removal review".into(),
+                    );
+                    BrowserExtensionRemovalSupport::Implemented
+                } else {
+                    reasons.push(format!(
+                        "Firefox install location {:?} is not profile-owned; direct removal is refused",
+                        extension.install_location
+                    ));
+                    BrowserExtensionRemovalSupport::Unsupported
+                }
+            }
+            BrowserKind::Edge => {
+                reasons.push(
+                    "Edge uses the uninstall-plus-residue-review workflow, but inventory does not yet correlate the extension with a supported Windows package identity or uninstall broker"
+                        .into(),
+                );
+                reasons.push(
+                    "Chromium Secure Preferences is tamper-signed, so direct profile editing is unsafe"
+                        .into(),
+                );
+                BrowserExtensionRemovalSupport::Unsupported
+            }
+            BrowserKind::Chrome | BrowserKind::Opera => {
+                reasons.push(
+                    "Chromium Secure Preferences is tamper-signed and no supported noninteractive browser-native removal flow is implemented"
+                        .into(),
+                );
+                BrowserExtensionRemovalSupport::Unsupported
+            }
+            BrowserKind::InternetExplorer => {
+                reasons.push(
+                    "legacy Internet Explorer COM/registry removal semantics require real IE11 fixture validation before mutation"
+                        .into(),
+                );
+                BrowserExtensionRemovalSupport::Unsupported
+            }
+        }
+    };
+    BrowserExtensionRemovalAssessment {
+        workflow,
+        support,
+        reasons,
+        uncertainties,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct FirefoxExtensionRemovalPlan {
     pub extension_id: String,
     pub removed_entry: serde_json::Value,
@@ -1237,18 +1333,22 @@ pub fn removable_firefox_location(location: Option<&str>) -> bool {
     matches!(location, Some("app-profile"))
 }
 
+fn valid_firefox_extension_id(extension_id: &str) -> bool {
+    !extension_id.is_empty()
+        && extension_id.len() <= 256
+        && !matches!(extension_id, "." | "..")
+        && !extension_id
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+}
+
 pub fn plan_firefox_extension_removal(
     extensions_json_text: &str,
     extension_id: &str,
 ) -> Result<FirefoxExtensionRemovalPlan, String> {
-    if extension_id.is_empty()
-        || extension_id.len() > 256
-        || extension_id
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
-    {
+    if !valid_firefox_extension_id(extension_id) {
         return Err(
-            "extension id is empty, too long, or contains control/separator characters".into(),
+            "extension id is empty, too long, a path component, or contains control/separator characters".into(),
         );
     }
     let mut json: serde_json::Value = serde_json::from_str(extensions_json_text)
@@ -1284,6 +1384,11 @@ pub fn plan_firefox_extension_removal(
             "extensions.json entry {extension_id} is not a regular extension type; removal refused"
         ));
     }
+    if entry.get("isSystem").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(format!(
+            "extension {extension_id} is managed/system-controlled; removal refused"
+        ));
+    }
     let removed_entry = addons.remove(index);
     let remaining_extension_ids = addons
         .iter()
@@ -1307,38 +1412,30 @@ pub fn plan_firefox_extension_removal(
 
 pub fn verify_firefox_extension_removal(
     updated_extensions_json_text: &str,
-    extension_id: &str,
-    expected_remaining_ids: &[String],
+    plan: &FirefoxExtensionRemovalPlan,
 ) -> Result<(), String> {
-    let json: serde_json::Value = serde_json::from_str(updated_extensions_json_text)
+    let actual: serde_json::Value = serde_json::from_str(updated_extensions_json_text)
         .map_err(|error| format!("updated extensions.json is malformed: {error}"))?;
-    let ids = json
+    let expected: serde_json::Value = serde_json::from_str(&plan.updated_extensions_json)
+        .map_err(|error| format!("planned extensions.json is malformed: {error}"))?;
+    let target_still_present = actual
         .get("addons")
         .and_then(serde_json::Value::as_array)
-        .map(|addons| {
-            addons
-                .iter()
-                .filter_map(|addon| {
-                    addon
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string)
-                })
-                .collect::<Vec<_>>()
-        })
-        .ok_or_else(|| "updated extensions.json has no addons array".to_string())?;
-    if ids.iter().any(|id| id == extension_id) {
+        .is_some_and(|addons| {
+            addons.iter().any(|addon| {
+                addon.get("id").and_then(serde_json::Value::as_str)
+                    == Some(plan.extension_id.as_str())
+            })
+        });
+    if target_still_present {
         return Err(format!(
-            "extension {extension_id} is still present after removal"
+            "extension {} is still present after removal",
+            plan.extension_id
         ));
     }
-    let mut actual = ids.clone();
-    let mut expected = expected_remaining_ids.to_vec();
-    actual.sort();
-    expected.sort();
     if actual != expected {
         return Err(
-            "other extensions changed during removal verification; refusing to claim success"
+            "post-removal extensions.json differs from the approved exact result; other extension or browser metadata may have changed"
                 .into(),
         );
     }
@@ -1349,11 +1446,719 @@ pub fn firefox_extension_payload_candidates(
     profile_root: &Path,
     extension_id: &str,
 ) -> Vec<PathBuf> {
+    if !valid_firefox_extension_id(extension_id) {
+        return Vec::new();
+    }
     let extensions_dir = profile_root.join("extensions");
     vec![
         extensions_dir.join(format!("{extension_id}.xpi")),
         extensions_dir.join(extension_id),
     ]
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FirefoxExtensionPayloadCandidates {
+    pub paths: Vec<PathBuf>,
+    pub refused_declared_paths: Vec<String>,
+}
+
+fn path_component_key(component: &std::ffi::OsStr) -> String {
+    let text = component.to_string_lossy();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
+    }
+}
+
+fn lexical_path_components(path: &Path) -> Result<Vec<String>, String> {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                components.push(format!("prefix:{}", path_component_key(prefix.as_os_str())))
+            }
+            Component::RootDir => components.push("root".into()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err("path contains parent traversal".into());
+            }
+            Component::Normal(part) => {
+                components.push(format!("normal:{}", path_component_key(part)));
+            }
+        }
+    }
+    Ok(components)
+}
+
+fn declared_firefox_payload_path(profile_root: &Path, declared: &str) -> Result<PathBuf, String> {
+    if declared.is_empty() || declared.len() > 1024 || declared.chars().any(char::is_control) {
+        return Err(
+            "declared payload path is empty, too long, or contains control characters".into(),
+        );
+    }
+    let declared_path = Path::new(declared);
+    let extensions_dir = profile_root.join("extensions");
+    if declared_path.is_absolute() {
+        let declared_components = lexical_path_components(declared_path)?;
+        let extensions_components = lexical_path_components(&extensions_dir)?;
+        if declared_components.len() != extensions_components.len() + 1
+            || !declared_components.starts_with(&extensions_components)
+        {
+            return Err(
+                "declared payload path is outside the exact profile extensions directory".into(),
+            );
+        }
+        let file_name = declared_path
+            .file_name()
+            .ok_or_else(|| "declared payload path has no file name".to_string())?;
+        return Ok(extensions_dir.join(file_name));
+    }
+
+    let mut normal_components = Vec::new();
+    for component in declared_path.components() {
+        match component {
+            Component::Normal(part) => normal_components.push(part),
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err(
+                    "declared relative payload path contains a root, prefix, or parent traversal"
+                        .into(),
+                );
+            }
+        }
+    }
+    if normal_components.len() == 2 && path_component_key(normal_components[0]) == "extensions" {
+        return Ok(extensions_dir.join(normal_components[1]));
+    }
+    Err("declared relative payload path is not extensions/<name>".into())
+}
+
+pub fn firefox_extension_payload_candidates_for_entry(
+    profile_root: &Path,
+    extension_id: &str,
+    removed_entry: &serde_json::Value,
+) -> FirefoxExtensionPayloadCandidates {
+    let mut paths = firefox_extension_payload_candidates(profile_root, extension_id);
+    let mut refused_declared_paths = Vec::new();
+    if let Some(declared) = removed_entry
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+    {
+        match declared_firefox_payload_path(profile_root, declared) {
+            Ok(path) => {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            Err(error) => refused_declared_paths.push(format!("{declared}: {error}")),
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    FirefoxExtensionPayloadCandidates {
+        paths,
+        refused_declared_paths,
+    }
+}
+
+fn path_presence(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn canonical_identity_key(path: &Path) -> String {
+    let text = path.display().to_string();
+    if !cfg!(windows) {
+        return text;
+    }
+    let mut text = text.replace('/', "\\");
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        text = format!(r"\\{rest}");
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        text = rest.to_string();
+    }
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text.to_lowercase()
+}
+
+fn ensure_unredirected_existing_file(path: &Path, description: &str) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("{description} metadata is unavailable: {error}"))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(format!("{description} is not a real unredirected file"));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("{description} cannot be canonicalized: {error}"))?;
+    if canonical_identity_key(&canonical) != canonical_identity_key(path) {
+        return Err(format!(
+            "{description} is redirected or non-canonical; profile isolation cannot be proven"
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_unredirected_existing_directory(path: &Path, description: &str) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        format!("{description} metadata is unavailable before mutation: {error}")
+    })?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(format!(
+            "{description} is not a real unredirected directory; removal refused"
+        ));
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        format!("{description} cannot be canonicalized before mutation: {error}")
+    })?;
+    if canonical_identity_key(&canonical) != canonical_identity_key(path) {
+        return Err(format!(
+            "{description} is redirected or non-canonical; removal refused to preserve profile isolation"
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_unredirected_firefox_profile(profile_root: &Path) -> Result<(), String> {
+    ensure_unredirected_existing_directory(profile_root, "firefox profile root")?;
+    let extensions_dir = profile_root.join("extensions");
+    match path_presence(&extensions_dir) {
+        Ok(true) => ensure_unredirected_existing_directory(
+            &extensions_dir,
+            "firefox profile extensions directory",
+        ),
+        Ok(false) => Ok(()),
+        Err(error) => Err(format!(
+            "firefox profile extensions directory presence is unavailable before mutation: {error}"
+        )),
+    }
+}
+
+fn ensure_unredirected_payload_candidate(
+    profile_root: &Path,
+    candidate: &Path,
+) -> Result<(), String> {
+    let extensions_dir = profile_root.join("extensions");
+    let canonical_extensions = std::fs::canonicalize(&extensions_dir).map_err(|error| {
+        format!(
+            "profile extensions directory cannot be canonicalized before payload quarantine: {error}"
+        )
+    })?;
+    let canonical_candidate = std::fs::canonicalize(candidate).map_err(|error| {
+        format!(
+            "payload {} cannot be canonicalized before quarantine: {error}",
+            candidate.display()
+        )
+    })?;
+    if canonical_identity_key(&canonical_candidate) != canonical_identity_key(candidate) {
+        return Err(format!(
+            "payload {} is a link, junction, or non-canonical path; quarantine refused",
+            candidate.display()
+        ));
+    }
+    let Some(parent) = canonical_candidate.parent() else {
+        return Err(format!(
+            "payload {} has no parent directory; quarantine refused",
+            candidate.display()
+        ));
+    };
+    if canonical_identity_key(parent) != canonical_identity_key(&canonical_extensions) {
+        return Err(format!(
+            "payload {} resolves outside the exact profile extensions directory; quarantine refused",
+            candidate.display()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct FirefoxExtensionResidueScan {
+    pub remaining_payload_paths: Vec<String>,
+    pub metadata_files_reviewed: Vec<String>,
+    pub metadata_reference_paths: Vec<String>,
+    pub scan_warnings: Vec<String>,
+}
+
+impl FirefoxExtensionResidueScan {
+    pub fn requires_review(&self) -> bool {
+        !self.remaining_payload_paths.is_empty()
+            || !self.metadata_reference_paths.is_empty()
+            || !self.scan_warnings.is_empty()
+    }
+}
+
+fn json_references_extension_id(value: &serde_json::Value, extension_id: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.keys().any(|key| key == extension_id)
+                || map
+                    .values()
+                    .any(|child| json_references_extension_id(child, extension_id))
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|child| json_references_extension_id(child, extension_id)),
+        serde_json::Value::String(text) => text == extension_id,
+        _ => false,
+    }
+}
+
+pub fn scan_firefox_extension_residue(
+    profile_root: &Path,
+    extension_id: &str,
+    payload_candidates: &[PathBuf],
+) -> FirefoxExtensionResidueScan {
+    let mut scan = FirefoxExtensionResidueScan::default();
+    if !valid_firefox_extension_id(extension_id) {
+        scan.scan_warnings
+            .push("extension ID is invalid; residue scan refused".into());
+        return scan;
+    }
+    for candidate in payload_candidates {
+        match path_presence(candidate) {
+            Ok(true) => scan
+                .remaining_payload_paths
+                .push(candidate.display().to_string()),
+            Ok(false) => {}
+            Err(error) => scan
+                .scan_warnings
+                .push(format!("payload presence could not be verified: {error}")),
+        }
+    }
+    for file_name in [
+        "extensions.json",
+        "extension-settings.json",
+        "extension-preferences.json",
+    ] {
+        let path = profile_root.join(file_name);
+        match path_presence(&path) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                scan.scan_warnings.push(format!(
+                    "residue metadata presence could not be verified: {error}"
+                ));
+                continue;
+            }
+        }
+        if let Err(error) = ensure_unredirected_existing_file(&path, "residue metadata file") {
+            scan.scan_warnings.push(error);
+            continue;
+        }
+        scan.metadata_files_reviewed
+            .push(path.display().to_string());
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                scan.scan_warnings.push(format!(
+                    "residue metadata {} is unreadable: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let json = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(json) => json,
+            Err(error) => {
+                scan.scan_warnings.push(format!(
+                    "residue metadata {} is malformed: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if json_references_extension_id(&json, extension_id) {
+            scan.metadata_reference_paths
+                .push(path.display().to_string());
+        }
+    }
+    scan.remaining_payload_paths.sort();
+    scan.metadata_files_reviewed.sort();
+    scan.metadata_reference_paths.sort();
+    scan.scan_warnings.sort();
+    scan
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirefoxExtensionRemovalCompletion {
+    Verified,
+    VerifiedWithResidue,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct FirefoxExtensionRemovalStateEvidence {
+    pub extensions_json_sha256: String,
+    pub extension_ids: Vec<String>,
+    pub target_present: bool,
+    pub payload_paths_present: Vec<String>,
+    pub payload_presence_warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct FirefoxExtensionPayloadQuarantine {
+    pub path: String,
+    pub backup_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct FirefoxExtensionRemovalExecution {
+    pub completion: FirefoxExtensionRemovalCompletion,
+    pub extension_id: String,
+    pub profile_root: String,
+    pub extensions_json_copy_backup_id: String,
+    pub before: FirefoxExtensionRemovalStateEvidence,
+    pub after: Option<FirefoxExtensionRemovalStateEvidence>,
+    pub metadata_removed_verified: bool,
+    pub other_extensions_unchanged: bool,
+    pub verification_error: Option<String>,
+    pub residue_review: FirefoxExtensionResidueScan,
+    pub residue_review_required: bool,
+    pub payload_quarantine: Vec<FirefoxExtensionPayloadQuarantine>,
+    pub refused_payload_paths: Vec<String>,
+    pub running_processes_before: usize,
+    pub running_processes_after: Option<usize>,
+    pub running_processes_after_error: Option<String>,
+    pub completion_uncertainties: Vec<String>,
+    pub explicit_caveats: Vec<String>,
+    pub reversal: String,
+}
+
+pub struct FirefoxExtensionJsonBackup {
+    pub backup_id: String,
+    pub contents: Vec<u8>,
+}
+
+pub trait FirefoxExtensionRemovalDelegate {
+    fn backup_extensions_json(&mut self, path: &Path)
+    -> Result<FirefoxExtensionJsonBackup, String>;
+    fn quarantine_payload(&mut self, path: &Path) -> Result<String, String>;
+    fn running_firefox_processes(&mut self) -> Result<usize, String>;
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = sha2::Sha256::default();
+    sha2::Digest::update(&mut hasher, bytes);
+    sha2::Digest::finalize(hasher)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn firefox_extension_state_evidence(
+    extensions_json_text: &str,
+    extensions_json_sha256: String,
+    extension_id: &str,
+    payload_candidates: &[PathBuf],
+) -> Result<FirefoxExtensionRemovalStateEvidence, String> {
+    let json: serde_json::Value = serde_json::from_str(extensions_json_text)
+        .map_err(|error| format!("extensions.json is malformed: {error}"))?;
+    let addons = json
+        .get("addons")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "extensions.json has no addons array".to_string())?;
+    let extension_ids = addons
+        .iter()
+        .filter_map(|addon| {
+            addon
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect::<Vec<_>>();
+    let target_present = extension_ids.iter().any(|id| id == extension_id);
+    let mut payload_paths_present = Vec::new();
+    let mut payload_presence_warnings = Vec::new();
+    for candidate in payload_candidates {
+        match path_presence(candidate) {
+            Ok(true) => payload_paths_present.push(candidate.display().to_string()),
+            Ok(false) => {}
+            Err(error) => payload_presence_warnings.push(error),
+        }
+    }
+    payload_paths_present.sort();
+    payload_presence_warnings.sort();
+    Ok(FirefoxExtensionRemovalStateEvidence {
+        extensions_json_sha256,
+        extension_ids,
+        target_present,
+        payload_paths_present,
+        payload_presence_warnings,
+    })
+}
+
+fn new_extensions_json_staging(path: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    for attempt in 0..100u32 {
+        let file_name = if attempt == 0 {
+            ".wcleaner-extensions.json.tmp".to_string()
+        } else {
+            format!(".wcleaner-extensions.json.{attempt}.tmp")
+        };
+        let staging = path.with_file_name(file_name);
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((staging, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("failed to open staged extensions.json: {error}"));
+            }
+        }
+    }
+    Err("failed to allocate a unique staged extensions.json path".into())
+}
+
+fn replace_extensions_json(path: &Path, updated_extensions_json: &str) -> Result<(), String> {
+    let permissions = std::fs::metadata(path)
+        .map_err(|error| format!("extensions.json metadata unreadable before mutation: {error}"))?
+        .permissions();
+    let (staging, mut file) = new_extensions_json_staging(path)?;
+    let write_result = (|| -> Result<(), String> {
+        std::io::Write::write_all(&mut file, updated_extensions_json.as_bytes())
+            .map_err(|error| format!("failed to write staged extensions.json: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("failed to flush staged extensions.json: {error}"))?;
+        std::fs::set_permissions(&staging, permissions)
+            .map_err(|error| format!("failed to preserve extensions.json permissions: {error}"))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    std::fs::rename(&staging, path).map_err(|error| {
+        format!("failed to replace extensions.json: {error}; completion is uncertain and the backup must be reviewed")
+    })
+}
+
+pub fn execute_firefox_extension_removal(
+    profile_root: &Path,
+    extension_id: &str,
+    expected_extensions_json_sha256: &str,
+    delegate: &mut dyn FirefoxExtensionRemovalDelegate,
+) -> Result<FirefoxExtensionRemovalExecution, String> {
+    if !profile_root.is_absolute() {
+        return Err("firefox profile root must be an absolute path; removal refused".into());
+    }
+    ensure_unredirected_firefox_profile(profile_root)?;
+    let running_before = delegate.running_firefox_processes().map_err(|error| {
+        format!(
+            "firefox running-process state is unavailable before mutation; removal refused: {error}"
+        )
+    })?;
+    if running_before > 0 {
+        return Err(format!(
+            "firefox is running in {running_before} process(es); close it before extension removal"
+        ));
+    }
+    let extensions_json_path = profile_root.join("extensions.json");
+    ensure_unredirected_existing_file(&extensions_json_path, "extensions.json")?;
+    let before_bytes = std::fs::read(&extensions_json_path)
+        .map_err(|error| format!("extensions.json unreadable before mutation: {error}"))?;
+    let before_hash = sha256_hex(&before_bytes);
+    if before_hash != expected_extensions_json_sha256 {
+        return Err(
+            "extensions.json changed since approval; removal refused without new review".into(),
+        );
+    }
+    let before_text = String::from_utf8(before_bytes)
+        .map_err(|error| format!("extensions.json is not valid UTF-8: {error}"))?;
+    let plan = plan_firefox_extension_removal(&before_text, extension_id)?;
+    let candidates = firefox_extension_payload_candidates_for_entry(
+        profile_root,
+        extension_id,
+        &plan.removed_entry,
+    );
+    let before = firefox_extension_state_evidence(
+        &before_text,
+        before_hash.clone(),
+        extension_id,
+        &candidates.paths,
+    )?;
+    for candidate in &candidates.paths {
+        let present = path_presence(candidate).map_err(|error| {
+            format!(
+                "payload {} presence is unavailable before mutation: {error}",
+                candidate.display()
+            )
+        })?;
+        if present {
+            ensure_unredirected_payload_candidate(profile_root, candidate)?;
+        }
+    }
+    let backup = delegate.backup_extensions_json(&extensions_json_path)?;
+    if sha256_hex(&backup.contents) != before_hash {
+        return Err(
+            "extensions.json backup bytes do not match the approved pre-mutation state; mutation refused"
+                .into(),
+        );
+    }
+    let backup_id = backup.backup_id;
+    replace_extensions_json(&extensions_json_path, &plan.updated_extensions_json).map_err(
+        |error| {
+            format!(
+                "{error}; extensions.json copy backup {backup_id} must be reviewed before retrying"
+            )
+        },
+    )?;
+
+    let mut payload_warnings = Vec::new();
+    let mut payload_quarantine = Vec::new();
+    for candidate in &candidates.paths {
+        match path_presence(candidate) {
+            Ok(true) => {
+                if let Err(error) = ensure_unredirected_payload_candidate(profile_root, candidate) {
+                    payload_warnings.push(error);
+                    continue;
+                }
+                match delegate.quarantine_payload(candidate) {
+                    Ok(payload_backup_id) => {
+                        payload_quarantine.push(FirefoxExtensionPayloadQuarantine {
+                            path: candidate.display().to_string(),
+                            backup_id: payload_backup_id,
+                        })
+                    }
+                    Err(error) => payload_warnings.push(format!(
+                        "payload {} was not quarantined: {error}",
+                        candidate.display()
+                    )),
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                payload_warnings.push(format!("payload presence could not be verified: {error}"))
+            }
+        }
+    }
+
+    let (running_after, running_processes_after_error) = match delegate.running_firefox_processes()
+    {
+        Ok(count) => (Some(count), None),
+        Err(error) => (None, Some(error)),
+    };
+    let mut residue_review =
+        scan_firefox_extension_residue(profile_root, extension_id, &candidates.paths);
+    residue_review.scan_warnings.extend(payload_warnings);
+    residue_review.scan_warnings.sort();
+    residue_review.scan_warnings.dedup();
+
+    let mut after = None;
+    let mut verification_error = None;
+    let mut metadata_removed_verified = false;
+    match std::fs::read(&extensions_json_path) {
+        Ok(after_bytes) => {
+            let after_hash = sha256_hex(&after_bytes);
+            match String::from_utf8(after_bytes) {
+                Ok(after_text) => {
+                    match firefox_extension_state_evidence(
+                        &after_text,
+                        after_hash,
+                        extension_id,
+                        &candidates.paths,
+                    ) {
+                        Ok(state) => after = Some(state),
+                        Err(error) => {
+                            verification_error = Some(format!(
+                                "post-removal state evidence is unavailable: {error}"
+                            ));
+                        }
+                    }
+                    match verify_firefox_extension_removal(&after_text, &plan) {
+                        Ok(()) => metadata_removed_verified = true,
+                        Err(error) => verification_error = Some(error),
+                    }
+                }
+                Err(error) => {
+                    verification_error = Some(format!(
+                        "post-removal extensions.json is not valid UTF-8: {error}"
+                    ));
+                }
+            }
+        }
+        Err(error) => {
+            verification_error = Some(format!(
+                "extensions.json unreadable after mutation: {error}"
+            ));
+        }
+    }
+
+    let mut completion_uncertainties = Vec::new();
+    if let Some(count) = running_after.filter(|count| *count > 0) {
+        completion_uncertainties.push(format!(
+            "firefox started or was still running during removal in {count} process(es); browser rewrite or sync state could not be ruled out"
+        ));
+    }
+    if let Some(error) = &running_processes_after_error {
+        completion_uncertainties.push(format!(
+            "firefox running-process state could not be verified after removal: {error}"
+        ));
+    }
+    if let Some(error) = &verification_error {
+        completion_uncertainties.push(format!(
+            "post-removal extensions.json verification failed: {error}"
+        ));
+    }
+    if !residue_review.remaining_payload_paths.is_empty() {
+        completion_uncertainties.push(
+            "payload residue remains under the approved profile extensions directory after quarantine".into(),
+        );
+    }
+    if !residue_review.scan_warnings.is_empty() {
+        completion_uncertainties
+            .push("one or more payload or residue checks could not be fully verified".into());
+    }
+    let payload_presence_incomplete = !before.payload_presence_warnings.is_empty()
+        || after
+            .as_ref()
+            .is_some_and(|state| !state.payload_presence_warnings.is_empty());
+    if payload_presence_incomplete {
+        completion_uncertainties
+            .push("payload presence evidence was incomplete before or after removal".into());
+    }
+    completion_uncertainties.sort();
+    completion_uncertainties.dedup();
+    let residue_review_required = !residue_review.metadata_reference_paths.is_empty()
+        || !candidates.refused_declared_paths.is_empty();
+    let completion = if !completion_uncertainties.is_empty() {
+        FirefoxExtensionRemovalCompletion::Uncertain
+    } else if residue_review_required {
+        FirefoxExtensionRemovalCompletion::VerifiedWithResidue
+    } else {
+        FirefoxExtensionRemovalCompletion::Verified
+    };
+    Ok(FirefoxExtensionRemovalExecution {
+        completion,
+        extension_id: extension_id.into(),
+        profile_root: profile_root.display().to_string(),
+        extensions_json_copy_backup_id: backup_id,
+        before,
+        after,
+        metadata_removed_verified,
+        other_extensions_unchanged: metadata_removed_verified,
+        verification_error,
+        residue_review,
+        residue_review_required,
+        payload_quarantine,
+        refused_payload_paths: candidates.refused_declared_paths,
+        running_processes_before: running_before,
+        running_processes_after: running_after,
+        running_processes_after_error,
+        completion_uncertainties,
+        explicit_caveats: vec![
+            "Firefox Sync or enterprise policy can reinstall the extension; synchronized state is outside this local removal guarantee".into(),
+            "addonStartup.json.lz4 and prefs.js are not interpreted; residue review covers extensions.json, extension-settings.json, extension-preferences.json, and exact payload paths only".into(),
+            "this is Firefox direct profile removal, not a browser-native uninstall plus residue-review workflow".into(),
+        ],
+        reversal: "restore extensions.json from the copy backup and restore quarantined payload files through the backup manager".into(),
+    })
 }
 
 #[cfg(test)]
@@ -1373,12 +2178,7 @@ mod tests {
         assert_eq!(plan.addon_count_before, 3);
         assert!(!plan.updated_extensions_json.contains("remove@example.com"));
         assert!(plan.updated_extensions_json.contains("keep@example.com"));
-        verify_firefox_extension_removal(
-            &plan.updated_extensions_json,
-            "remove@example.com",
-            &plan.remaining_extension_ids,
-        )
-        .unwrap();
+        verify_firefox_extension_removal(&plan.updated_extensions_json, &plan).unwrap();
         assert!(plan_firefox_extension_removal(&fixture, "missing@example.com").is_err());
         let system_only = serde_json::json!({"addons":[{"id":"system@example.com","type":"extension","location":"app-system-defaults"}]}).to_string();
         let refused = plan_firefox_extension_removal(&system_only, "system@example.com");
@@ -1388,26 +2188,876 @@ mod tests {
         let tampered = plan
             .updated_extensions_json
             .replace("keep@example.com", "swapped@example.com");
-        assert!(
-            verify_firefox_extension_removal(
-                &tampered,
-                "remove@example.com",
-                &plan.remaining_extension_ids
-            )
-            .is_err()
-        );
+        assert!(verify_firefox_extension_removal(&tampered, &plan).is_err());
         let still_present = fixture.clone();
-        assert!(
-            verify_firefox_extension_removal(
-                &still_present,
-                "remove@example.com",
-                &plan.remaining_extension_ids
-            )
-            .is_err()
-        );
+        assert!(verify_firefox_extension_removal(&still_present, &plan).is_err());
     }
 
     use super::*;
+
+    struct TestFirefoxRemovalDelegate {
+        backup_root: PathBuf,
+        backup_calls: usize,
+        payload_backup_count: usize,
+        running_counts: std::collections::VecDeque<usize>,
+        running_call_count: usize,
+        fail_running_calls: std::collections::BTreeSet<usize>,
+        fail_backup: bool,
+        corrupt_backup_bytes: bool,
+        fail_payload: bool,
+        tamper_extensions_json: Option<String>,
+    }
+
+    impl TestFirefoxRemovalDelegate {
+        fn new(backup_root: PathBuf, running_counts: impl IntoIterator<Item = usize>) -> Self {
+            Self {
+                backup_root,
+                backup_calls: 0,
+                payload_backup_count: 0,
+                running_counts: running_counts.into_iter().collect(),
+                running_call_count: 0,
+                fail_running_calls: std::collections::BTreeSet::new(),
+                fail_backup: false,
+                corrupt_backup_bytes: false,
+                fail_payload: false,
+                tamper_extensions_json: None,
+            }
+        }
+    }
+
+    impl FirefoxExtensionRemovalDelegate for TestFirefoxRemovalDelegate {
+        fn backup_extensions_json(
+            &mut self,
+            path: &Path,
+        ) -> Result<FirefoxExtensionJsonBackup, String> {
+            if self.fail_backup {
+                return Err("injected backup failure".into());
+            }
+            self.backup_calls += 1;
+            std::fs::create_dir_all(&self.backup_root).map_err(|error| error.to_string())?;
+            let destination = self.backup_root.join("extensions.json.copy");
+            std::fs::copy(path, &destination).map_err(|error| error.to_string())?;
+            let mut contents = std::fs::read(&destination).map_err(|error| error.to_string())?;
+            if self.corrupt_backup_bytes {
+                contents = b"corrupt backup bytes".to_vec();
+            }
+            Ok(FirefoxExtensionJsonBackup {
+                backup_id: "test-extensions-json-copy".into(),
+                contents,
+            })
+        }
+
+        fn quarantine_payload(&mut self, path: &Path) -> Result<String, String> {
+            if self.fail_payload {
+                return Err("injected payload quarantine failure".into());
+            }
+            if let Some(tampered) = &self.tamper_extensions_json {
+                let profile_root = path
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or_else(|| "test payload path has no profile root".to_string())?;
+                std::fs::write(profile_root.join("extensions.json"), tampered)
+                    .map_err(|error| error.to_string())?;
+            }
+            self.payload_backup_count += 1;
+            let backup_id = format!("test-payload-backup-{}", self.payload_backup_count);
+            let destination = self.backup_root.join(&backup_id);
+            std::fs::create_dir_all(&self.backup_root).map_err(|error| error.to_string())?;
+            if path.is_dir() {
+                copy_test_tree(path, &destination)?;
+                std::fs::remove_dir_all(path).map_err(|error| error.to_string())?;
+            } else {
+                std::fs::copy(path, &destination).map_err(|error| error.to_string())?;
+                std::fs::remove_file(path).map_err(|error| error.to_string())?;
+            }
+            Ok(backup_id)
+        }
+
+        fn running_firefox_processes(&mut self) -> Result<usize, String> {
+            self.running_call_count += 1;
+            if self.fail_running_calls.contains(&self.running_call_count) {
+                return Err("injected process enumeration failure".into());
+            }
+            Ok(self.running_counts.pop_front().unwrap_or(0))
+        }
+    }
+
+    fn copy_test_tree(source: &Path, destination: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(destination).map_err(|error| error.to_string())?;
+        for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let target = destination.join(entry.file_name());
+            if entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_dir()
+            {
+                copy_test_tree(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), target).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn firefox_fixture_text(declared_target_path: Option<String>) -> String {
+        let mut target = serde_json::json!({
+            "id":"remove@example.com",
+            "type":"extension",
+            "location":"app-profile",
+            "active":true,
+            "defaultLocale":{"name":"Remove Me","version":"1.0"}
+        });
+        if let Some(path) = declared_target_path {
+            target
+                .as_object_mut()
+                .unwrap()
+                .insert("path".into(), serde_json::Value::String(path));
+        }
+        serde_json::json!({
+            "schemaVersion": 35,
+            "addons": [
+                {
+                    "id":"control@example.com",
+                    "type":"extension",
+                    "location":"app-profile",
+                    "active":true,
+                    "defaultLocale":{"name":"Control","version":"2.0"},
+                    "customState":{"nested":[1,2,3],"flag":true}
+                },
+                target,
+                {
+                    "id":"system@example.com",
+                    "type":"extension",
+                    "location":"app-profile",
+                    "isSystem":true,
+                    "active":true,
+                    "defaultLocale":{"name":"Managed Control","version":"3.0"}
+                }
+            ],
+            "otherBrowserState":{"schema":"unchanged","values":["a","b"]}
+        })
+        .to_string()
+    }
+
+    fn write_firefox_profile(root: &Path, declared_target_path: Option<String>) -> String {
+        let extensions_dir = root.join("extensions");
+        std::fs::create_dir_all(&extensions_dir).unwrap();
+        let text = firefox_fixture_text(declared_target_path);
+        std::fs::write(root.join("extensions.json"), &text).unwrap();
+        std::fs::write(
+            extensions_dir.join("remove@example.com.xpi"),
+            b"target payload",
+        )
+        .unwrap();
+        std::fs::write(
+            extensions_dir.join("control@example.com.xpi"),
+            b"control payload",
+        )
+        .unwrap();
+        text
+    }
+
+    fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn visit(
+            root: &Path,
+            current: &Path,
+            output: &mut std::collections::BTreeMap<String, Vec<u8>>,
+        ) {
+            for entry in std::fs::read_dir(current).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    visit(root, &path, output);
+                } else {
+                    output.insert(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/"),
+                        std::fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut output = std::collections::BTreeMap::new();
+        visit(root, root, &mut output);
+        output
+    }
+
+    #[test]
+    fn removal_assessment_separates_direct_removal_uninstall_residue_and_policy_refusal() {
+        let record =
+            |browser: BrowserKind, managed: bool, location: Option<&str>| BrowserExtension {
+                stable_id: "browser|profile|extension".into(),
+                browser,
+                profile_id: "profile".into(),
+                profile_name: None,
+                extension_id: "extension".into(),
+                name: None,
+                version: None,
+                enabled: true,
+                managed_or_policy: managed,
+                install_location: location.map(str::to_string),
+                path: None,
+            };
+        let firefox = assess_browser_extension_removal(&record(
+            BrowserKind::Firefox,
+            false,
+            Some("app-profile"),
+        ));
+        assert_eq!(
+            firefox.workflow,
+            BrowserExtensionRemovalWorkflow::DirectRemoval
+        );
+        assert_eq!(firefox.support, BrowserExtensionRemovalSupport::Implemented);
+
+        let managed = assess_browser_extension_removal(&record(
+            BrowserKind::Firefox,
+            true,
+            Some("app-profile"),
+        ));
+        assert_eq!(
+            managed.support,
+            BrowserExtensionRemovalSupport::RefusedManagedOrPolicy
+        );
+
+        let edge = assess_browser_extension_removal(&record(BrowserKind::Edge, false, Some("1")));
+        assert_eq!(
+            edge.workflow,
+            BrowserExtensionRemovalWorkflow::UninstallPlusResidueReview
+        );
+        assert_eq!(edge.support, BrowserExtensionRemovalSupport::Unsupported);
+
+        let chrome =
+            assess_browser_extension_removal(&record(BrowserKind::Chrome, false, Some("1")));
+        assert_eq!(
+            chrome.workflow,
+            BrowserExtensionRemovalWorkflow::DirectRemoval
+        );
+        assert_eq!(chrome.support, BrowserExtensionRemovalSupport::Unsupported);
+    }
+
+    #[test]
+    fn firefox_removal_execution_verifies_exact_profile_isolation_and_before_after_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected_profile = temp.path().join("profile-a");
+        let other_profile = temp.path().join("profile-b");
+        let selected_text = write_firefox_profile(&selected_profile, None);
+        write_firefox_profile(&other_profile, None);
+        let inventory = inventory_browser_profiles(&[
+            BrowserProfileRoot {
+                browser: BrowserKind::Firefox,
+                profile_id: "profile-a".into(),
+                profile_name: Some("Same display name".into()),
+                root: selected_profile.clone(),
+            },
+            BrowserProfileRoot {
+                browser: BrowserKind::Firefox,
+                profile_id: "profile-b".into(),
+                profile_name: Some("Same display name".into()),
+                root: other_profile.clone(),
+            },
+        ]);
+        assert!(inventory.issues.is_empty());
+        let selected_record = inventory
+            .extensions
+            .iter()
+            .find(|extension| {
+                extension.profile_id == "profile-a"
+                    && extension.extension_id == "remove@example.com"
+            })
+            .unwrap();
+        let other_record = inventory
+            .extensions
+            .iter()
+            .find(|extension| {
+                extension.profile_id == "profile-b"
+                    && extension.extension_id == "remove@example.com"
+            })
+            .unwrap();
+        assert_ne!(selected_record.stable_id, other_record.stable_id);
+        assert_eq!(
+            selected_record.profile_name.as_deref(),
+            Some("Same display name")
+        );
+        assert_eq!(
+            other_record.profile_name.as_deref(),
+            Some("Same display name")
+        );
+        let other_before = tree_snapshot(&other_profile);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let outcome = execute_firefox_extension_removal(
+            &selected_profile,
+            "remove@example.com",
+            &sha256_hex(selected_text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome.completion,
+            FirefoxExtensionRemovalCompletion::Verified
+        );
+        assert_eq!(
+            serde_json::to_value(&outcome.completion).unwrap(),
+            serde_json::json!("verified")
+        );
+        assert!(outcome.metadata_removed_verified);
+        assert!(outcome.other_extensions_unchanged);
+        assert_eq!(outcome.verification_error, None);
+        assert!(outcome.completion_uncertainties.is_empty());
+        assert!(outcome.before.target_present);
+        assert_eq!(
+            outcome.after.as_ref().map(|state| state.target_present),
+            Some(false)
+        );
+        assert_ne!(
+            outcome.before.extensions_json_sha256,
+            outcome
+                .after
+                .as_ref()
+                .map(|state| state.extensions_json_sha256.as_str())
+                .unwrap_or_default()
+        );
+        assert_eq!(outcome.payload_quarantine.len(), 1);
+        assert!(!outcome.residue_review.requires_review());
+        assert_eq!(
+            std::fs::read(temp.path().join("vault").join("extensions.json.copy")).unwrap(),
+            selected_text.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join("vault").join("test-payload-backup-1")).unwrap(),
+            b"target payload"
+        );
+        assert!(
+            !selected_profile
+                .join("extensions")
+                .join("remove@example.com.xpi")
+                .exists()
+        );
+        assert!(
+            selected_profile
+                .join("extensions")
+                .join("control@example.com.xpi")
+                .exists()
+        );
+        assert_eq!(tree_snapshot(&other_profile), other_before);
+
+        let after_text = std::fs::read_to_string(selected_profile.join("extensions.json")).unwrap();
+        let plan = plan_firefox_extension_removal(&selected_text, "remove@example.com").unwrap();
+        verify_firefox_extension_removal(&after_text, &plan).unwrap();
+        assert_eq!(
+            plan.remaining_extension_ids,
+            vec!["control@example.com", "system@example.com"]
+        );
+        assert!(
+            outcome
+                .explicit_caveats
+                .iter()
+                .any(|caveat| caveat.contains("Firefox Sync"))
+        );
+    }
+
+    #[test]
+    fn firefox_removal_quarantines_both_packed_and_unpacked_payload_forms() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let text = write_firefox_profile(&profile, None);
+        let unpacked = profile.join("extensions").join("remove@example.com");
+        std::fs::create_dir_all(&unpacked).unwrap();
+        std::fs::write(unpacked.join("manifest.json"), b"unpacked manifest").unwrap();
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+
+        let outcome = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome.completion,
+            FirefoxExtensionRemovalCompletion::Verified
+        );
+        assert_eq!(outcome.payload_quarantine.len(), 2);
+        assert!(
+            !profile
+                .join("extensions")
+                .join("remove@example.com.xpi")
+                .exists()
+        );
+        assert!(!unpacked.exists());
+        assert!(
+            profile
+                .join("extensions")
+                .join("control@example.com.xpi")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn firefox_removal_refuses_noncanonical_or_redirected_profile_before_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let text = write_firefox_profile(&profile, None);
+        let original_tree = tree_snapshot(&profile);
+        let noncanonical = temp.path().join("profile").join("..").join("profile");
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+
+        let error = execute_firefox_extension_removal(
+            &noncanonical,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("redirected or non-canonical"));
+        assert_eq!(tree_snapshot(&profile), original_tree);
+        assert_eq!(delegate.backup_calls, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firefox_removal_refuses_redirected_payload_before_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let text = write_firefox_profile(&profile, None);
+        let outside = temp.path().join("outside-payload.xpi");
+        std::fs::write(&outside, b"outside payload").unwrap();
+        let payload_link = profile.join("extensions").join("remove@example.com.xpi");
+        std::fs::remove_file(&payload_link).unwrap();
+        std::os::unix::fs::symlink(&outside, &payload_link).unwrap();
+        let original_tree = tree_snapshot(&profile);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+
+        let error = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("link, junction, or non-canonical"));
+        assert_eq!(tree_snapshot(&profile), original_tree);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside payload");
+        assert_eq!(delegate.backup_calls, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firefox_removal_refuses_redirected_extensions_json_before_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let text = write_firefox_profile(&profile, None);
+        let outside = temp.path().join("outside-extensions.json");
+        std::fs::write(&outside, &text).unwrap();
+        let metadata_link = profile.join("extensions.json");
+        std::fs::remove_file(&metadata_link).unwrap();
+        std::os::unix::fs::symlink(&outside, &metadata_link).unwrap();
+        let original_tree = tree_snapshot(&profile);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+
+        let error = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("extensions.json"));
+        assert!(error.contains("unredirected") || error.contains("non-canonical"));
+        assert_eq!(tree_snapshot(&profile), original_tree);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), text);
+        assert_eq!(delegate.backup_calls, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firefox_staging_file_is_created_without_following_a_preexisting_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let text = write_firefox_profile(&profile, None);
+        let outside = temp.path().join("outside-staging-target.json");
+        std::fs::write(&outside, b"outside must survive").unwrap();
+        std::os::unix::fs::symlink(&outside, profile.join(".wcleaner-extensions.json.tmp"))
+            .unwrap();
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+
+        let outcome = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome.completion,
+            FirefoxExtensionRemovalCompletion::Verified
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside must survive");
+        assert!(
+            std::fs::symlink_metadata(profile.join(".wcleaner-extensions.json.tmp"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn firefox_removal_refuses_managed_targets_before_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(profile.join("extensions")).unwrap();
+        let text = serde_json::json!({
+            "schemaVersion":35,
+            "addons":[{"id":"managed@example.com","type":"extension","location":"app-profile","isSystem":true}]
+        })
+        .to_string();
+        std::fs::write(profile.join("extensions.json"), &text).unwrap();
+        std::fs::write(
+            profile.join("extensions").join("managed@example.com.xpi"),
+            b"managed payload",
+        )
+        .unwrap();
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let error = execute_firefox_extension_removal(
+            &profile,
+            "managed@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap_err();
+        assert!(error.contains("managed/system-controlled"));
+        assert_eq!(
+            std::fs::read_to_string(profile.join("extensions.json")).unwrap(),
+            text
+        );
+        assert!(
+            profile
+                .join("extensions")
+                .join("managed@example.com.xpi")
+                .exists()
+        );
+        assert_eq!(delegate.backup_calls, 0);
+    }
+
+    #[test]
+    fn firefox_removal_rejects_changed_hash_backup_failure_and_traversal_ids_before_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let text = write_firefox_profile(&profile, None);
+        let original_tree = tree_snapshot(&profile);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let changed = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(b"wrong"),
+            &mut delegate,
+        )
+        .unwrap_err();
+        assert!(changed.contains("changed since approval"));
+        assert_eq!(tree_snapshot(&profile), original_tree);
+        assert_eq!(delegate.backup_calls, 0);
+
+        let traversal = execute_firefox_extension_removal(
+            &profile,
+            "..",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap_err();
+        assert!(traversal.contains("path component"));
+        assert_eq!(tree_snapshot(&profile), original_tree);
+        assert_eq!(delegate.backup_calls, 0);
+
+        delegate.fail_backup = true;
+        delegate.running_counts.extend([0, 0]);
+        let backup_failure = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap_err();
+        assert!(backup_failure.contains("injected backup failure"));
+        assert_eq!(tree_snapshot(&profile), original_tree);
+
+        delegate.fail_backup = false;
+        delegate.corrupt_backup_bytes = true;
+        delegate.running_counts.extend([0, 0]);
+        let backup_mismatch = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap_err();
+        assert!(backup_mismatch.contains("backup bytes do not match"));
+        assert_eq!(tree_snapshot(&profile), original_tree);
+    }
+
+    #[test]
+    fn firefox_payload_quarantine_failure_is_reported_as_uncertain_not_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let text = write_firefox_profile(&profile, None);
+        let original_tree = tree_snapshot(&profile);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        delegate.fail_payload = true;
+        let outcome = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.completion,
+            FirefoxExtensionRemovalCompletion::Uncertain
+        );
+        assert!(outcome.metadata_removed_verified);
+        assert!(
+            outcome
+                .completion_uncertainties
+                .iter()
+                .any(|uncertainty| uncertainty.contains("payload residue remains"))
+        );
+        assert!(
+            outcome
+                .residue_review
+                .scan_warnings
+                .iter()
+                .any(|warning| warning.contains("injected payload quarantine failure"))
+        );
+        assert!(
+            profile
+                .join("extensions")
+                .join("remove@example.com.xpi")
+                .exists()
+        );
+
+        let backup_bytes =
+            std::fs::read(temp.path().join("vault").join("extensions.json.copy")).unwrap();
+        std::fs::write(profile.join("extensions.json"), backup_bytes).unwrap();
+        assert_eq!(tree_snapshot(&profile), original_tree);
+    }
+
+    #[test]
+    fn firefox_extension_metadata_references_are_reported_for_separate_residue_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let text = write_firefox_profile(&profile, None);
+        let preferences = serde_json::json!({
+            "remove@example.com":{"permissions":["internal:privateBrowsingAllowed"],"origins":[]},
+            "control@example.com":{"permissions":[],"origins":[]}
+        })
+        .to_string();
+        let settings = serde_json::json!({
+            "prefs":{
+                "browser.uiCustomization.state":{
+                    "precedenceList":[{"id":"remove@example.com","value":"removed"}],
+                    "other":{"id":"control@example.com","value":"kept"}
+                }
+            }
+        })
+        .to_string();
+        std::fs::write(profile.join("extension-preferences.json"), &preferences).unwrap();
+        std::fs::write(profile.join("extension-settings.json"), &settings).unwrap();
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        let outcome = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.completion,
+            FirefoxExtensionRemovalCompletion::VerifiedWithResidue
+        );
+        assert!(outcome.metadata_removed_verified);
+        assert!(outcome.completion_uncertainties.is_empty());
+        assert!(outcome.residue_review_required);
+        assert_eq!(outcome.residue_review.metadata_reference_paths.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(profile.join("extension-preferences.json")).unwrap(),
+            preferences
+        );
+        assert_eq!(
+            std::fs::read_to_string(profile.join("extension-settings.json")).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn firefox_post_mutation_tampering_is_uncertain_and_not_reported_as_verified() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let text = write_firefox_profile(&profile, None);
+        let tampered = serde_json::json!({
+            "schemaVersion":35,
+            "addons":[{"id":"swapped@example.com","type":"extension","location":"app-profile"}],
+            "otherBrowserState":{"schema":"changed"}
+        })
+        .to_string();
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 0]);
+        delegate.tamper_extensions_json = Some(tampered);
+        let outcome = execute_firefox_extension_removal(
+            &profile,
+            "remove@example.com",
+            &sha256_hex(text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.completion,
+            FirefoxExtensionRemovalCompletion::Uncertain
+        );
+        assert!(!outcome.metadata_removed_verified);
+        assert!(
+            outcome
+                .verification_error
+                .as_deref()
+                .is_some_and(|error| error.contains("differs from the approved exact result"))
+        );
+        assert!(
+            outcome
+                .completion_uncertainties
+                .iter()
+                .any(|uncertainty| uncertainty.contains("verification failed"))
+        );
+    }
+
+    #[test]
+    fn firefox_running_browser_blocks_or_marks_completion_uncertain() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocked_profile = temp.path().join("blocked");
+        let blocked_text = write_firefox_profile(&blocked_profile, None);
+        let blocked_before = tree_snapshot(&blocked_profile);
+        let mut blocked_delegate =
+            TestFirefoxRemovalDelegate::new(temp.path().join("vault-blocked"), [1]);
+        let error = execute_firefox_extension_removal(
+            &blocked_profile,
+            "remove@example.com",
+            &sha256_hex(blocked_text.as_bytes()),
+            &mut blocked_delegate,
+        )
+        .unwrap_err();
+        assert!(error.contains("firefox is running"));
+        assert_eq!(tree_snapshot(&blocked_profile), blocked_before);
+
+        let uncertain_profile = temp.path().join("uncertain");
+        let uncertain_text = write_firefox_profile(&uncertain_profile, None);
+        let mut delegate = TestFirefoxRemovalDelegate::new(temp.path().join("vault"), [0, 2]);
+        let outcome = execute_firefox_extension_removal(
+            &uncertain_profile,
+            "remove@example.com",
+            &sha256_hex(uncertain_text.as_bytes()),
+            &mut delegate,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.completion,
+            FirefoxExtensionRemovalCompletion::Uncertain
+        );
+        assert_eq!(outcome.running_processes_after, Some(2));
+        assert!(
+            outcome
+                .completion_uncertainties
+                .iter()
+                .any(|uncertainty| uncertainty.contains("firefox started or was still running"))
+        );
+
+        let unavailable_before_profile = temp.path().join("unavailable-before");
+        let unavailable_before_text = write_firefox_profile(&unavailable_before_profile, None);
+        let unavailable_before_tree = tree_snapshot(&unavailable_before_profile);
+        let mut unavailable_before_delegate =
+            TestFirefoxRemovalDelegate::new(temp.path().join("vault-unavailable-before"), [0, 0]);
+        unavailable_before_delegate.fail_running_calls.insert(1);
+        let error = execute_firefox_extension_removal(
+            &unavailable_before_profile,
+            "remove@example.com",
+            &sha256_hex(unavailable_before_text.as_bytes()),
+            &mut unavailable_before_delegate,
+        )
+        .unwrap_err();
+        assert!(error.contains("running-process state is unavailable before mutation"));
+        assert_eq!(
+            tree_snapshot(&unavailable_before_profile),
+            unavailable_before_tree
+        );
+
+        let unavailable_after_profile = temp.path().join("unavailable-after");
+        let unavailable_after_text = write_firefox_profile(&unavailable_after_profile, None);
+        let mut unavailable_after_delegate =
+            TestFirefoxRemovalDelegate::new(temp.path().join("vault-unavailable-after"), [0, 0]);
+        unavailable_after_delegate.fail_running_calls.insert(2);
+        let outcome = execute_firefox_extension_removal(
+            &unavailable_after_profile,
+            "remove@example.com",
+            &sha256_hex(unavailable_after_text.as_bytes()),
+            &mut unavailable_after_delegate,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.completion,
+            FirefoxExtensionRemovalCompletion::Uncertain
+        );
+        assert_eq!(outcome.running_processes_after, None);
+        assert_eq!(
+            outcome.running_processes_after_error.as_deref(),
+            Some("injected process enumeration failure")
+        );
+        assert!(
+            outcome
+                .completion_uncertainties
+                .iter()
+                .any(|uncertainty| uncertainty.contains("could not be verified after removal"))
+        );
+    }
+
+    #[test]
+    fn firefox_declared_payload_paths_must_stay_inside_the_profile_extensions_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let inside = profile.join("extensions").join("special.xpi");
+        let outside = temp.path().join("outside.xpi");
+        let entry = serde_json::json!({
+            "path": inside.display().to_string()
+        });
+        let candidates =
+            firefox_extension_payload_candidates_for_entry(&profile, "remove@example.com", &entry);
+        assert!(candidates.paths.contains(&inside));
+        assert!(candidates.refused_declared_paths.is_empty());
+
+        let entry = serde_json::json!({
+            "path": outside.display().to_string()
+        });
+        let candidates =
+            firefox_extension_payload_candidates_for_entry(&profile, "remove@example.com", &entry);
+        assert!(!candidates.paths.contains(&outside));
+        assert_eq!(candidates.refused_declared_paths.len(), 1);
+
+        let entry = serde_json::json!({"path":"extensions/relative.xpi"});
+        let candidates =
+            firefox_extension_payload_candidates_for_entry(&profile, "remove@example.com", &entry);
+        assert!(
+            candidates
+                .paths
+                .contains(&profile.join("extensions").join("relative.xpi"))
+        );
+
+        let entry = serde_json::json!({"path":"extensions/../outside.xpi"});
+        let candidates =
+            firefox_extension_payload_candidates_for_entry(&profile, "remove@example.com", &entry);
+        assert_eq!(candidates.refused_declared_paths.len(), 1);
+    }
 
     fn chromium_root(root: &Path, profile_id: &str) -> BrowserProfileRoot {
         BrowserProfileRoot {

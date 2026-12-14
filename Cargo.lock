@@ -4285,6 +4285,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -4443,6 +4444,7 @@ dependencies = [
 name = "wcleaner-desktop"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tracing-subscriber",
  "wcleaner-backup",
  "wcleaner-browser",
@@ -4489,6 +4491,7 @@ dependencies = [
  "wcleaner-browser",
  "wcleaner-capture",
  "wcleaner-core",
+ "wcleaner-storage",
  "wcleaner-windows",
  "windows",
 ]
