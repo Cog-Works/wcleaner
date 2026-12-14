@@ -6001,8 +6001,18 @@ fn run() -> anyhow::Result<()> {
                 },
             );
             let hashed_records = wcleaner_capture::attach_post_capture_file_hashes(&mut records);
-            let (trace_records, conversion_notes, skipped_unscoped) =
+            let (trace_records, mut conversion_notes, skipped_unscoped) =
                 convert_captured_records(&records, &scope_root, installer_pid);
+            // Paused captures are complete only for their active intervals:
+            // the intentional monitoring gap must stay visible to anyone
+            // replaying this log, because changes made during a pause are
+            // absent rather than negative evidence.
+            if recording.paused_events_excluded > 0 {
+                conversion_notes.push(format!(
+                    "capture was paused: {} event(s) excluded inside the monitoring gap; absence of a record is not evidence of absence",
+                    recording.paused_events_excluded
+                ));
+            }
             let completeness = capture_completeness_to_trace(&recording.completeness);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -6095,6 +6105,7 @@ fn run() -> anyhow::Result<()> {
                     "blocked_records": summary.blocked_records,
                     "capture_completeness": recording.completeness,
                     "capture_events": recording.trace.events.len(),
+                    "paused_events_excluded": recording.paused_events_excluded,
                     "hashed_file_records": hashed_records,
                     "skipped_unscoped_records": skipped_unscoped,
                     "conversion_notes": conversion_notes,
