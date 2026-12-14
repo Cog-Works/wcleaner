@@ -646,13 +646,12 @@ mod tests {
         assert!(!prepared.review_text.contains("c:\\\\users"));
         assert!(prepared.review_text.contains("<local-path>"));
         assert!(prepared.review_text.contains("unc=<network-path>"));
-        assert!(prepared.export.redaction_counts.get("local-path").is_some());
+        assert!(prepared.export.redaction_counts.contains_key("local-path"));
         assert!(
             prepared
                 .export
                 .redaction_counts
-                .get("network-path")
-                .is_some()
+                .contains_key("network-path")
         );
     }
 
