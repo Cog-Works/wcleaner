@@ -18,6 +18,10 @@ struct Args {
     #[arg(long, hide = true)]
     child: bool,
     #[arg(long, hide = true)]
+    spawn_child: bool,
+    #[arg(long, hide = true)]
+    noise_child: bool,
+    #[arg(long, hide = true)]
     pause_child: bool,
     #[arg(long, hide = true)]
     signal_root: Option<PathBuf>,
@@ -35,6 +39,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if args.child {
         run_child_operations(&args.root)?;
+        return Ok(());
+    }
+    if args.spawn_child {
+        let child_status = Command::new(std::env::current_exe()?)
+            .arg("--root")
+            .arg(&args.root)
+            .arg("--child")
+            .status()?;
+        if !child_status.success() {
+            return Err(format!("spawned probe child failed with {child_status}").into());
+        }
+        return Ok(());
+    }
+    if args.noise_child {
+        run_noise_child_operations(&args.root)?;
         return Ok(());
     }
     if args.pause_child {
@@ -141,10 +160,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&outside_root)?;
         let current_exe = std::env::current_exe()?;
         let nested_script = format!(
-            "& '{}' --root '{}' --child",
+            "& '{}' --root '{}' --spawn-child",
             current_exe.display(),
             process_scope_root.display()
         );
+        let mut noise_child = Command::new(&current_exe)
+            .arg("--root")
+            .arg(&outside_root)
+            .arg("--noise-child")
+            .spawn()?;
         let mut powershell = Command::new("powershell")
             .arg("-NoProfile")
             .arg("-Command")
@@ -155,13 +179,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !scoped_status.success() {
             return Err(format!("process-scope probe writer failed with {scoped_status}").into());
         }
-        let outside_status = Command::new(current_exe)
-            .arg("--root")
-            .arg(&outside_root)
-            .arg("--child")
-            .status()?;
-        if !outside_status.success() {
-            return Err(format!("outside-scope probe writer failed with {outside_status}").into());
+        let noise_status = noise_child.wait()?;
+        if !noise_status.success() {
+            return Err(format!("concurrent noise writer failed with {noise_status}").into());
         }
     } else {
         let child_status = Command::new(std::env::current_exe()?)
@@ -315,6 +335,19 @@ fn run_pause_child_operations(
     wait_for_probe_file(&signal_root.join("resume-now"))?;
     std::fs::write(root.join("probe-after-resume.txt"), b"after-resume")?;
     Ok(())
+}
+
+fn run_noise_child_operations(root: &std::path::Path) -> std::io::Result<()> {
+    for index in 0..80 {
+        let source = root.join(format!("noise-{index}.tmp"));
+        let renamed = root.join(format!("noise-{index}.renamed"));
+        std::fs::write(&source, b"noise-created")?;
+        std::fs::write(&source, b"noise-modified")?;
+        std::fs::rename(&source, &renamed)?;
+        std::fs::remove_file(&renamed)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::fs::write(root.join("noise-persistent.txt"), b"noise-persistent")
 }
 
 fn run_child_operations(root: &std::path::Path) -> std::io::Result<()> {

@@ -98,13 +98,16 @@ Monitor-exclusion validation on Windows Server 2022 x64 used a real ETW probe wi
 
 Unit evidence additionally covers file/registry sibling-prefix boundaries, exact process image paths, recursive descendant exclusion, and conservative retention of unattributed records.
 
-Process-scope validation on Windows Server 2022 x64 used a real ETW probe in which `powershell.exe` spawned the nested writer beneath `process-scope` while an unrelated direct child wrote beneath `outside-scope`:
+Process-scope validation on Windows Server 2022 x64 used a real ETW probe in which `powershell.exe` spawned a probe process that spawned the actual writer beneath `process-scope`, while an unrelated writer concurrently wrote 80 distinct files beneath `outside-scope`:
 
-- completeness `complete`, zero lost events/buffers, 9,100 parsed events;
-- before process-scope filtering there were 16 scoped records: 8 in each subtree, including the two directory-root records;
-- process-tree scope rooted at the observed `powershell.exe` process retained exactly the 7 nested-writer file operations beneath `process-scope` and removed 9 records: all 7 unrelated operations plus both pre-created directory-root records whose attribution was outside the monitored tree;
-- process-only scope rooted at the same process retained zero records because PowerShell itself did not directly write the files, confirming that descendant operations are not accidentally included in process-only mode;
+- completeness `complete`, zero lost events/buffers, 12,379 parsed events, and five observed process instances all carrying token evidence;
+- raw process evidence confirmed the exact nested chain `powershell.exe` (pid 7780) -> probe supervisor (pid 820) -> writer (pid 6256); the unrelated writer (pid 8056) overlapped the nested writer's lifetime;
+- before process-scope filtering there were 81 scoped-target records: 1 beneath `process-scope` and 80 beneath `outside-scope`;
+- process-tree scope rooted at the observed `powershell.exe` process retained exactly the nested-writer record and removed all 80 unrelated concurrent-write records;
+- process-only scope rooted at the same process retained zero records because PowerShell itself did not directly write the file, confirming that descendant operations are not accidentally included in process-only mode;
 - root resolution was `resolved` with exactly one observed root process instance.
+
+This probe validates nested process-tree membership and concurrent unrelated-write exclusion. It is not a full coverage benchmark for every file operation in a rapid synthetic writer; capture operation coverage and throughput require separate scale/loss measurement.
 
 Unit evidence additionally covers root-only versus tree inclusion, no-observed-root and ambiguous-PID-reuse fail-closed behavior, and exclusion of descendants whose parent evidence is outside the root tree.
 
