@@ -5728,7 +5728,17 @@ fn file_version_company_name(path: &std::path::Path) -> Option<String> {
 
 fn enrich_startup_publishers(entries: &mut [StartupEntry]) {
     for entry in entries {
-        entry.publisher = service_executable_path(&entry.command)
+        // Startup-folder rows are usually .lnk files: resolve the shortcut
+        // target before reading version metadata, otherwise the publisher is
+        // the shell-link binary format, which carries none.
+        let command_path = if entry.command.to_lowercase().ends_with(".lnk") {
+            resolve_shortcut_target(std::path::Path::new(&entry.command))
+                .ok()
+                .unwrap_or_else(|| entry.command.clone())
+        } else {
+            entry.command.clone()
+        };
+        entry.publisher = service_executable_path(&command_path)
             .and_then(|path| file_version_company_name(&path));
     }
 }
