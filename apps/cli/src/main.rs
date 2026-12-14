@@ -3074,11 +3074,7 @@ fn apply_staged_update(
                             if path.is_dir() {
                                 let dir_meta = std::fs::symlink_metadata(&path).ok();
                                 let epoch_of = |result: std::io::Result<std::time::SystemTime>| {
-                                    result
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
-                                        .unwrap_or(0)
+                                    result.ok().map(system_time_to_ticks).unwrap_or(0)
                                 };
                                 let (mod_t, acc_t) = match &dir_meta {
                                     Some(m) => (epoch_of(m.modified()), epoch_of(m.accessed())),
@@ -3178,14 +3174,7 @@ fn apply_staged_update(
                                                 |result: std::io::Result<std::time::SystemTime>| {
                                                     result
                                                         .ok()
-                                                        .and_then(|t| {
-                                                            t.duration_since(std::time::UNIX_EPOCH)
-                                                                .ok()
-                                                        })
-                                                        .map(|d| {
-                                                            d.as_nanos().min(u64::MAX as u128)
-                                                                as u64
-                                                        })
+                                                        .map(system_time_to_ticks)
                                                         .unwrap_or(0)
                                                 };
                                             let (fmod, facc) = match &src_meta {
@@ -3224,8 +3213,8 @@ fn apply_staged_update(
                             "path": rel,
                             "sha256": hex,
                             "attributes": attrs,
-                            "modified_ns": fmod,
-                            "accessed_ns": facc,
+                            "modified_ticks": fmod,
+                            "accessed_ticks": facc,
                         });
                         if let Some(sd_hex) = sd {
                             entry["security_descriptor"] = serde_json::json!(sd_hex);
@@ -3238,8 +3227,8 @@ fn apply_staged_update(
                         "path": rel_dir,
                         "dir": true,
                         "attributes": attrs,
-                        "modified_ns": mod_t,
-                        "accessed_ns": acc_t,
+                        "modified_ticks": mod_t,
+                        "accessed_ticks": acc_t,
                     });
                     if let Some(sd_hex) = sd {
                         entry["security_descriptor"] = serde_json::json!(sd_hex);
@@ -3400,6 +3389,35 @@ fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<
     Ok(())
 }
 
+// Windows stores file times as FILETIME: unsigned 100-nanosecond ticks
+// since 1601-01-01. Encoding manifest times as raw ticks covers the entire
+// filesystem-representable range, unlike nanoseconds-since-1970 which
+// cannot represent pre-1970 timestamps at all.
+const FILETIME_UNIX_OFFSET_TICKS: u128 = 116_444_736_000_000_000;
+
+fn system_time_to_ticks(time: std::time::SystemTime) -> u64 {
+    let ticks = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => FILETIME_UNIX_OFFSET_TICKS.saturating_add(d.as_nanos() / 100),
+        Err(e) => FILETIME_UNIX_OFFSET_TICKS.saturating_sub(e.duration().as_nanos() / 100),
+    };
+    ticks.min(u64::MAX as u128) as u64
+}
+
+fn ticks_to_system_time(ticks: u64) -> Option<std::time::SystemTime> {
+    let ticks = ticks as u128;
+    if ticks >= FILETIME_UNIX_OFFSET_TICKS {
+        let nanos = (ticks - FILETIME_UNIX_OFFSET_TICKS).checked_mul(100)?;
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(
+            nanos.min(u64::MAX as u128) as u64,
+        ))
+    } else {
+        let nanos = (FILETIME_UNIX_OFFSET_TICKS - ticks).checked_mul(100)?;
+        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_nanos(
+            nanos.min(u64::MAX as u128) as u64,
+        ))
+    }
+}
+
 /// Applies manifest-carrying file timestamps exactly.
 ///
 /// Returns Ok(true) when times were applied (or no times exist in the
@@ -3438,16 +3456,16 @@ fn apply_file_times_from_manifest(
             },
         }
     };
-    let mod_ns = typed("modified_ns", &mut malformed).unwrap_or(0);
-    let acc_ns = typed("accessed_ns", &mut malformed).unwrap_or(0);
+    let mod_ns = typed("modified_ticks", &mut malformed).unwrap_or(0);
+    let acc_ns = typed("accessed_ticks", &mut malformed).unwrap_or(0);
     if malformed {
         return Ok(false);
     }
     if mod_ns == 0 && acc_ns == 0 {
         return Ok(true);
     }
-    let to_time = |ns: u64| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns));
-    let (Some(mod_t), Some(acc_t)) = (to_time(mod_ns), to_time(acc_ns)) else {
+    let (Some(mod_t), Some(acc_t)) = (ticks_to_system_time(mod_ns), ticks_to_system_time(acc_ns))
+    else {
         // Values outside the representable range are malformed-value metadata,
         // degraded like malformed types rather than silently skipped.
         return Ok(false);
@@ -4304,31 +4322,17 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             // after timestamps is safe because attribute/SD mutation does not
             // perturb directory timestamps.
             let mod_ns = entry
-                .get("modified_ns")
+                .get("modified_ticks")
                 .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    entry
-                        .get("modified_epoch")
-                        .and_then(|v| v.as_u64())
-                        .map(|s| s.saturating_mul(1_000_000_000))
-                })
                 .unwrap_or(0);
             let acc_ns = entry
-                .get("accessed_ns")
+                .get("accessed_ticks")
                 .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    entry
-                        .get("accessed_epoch")
-                        .and_then(|v| v.as_u64())
-                        .map(|s| s.saturating_mul(1_000_000_000))
-                })
                 .unwrap_or(0);
             if mod_ns > 0 || acc_ns > 0 {
                 // Overflow-proof conversion: corrupt huge values must never
                 // panic recovery; they are malformed metadata.
-                let to_time = |ns: u64| {
-                    std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns))
-                };
+                let to_time = ticks_to_system_time;
                 match (to_time(mod_ns), to_time(acc_ns)) {
                     (Some(mod_t), Some(acc_t)) => {
                         let times = std::fs::FileTimes::new()
