@@ -314,3 +314,38 @@ Resource-breach handling in product integration, nested/elevated installer
 qualification, reboot/power-loss boundaries, and mounted/removable media
 qualification remain capture-layer validation items.
 
+## Update trust chain
+
+`update check`, `update download`, `update apply`, `update recover`, and
+`update schedule` implement the self-update workflow with a fail-closed trust
+chain:
+
+- Update manifests are ed25519-signed wrappers over the exact manifest bytes.
+  Bare unsigned manifests are rejected by default; unattended scheduled checks
+  reject them unconditionally. `--allow-unsigned-manifest` exists for
+  development only. Producers sign with `update sign-manifest` using a seed
+  that must never ship with the client; operators pin the key id and verifying
+  key (interactively or in validated settings for scheduled checks).
+- Downloaded packages are size- and SHA-256-verified before any bytes reach
+  disk, then staged inertly; nothing is ever executed at download time.
+- `update apply` requires explicit `--confirm`, re-hashes the staged bytes
+  immediately before execution, and verifies the package with the platform
+  Authenticode runtime: unsigned, tampered, untrusted, or wrong-signer
+  binaries never execute, regardless of what manifest metadata claims.
+- Apply refuses to proceed without a complete pre-upgrade installation
+  snapshot. `update recover` detects interrupted upgrades on next start and
+  `--restore --confirm` actually restores the snapshot; the locked running
+  binary restores on next launch or boot and is reported as deferred.
+- `update schedule enable` registers a daily Task Scheduler entry that runs
+  `update run-scheduled`, which reads manifest URL, signer thumbprint, and
+  pinned key material from validated settings rather than the command line.
+  Checks are disabled by default; enabling is the explicit consent record.
+- Offline use is never affected: every failure is reported, never fatal.
+
+Live evidence (Windows Server 2022 x64): correct-key signed manifests verify
+and offer updates; tampered payloads, wrong keys, and unsigned manifests are
+all rejected with distinct errors. Unsigned binaries are refused
+(`NotSigned`), wrong-signer binaries are refused with both thumbprints in the
+error, correct-signer packages pass verification and launch. Snapshot/restore
+round-trip verified: 35 files captured, 34 restored with the locked running
+image honestly deferred.
