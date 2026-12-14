@@ -240,14 +240,26 @@ pub enum CaptureSessionRecovery {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureVolumeIdentityConflict {
+    pub device: String,
+    pub capture_start_mount: String,
+    pub capture_stop_mount: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CaptureRecording {
     pub trace: ParsedCaptureTrace,
     pub completeness: CaptureCompleteness,
     pub session_state: CaptureSessionState,
-    /// Kernel-device to namespace mount identity captured before trace start.
-    /// Pass this through conversion options when converting `trace.events`.
+    /// Kernel-device to namespace mount identity conservative across the
+    /// capture lifetime. Devices remounted to a conflicting namespace identity
+    /// are omitted and reported in `volume_device_map_conflicts` rather than
+    /// guessed. Pass this through conversion options when converting
+    /// `trace.events`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub volume_device_map: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_device_map_conflicts: Vec<CaptureVolumeIdentityConflict>,
     pub trace_bytes: u64,
     pub paused_events_excluded: usize,
 }

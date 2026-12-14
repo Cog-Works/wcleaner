@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +15,7 @@ use crate::types::{
     CaptureCompletenessState, CaptureProvider, CaptureRecording, CaptureResourceLimits,
     CaptureSessionConfig, CaptureSessionLifecycleEvent, CaptureSessionLifecycleKind,
     CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus,
+    CaptureVolumeIdentityConflict,
 };
 
 pub struct CaptureSession {
@@ -23,6 +24,7 @@ pub struct CaptureSession {
     active: bool,
     paused: bool,
     etl_paths: Vec<PathBuf>,
+    inactive_boundary_volume_map: Option<BTreeMap<String, String>>,
 }
 
 impl CaptureSession {
@@ -69,6 +71,7 @@ impl CaptureSession {
             active: true,
             paused: false,
             etl_paths,
+            inactive_boundary_volume_map: None,
         })
     }
 
@@ -93,6 +96,7 @@ impl CaptureSession {
             self.fail_closed_after_lifecycle_error();
             return Err(error);
         }
+        self.inactive_boundary_volume_map = Some(snapshot_volume_device_map());
         self.paused = true;
         Ok(())
     }
@@ -113,6 +117,7 @@ impl CaptureSession {
         }
         self.etl_paths.push(next_path);
         self.paused = false;
+        self.inactive_boundary_volume_map = None;
         Ok(())
     }
 
@@ -154,9 +159,12 @@ impl CaptureSession {
                 "capture session is no longer active".into(),
             ));
         }
-        if !self.paused {
+        let boundary_volume_map = if !self.paused {
             run_command("logman", &["stop", &self.config.session_name, "-ets"])?;
-        }
+            Some(snapshot_volume_device_map())
+        } else {
+            self.inactive_boundary_volume_map.clone()
+        };
         let _ = run_command("logman", &["delete", &self.config.session_name]);
         self.active = false;
         self.paused = false;
@@ -186,12 +194,18 @@ impl CaptureSession {
         let session_state = read_capture_session_state(&self.state_path)?;
         let paused_events_excluded = exclude_paused_events(&mut trace.events, &session_state);
         let completeness = capture_completeness(&session_state, &trace);
-        let volume_device_map = session_state.volume_device_map.clone();
+        let capture_stop_volume_map =
+            boundary_volume_map.unwrap_or_else(snapshot_volume_device_map);
+        let (volume_device_map, volume_device_map_conflicts) = merge_volume_identity_snapshots(
+            &session_state.volume_device_map,
+            &capture_stop_volume_map,
+        );
         Ok(CaptureRecording {
             trace,
             completeness,
             session_state,
             volume_device_map,
+            volume_device_map_conflicts,
             trace_bytes,
             paused_events_excluded,
         })
@@ -447,6 +461,38 @@ fn cancel_capture_session_state_unlocked(path: &Path) -> Result<bool, CaptureErr
     state.status = CaptureSessionStatus::Cancelled;
     write_capture_session_state(path, &state)?;
     Ok(true)
+}
+
+fn merge_volume_identity_snapshots(
+    capture_start: &BTreeMap<String, String>,
+    capture_stop: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<CaptureVolumeIdentityConflict>) {
+    let mut merged = capture_start.clone();
+    let mut conflicts = Vec::new();
+    for (device, stop_mount) in capture_stop {
+        match capture_start.get(device) {
+            None => {
+                // A volume inserted after capture start was not in the initial
+                // journal. If it is still mounted when capture stops, the stop
+                // identity is the only honest capture-lifetime identity we have.
+                merged.insert(device.clone(), stop_mount.clone());
+            }
+            Some(start_mount) if start_mount == stop_mount => {}
+            Some(start_mount) => {
+                // One device with different start/stop namespace identities
+                // cannot be represented by one unambiguous conversion path.
+                // Remove it so device paths remain unresolved loss evidence
+                // instead of being attributed through a guessed mount.
+                merged.remove(device);
+                conflicts.push(CaptureVolumeIdentityConflict {
+                    device: device.clone(),
+                    capture_start_mount: start_mount.clone(),
+                    capture_stop_mount: stop_mount.clone(),
+                });
+            }
+        }
+    }
+    (merged, conflicts)
 }
 
 fn finalize_capture_session_state(path: &Path) -> Result<(), CaptureError> {
@@ -765,6 +811,46 @@ fn run_command(program: &str, args: &[&str]) -> Result<(), CaptureError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_inserted_volume_identity_is_added_at_capture_stop() {
+        let start = BTreeMap::from([(r"\device\harddiskvolume1".to_string(), "c:".to_string())]);
+        let stop = BTreeMap::from([
+            (r"\device\harddiskvolume1".to_string(), "c:".to_string()),
+            (
+                r"\device\harddiskvolume9".to_string(),
+                r"c:\mounts\late".to_string(),
+            ),
+        ]);
+        let (merged, conflicts) = merge_volume_identity_snapshots(&start, &stop);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            merged.get(r"\device\harddiskvolume9"),
+            Some(&r"c:\mounts\late".to_string())
+        );
+    }
+
+    #[test]
+    fn remounted_volume_identity_conflict_is_removed_and_reported() {
+        let start = BTreeMap::from([(
+            r"\device\harddiskvolume9".to_string(),
+            r"c:\mounts\before".to_string(),
+        )]);
+        let stop = BTreeMap::from([(
+            r"\device\harddiskvolume9".to_string(),
+            r"c:\mounts\after".to_string(),
+        )]);
+        let (merged, conflicts) = merge_volume_identity_snapshots(&start, &stop);
+        assert!(!merged.contains_key(r"\device\harddiskvolume9"));
+        assert_eq!(
+            conflicts,
+            vec![CaptureVolumeIdentityConflict {
+                device: r"\device\harddiskvolume9".to_string(),
+                capture_start_mount: r"c:\mounts\before".to_string(),
+                capture_stop_mount: r"c:\mounts\after".to_string(),
+            }]
+        );
+    }
 
     #[test]
     fn production_buffering_defaults_are_bounded_and_valid() {

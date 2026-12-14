@@ -272,10 +272,12 @@ trace-library log ready for `trace plan-uninstall` / `trace execute-uninstall`.
 Conversion honesty rules:
 
 - File records outside `--scope-root` are excluded (counted, never guessed).
-  Kernel device paths resolve through the capture-time volume-identity snapshot
-  journaled with the session, not the machine's parse-time mounts; paths whose
-  device identity was never captured remain unresolved loss evidence rather
-  than being resolved against the wrong volume.
+  Kernel device paths resolve through the capture-lifetime volume-identity map
+  journaled with the session and conservatively merged at capture stop, not the
+  machine's parse-time mounts; paths whose device identity was never captured,
+  was removed before either snapshot, or changed to a conflicting mount during
+  capture remain unresolved loss evidence rather than being resolved against
+  the wrong volume.
 - Registry records are included only inside `--registry-scope`; `HKCU` is
   translated through the current user SID for kernel-identity matching, and
   hive forms are canonicalized to portable `HKEY_USERS`/SID-redacted form.
