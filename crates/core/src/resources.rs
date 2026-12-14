@@ -1,0 +1,80 @@
+//! UI language resources: a small key-based string table with English as the
+//! authoritative fallback. Overlays are keyed by BCP-47-ish tags validated in
+//! the settings schema; any missing key in any language falls back to English
+//! rather than failing or rendering blank. The resource layer is deliberately
+//! static data - no executable content, no file loading, so an invalid or
+//! partial translation can never break the shell.
+
+/// English (authoritative) strings.
+const EN: &[(&str, &str)] = &[
+    ("nav.programs", "Programs"),
+    ("nav.operation-history", "Operation history"),
+    ("nav.hunter", "Hunter"),
+    ("nav.windows-apps", "Windows apps"),
+    ("nav.browser-extensions", "Browser extensions"),
+    ("nav.browser-cleaner", "Browser cleaner"),
+    ("nav.backups", "Backup Manager"),
+    ("nav.junk-files", "Junk files"),
+    ("nav.windows-tools", "Windows tools"),
+    ("nav.autoruns", "Startup programs"),
+    ("nav.trace-logs", "Tracing logs"),
+    ("nav.settings", "Settings"),
+    ("action.refresh", "Refresh inventory"),
+    ("action.cancel-scan", "Cancel scan"),
+];
+
+/// German overlay demonstrating the multi-language mechanism; partial by
+/// design - anything missing falls back to English.
+const DE: &[(&str, &str)] = &[
+    ("nav.programs", "Programme"),
+    ("nav.operation-history", "Operationsverlauf"),
+    ("nav.hunter", "Jäger"),
+    ("nav.windows-apps", "Windows-Apps"),
+    ("nav.browser-extensions", "Browser-Erweiterungen"),
+    ("nav.browser-cleaner", "Browser-Bereinigung"),
+    ("nav.backups", "Sicherungs-Manager"),
+    ("nav.junk-files", "Junk-Dateien"),
+    ("nav.windows-tools", "Windows-Tools"),
+    ("nav.autoruns", "Autostart-Programme"),
+    ("nav.trace-logs", "Aufzeichnungsprotokolle"),
+    ("nav.settings", "Einstellungen"),
+    ("action.refresh", "Inventar aktualisieren"),
+    ("action.cancel-scan", "Scan abbrechen"),
+];
+
+/// Look up `key` for `language`, falling back to English for unknown
+/// languages and missing keys, and finally to the key itself so a missing
+/// English entry is visible rather than blank.
+pub fn tr(language: &str, key: &str) -> String {
+    let overlay: &[(&str, &str)] = match language.split('-').next().unwrap_or("") {
+        "de" => DE,
+        _ => &[],
+    };
+    overlay
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .or_else(|| EN.iter().find(|(candidate, _)| *candidate == key))
+        .map(|(_, value)| (*value).to_string())
+        .unwrap_or_else(|| key.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn english_fallback_for_unknown_language() {
+        assert_eq!(tr("fr", "nav.programs"), "Programs");
+    }
+
+    #[test]
+    fn overlay_applies_when_present() {
+        assert_eq!(tr("de", "nav.programs"), "Programme");
+        assert_eq!(tr("de-AT", "nav.settings"), "Einstellungen");
+    }
+
+    #[test]
+    fn missing_key_falls_back_to_english() {
+        assert_eq!(tr("de", "nonexistent.key"), "nonexistent.key");
+    }
+}

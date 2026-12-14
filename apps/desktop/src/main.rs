@@ -1268,6 +1268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ui_settings = wcleaner_core::settings::load_settings();
             set_font_scale(ui_settings.font_scale);
             let palette = palette_for(ui_settings.theme);
+            let language: Rc<str> = Rc::from(ui_settings.language.as_str());
             let module = cx
                 .ui
                 .signal(desktop_module_from_id(&ui_settings.start_module));
@@ -1337,7 +1338,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .w_full()
                         .px(10.)
                         .py(7.)
-                        .child(text("Refresh inventory").text_size(scaled_font(14.)))
+                        .child(
+                            text(wcleaner_core::resources::tr(&language, "action.refresh"))
+                                .text_size(scaled_font(14.)),
+                        )
                         .on_click(move || {
                             start_desktop_inventory_load(
                                 &refresh_pool,
@@ -1480,7 +1484,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         action_cx.prevent_default();
                         action_cx.stop_propagation();
                     })
-                    .child(module_navigation(palette, module.clone(), refresh_control))
+                    .child(module_navigation(
+                        palette,
+                        module.clone(),
+                        refresh_control,
+                        language.clone(),
+                    ))
                     .child(switch(
                         move || {
                             (
@@ -2124,7 +2133,10 @@ fn module_navigation(
     selected: Signal<DesktopModule>,
 
     refresh_control: View,
+
+    language: Rc<str>,
 ) -> View {
+    use wcleaner_core::resources::tr;
     column()
         .w(220.)
         .h_full()
@@ -2136,63 +2148,67 @@ fn module_navigation(
         .child(nav_button(
             selected.clone(),
             DesktopModule::Programs,
-            "Programs",
+            tr(&language, "nav.programs"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::Hunter,
-            "Hunter mode",
+            tr(&language, "nav.hunter"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::WindowsApps,
-            "Windows apps",
+            tr(&language, "nav.windows-apps"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::OperationHistory,
-            "Operation history",
+            tr(&language, "nav.operation-history"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::BrowserExtensions,
-            "Browser extensions",
+            tr(&language, "nav.browser-extensions"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::BrowserCleaner,
-            "Browser cleaner",
+            tr(&language, "nav.browser-cleaner"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::Backups,
-            "Backup Manager",
+            tr(&language, "nav.backups"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::JunkFiles,
-            "Junk files",
+            tr(&language, "nav.junk-files"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::Tools,
-            "Windows tools",
+            tr(&language, "nav.windows-tools"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::Autoruns,
-            "Startup programs",
+            tr(&language, "nav.autoruns"),
         ))
         .child(nav_button(
             selected.clone(),
             DesktopModule::TraceLogs,
-            "Tracing logs",
+            tr(&language, "nav.trace-logs"),
         ))
-        .child(nav_button(selected, DesktopModule::Settings, "Settings"))
+        .child(nav_button(
+            selected,
+            DesktopModule::Settings,
+            tr(&language, "nav.settings"),
+        ))
         .child(refresh_control)
 }
 
-fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: &'static str) -> View {
+fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: String) -> View {
     button()
         .w_full()
         .px(10.)

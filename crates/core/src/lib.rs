@@ -1,3 +1,4 @@
+pub mod resources;
 pub mod settings;
 use serde::{Deserialize, Serialize};
 
