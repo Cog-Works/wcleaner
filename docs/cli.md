@@ -197,6 +197,14 @@ file (4 MiB, prior naming) was recovered and reported on the next run.
 Disposable-volume multi-pass validation on truly disposable media remains
 outstanding per acceptance criteria.
 
+## Trace library management
+
+`trace rename --log-id <id> --display-name <name>`, `trace delete --log-id <id>
+--confirm` (exit 3 without confirmation), `trace export --log-id <id> --output
+<path> [--zip]`, and `trace import --archive <path>` manage the local immutable
+trace library. Verified live: rename/export/delete/reimport round-trip
+preserving all 6 records of a captured log.
+
 ## Capture-run install tracing (WC-50/WC-53 integration slice)
 
 `trace capture-run --log-id <id> --display-name <name> --scope-root <dir>

@@ -1399,6 +1399,30 @@ enum TraceCommand {
         #[arg(long, num_args = 1.., required = true)]
         installer: Vec<String>,
     },
+    Rename {
+        #[arg(long)]
+        log_id: String,
+        #[arg(long)]
+        display_name: String,
+    },
+    Delete {
+        #[arg(long)]
+        log_id: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    Export {
+        #[arg(long)]
+        log_id: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        zip: bool,
+    },
+    Import {
+        #[arg(long)]
+        archive: PathBuf,
+    },
     Logs {
         #[arg(long, value_parser = ["txt", "html", "xls"])]
         export: Option<String>,
@@ -6286,6 +6310,87 @@ fn run() -> anyhow::Result<()> {
                     "next_step": format!("review with: wcleaner-cli trace plan-uninstall --log-id {log_id}"),
                 }))?
             );
+        }
+        Command::Trace {
+            command:
+                TraceCommand::Rename {
+                    log_id,
+                    display_name,
+                },
+        } => {
+            let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
+            let summary = library
+                .rename(&log_id, &display_name)
+                .map_err(|error| target_invalid(format!("rename failed: {error}")))?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Command::Trace {
+            command: TraceCommand::Delete { log_id, confirm },
+        } => {
+            if !confirm {
+                return Err(approval_required(
+                    "trace log deletion is permanent and requires --confirm",
+                ));
+            }
+            let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
+            let removed = library
+                .delete(&log_id)
+                .map_err(|error| target_invalid(format!("delete failed: {error}")))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "log_id": log_id,
+                    "deleted": removed,
+                }))?
+            );
+        }
+        Command::Trace {
+            command:
+                TraceCommand::Export {
+                    log_id,
+                    output,
+                    zip,
+                },
+        } => {
+            let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
+            let bytes = if zip {
+                library
+                    .export_zip_archive(&log_id)
+                    .map_err(|error| target_invalid(format!("export failed: {error}")))?
+            } else {
+                library
+                    .export_archive(&log_id)
+                    .map_err(|error| target_invalid(format!("export failed: {error}")))?
+            };
+            std::fs::write(&output, &bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "log_id": log_id,
+                    "exported": output.display().to_string(),
+                    "bytes": bytes.len(),
+                    "zip": zip,
+                }))?
+            );
+        }
+        Command::Trace {
+            command: TraceCommand::Import { archive },
+        } => {
+            let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
+            let bytes = std::fs::read(&archive)?;
+            let summary = if archive
+                .extension()
+                .is_some_and(|extension| extension == "zip")
+            {
+                library
+                    .import_zip_archive(&bytes)
+                    .map_err(|error| target_invalid(format!("import failed: {error}")))?
+            } else {
+                library
+                    .import_archive(&bytes)
+                    .map_err(|error| target_invalid(format!("import failed: {error}")))?
+            };
+            println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Command::Trace {
             command: TraceCommand::Logs { export, output },
