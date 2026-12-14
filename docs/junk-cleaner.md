@@ -12,7 +12,7 @@ Verified locally with a disposable `C:\tmp\testjunk.tmp` fixture; the fixture wa
 Explicit gaps:
 
 - CLI deletion now exists behind approval fingerprints, exact target selection, journaled backup-before-delete recovery, cancellation, and protected-document filtering. Synthetic destructive rollback, locked-file, and negative-control evidence exists below; interrupted cleanup/restart recovery, standard-user UAC prompt/denial behavior, and a zgx guided deletion workflow remain incomplete.
-- Drive-wide scan presets, browser/application-specific junk categories, size grouping UI, zgx guided review, and complete cleaning history integration remain incomplete. CLI custom roots/patterns, age filters, size/path sorting, exact item selection, and history journaling exist.
+- Named disposable-location presets are implemented for scan and clean: temp, dumps, error-reports, thumbnails, windows-update, and browser-cache (per-profile Chromium/Firefox pure cache stores). Size grouping UI, zgx guided review, and complete cleaning history integration remain incomplete. CLI custom roots/patterns, age filters, size/path sorting, exact item selection, and history journaling exist.
 - Default patterns are intentionally conservative and are not claimed to match the reference tool's full ruleset.
 
 
