@@ -239,7 +239,28 @@ fn volume_device_map() -> &'static BTreeMap<String, String> {
 
 #[cfg(windows)]
 fn build_volume_device_map() -> BTreeMap<String, String> {
-    use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetLogicalDrives,
+        GetVolumePathNamesForVolumeNameW, QueryDosDeviceW,
+    };
+
+    fn query_dos_device(name: &str) -> Option<String> {
+        let name_wide = name.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let mut target = vec![0u16; 1024];
+        // SAFETY: `name_wide` is a valid null-terminated input string and
+        // `target` is a valid writable buffer for the supplied element count.
+        let length = unsafe { QueryDosDeviceW(name_wide.as_ptr(), target.as_mut_ptr(), 1024) };
+        if length == 0 || length as usize > target.len() {
+            return None;
+        }
+        let raw = &target[..length as usize];
+        let end = raw.iter().position(|unit| *unit == 0).unwrap_or(raw.len());
+        let device = String::from_utf16_lossy(&raw[..end])
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        (!device.is_empty()).then_some(device)
+    }
 
     let mut result = BTreeMap::new();
     // SAFETY: GetLogicalDrives has no pointer inputs and returns a bit mask.
@@ -250,24 +271,96 @@ fn build_volume_device_map() -> BTreeMap<String, String> {
         }
         let letter = (b'A' + index as u8) as char;
         let drive = format!("{letter}:");
-        let drive_wide = drive.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let mut target = vec![0u16; 1024];
-        // SAFETY: `drive_wide` is a valid null-terminated input string and
-        // `target` is a valid writable buffer for the supplied element count.
-        let length = unsafe { QueryDosDeviceW(drive_wide.as_ptr(), target.as_mut_ptr(), 1024) };
-        if length == 0 || length as usize > target.len() {
-            continue;
-        }
-        let raw = &target[..length as usize];
-        let end = raw.iter().position(|unit| *unit == 0).unwrap_or(raw.len());
-        let device = String::from_utf16_lossy(&raw[..end])
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        if !device.is_empty() {
+        if let Some(device) = query_dos_device(&drive) {
             result.insert(device, format!("{}:", letter.to_ascii_lowercase()));
         }
     }
+
+    // Volumes mounted only at NTFS directories have no drive-letter DOS
+    // device. Enumerate volume GUID names, map each GUID device object to its
+    // harddisk device, and use one mount path as a fallback identity. Drive
+    // letters remain preferred when both aliases exist.
+    let mut volume_name = vec![0u16; 1024];
+    // SAFETY: volume_name is a valid writable buffer for the supplied count.
+    let find = unsafe { FindFirstVolumeW(volume_name.as_mut_ptr(), volume_name.len() as u32) };
+    if find.is_null() || find == INVALID_HANDLE_VALUE {
+        return result;
+    }
+    loop {
+        let end = volume_name
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(volume_name.len());
+        let volume = String::from_utf16_lossy(&volume_name[..end]);
+        let dos_volume_name = volume
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&volume)
+            .trim_end_matches('\\');
+        if let Some(device) = query_dos_device(dos_volume_name)
+            && !result.contains_key(&device)
+        {
+            let volume_wide = volume.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+            let mut mount_names = vec![0u16; 32768];
+            let mut returned = 0u32;
+            // SAFETY: both wide buffers are valid for the supplied capacities;
+            // `returned` is writable for the call. The output is a multi-SZ
+            // sequence of null-terminated mount paths.
+            let success = unsafe {
+                GetVolumePathNamesForVolumeNameW(
+                    volume_wide.as_ptr(),
+                    mount_names.as_mut_ptr(),
+                    mount_names.len() as u32,
+                    &mut returned,
+                )
+            };
+            if success != 0 {
+                let paths = parse_volume_mount_paths(&mount_names, returned as usize);
+                if let Some(mount) = select_fallback_mount_path(paths) {
+                    result.insert(device, mount);
+                }
+            }
+        }
+        // SAFETY: `find` is the live FindFirstVolume handle and volume_name
+        // remains a valid writable buffer for the supplied count.
+        let next =
+            unsafe { FindNextVolumeW(find, volume_name.as_mut_ptr(), volume_name.len() as u32) };
+        if next == 0 {
+            break;
+        }
+    }
+    // SAFETY: `find` is a live FindFirstVolume handle closed exactly once.
+    unsafe {
+        let _ = FindVolumeClose(find);
+    }
     result
+}
+
+#[cfg(windows)]
+fn parse_volume_mount_paths(units: &[u16], used: usize) -> Vec<String> {
+    let used = used.min(units.len());
+    let mut paths = Vec::new();
+    let mut start = 0usize;
+    for index in 0..used {
+        if units[index] != 0 {
+            continue;
+        }
+        if index > start {
+            let mount = String::from_utf16_lossy(&units[start..index])
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !mount.is_empty() {
+                paths.push(mount);
+            }
+        }
+        start = index + 1;
+    }
+    paths
+}
+
+#[cfg(windows)]
+fn select_fallback_mount_path(mut paths: Vec<String>) -> Option<String> {
+    paths.sort();
+    paths.into_iter().min_by_key(|path| path.len())
 }
 
 #[cfg(not(windows))]
@@ -355,5 +448,24 @@ mod tests {
             registry_scope_identity(r"HKEY_CURRENT_USER\Software\Fixture"),
             format!("hkusers\\{}\\software\\fixture", sid.to_lowercase())
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_mount_paths_parse_multi_sz_and_choose_deterministic_fallback() {
+        let units = "C:\\Mount\\Longer\\\0C:\\M\\\0\0"
+            .encode_utf16()
+            .collect::<Vec<u16>>();
+        assert_eq!(
+            parse_volume_mount_paths(&units, units.len()),
+            vec!["c:\\mount\\longer".to_string(), "c:\\m".to_string()]
+        );
+        assert_eq!(
+            select_fallback_mount_path(parse_volume_mount_paths(&units, units.len())).as_deref(),
+            Some("c:\\m")
+        );
+
+        let unterminated = "C:\\Unterminated".encode_utf16().collect::<Vec<u16>>();
+        assert!(parse_volume_mount_paths(&unterminated, unterminated.len()).is_empty());
     }
 }
