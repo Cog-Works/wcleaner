@@ -4467,6 +4467,7 @@ name = "wcleaner-elevated-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tracing-subscriber",

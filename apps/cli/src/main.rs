@@ -381,6 +381,15 @@ enum BackupCommand {
         #[arg(long)]
         preview: bool,
     },
+    /// Restore a copy-only file backup (e.g. a places.sqlite backed up before
+    /// row-level history cleanup) over its recorded source path after SHA-256
+    /// verification. This overwrites the current file at the source path.
+    RestoreCopy {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+    },
     RestoreRegistry {
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -4642,9 +4651,16 @@ fn run() -> anyhow::Result<()> {
             command: BackupCommand::ListFiles { vault },
         } => {
             let vault = resolve_backup_vault(vault)?;
+            let catalog = wcleaner_backup::list_file_backups(&vault)?;
+            let (copies, corrupt_copies) = wcleaner_backup::list_file_copy_backups(&vault)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&wcleaner_backup::list_file_backups(&vault)?)?
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "backups": catalog.backups,
+                    "corrupt_backup_ids": catalog.corrupt_backup_ids,
+                    "file_copies": copies,
+                    "corrupt_file_copy_ids": corrupt_copies,
+                }))?
             );
         }
         Command::Backup {
@@ -4803,6 +4819,19 @@ fn run() -> anyhow::Result<()> {
                 selection.is_some(),
             )?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
+        }
+        Command::Backup {
+            command: BackupCommand::RestoreCopy { vault, backup_id },
+        } => {
+            let vault = resolve_backup_vault(vault)?;
+            let restored = wcleaner_backup::restore_file_copy_backup(&vault, &backup_id)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "restored_path": restored,
+                    "backup_id": backup_id,
+                }))?
+            );
         }
         Command::Backup {
             command:

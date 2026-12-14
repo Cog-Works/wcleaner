@@ -761,6 +761,48 @@ pub fn restore_file_copy_backup(
     Ok(destination)
 }
 
+/// List verified file-copy backups (copy-only backups used when the original
+/// file must survive mutation, e.g. row-level database cleanup). Corrupt or
+/// tampered copies are reported separately, never silently trusted.
+pub fn list_file_copy_backups(
+    vault: &Path,
+) -> Result<(Vec<FileCopyBackup>, Vec<String>), BackupError> {
+    let root = vault.join("file-copies");
+    let mut backups = Vec::new();
+    let mut corrupt = Vec::new();
+    if !root.exists() {
+        return Ok((backups, corrupt));
+    }
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let backup_id = entry.file_name().to_string_lossy().into_owned();
+        let manifest_path = entry.path().join("copy-manifest.json");
+        let parsed = fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<FileCopyBackup>(&text).ok());
+        match parsed {
+            Some(record) => {
+                let stored = entry.path().join(&record.file_name);
+                let valid = fs::read(&stored)
+                    .map(|bytes| stable_hex_digest(&bytes) == record.sha256)
+                    .unwrap_or(false);
+                if valid {
+                    backups.push(record);
+                } else {
+                    corrupt.push(backup_id);
+                }
+            }
+            None => corrupt.push(backup_id),
+        }
+    }
+    backups.sort_by_key(|record| record.created_epoch_seconds);
+    corrupt.sort();
+    Ok((backups, corrupt))
+}
+
 pub fn list_file_backups(vault: &Path) -> Result<BackupCatalog, BackupError> {
     let root = vault.join("backups");
     if !root.exists() {

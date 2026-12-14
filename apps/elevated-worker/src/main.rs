@@ -985,6 +985,67 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     "path": resolved.category_path,
                 }));
             }
+            let is_firefox_history = matches!(
+                resolved.profile.browser,
+                wcleaner_browser::BrowserKind::Firefox
+            ) && category == "history";
+            if is_firefox_history {
+                // Firefox stores both history and bookmarks in places.sqlite.
+                // Deleting the whole file would destroy bookmarks, so cleanup
+                // must be row-level: back up the complete original file first,
+                // then delete only history rows inside a transaction. Any place
+                // still referenced by bookmarks or keywords is preserved.
+                if cleanup_targets.len() != 1 {
+                    return Err(
+                        "Firefox history cleanup expects exactly the places.sqlite database; unexpected file set refused"
+                            .into(),
+                    );
+                }
+                let only_path = match &cleanup_targets[0] {
+                    CleanupTarget::File { path } => path.clone(),
+                    _ => {
+                        return Err(
+                            "Firefox history cleanup target is not the places.sqlite file".into(),
+                        )
+                    }
+                };
+                let file_name = std::path::Path::new(&only_path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_ascii_lowercase());
+                if file_name.as_deref() != Some("places.sqlite") {
+                    return Err(
+                        "Firefox history cleanup target must be places.sqlite; mutation refused"
+                            .into(),
+                    );
+                }
+                let copy = wcleaner_backup::backup_file_copy(
+                    std::path::Path::new(&only_path),
+                    &vault,
+                    operation_id,
+                    &cleanup_targets[0],
+                    request.now_epoch_seconds,
+                )
+                .map_err(|error| {
+                    format!("full-file backup failed; no rows were mutated: {error}")
+                })?;
+                let outcome = clean_firefox_places_history_rows(std::path::Path::new(&only_path))?;
+                return Ok(serde_json::json!({
+                    "browser": format!("{:?}", resolved.profile.browser),
+                    "profile_id": resolved.profile.profile_id,
+                    "category": category,
+                    "category_path": resolved.category_path,
+                    "row_level": true,
+                    "bookmarks_preserved": true,
+                    "visits_deleted": outcome.0,
+                    "orphan_places_deleted": outcome.1,
+                    "file_backup_id": copy.backup_id,
+                    "completed_targets": [serde_json::json!({
+                        "path": only_path,
+                        "file_backup_id": copy.backup_id,
+                        "row_level": true,
+                    })],
+                }));
+            }
             let mut results = Vec::new();
             for target in cleanup_targets {
                 let path = match &target {
@@ -1641,4 +1702,65 @@ fn main() -> anyhow::Result<()> {
         return serve_stdio();
     }
     anyhow::bail!("usage: wcleaner-elevated-worker [--ipc SECRET_FILE [--vault VAULT_PATH]]");
+}
+
+/// Row-level Firefox history cleanup inside places.sqlite. Bookmarks and
+/// keyword-referenced places are preserved; only visit rows and places no
+/// longer referenced by any user data are deleted. The database is opened
+/// with a bounded busy timeout; a locked or schema-unexpected database is a
+/// refusal, never a partial mutation (the transaction rolls back).
+fn clean_firefox_places_history_rows(
+    database_path: &std::path::Path,
+) -> Result<(u64, u64), String> {
+    let connection = rusqlite::Connection::open(database_path)
+        .map_err(|error| format!("places.sqlite open failed; no rows mutated: {error}"))?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(3))
+        .map_err(|error| format!("places.sqlite busy timeout setup failed: {error}"))?;
+    let tables = {
+        let mut statement = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .map_err(|error| format!("places.sqlite schema read failed: {error}"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("places.sqlite schema query failed: {error}"))?;
+        rows.filter_map(|row| row.ok()).collect::<Vec<_>>()
+    };
+    for required in ["moz_places", "moz_historyvisits", "moz_bookmarks"] {
+        if !tables.iter().any(|table| table == required) {
+            return Err(format!(
+                "places.sqlite schema is unexpected (missing {required}); row-level cleanup refused"
+            ));
+        }
+    }
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| format!("places.sqlite transaction failed; no rows mutated: {error}"))?;
+    let visits_deleted = transaction
+        .execute("DELETE FROM moz_historyvisits", [])
+        .map_err(|error| {
+            format!("history visit deletion failed; transaction rolled back: {error}")
+        })? as u64;
+    if tables.iter().any(|table| table == "moz_inputhistory") {
+        transaction
+            .execute("DELETE FROM moz_inputhistory", [])
+            .map_err(|error| {
+                format!("input history deletion failed; transaction rolled back: {error}")
+            })?;
+    }
+    let mut exclusions = vec!["SELECT fk FROM moz_bookmarks WHERE fk IS NOT NULL".to_string()];
+    if tables.iter().any(|table| table == "moz_keywords") {
+        exclusions.push("SELECT place_id FROM moz_keywords".to_string());
+    }
+    let delete_sql = format!(
+        "DELETE FROM moz_places WHERE id NOT IN ({})",
+        exclusions.join(") AND id NOT IN (")
+    );
+    let places_deleted = transaction.execute(&delete_sql, []).map_err(|error| {
+        format!("orphan place deletion failed; transaction rolled back: {error}")
+    })? as u64;
+    transaction
+        .commit()
+        .map_err(|error| format!("places.sqlite commit failed: {error}"))?;
+    Ok((visits_deleted, places_deleted))
 }

@@ -12,6 +12,7 @@ wcleaner-browser.workspace = true
 wcleaner-core.workspace = true
 wcleaner-windows.workspace = true
 anyhow.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 tracing-subscriber.workspace = true
 windows = { version = "0.62.2", features = [

@@ -47,6 +47,12 @@ Runtime failures now write one machine-readable JSON object to stderr with `erro
 
 
 
+## Browser privacy cleanup
+
+`browser history-scan` previews per-profile privacy categories read-only; `browser clean` executes one approved category through the journaled elevated pipeline with the browser-process-running guard.
+
+Firefox `history` is row-level, not file deletion: `places.sqlite` stores both history and bookmarks, so the worker first takes a verified copy-only full-file backup (`backup list-files` / `backup restore-copy`), then deletes `moz_historyvisits`/`moz_inputhistory` rows and only those `moz_places` rows not referenced by bookmarks or keywords, inside one transaction. A locked, absent, or schema-unexpected database refuses without mutation. Firefox `cookies`/`cache` and all Chromium categories remain whole-file/directory cleanup because those stores hold no bookmark collateral.
+
 ## Secure deletion
 
 `secure-delete` is an irreversible permanent-erasure command, separate from recoverable cleanup. Use `--scan-only` first for read-only target review and a SHA-256 approval fingerprint over the exact file/tree content. Mutation requires `--confirm-irreversible` plus `--approval-fingerprint`; user-data locations additionally require `--allow-user-data`. Windows system and redirected/network paths are rejected, and the worker refuses content/type/tree changes since review. `--passes` accepts 1 through 7. Output states that no recoverable backup exists and that overwriting does not guarantee physical erasure on SSD, flash, copy-on-write, or wear-leveled media. No real destructive erasure was run on this development machine.

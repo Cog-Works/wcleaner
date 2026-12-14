@@ -56,6 +56,10 @@ struct JunkInventory {
     issue_count: usize,
 
     truncated: bool,
+
+    automatic_targets: Vec<wcleaner_core::CleanupTarget>,
+
+    target_seed: String,
 }
 
 impl JunkInventory {
@@ -68,6 +72,10 @@ impl JunkInventory {
             issue_count: 0,
 
             truncated: false,
+
+            automatic_targets: Vec::new(),
+
+            target_seed: String::new(),
         }
     }
 }
@@ -830,6 +838,93 @@ fn execute_store_app_removal(package_full_name: &str) -> Result<String, String> 
     .map(|_| format!("store app {} removal completed", entry.name))
 }
 
+/// Multi-target journaled execution shared by desktop cleanup operations.
+/// Same planning, approval, elevated-worker, and recovery pipeline as every
+/// other mutation; synchronous - callers keep it off the UI thread.
+fn execute_desktop_targets(
+    module: wcleaner_core::Module,
+    targets: Vec<wcleaner_core::CleanupTarget>,
+    account_scope: AccountScope,
+    operation_prefix: &str,
+    fingerprint_seed: &str,
+) -> Result<String, String> {
+    if targets.is_empty() {
+        return Err("no eligible targets; nothing was executed".to_string());
+    }
+    let user_sid = wcleaner_windows::current_user_sid()
+        .ok_or_else(|| "current user SID unavailable".to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let plan = wcleaner_core::OperationPlan {
+        id: format!(
+            "{operation_prefix}-{}",
+            wcleaner_core::stable_hex_digest(
+                format!("{fingerprint_seed}|{now}|{user_sid}").as_bytes()
+            )
+        ),
+        module,
+        account_scope: account_scope.clone(),
+        scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+        targets,
+        requested_by_sid: user_sid.clone(),
+        created_epoch_seconds: now,
+    };
+    let approval = wcleaner_core::Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope,
+        granted_by_sid: user_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let mut executor =
+        wcleaner_engine::ElevatedItemExecutor::connect_with_error(&plan, &approval, now)
+            .map_err(|error| error.to_string())?;
+    let mut store = wcleaner_storage::Store::open(desktop_history_database())
+        .map_err(|error| error.to_string())?;
+    let report = wcleaner_engine::execute_plan(
+        &mut store,
+        &plan,
+        &approval,
+        &mut executor,
+        &mut || false,
+        now,
+    )
+    .map_err(|error| error.to_string())?;
+    if report.cancelled {
+        return Err("operation was cancelled; targets were not mutated".to_string());
+    }
+    if report.failed_items > 0 {
+        return Err(format!(
+            "operation completed with {} failed item(s) of {} - unaffected items completed and are journaled for recovery",
+            report.failed_items,
+            report.completed_items + report.failed_items
+        ));
+    }
+    Ok(format!(
+        "{} item(s) cleaned and quarantined with journaled recovery",
+        report.completed_items
+    ))
+}
+
+/// Execute the eligible automatic junk targets captured at scan time. The
+/// targets are exactly the scanner-derived automatic set - never widened -
+/// and every file is quarantined before deletion through the shared backup
+/// pipeline.
+fn execute_junk_cleanup(
+    targets: Vec<wcleaner_core::CleanupTarget>,
+    seed: String,
+) -> Result<String, String> {
+    execute_desktop_targets(
+        wcleaner_core::Module::JunkFiles,
+        targets,
+        AccountScope::CurrentUser,
+        "desktop-junk-cleanup",
+        &seed,
+    )
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1057,7 +1152,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Junk files",
                                 query.clone(),
                                 &status,
-                                junk_files_list(data.junk_inventory.clone(), &search),
+                                junk_files_list(
+                                    data.junk_inventory.clone(),
+                                    &search,
+                                    content_exec.clone(),
+                                    content_armed.clone(),
+                                ),
                             ),
 
                             DesktopModule::Tools => module_shell(
@@ -1235,6 +1335,20 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
 
     let patterns = ["*.tmp", "*.dmp", "*.chk", "~*.*"];
 
+    let automatic_targets = wcleaner_scanner::automatic_cleanup_targets(
+        &report,
+        &wcleaner_scanner::RegistryScanReport {
+            candidates: Vec::new(),
+            issues: Vec::new(),
+            truncated: false,
+            cancelled: false,
+        },
+    )
+    .into_iter()
+    .filter(|target| matches!(target, wcleaner_core::CleanupTarget::File { .. }))
+    .collect::<Vec<_>>();
+    // The seed binds this execution to this exact scan result: approval is
+    // meaningless if the discovered set changed underneath it.
     let mut rows = report
         .candidates
         .into_iter()
@@ -1265,6 +1379,14 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
         .map(|candidate| candidate.reclaimable_bytes)
         .sum();
 
+    let target_seed = wcleaner_core::stable_hex_digest(
+        rows.iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect::<Vec<_>>()
+            .join(";")
+            .as_bytes(),
+    );
+
     JunkInventory {
         rows,
 
@@ -1273,6 +1395,10 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
         issue_count: report.issues.len(),
 
         truncated: report.truncated,
+
+        automatic_targets,
+
+        target_seed,
     }
 }
 
@@ -1904,7 +2030,12 @@ fn load_backup_rows() -> Vec<BackupRow> {
     rows
 }
 
-fn junk_files_list(inventory: Rc<JunkInventory>, search: &str) -> View {
+fn junk_files_list(
+    inventory: Rc<JunkInventory>,
+    search: &str,
+    exec: Option<Rc<DesktopExec>>,
+    armed_clean: Signal<Option<String>>,
+) -> View {
     let filtered = inventory
         .rows
         .iter()
@@ -1935,27 +2066,65 @@ fn junk_files_list(inventory: Rc<JunkInventory>, search: &str) -> View {
         .collect::<Vec<_>>();
 
     column()
-
         .w_full()
-
         .h_full()
-
         .gap(6.)
-
         .child(text(format!(
-
-            "{} eligible junk files shown from {} bytes; {} scan issues{}; read-only preview, results capped at 200",
-
+            "{} eligible junk files shown from {} bytes; {} scan issues{}; results capped at 200",
             rows.len(),
-
             inventory.eligible_bytes,
-
             inventory.issue_count,
-
-            if inventory.truncated { "; scan truncated" } else { "" }
-
+            if inventory.truncated {
+                "; scan truncated"
+            } else {
+                ""
+            }
         )))
-
+        .child({
+            // Two-click destructive consent on the exact scan-result set: the
+            // arming key is the scan-result seed, so a rescan invalidates any
+            // pending confirmation instead of reusing stale consent.
+            if let Some(exec) = exec.clone() {
+                let seed = inventory.target_seed.clone();
+                let target_count = inventory.automatic_targets.len();
+                let armed_now =
+                    armed_clean.with_untracked(|armed| armed.as_deref() == Some(seed.as_str()));
+                let armed_state = armed_clean.clone();
+                let targets = inventory.automatic_targets.clone();
+                let seed_click = seed.clone();
+                button()
+                    .px(10.)
+                    .py(5.)
+                    .disabled(target_count == 0)
+                    .child(
+                        text(if armed_now {
+                            format!("Confirm cleanup of {target_count} file(s)")
+                        } else {
+                            format!("Clean {target_count} eligible file(s)")
+                        })
+                        .text_size(13.),
+                    )
+                    .on_click(move || {
+                        let seed_now = seed_click.clone();
+                        let is_armed = armed_state
+                            .with_untracked(|armed| armed.as_deref() == Some(seed_now.as_str()));
+                        if !is_armed {
+                            armed_state.set(Some(seed_now));
+                            return;
+                        }
+                        armed_state.set(None);
+                        let operation_targets = targets.clone();
+                        let operation_seed = seed_click.clone();
+                        spawn_autoruns_operation(
+                            &exec,
+                            format!("Cleaning {target_count} junk file(s)..."),
+                            move || execute_junk_cleanup(operation_targets, operation_seed),
+                        );
+                    })
+            } else {
+                text("Execution unavailable: inventory worker offline").text_size(12.)
+            }
+        })
         .children_vec(rows)
 }
 
