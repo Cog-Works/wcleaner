@@ -57,6 +57,14 @@ enum Command {
         #[command(subcommand)]
         command: DiagnosticsCommand,
     },
+    /// Look up contextual help topics by id, module, or free-text search.
+    Topics {
+        /// Topic id or search text; omit to list all topics.
+        query: Option<String>,
+        /// Print the full Markdown document for a single matched topic.
+        #[arg(long)]
+        full: bool,
+    },
     Autoruns {
         #[command(subcommand)]
         command: AutorunsCommand,
@@ -4193,6 +4201,107 @@ fn run_catalog_refresh(config_path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn help_index_embedded() -> anyhow::Result<wcleaner_help::HelpIndex> {
+    // The checked-in index ships embedded: help must work offline from any
+    // install layout without depending on a documentation directory existing.
+    let bytes = include_bytes!("../../../docs/help-topics.json");
+    wcleaner_help::HelpIndex::from_json(bytes)
+        .map_err(|error| operational_trace_error(format!("help index invalid: {error}")))
+}
+
+fn run_help_command(query: Option<&str>, full: bool) -> anyhow::Result<()> {
+    let index = help_index_embedded()?;
+    match query {
+        None => {
+            let topics: Vec<serde_json::Value> = index
+                .topics
+                .iter()
+                .map(|topic| {
+                    serde_json::json!({
+                        "topic_id": topic.topic_id,
+                        "module": topic.module,
+                        "title": topic.title,
+                        "summary": topic.summary,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "outcome": "topics",
+                    "count": topics.len(),
+                    "topics": topics,
+                }))?
+            );
+        }
+        Some(text) => {
+            let exact: Vec<_> = index
+                .topics
+                .iter()
+                .filter(|topic| topic.topic_id == text)
+                .collect();
+            let matches: Vec<_> = if exact.is_empty() {
+                index.search(text)
+            } else {
+                exact
+            };
+            if matches.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "outcome": "no_match",
+                        "query": text,
+                    }))?
+                );
+                return Ok(());
+            }
+            if full && matches.len() == 1 {
+                // Documents resolve relative to the repository in development;
+                // embedded fallback prints summary only when the document is
+                // not reachable from the current working directory.
+                let doc_path = std::path::Path::new(&matches[0].document);
+                if let Ok(content) = std::fs::read_to_string(doc_path) {
+                    println!("{content}");
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "outcome": "document_unavailable",
+                            "topic_id": matches[0].topic_id,
+                            "summary": matches[0].summary,
+                            "note": "full document ships with the source repository",
+                        }))?
+                    );
+                }
+                return Ok(());
+            }
+            let out: Vec<serde_json::Value> = matches
+                .iter()
+                .map(|topic| {
+                    serde_json::json!({
+                        "topic_id": topic.topic_id,
+                        "module": topic.module,
+                        "title": topic.title,
+                        "summary": topic.summary,
+                        "destructive": topic.destructive,
+                        "requires_elevation": topic.requires_elevation,
+                        "cli_command": topic.cli_command,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "outcome": "matches",
+                    "count": out.len(),
+                    "topics": out,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_diagnostics_export(
     output: &std::path::Path,
     confirm_reviewed: bool,
@@ -7835,6 +7944,9 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Update { command } => {
             run_update_command(command)?;
+        }
+        Command::Topics { query, full } => {
+            run_help_command(query.as_deref(), full)?;
         }
         Command::Diagnostics { command } => match command {
             DiagnosticsCommand::Export {

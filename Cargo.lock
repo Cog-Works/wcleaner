@@ -4417,6 +4417,7 @@ dependencies = [
  "wcleaner-engine",
  "wcleaner-exporters",
  "wcleaner-fixtures",
+ "wcleaner-help",
  "wcleaner-scanner",
  "wcleaner-storage",
  "wcleaner-trace-library",
