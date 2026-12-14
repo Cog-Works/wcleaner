@@ -2342,12 +2342,25 @@ fn clean_firefox_places_history_rows(
             "orphan newtab interaction deletion",
         )?;
     }
+    for table in ["moz_newtab_story_click", "moz_newtab_story_impression"] {
+        if columns_by_table.contains_key(table) {
+            dependent_rows_deleted += execute_places_count(
+                &transaction,
+                &format!("DELETE FROM {table}"),
+                "newtab story interaction deletion",
+            )?;
+        }
+    }
     if icon_table_count == 3 {
-        dependent_rows_deleted += execute_places_count(
-            &transaction,
-            "DELETE FROM moz_pages_w_icons WHERE NOT EXISTS (SELECT 1 FROM moz_places WHERE moz_places.url = moz_pages_w_icons.page_url)",
-            "orphan icon page deletion",
-        )?;
+        let use_page_hash = columns_by_table["moz_places"].contains("url_hash")
+            && columns_by_table["moz_pages_w_icons"].contains("page_url_hash");
+        let orphan_pages_sql = if use_page_hash {
+            "DELETE FROM moz_pages_w_icons WHERE page_url_hash NOT IN (SELECT url_hash FROM moz_places)"
+        } else {
+            "DELETE FROM moz_pages_w_icons WHERE NOT EXISTS (SELECT 1 FROM moz_places WHERE moz_places.url = moz_pages_w_icons.page_url)"
+        };
+        dependent_rows_deleted +=
+            execute_places_count(&transaction, orphan_pages_sql, "orphan icon page deletion")?;
         dependent_rows_deleted += execute_places_count(
             &transaction,
             "DELETE FROM moz_icons_to_pages WHERE NOT EXISTS (SELECT 1 FROM moz_pages_w_icons WHERE moz_pages_w_icons.id = moz_icons_to_pages.page_id)",
@@ -2361,9 +2374,19 @@ fn clean_firefox_places_history_rows(
     }
     let mut favicon_rows_deleted = 0u64;
     if favicons_enabled {
+        let favicons_columns = favicons_columns_by_table
+            .as_ref()
+            .expect("favicons schema is present when favicon cleanup is enabled");
+        let use_page_hash = columns_by_table["moz_places"].contains("url_hash")
+            && favicons_columns["moz_pages_w_icons"].contains("page_url_hash");
+        let orphan_pages_sql = if use_page_hash {
+            "DELETE FROM favicons.moz_pages_w_icons WHERE page_url_hash NOT IN (SELECT url_hash FROM main.moz_places)"
+        } else {
+            "DELETE FROM favicons.moz_pages_w_icons WHERE NOT EXISTS (SELECT 1 FROM main.moz_places WHERE main.moz_places.url = favicons.moz_pages_w_icons.page_url)"
+        };
         favicon_rows_deleted += execute_places_count(
             &transaction,
-            "DELETE FROM favicons.moz_pages_w_icons WHERE NOT EXISTS (SELECT 1 FROM main.moz_places WHERE main.moz_places.url = favicons.moz_pages_w_icons.page_url)",
+            orphan_pages_sql,
             "orphan favicon page deletion",
         )?;
         favicon_rows_deleted += execute_places_count(

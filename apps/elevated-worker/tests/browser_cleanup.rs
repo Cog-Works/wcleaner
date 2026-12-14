@@ -120,6 +120,8 @@ CREATE TABLE moz_pages_w_icons(id INTEGER PRIMARY KEY,page_url TEXT,page_url_has
 CREATE TABLE moz_icons(id INTEGER PRIMARY KEY,icon_url TEXT,root INTEGER,data BLOB);
 CREATE TABLE moz_icons_to_pages(page_id INTEGER,icon_id INTEGER,expire_ms INTEGER);
 CREATE TABLE moz_newtab_shortcuts_interaction(id INTEGER PRIMARY KEY,place_id INTEGER,event_type INTEGER,timestamp_s INTEGER,pinned INTEGER,tile_position INTEGER);
+CREATE TABLE moz_newtab_story_click(id INTEGER PRIMARY KEY,feature TEXT,feature_value INTEGER,timestamp_s INTEGER);
+CREATE TABLE moz_newtab_story_impression(id INTEGER PRIMARY KEY,feature TEXT,feature_value INTEGER,timestamp_s INTEGER);
 INSERT INTO moz_places VALUES (1,'https://www.bookmark.example/','bookmark',101,1,1,4,1000,0,0),(2,'https://keyword.example/','keyword',102,2,1,2,2000,0,0),(3,'https://history.example/','history',103,3,0,1,3000,0,0);
 INSERT INTO moz_historyvisits VALUES (11,1,1,1),(12,2,2,1),(13,3,3,1);
 INSERT INTO moz_inputhistory VALUES (1,'bookmark',1),(2,'keyword',1),(3,'history',1);
@@ -135,6 +137,8 @@ INSERT INTO moz_pages_w_icons VALUES (71,'https://www.bookmark.example/',101),(7
 INSERT INTO moz_icons VALUES (81,'https://bookmark.example/favicon.ico',0,x'01'),(82,'https://history.example/favicon.ico',0,x'02'),(83,'https://history.example/favicon.ico',1,x'03'),(84,'https://bookmark.example/favicon.ico',1,x'04');
 INSERT INTO moz_icons_to_pages VALUES (71,81,0),(72,82,0);
 INSERT INTO moz_newtab_shortcuts_interaction VALUES (91,1,1,1,0,0),(92,3,1,1,0,0);
+INSERT INTO moz_newtab_story_click VALUES (95,'topic',1,100);
+INSERT INTO moz_newtab_story_impression VALUES (96,'topic',1,100);
 "#,
         )
         .unwrap();
@@ -425,6 +429,14 @@ fn firefox_history_cleanup_preserves_bookmarks_credentials_and_sibling_profile()
             &places,
             "SELECT count(*) FROM moz_newtab_shortcuts_interaction WHERE place_id = 3"
         ),
+        0
+    );
+    assert_eq!(
+        count_rows(&places, "SELECT count(*) FROM moz_newtab_story_click"),
+        0
+    );
+    assert_eq!(
+        count_rows(&places, "SELECT count(*) FROM moz_newtab_story_impression"),
         0
     );
 
