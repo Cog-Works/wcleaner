@@ -7773,3 +7773,55 @@ name"
         assert!(first.len() >= 32);
     }
 }
+
+#[cfg(windows)]
+pub fn resolve_shortcut_target(link_path: &std::path::Path) -> Result<String, String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::Interface;
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|error| format!("COM init failed: {error}"))?;
+        let result = (|| {
+            let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|error| format!("ShellLink creation failed: {error}"))?;
+            let persist: IPersistFile = shell_link
+                .cast()
+                .map_err(|error| format!("shortcut persistence access failed: {error}"))?;
+            persist
+                .Load(
+                    &windows::core::HSTRING::from(link_path.as_os_str()),
+                    windows::Win32::System::Com::STGM_READ,
+                )
+                .map_err(|error| format!("shortcut load failed: {error}"))?;
+            let mut buffer = vec![0u16; 1024];
+            let path_string = shell_link
+                .GetPath(
+                    &mut buffer,
+                    std::ptr::null_mut(),
+                    windows::Win32::UI::Shell::SLGP_RAWPATH.0 as u32,
+                )
+                .map(|_| {
+                    let end = buffer
+                        .iter()
+                        .position(|unit| *unit == 0)
+                        .unwrap_or(buffer.len());
+                    String::from_utf16_lossy(&buffer[..end])
+                })
+                .map_err(|error| format!("shortcut target read failed: {error}"))?;
+            Ok::<String, String>(path_string)
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn resolve_shortcut_target(_link_path: &std::path::Path) -> Result<String, String> {
+    Err("shortcut resolution is Windows-only".into())
+}

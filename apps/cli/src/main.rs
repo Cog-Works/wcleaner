@@ -7712,6 +7712,7 @@ fn run() -> anyhow::Result<()> {
                 || !exclusions.process_image_names.is_empty();
             let scope_report;
             let mut unresolved_registry_mutations = 0usize;
+            let mut unresolved_file_mutations = 0usize;
             let mut records = if use_options {
                 let conversion = wcleaner_capture::captured_change_records_with_options(
                     &recording.trace.events,
@@ -7722,6 +7723,9 @@ fn run() -> anyhow::Result<()> {
                     },
                 );
                 scope_report = conversion.process_scope;
+                if conversion.unresolved_file_mutation_events > 0 {
+                    unresolved_file_mutations = conversion.unresolved_file_mutation_events;
+                }
                 if conversion.unresolved_registry_mutation_events > 0 {
                     unresolved_registry_mutations = conversion.unresolved_registry_mutation_events;
                 }
@@ -7737,6 +7741,11 @@ fn run() -> anyhow::Result<()> {
             // the intentional monitoring gap must stay visible to anyone
             // replaying this log, because changes made during a pause are
             // absent rather than negative evidence.
+            if unresolved_file_mutations > 0 {
+                conversion_notes.push(format!(
+                    "{unresolved_file_mutations} file mutation event(s) had no conservative path correlation or unmapped kernel device paths; scoped file recall may be incomplete even when kernel completeness is complete"
+                ));
+            }
             if unresolved_registry_mutations > 0 {
                 conversion_notes.push(format!(
                     "{unresolved_registry_mutations} registry mutation event(s) carried no key name (pre-opened keys); scoped recall may be incomplete even when kernel completeness is complete"
