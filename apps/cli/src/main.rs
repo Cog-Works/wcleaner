@@ -818,43 +818,6 @@ fn select_automatic_cleanup_targets(
     Ok(selected)
 }
 
-fn automatic_junk_targets(
-    report: &wcleaner_scanner::FileScanReport,
-) -> Vec<wcleaner_core::CleanupTarget> {
-    wcleaner_scanner::automatic_cleanup_targets(
-        report,
-        &wcleaner_scanner::RegistryScanReport {
-            candidates: Vec::new(),
-            issues: Vec::new(),
-            truncated: false,
-            cancelled: false,
-        },
-    )
-    .into_iter()
-    .filter(|target| matches!(target, wcleaner_core::CleanupTarget::File { .. }))
-    .collect()
-}
-
-fn junk_candidate_meets_age(
-    candidate: &wcleaner_scanner::FileCandidate,
-    min_age_days: Option<u64>,
-) -> bool {
-    let Some(days) = min_age_days else {
-        return true;
-    };
-    let minimum_age = std::time::Duration::from_secs(days.saturating_mul(24 * 60 * 60));
-    let Ok(metadata) = std::fs::symlink_metadata(&candidate.path) else {
-        return false;
-    };
-    let Ok(modified) = metadata.modified() else {
-        return false;
-    };
-    modified
-        .elapsed()
-        .map(|age| age >= minimum_age)
-        .unwrap_or(false)
-}
-
 fn collect_backup_id_strings(
     value: &serde_json::Value,
     ids: &mut std::collections::HashSet<String>,
@@ -9326,12 +9289,7 @@ fn run() -> anyhow::Result<()> {
                 }
             }
             let patterns = if patterns.is_empty() {
-                vec![
-                    "*.tmp".into(),
-                    "*.dmp".into(),
-                    "*.chk".into(),
-                    "~*.*".into(),
-                ]
+                wcleaner_junk::default_patterns()
             } else {
                 patterns
             };
@@ -9348,7 +9306,7 @@ fn run() -> anyhow::Result<()> {
             let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
                 roots: scan_roots,
                 intensity: wcleaner_core::ScanIntensity::Safe,
-                custom_exclusions: exclusions,
+                custom_exclusions: exclusions.clone(),
                 max_depth,
                 max_entries,
                 cancel_after_entries: None,
@@ -9359,21 +9317,10 @@ fn run() -> anyhow::Result<()> {
                     "junk cleanup scan was cancelled; no cleanup mutation was started",
                 ));
             }
-            let mut filtered = report.clone();
-            filtered.candidates.retain(|candidate| {
-                let name = std::path::Path::new(&candidate.path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy())
-                    .unwrap_or_default();
-                candidate.logical_bytes > 0
-                    && !wcleaner_core::is_protected_user_document_name(&name)
-                    && junk_candidate_meets_age(candidate, min_age_days)
-                    && patterns
-                        .iter()
-                        .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
-            });
+            let preview =
+                wcleaner_junk::build_junk_preview(&report, &patterns, &exclusions, min_age_days);
             let targets = select_automatic_cleanup_targets(
-                &automatic_junk_targets(&filtered),
+                &preview.automatic_targets,
                 &selected_cleanup_targets,
             )?;
             require_reviewed_target_set(&targets, &approval_fingerprint, "junk cleanup")?;
@@ -9382,8 +9329,8 @@ fn run() -> anyhow::Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "status": "no_automatic_candidates",
-                        "candidates_after_pattern_filter": filtered.candidates.len(),
-                        "manual_review_candidates": filtered.candidates.iter().filter(|candidate| candidate.assessment.disposition == wcleaner_core::CandidateDisposition::ManualReview).count(),
+                        "candidates_after_pattern_filter": preview.candidates.len(),
+                        "manual_review_candidates": preview.manual_review_candidate_count(),
                     }))?
                 );
                 return Ok(());
@@ -9466,12 +9413,7 @@ fn run() -> anyhow::Result<()> {
                 }
             }
             let patterns = if patterns.is_empty() {
-                vec![
-                    "*.tmp".into(),
-                    "*.dmp".into(),
-                    "*.chk".into(),
-                    "~*.*".into(),
-                ]
+                wcleaner_junk::default_patterns()
             } else {
                 patterns
             };
@@ -9494,63 +9436,23 @@ fn run() -> anyhow::Result<()> {
                 cancel_after_entries: None,
                 cancel_requested: Some(cancel_requested),
             });
-            let mut candidates = report
-                .candidates
-                .iter()
-                .filter(|candidate| {
-                    let name = std::path::Path::new(&candidate.path)
-                        .file_name()
-                        .map(|name| name.to_string_lossy())
-                        .unwrap_or_default();
-                    !candidate.is_directory
-                        && candidate.logical_bytes > 0
-                        && !wcleaner_core::is_protected_user_document_name(&name)
-                        && junk_candidate_meets_age(candidate, min_age_days)
-                        && patterns
-                            .iter()
-                            .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
-                        && !exclusions.iter().any(|exclusion| {
-                            wcleaner_exporters::wildcard_matches(exclusion, &candidate.path)
-                        })
-                })
-                .collect::<Vec<_>>();
-            match sort {
-                JunkScanSort::Size => candidates.sort_by(|left, right| {
-                    right
-                        .reclaimable_bytes
-                        .cmp(&left.reclaimable_bytes)
-                        .then(right.logical_bytes.cmp(&left.logical_bytes))
-                        .then(left.path.cmp(&right.path))
-                }),
-                JunkScanSort::Path => candidates.sort_by(|left, right| left.path.cmp(&right.path)),
-            }
-            let filtered_report = wcleaner_scanner::FileScanReport {
-                candidates: candidates
-                    .iter()
-                    .map(|candidate| (*candidate).clone())
-                    .collect(),
-                issues: report.issues.clone(),
-                truncated: report.truncated,
-                cancelled: report.cancelled,
-            };
-            let automatic_targets = automatic_junk_targets(&filtered_report);
+            let mut preview =
+                wcleaner_junk::build_junk_preview(&report, &patterns, &exclusions, min_age_days);
+            preview.sort_candidates(match sort {
+                JunkScanSort::Size => wcleaner_junk::JunkPreviewSort::Size,
+                JunkScanSort::Path => wcleaner_junk::JunkPreviewSort::Path,
+            });
+            let manual_review_candidate_count = preview.manual_review_candidate_count();
+            let automatic_candidate_count = preview.automatic_candidate_count();
+            let protected_documents_excluded = preview.protected_documents_excluded;
+            let review_logical_bytes = preview.review_logical_bytes;
+            let review_reclaimable_bytes = preview.review_reclaimable_bytes;
+            let eligible_logical_bytes = preview.eligible_logical_bytes;
+            let eligible_reclaimable_bytes = preview.eligible_reclaimable_bytes;
+            let candidates = std::mem::take(&mut preview.candidates);
+            let automatic_targets = std::mem::take(&mut preview.automatic_targets);
             let selected_targets =
                 select_automatic_cleanup_targets(&automatic_targets, &selected_cleanup_targets)?;
-            let protected_documents_excluded = report
-                .candidates
-                .iter()
-                .filter(|candidate| {
-                    let name = std::path::Path::new(&candidate.path)
-                        .file_name()
-                        .map(|name| name.to_string_lossy())
-                        .unwrap_or_default();
-                    candidate.logical_bytes > 0
-                        && wcleaner_core::is_protected_user_document_name(&name)
-                        && patterns
-                            .iter()
-                            .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
-                })
-                .count();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -9560,13 +9462,18 @@ fn run() -> anyhow::Result<()> {
                     "exclusions": exclusions,
                     "candidates": candidates,
                     "approval_fingerprint": cleanup_target_set_fingerprint(&selected_targets),
-                    "automatic_candidate_count": automatic_targets.len(),
+                    "automatic_candidate_count": automatic_candidate_count,
                     "target_identity_preview": automatic_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
                     "selected_target_count": selected_targets.len(),
                     "selected_target_identities": selected_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
                     "candidate_count": candidates.len(),
+                    "manual_review_candidate_count": manual_review_candidate_count,
                     "protected_documents_excluded": protected_documents_excluded,
-                    "reclaimable_bytes": candidates.iter().map(|candidate| candidate.reclaimable_bytes).sum::<u64>(),
+                    "reclaimable_bytes": eligible_reclaimable_bytes,
+                    "eligible_logical_bytes": eligible_logical_bytes,
+                    "eligible_reclaimable_bytes": eligible_reclaimable_bytes,
+                    "review_logical_bytes": review_logical_bytes,
+                    "review_reclaimable_bytes": review_reclaimable_bytes,
                     "issues": report.issues,
                     "truncated": report.truncated,
                     "cancelled": report.cancelled,

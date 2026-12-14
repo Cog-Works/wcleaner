@@ -21,3 +21,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wcleaner-junk.workspace = true
+wcleaner-scanner.workspace = true
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
