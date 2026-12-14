@@ -111,9 +111,17 @@ pub struct CaptureResourceLimits {
     /// capture is stopped and journalled as resource-limited/cancelled.
     #[serde(default = "default_maximum_etl_bytes")]
     pub maximum_etl_bytes: u64,
+    /// Maximum tracerpt conversion-process working-set bytes. This bounds the
+    /// conversion process itself rather than only the XML artifact it emits.
+    #[serde(default = "default_maximum_conversion_working_set_bytes")]
+    pub maximum_conversion_working_set_bytes: u64,
 }
 
 fn default_maximum_etl_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+
+fn default_maximum_conversion_working_set_bytes() -> u64 {
     512 * 1024 * 1024
 }
 
@@ -123,6 +131,7 @@ impl Default for CaptureResourceLimits {
             maximum_xml_bytes: 128 * 1024 * 1024,
             maximum_events: 1_000_000,
             maximum_etl_bytes: default_maximum_etl_bytes(),
+            maximum_conversion_working_set_bytes: default_maximum_conversion_working_set_bytes(),
         }
     }
 }

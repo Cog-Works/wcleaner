@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt as _;
@@ -268,19 +268,36 @@ impl CaptureSession {
         let xml_arg = self.config.xml_path.display().to_string();
         let mut tracerpt_args = etl_args.iter().map(String::as_str).collect::<Vec<_>>();
         tracerpt_args.extend(["-o", &xml_arg, "-of", "XML", "-lr", "-y"]);
-        run_command("tracerpt", &tracerpt_args)?;
-        let xml = read_bounded_xml(
+        if let Err(error) = run_command_with_working_set_limit(
+            "tracerpt",
+            &tracerpt_args,
+            self.config
+                .resource_limits
+                .maximum_conversion_working_set_bytes,
+        ) {
+            cancel_state_for_resource_limit(&self.state_path, &error);
+            return Err(error);
+        }
+        let xml = match read_bounded_xml(
             &self.config.xml_path,
             self.config.resource_limits.maximum_xml_bytes,
-        )?;
+        ) {
+            Ok(xml) => xml,
+            Err(error) => {
+                cancel_state_for_resource_limit(&self.state_path, &error);
+                return Err(error);
+            }
+        };
         let trace_bytes = xml.len() as u64;
         let mut trace = parse_tracerpt_xml_detailed(&xml)?;
         if trace.events.len() > self.config.resource_limits.maximum_events {
-            return Err(CaptureError::ResourceLimit(format!(
+            let error = CaptureError::ResourceLimit(format!(
                 "tracerpt XML contains {} events, exceeding the configured limit of {}",
                 trace.events.len(),
                 self.config.resource_limits.maximum_events
-            )));
+            ));
+            cancel_state_for_resource_limit(&self.state_path, &error);
+            return Err(error);
         }
         finalize_capture_session_state(&self.state_path)?;
         let session_state = read_capture_session_state(&self.state_path)?;
@@ -681,6 +698,12 @@ fn capture_etl_bytes(base: &Path) -> u64 {
     total
 }
 
+fn cancel_state_for_resource_limit(path: &Path, error: &CaptureError) {
+    if matches!(error, CaptureError::ResourceLimit(_)) {
+        cancel_capture_session_state_resource_limit(path);
+    }
+}
+
 fn cancel_capture_session_state_resource_limit(path: &Path) {
     let _ = (|| -> Result<(), CaptureError> {
         let _state_lock = lock_capture_session_state(path)?;
@@ -1014,10 +1037,13 @@ fn validate_capture_config(config: &CaptureSessionConfig) -> Result<(), CaptureE
 }
 
 fn validate_capture_resource_limits(limits: &CaptureResourceLimits) -> Result<(), CaptureError> {
-    if limits.maximum_xml_bytes == 0 || limits.maximum_events == 0 || limits.maximum_etl_bytes == 0
+    if limits.maximum_xml_bytes == 0
+        || limits.maximum_events == 0
+        || limits.maximum_etl_bytes == 0
+        || limits.maximum_conversion_working_set_bytes == 0
     {
         return Err(CaptureError::InvalidInput(
-            "capture XML byte, event, and ETL byte resource limits must be greater than zero"
+            "capture XML byte, event, ETL byte, and conversion working-set resource limits must be greater than zero"
                 .into(),
         ));
     }
@@ -1088,6 +1114,104 @@ fn run_command(program: &str, args: &[&str]) -> Result<(), CaptureError> {
         command: format!("{program} {}", args.join(" ")),
         stderr: String::from_utf8_lossy(&output.stderr).trim().into(),
     })
+}
+
+fn run_command_with_working_set_limit(
+    program: &str,
+    args: &[&str],
+    maximum_working_set_bytes: u64,
+) -> Result<(), CaptureError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stdout pipe unavailable"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stderr pipe unavailable"))?;
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let command = format!("{program} {}", args.join(" "));
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let _ = stdout_reader.join();
+            let stderr_bytes = stderr_reader.join().unwrap_or_default();
+            if status.success() {
+                return Ok(());
+            }
+            return Err(CaptureError::Command {
+                command,
+                stderr: String::from_utf8_lossy(&stderr_bytes).trim().into(),
+            });
+        }
+        match process_working_set_bytes(child.id()) {
+            Some(working_set) if working_set >= maximum_working_set_bytes => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(CaptureError::ResourceLimit(format!(
+                    "{command} used {working_set} bytes of working-set memory, exceeding the configured conversion limit of {maximum_working_set_bytes} bytes"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                if child.try_wait()?.is_some() {
+                    continue;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(CaptureError::ResourceLimit(format!(
+                    "{command} working-set memory could not be observed; conversion was stopped fail-closed"
+                )));
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+fn process_working_set_bytes(process_id: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: the process handle opened here is queried and closed within
+    // this scope. `counters` is a valid writable PROCESS_MEMORY_COUNTERS
+    // whose cb field matches its size.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id);
+        if process.is_null() {
+            return None;
+        }
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        counters.cb = std::mem::size_of_val(&counters) as u32;
+        let result = GetProcessMemoryInfo(process, &mut counters, counters.cb);
+        let _ = CloseHandle(process);
+        (result != 0).then_some(counters.WorkingSetSize as u64)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_working_set_bytes(_process_id: u32) -> Option<u64> {
+    None
 }
 
 #[cfg(test)]
@@ -1484,6 +1608,12 @@ mod tests {
             validate_capture_config(&config),
             Err(CaptureError::InvalidInput(message)) if message.contains("resource limits")
         ));
+        config.resource_limits.maximum_etl_bytes = 1;
+        config.resource_limits.maximum_conversion_working_set_bytes = 0;
+        assert!(matches!(
+            validate_capture_config(&config),
+            Err(CaptureError::InvalidInput(message)) if message.contains("resource limits")
+        ));
     }
 
     #[test]
@@ -1493,6 +1623,19 @@ mod tests {
         assert_eq!(limits.maximum_xml_bytes, 1024);
         assert_eq!(limits.maximum_events, 10);
         assert_eq!(limits.maximum_etl_bytes, 512 * 1024 * 1024);
+        assert_eq!(
+            limits.maximum_conversion_working_set_bytes,
+            512 * 1024 * 1024
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conversion_working_set_limit_stops_a_running_child() {
+        let error = run_command_with_working_set_limit("cmd", &["/c", "timeout", "/t", "5"], 1)
+            .unwrap_err();
+        assert!(matches!(error, CaptureError::ResourceLimit(_)));
+        run_command_with_working_set_limit("cmd", &["/c", "exit", "0"], u64::MAX).unwrap();
     }
 
     #[test]
