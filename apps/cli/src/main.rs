@@ -6958,6 +6958,11 @@ fn run() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
+    run_parsed(cli)
+}
+
+#[inline(never)]
+fn run_parsed(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Uninstall {
             command:
