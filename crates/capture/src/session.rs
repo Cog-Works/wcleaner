@@ -31,6 +31,7 @@ pub struct CaptureSession {
     etl_paths: Vec<PathBuf>,
     inactive_boundary_volume_map: Option<BTreeMap<String, String>>,
     volume_observer: Option<VolumeIdentityObserver>,
+    resource_watchdog: Option<CaptureResourceWatchdog>,
 }
 
 impl CaptureSession {
@@ -78,6 +79,20 @@ impl CaptureSession {
             let _ = cancel_capture_session_state_unlocked(&state_path);
             return Err(error);
         }
+        let resource_watchdog = match CaptureResourceWatchdog::start(
+            config.session_name.clone(),
+            state_path.clone(),
+            config.etl_path.clone(),
+            config.resource_limits.maximum_etl_bytes,
+        ) {
+            Ok(watchdog) => watchdog,
+            Err(error) => {
+                let _ = run_command("logman", &["stop", &config.session_name, "-ets"]);
+                let _ = run_command("logman", &["delete", &config.session_name]);
+                let _ = cancel_capture_session_state_unlocked(&state_path);
+                return Err(error.into());
+            }
+        };
         let etl_paths = vec![config.etl_path.clone()];
         Ok(Self {
             config,
@@ -87,6 +102,7 @@ impl CaptureSession {
             etl_paths,
             inactive_boundary_volume_map: None,
             volume_observer: Some(volume_observer),
+            resource_watchdog: Some(resource_watchdog),
         })
     }
 
@@ -136,7 +152,34 @@ impl CaptureSession {
         Ok(())
     }
 
+    fn resource_limit_triggered(&self) -> bool {
+        read_capture_session_state(&self.state_path)
+            .ok()
+            .is_some_and(|state| {
+                state.status == CaptureSessionStatus::Cancelled
+                    && state.lifecycle_events.last().is_some_and(|event| {
+                        event.kind == CaptureSessionLifecycleKind::ResourceLimit
+                    })
+            })
+    }
+
+    fn resource_limit_exceeded(&self) -> bool {
+        self.resource_limit_triggered()
+            || capture_etl_bytes(&self.config.etl_path)
+                >= self.config.resource_limits.maximum_etl_bytes
+    }
+
+    fn resource_limit_error(&self) -> CaptureError {
+        CaptureError::ResourceLimit(format!(
+            "capture exceeded the configured ETL byte limit of {}; partial artifacts are preserved and the capture is cancelled",
+            self.config.resource_limits.maximum_etl_bytes
+        ))
+    }
+
     fn fail_closed_after_lifecycle_error(&mut self) {
+        if let Some(watchdog) = self.resource_watchdog.take() {
+            watchdog.finish();
+        }
         let _ = run_command("logman", &["stop", &self.config.session_name, "-ets"]);
         let _ = run_command("logman", &["delete", &self.config.session_name]);
         let _ = cancel_capture_session_state(&self.state_path);
@@ -145,6 +188,9 @@ impl CaptureSession {
     }
 
     pub fn cancel(mut self) -> Result<(), CaptureError> {
+        if let Some(watchdog) = self.resource_watchdog.take() {
+            watchdog.finish();
+        }
         let cancel_result = cancel_capture_session_state(&self.state_path);
         let stop_result = if self.paused {
             Ok(())
@@ -174,8 +220,34 @@ impl CaptureSession {
                 "capture session is no longer active".into(),
             ));
         }
+        let stop_result = if !self.paused {
+            run_command("logman", &["stop", &self.config.session_name, "-ets"])
+        } else {
+            Ok(())
+        };
+        if let Some(watchdog) = self.resource_watchdog.take() {
+            watchdog.finish();
+        }
+        if let Err(error) = stop_result {
+            if self.resource_limit_exceeded() {
+                if !self.resource_limit_triggered() {
+                    cancel_capture_session_state_resource_limit(&self.state_path);
+                }
+                self.active = false;
+                self.paused = false;
+                return Err(self.resource_limit_error());
+            }
+            return Err(error);
+        }
+        if self.resource_limit_exceeded() {
+            if !self.resource_limit_triggered() {
+                cancel_capture_session_state_resource_limit(&self.state_path);
+            }
+            self.active = false;
+            self.paused = false;
+            return Err(self.resource_limit_error());
+        }
         let boundary_volume_map = if !self.paused {
-            run_command("logman", &["stop", &self.config.session_name, "-ets"])?;
             Some(snapshot_volume_device_map())
         } else {
             self.inactive_boundary_volume_map.clone()
@@ -233,6 +305,9 @@ impl CaptureSession {
 
 impl Drop for CaptureSession {
     fn drop(&mut self) {
+        if let Some(watchdog) = self.resource_watchdog.take() {
+            watchdog.finish();
+        }
         if self.active {
             let _ = run_command("logman", &["stop", &self.config.session_name, "-ets"]);
             let _ = run_command("logman", &["delete", &self.config.session_name]);
@@ -304,11 +379,19 @@ fn create_trace_session(
         create_args.push(minimum.to_string());
         create_args.push(maximum.to_string());
     }
+    create_args.push("-max".into());
+    create_args.push(
+        capture_logman_maximum_megabytes(config.resource_limits.maximum_etl_bytes).to_string(),
+    );
     create_args.push("-ets".into());
     let create_arg_refs = create_args.iter().map(String::as_str).collect::<Vec<_>>();
     let create_result = run_command("logman", &create_arg_refs);
     let _ = std::fs::remove_file(&providers_path);
     create_result
+}
+
+fn capture_logman_maximum_megabytes(maximum_bytes: u64) -> u64 {
+    maximum_bytes.div_ceil(1024 * 1024).max(1)
 }
 
 pub fn capture_session_state_path(etl_path: &Path) -> PathBuf {
@@ -534,6 +617,89 @@ fn merge_volume_identity_snapshots(
     (state.merged, state.conflicts)
 }
 
+struct CaptureResourceWatchdog {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CaptureResourceWatchdog {
+    fn start(
+        session_name: String,
+        state_path: PathBuf,
+        base_etl_path: PathBuf,
+        maximum_etl_bytes: u64,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("wcleaner-capture-resource-watchdog".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    if capture_etl_bytes(&base_etl_path) >= maximum_etl_bytes {
+                        cancel_capture_session_state_resource_limit(&state_path);
+                        let _ = run_command("logman", &["stop", &session_name, "-ets"]);
+                        let _ = run_command("logman", &["delete", &session_name]);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for CaptureResourceWatchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn capture_etl_bytes(base: &Path) -> u64 {
+    let mut total = std::fs::metadata(base)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    for segment_index in 1..1024 {
+        let segment = capture_segment_etl_path(base, segment_index);
+        let Ok(metadata) = std::fs::metadata(segment) else {
+            break;
+        };
+        total = total.saturating_add(metadata.len());
+    }
+    total
+}
+
+fn cancel_capture_session_state_resource_limit(path: &Path) {
+    let _ = (|| -> Result<(), CaptureError> {
+        let _state_lock = lock_capture_session_state(path)?;
+        let mut state = read_capture_session_state(path)?;
+        if !matches!(
+            state.status,
+            CaptureSessionStatus::Active | CaptureSessionStatus::Paused
+        ) {
+            return Ok(());
+        }
+        state.lifecycle_events.push(CaptureSessionLifecycleEvent {
+            kind: CaptureSessionLifecycleKind::ResourceLimit,
+            epoch_nanoseconds: current_epoch_nanoseconds(),
+        });
+        state.status = CaptureSessionStatus::Cancelled;
+        write_capture_session_state(path, &state)
+    })();
+}
+
 struct VolumeIdentityObserver {
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<VolumeIdentityMergeState>>,
@@ -711,17 +877,33 @@ fn validate_capture_session_state(state: &CaptureSessionState) -> Result<(), Cap
     validate_session_name(&state.session_name)?;
     let mut expected_kind = CaptureSessionLifecycleKind::Pause;
     let mut previous_epoch_nanoseconds = state.started_epoch_seconds.saturating_mul(1_000_000_000);
-    for event in &state.lifecycle_events {
-        if event.kind != expected_kind || event.epoch_nanoseconds < previous_epoch_nanoseconds {
+    for (index, event) in state.lifecycle_events.iter().enumerate() {
+        if event.epoch_nanoseconds < previous_epoch_nanoseconds {
+            return Err(CaptureError::InvalidInput(
+                "capture lifecycle events must be in nondecreasing time order".into(),
+            ));
+        }
+        previous_epoch_nanoseconds = event.epoch_nanoseconds;
+        if event.kind == CaptureSessionLifecycleKind::ResourceLimit {
+            if index + 1 != state.lifecycle_events.len()
+                || state.status != CaptureSessionStatus::Cancelled
+            {
+                return Err(CaptureError::InvalidInput(
+                    "resource-limit lifecycle events must be terminal cancellation evidence".into(),
+                ));
+            }
+            break;
+        }
+        if event.kind != expected_kind {
             return Err(CaptureError::InvalidInput(
                 "capture lifecycle events must alternate pause/resume in nondecreasing time order"
                     .into(),
             ));
         }
-        previous_epoch_nanoseconds = event.epoch_nanoseconds;
         expected_kind = match expected_kind {
             CaptureSessionLifecycleKind::Pause => CaptureSessionLifecycleKind::Resume,
             CaptureSessionLifecycleKind::Resume => CaptureSessionLifecycleKind::Pause,
+            CaptureSessionLifecycleKind::ResourceLimit => unreachable!(),
         };
     }
     let ends_paused = state
@@ -753,6 +935,7 @@ fn exclude_paused_events(
                     intervals.push((start, Some(event.epoch_nanoseconds)));
                 }
             }
+            CaptureSessionLifecycleKind::ResourceLimit => {}
         }
     }
     if let Some(start) = pause_start {
@@ -831,9 +1014,11 @@ fn validate_capture_config(config: &CaptureSessionConfig) -> Result<(), CaptureE
 }
 
 fn validate_capture_resource_limits(limits: &CaptureResourceLimits) -> Result<(), CaptureError> {
-    if limits.maximum_xml_bytes == 0 || limits.maximum_events == 0 {
+    if limits.maximum_xml_bytes == 0 || limits.maximum_events == 0 || limits.maximum_etl_bytes == 0
+    {
         return Err(CaptureError::InvalidInput(
-            "capture XML byte and event resource limits must be greater than zero".into(),
+            "capture XML byte, event, and ETL byte resource limits must be greater than zero"
+                .into(),
         ));
     }
     Ok(())
@@ -1293,6 +1478,68 @@ mod tests {
             validate_capture_config(&config),
             Err(CaptureError::InvalidInput(message)) if message.contains("resource limits")
         ));
+        config.resource_limits.maximum_events = 1;
+        config.resource_limits.maximum_etl_bytes = 0;
+        assert!(matches!(
+            validate_capture_config(&config),
+            Err(CaptureError::InvalidInput(message)) if message.contains("resource limits")
+        ));
+    }
+
+    #[test]
+    fn legacy_resource_limit_json_uses_bounded_etl_default() {
+        let limits: CaptureResourceLimits =
+            serde_json::from_str(r#"{"maximum_xml_bytes":1024,"maximum_events":10}"#).unwrap();
+        assert_eq!(limits.maximum_xml_bytes, 1024);
+        assert_eq!(limits.maximum_events, 10);
+        assert_eq!(limits.maximum_etl_bytes, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn etl_byte_accounting_includes_numbered_pause_segments() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("capture.etl");
+        std::fs::write(&base, b"1234").unwrap();
+        std::fs::write(capture_segment_etl_path(&base, 1), b"123").unwrap();
+        std::fs::write(capture_segment_etl_path(&base, 2), b"12").unwrap();
+        assert_eq!(capture_etl_bytes(&base), 9);
+    }
+
+    #[test]
+    fn logman_maximum_megabytes_rounds_up_with_a_one_mb_floor() {
+        assert_eq!(capture_logman_maximum_megabytes(1), 1);
+        assert_eq!(capture_logman_maximum_megabytes(512 * 1024 * 1024), 512);
+        assert_eq!(capture_logman_maximum_megabytes(512 * 1024 * 1024 + 1), 513);
+    }
+
+    #[test]
+    fn resource_limit_lifecycle_is_valid_only_as_terminal_cancellation() {
+        let base = CaptureSessionState {
+            schema_version: CAPTURE_SESSION_STATE_SCHEMA_VERSION,
+            session_name: "wc-test".into(),
+            owner_process_id: 1,
+            started_epoch_seconds: 10,
+            status: CaptureSessionStatus::Cancelled,
+            volume_device_map: Default::default(),
+            lifecycle_events: vec![CaptureSessionLifecycleEvent {
+                kind: CaptureSessionLifecycleKind::ResourceLimit,
+                epoch_nanoseconds: 11_000_000_000,
+            }],
+        };
+        validate_capture_session_state(&base).unwrap();
+
+        let mut active = base.clone();
+        active.status = CaptureSessionStatus::Active;
+        validate_capture_session_state(&active).unwrap_err();
+
+        let mut trailing = base.clone();
+        trailing
+            .lifecycle_events
+            .push(CaptureSessionLifecycleEvent {
+                kind: CaptureSessionLifecycleKind::Pause,
+                epoch_nanoseconds: 12_000_000_000,
+            });
+        validate_capture_session_state(&trailing).unwrap_err();
     }
 
     #[test]

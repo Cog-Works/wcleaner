@@ -103,8 +103,18 @@ impl Default for CaptureBuffering {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CaptureResourceLimits {
+    /// Maximum converted tracerpt XML bytes read into memory.
     pub maximum_xml_bytes: u64,
+    /// Maximum parsed events retained in memory.
     pub maximum_events: usize,
+    /// Maximum combined on-disk bytes across active ETL segments before the
+    /// capture is stopped and journalled as resource-limited/cancelled.
+    #[serde(default = "default_maximum_etl_bytes")]
+    pub maximum_etl_bytes: u64,
+}
+
+fn default_maximum_etl_bytes() -> u64 {
+    512 * 1024 * 1024
 }
 
 impl Default for CaptureResourceLimits {
@@ -112,6 +122,7 @@ impl Default for CaptureResourceLimits {
         Self {
             maximum_xml_bytes: 128 * 1024 * 1024,
             maximum_events: 1_000_000,
+            maximum_etl_bytes: default_maximum_etl_bytes(),
         }
     }
 }
@@ -206,6 +217,10 @@ pub enum CaptureSessionStatus {
 pub enum CaptureSessionLifecycleKind {
     Pause,
     Resume,
+    /// Terminal event recorded by the resource watchdog when active ETL
+    /// artifacts exceed their configured bound. This is data evidence only;
+    /// it never authorizes conversion of the partial capture.
+    ResourceLimit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

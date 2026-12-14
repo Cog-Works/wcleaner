@@ -28,6 +28,8 @@ struct Args {
     #[arg(long)]
     cancel_before_stop: bool,
     #[arg(long)]
+    maximum_etl_bytes: Option<u64>,
+    #[arg(long)]
     pause_resume: bool,
     #[arg(long)]
     monitor_exclusions: bool,
@@ -143,6 +145,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         artifact_root.join("capture.etl"),
         artifact_root.join("capture.xml"),
     );
+    if let Some(maximum_etl_bytes) = args.maximum_etl_bytes {
+        config.resource_limits.maximum_etl_bytes = maximum_etl_bytes;
+    }
     if args.registry {
         config.providers.push(CaptureProvider::Registry);
     }
