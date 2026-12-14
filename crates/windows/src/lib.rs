@@ -2713,7 +2713,10 @@ fn create_junction_inner(link: &std::path::Path, target: &str) -> Result<(), Str
         .chain(std::iter::once(0))
         .collect();
     // The link directory must exist empty before the reparse point is set.
-    unsafe { CreateDirectoryW(PCWSTR(wide_link.as_ptr()), None) };
+    // The directory may already exist when recreating over a cleaned link;
+    // only a creation failure other than already-exists is fatal, and the
+    // subsequent reparse ioctl fails closed in that case anyway.
+    let _ = unsafe { CreateDirectoryW(PCWSTR(wide_link.as_ptr()), None) };
 
     // Substitute name uses the \??\ prefix; print name is the display form.
     let substitute = format!("\\??\\{target}");
