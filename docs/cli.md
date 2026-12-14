@@ -96,7 +96,7 @@ The same machine-readable failure classification now applies to secure erasure, 
 
 ## Shell integration (Explorer context-menu verbs, WC-34 slice)
 
-`wcleaner-cli shell-integration status|register|unregister` manages per-user Explorer context-menu verbs. Registration writes `HKCU\Software\Classes\*\shell\WCleaner.ForcedScan` and the same key under `Directory`, with `MUIVerb` = "Analyze with WCleaner", an icon reference, and a `command` subkey whose default value launches `wcleaner-cli.exe uninstall forced-scan --path "%1"` — a read-only analysis entry point, never a destructive default action.
+`wcleaner-cli shell-integration status|register|unregister` manages per-user Explorer context-menu verbs. Registration writes `HKCU\Software\Classes\*\shell\WCleaner.ForcedScan` and the same key under `Directory`, with `MUIVerb` = "Analyze with WCleaner", an icon reference, and a `command` subkey whose default value launches `wcleaner-cli.exe uninstall forced-scan --path "%1"` — a read-only analysis entry point, never a destructive default action. It also writes `HKCU\Software\Classes\exefile\shell\WCleaner.MonitorInstaller`, with `MUIVerb` = "Monitor installation with WCleaner" and command `wcleaner-cli.exe trace monitor-installer --installer "%1"`, so executable installers can enter the broad monitored-capture path directly from Explorer. The verbs share registration/removal safety checks: foreign WCleaner-key owners are refused rather than overwritten, WCleaner-owned registrations update idempotently, and removal verifies every verb absent.
 
 Design decisions:
 
@@ -104,9 +104,9 @@ Design decisions:
 - Registration refuses to overwrite foreign keys not owned by WCleaner (exit 4); unregistration likewise refuses foreign keys, so third-party verbs can never be deleted or replaced.
 - Both mutations verify post-state and are idempotent for WCleaner-owned keys (path updates re-write cleanly).
 
-Live evidence (Windows Server 2022 x64): status reported absent before; `register` without `--approve` exited 3; `register --approve` wrote both class verbs with post-write verification; reg.exe independently confirmed `MUIVerb`="Analyze with WCleaner" and the exact command line including the `%1` placeholder; invoking the registered command pattern against a fixture directory resolved `target_kind: exact-path` as a read-only scan; a planted foreign key (pointing at notepad) caused both register and unregister to refuse with exit 4 while the foreign key survived untouched; `unregister --approve` removed both verb keys verified absent afterwards — exact reversal with no residue.
+Live evidence (Windows Server 2022 x64): status reported absent before; `register` without `--approve` exited 3; `register --approve` wrote both forced-scan class verbs with post-write verification; reg.exe independently confirmed `MUIVerb`="Analyze with WCleaner" and the exact command line including the `%1` placeholder; invoking the registered command pattern against a fixture directory resolved `target_kind: exact-path` as a read-only scan; a planted foreign key (pointing at notepad) caused both register and unregister to refuse with exit 4 while the foreign key survived untouched; `unregister --approve` removed both verb keys verified absent afterwards — exact reversal with no residue. The newer monitored-installer exefile verb uses the same registration implementation and is unit-tested for exact target classes and quoted command construction, but its registry write/removal has not yet been reverified on a resettable VM.
 
-Still unverified: actual Explorer shell UX (right-click rendering, icon resolution) requires interactive desktop validation; verb placement for `.lnk` shortcuts and MSI-advertised shortcuts; GUI-first launch rather than CLI scan.
+Still unverified: actual Explorer shell UX (right-click rendering, icon resolution, monitored-capture progress/failure presentation) requires interactive desktop validation; monitored-installer registry write/removal evidence on a resettable VM; verb placement for `.lnk` shortcuts and MSI-advertised shortcuts; MSI/package monitoring beyond direct executable launch; GUI-first launch rather than CLI scan. Kernel ETW capture requires an administrative capture context, while the Explorer verb itself does not elevate; the CLI fails closed in a non-elevated launch, so a typed authenticated worker/UAC flow remains required before this can be a complete end-user monitored-setup workflow.
 
 ## Traced uninstall (WC-53 slice)
 
@@ -255,6 +255,37 @@ outstanding per acceptance criteria.
 <path> [--zip]`, and `trace import --archive <path>` manage the local immutable
 trace library. Verified live: rename/export/delete/reimport round-trip
 preserving all 6 records of a captured log.
+
+## Monitored installer launch (WC-50/WC-53 integration slice)
+
+`trace monitor-installer [--log-id <id>] [--display-name <name>]
+[--product-id <id>] [--exclude-file-root <dir>]
+[--exclude-registry-root <hive\path>] [--exclude-process-name <name>]
+--installer <exe> [args...]` is the product-facing monitored-setup entry
+point. It generates a collision-resistant `monitor-<millis>-<pid>` log id when
+none is supplied, derives the display name from the installer file stem when
+none is supplied, and invokes the same capture implementation as
+`trace capture-run` with broad capture, installer-process scoping, and
+descendant inclusion fixed on. This removes the need for an operator or shell
+verb to invent a log id or know install roots in advance. Optional exclusion
+filters remain conversion-time noise controls only; raw capture artifacts can
+still contain those events. The command remains synchronous and console-bound:
+Explorer integration can launch it, but it does not yet provide a zgx progress
+or cancellation surface. Kernel ETW capture requires an administrative capture
+context; the command now fails closed before launch when that context is
+absent rather than performing a typed authenticated worker/UAC handoff itself.
+
+Live validation on Windows Server 2022 x64 used a copied PowerShell executable
+and disposable script through `trace monitor-installer`. The generated log id
+`monitor-1797261572786-6952` installed successfully after a complete zero-loss
+6,095-event capture; the display name was derived as `wcmonfixture`; the
+installer process resolved exactly once; and the archive contained the
+intended LocalAppData directory/file and redacted `HKEY_USERS\<UserSid>`
+registry key/value records. Installer-internal PowerShell script-policy probe
+files were also captured as honest process-attributed evidence. A path-shaped
+custom log id (`../bad`) was rejected with exit 4 before any capture or
+installer launch. The disposable files, key, executable copy, and
+trace-library log were removed after evidence capture.
 
 ## Capture-run install tracing (WC-50/WC-53 integration slice)
 

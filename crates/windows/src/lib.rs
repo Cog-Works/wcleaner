@@ -10,7 +10,9 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLPROPERTY_INSTALLLOCATION, INSTALLPROPERTY_PRODUCTNAME, INSTALLPROPERTY_PUBLISHER,
     INSTALLPROPERTY_VERSIONSTRING, MSIINSTALLCONTEXT, MSIINSTALLCONTEXT_MACHINE,
@@ -900,6 +902,27 @@ pub fn approximate_boot_time_epoch_seconds() -> Option<u64> {
     now.checked_sub(uptime_ms / 1000)
 }
 
+pub fn current_process_is_elevated() -> Option<bool> {
+    unsafe {
+        // SAFETY: the process token handle is opened, queried, and closed in
+        // this scope. TOKEN_ELEVATION is a fixed-size output structure.
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut needed = 0u32;
+        let query_result = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        query_result.ok()?;
+        Some(elevation.TokenIsElevated != 0)
+    }
+}
+
 pub fn current_user_sid() -> Option<String> {
     unsafe {
         // SAFETY: the process token handle is opened, queried, and closed in
@@ -1100,6 +1123,8 @@ fn merge_install_record(existing: &mut InstallEntry, incoming: InstallEntry) {
 
 pub const SHELL_INTEGRATION_VERB: &str = "WCleaner.ForcedScan";
 pub const SHELL_INTEGRATION_CLASSES: [&str; 2] = ["*", "Directory"];
+pub const SHELL_INTEGRATION_MONITOR_VERB: &str = "WCleaner.MonitorInstaller";
+pub const SHELL_INTEGRATION_MONITOR_CLASSES: [&str; 1] = ["exefile"];
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ShellVerbState {
@@ -1112,11 +1137,36 @@ pub struct ShellVerbState {
     pub matches_current_exe: bool,
 }
 
-fn shell_verb_key_path(target_class: &str) -> String {
-    format!(
-        r"HKCU\Software\Classes\{}\shell\{}",
-        target_class, SHELL_INTEGRATION_VERB
-    )
+fn shell_verb_key_path(target_class: &str, verb: &str) -> String {
+    format!(r"HKCU\Software\Classes\{}\shell\{}", target_class, verb)
+}
+
+struct ShellVerbDefinition {
+    target_class: &'static str,
+    verb: &'static str,
+    mui_verb: &'static str,
+    command_line: String,
+}
+
+fn shell_verb_definitions(cli_exe: &std::path::Path) -> Vec<ShellVerbDefinition> {
+    let mut definitions = Vec::new();
+    for target_class in SHELL_INTEGRATION_CLASSES {
+        definitions.push(ShellVerbDefinition {
+            target_class,
+            verb: SHELL_INTEGRATION_VERB,
+            mui_verb: "Analyze with WCleaner",
+            command_line: shell_verb_command_line(cli_exe),
+        });
+    }
+    for target_class in SHELL_INTEGRATION_MONITOR_CLASSES {
+        definitions.push(ShellVerbDefinition {
+            target_class,
+            verb: SHELL_INTEGRATION_MONITOR_VERB,
+            mui_verb: "Monitor installation with WCleaner",
+            command_line: shell_monitor_command_line(cli_exe),
+        });
+    }
+    definitions
 }
 
 fn open_hkcu_key_read(relative: &str) -> Result<Option<Key>, String> {
@@ -1136,9 +1186,10 @@ fn open_hkcu_key_read(relative: &str) -> Result<Option<Key>, String> {
 
 fn shell_verb_state(
     target_class: &str,
+    verb: &str,
     cli_exe: &std::path::Path,
 ) -> Result<ShellVerbState, String> {
-    let key_path = shell_verb_key_path(target_class);
+    let key_path = shell_verb_key_path(target_class, verb);
     let relative = key_path
         .strip_prefix(r"HKCU\")
         .ok_or_else(|| "internal verb path error".to_string())?
@@ -1180,9 +1231,9 @@ fn shell_verb_state(
 }
 
 pub fn shell_integration_status(cli_exe: &std::path::Path) -> Result<Vec<ShellVerbState>, String> {
-    SHELL_INTEGRATION_CLASSES
+    shell_verb_definitions(cli_exe)
         .iter()
-        .map(|class| shell_verb_state(class, cli_exe))
+        .map(|definition| shell_verb_state(definition.target_class, definition.verb, cli_exe))
         .collect()
 }
 
@@ -1210,6 +1261,13 @@ pub fn shell_verb_command_line(cli_exe: &std::path::Path) -> String {
     )
 }
 
+pub fn shell_monitor_command_line(cli_exe: &std::path::Path) -> String {
+    format!(
+        "\"{}\" trace monitor-installer --installer \"%1\"",
+        cli_exe.display()
+    )
+}
+
 fn create_hkcu_key(relative: &str) -> Result<Key, String> {
     let mut options = CURRENT_USER.options();
     options.read().write().create();
@@ -1220,7 +1278,7 @@ pub fn register_shell_integration(
     cli_exe: &std::path::Path,
 ) -> Result<Vec<ShellVerbState>, String> {
     validate_shell_integration_exe(cli_exe)?;
-    let command_line = shell_verb_command_line(cli_exe);
+    let definitions = shell_verb_definitions(cli_exe);
     let prior = shell_integration_status(cli_exe)?;
     for state in &prior {
         if state.present && !state.owned_by_wcleaner {
@@ -1230,8 +1288,8 @@ pub fn register_shell_integration(
             ));
         }
     }
-    for class in SHELL_INTEGRATION_CLASSES {
-        let key_path = shell_verb_key_path(class);
+    for definition in &definitions {
+        let key_path = shell_verb_key_path(definition.target_class, definition.verb);
         let relative = key_path
             .strip_prefix(r"HKCU\")
             .ok_or_else(|| "internal verb path error".to_string())?
@@ -1241,7 +1299,7 @@ pub fn register_shell_integration(
             .set_bytes(
                 "MUIVerb",
                 windows_registry::Type::String,
-                &registry_string_bytes("Analyze with WCleaner"),
+                &registry_string_bytes(definition.mui_verb),
             )
             .map_err(|error| error.to_string())?;
         verb_key
@@ -1256,7 +1314,7 @@ pub fn register_shell_integration(
             .set_bytes(
                 "",
                 windows_registry::Type::String,
-                &registry_string_bytes(&command_line),
+                &registry_string_bytes(&definition.command_line),
             )
             .map_err(|error| error.to_string())?;
     }
@@ -1282,8 +1340,8 @@ pub fn remove_shell_integration(cli_exe: &std::path::Path) -> Result<Vec<ShellVe
             ));
         }
     }
-    for class in SHELL_INTEGRATION_CLASSES {
-        let key_path = shell_verb_key_path(class);
+    for definition in shell_verb_definitions(cli_exe) {
+        let key_path = shell_verb_key_path(definition.target_class, definition.verb);
         delete_registry_key(&RegistryView::X64, &key_path).map_err(|error| error.to_string())?;
     }
     let after = shell_integration_status(cli_exe)?;
@@ -2157,6 +2215,44 @@ otepad.exe",
         assert!(command.contains("wcleaner-cli.exe"));
         assert!(command.contains("uninstall forced-scan --path"));
         assert!(command.contains("%1"));
+    }
+
+    #[test]
+    fn shell_monitor_command_line_quotes_exe_and_target() {
+        let exe = std::path::Path::new(r"C:\Tools\wcleaner-cli.exe");
+        let command = shell_monitor_command_line(exe);
+        assert!(command.contains("wcleaner-cli.exe"));
+        assert!(command.contains("trace monitor-installer --installer"));
+        assert!(command.contains("%1"));
+    }
+
+    #[test]
+    fn process_elevation_query_returns_token_evidence() {
+        assert!(current_process_is_elevated().is_some());
+    }
+
+    #[test]
+    fn shell_verb_definitions_include_forced_scan_and_monitored_install() {
+        let exe = std::path::Path::new(r"C:\Tools\wcleaner-cli.exe");
+        let definitions = shell_verb_definitions(exe);
+        assert_eq!(definitions.len(), 3);
+        assert_eq!(
+            definitions
+                .iter()
+                .map(|definition| definition.target_class)
+                .collect::<Vec<_>>(),
+            vec!["*", "Directory", "exefile"]
+        );
+        assert!(definitions.iter().any(|definition| {
+            definition
+                .command_line
+                .contains("uninstall forced-scan --path")
+        }));
+        assert!(definitions.iter().any(|definition| {
+            definition
+                .command_line
+                .contains("trace monitor-installer --installer")
+        }));
     }
 
     #[test]

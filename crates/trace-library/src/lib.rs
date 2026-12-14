@@ -534,7 +534,7 @@ fn validate_icon_bytes(format: TraceIconFormat, bytes: &[u8]) -> Result<(), Trac
     Ok(())
 }
 
-fn validate_log_id(log_id: &str) -> Result<(), TraceLibraryError> {
+pub fn validate_log_id(log_id: &str) -> Result<(), TraceLibraryError> {
     if log_id.len() > 128
         || log_id.trim().is_empty()
         || log_id.starts_with('.')
