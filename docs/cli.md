@@ -128,12 +128,19 @@ Safety semantics:
   working because placeholders, not absolute capture-machine paths, are
   resolved at execution time.
 
-Live evidence (Windows Server 2022 x64, elevated, synthetic fixture log): the
-fixture log's single automatic `Create` record for
-`HKCU\Software\WCleanerFixtureExchange` planned correctly, execution without
-`--approve` exited 3, execution with `--approve` deleted the seeded key
-(journaled, registry backup id recorded), and `backup restore-registry`
-round-tripped the key. Still unverified: real captured installer traces
-(pending the production capture crate), file/directory targets (only registry
-records exercised live so far), and desktop-UI surfacing of trace logs.
+Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
+
+- Registry-only log: planned correctly, execution without `--approve` exited 3,
+  execution with `--approve` deleted the seeded key (journaled, registry backup
+  id recorded), and `backup restore-registry` round-tripped the key.
+- Mixed file/directory/registry log (4 automatic `Create` records, 1 `Modify`
+  review record): all 4 targets completed. Negative controls passed: the
+  unrelated file `unrelated-keep.txt` in the same parent directory survived,
+  and the review record's pre-existing registry value (`ExistingApp` `Setting`)
+  was untouched. File targets were quarantined recoverably, not hard-deleted.
+- Unresolvable-scope log (`<CUSTOM>` scope): execution refused wholesale with
+  exit 5 (`blocked_by_state`) rather than guessing.
+
+Still unverified: real captured installer traces (pending the production
+capture crate) and desktop-UI surfacing of trace logs.
 
