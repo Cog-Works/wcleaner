@@ -925,6 +925,53 @@ fn execute_junk_cleanup(
     )
 }
 
+/// Restore one backup row through the same verified restore pipeline as the
+/// CLI. Corrupt rows are refused; restore overwrites the live target path or
+/// registry key with the backed-up bytes/values after SHA-256 verification.
+/// Runs unelevated like the CLI: machine-scope targets fail honestly with an
+/// access error rather than silently partial-restoring.
+fn execute_backup_restore(row: BackupRow) -> Result<String, String> {
+    if row.verification != "verified" {
+        return Err(format!(
+            "backup {} is not verified ({}); restore refused",
+            row.backup_id, row.verification
+        ));
+    }
+    let vault = std::env::var_os("WCLEANER_BACKUP_VAULT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(r"C:\ProgramData")
+                .join("WCleaner")
+                .join("BackupVault")
+        });
+    match row.kind {
+        "file" => {
+            let manifest = wcleaner_backup::restore_backup_selective_with_security(
+                &vault,
+                &row.backup_id,
+                None,
+                Some(&wcleaner_windows::WindowsSecurityMetadataIo),
+                None,
+                false,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "restored {} entr(y/ies) to {}",
+                manifest.entries.len(),
+                row.source
+            ))
+        }
+        "registry" => {
+            let mut io = wcleaner_windows::WindowsRegistryBackupIo::default();
+            let snapshot =
+                wcleaner_backup::registry::restore_registry_backup(&mut io, &vault, &row.backup_id)
+                    .map_err(|error| error.to_string())?;
+            Ok(format!("restored registry key {}", snapshot.key_path))
+        }
+        other => Err(format!("restore for backup kind {other} is not supported")),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1145,7 +1192,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Backup Manager",
                                 query.clone(),
                                 &status,
-                                backup_list(data.backup_rows.clone(), &search),
+                                backup_list(
+                                    data.backup_rows.clone(),
+                                    &search,
+                                    content_exec.clone(),
+                                    content_armed.clone(),
+                                ),
                             ),
 
                             DesktopModule::JunkFiles => module_shell(
@@ -2128,7 +2180,12 @@ fn junk_files_list(
         .children_vec(rows)
 }
 
-fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
+fn backup_list(
+    backups: Rc<Vec<BackupRow>>,
+    search: &str,
+    exec: Option<Rc<DesktopExec>>,
+    armed_restore: Signal<Option<String>>,
+) -> View {
     let filtered = backups
         .iter()
         .filter(|backup| {
@@ -2154,19 +2211,66 @@ fn backup_list(backups: Rc<Vec<BackupRow>>, search: &str) -> View {
                     column()
                         .w_full()
                         .gap(2.)
-                        .child(text(backup.source).text_size(15.))
+                        .child(text(backup.source.clone()).text_size(15.))
                         .child(
                             text(format!(
                                 "{} · {} · {} · operation {}",
                                 backup.kind,
-                                backup.detail,
-                                backup.verification,
-                                backup.operation_id
+                                backup.detail.clone(),
+                                backup.verification.clone(),
+                                backup.operation_id.clone()
                             ))
                             .text_size(12.),
                         ),
                 )
-                .child(text(backup.backup_id).w(220.).text_size(12.))
+                .child(text(backup.backup_id.clone()).w(220.).text_size(12.))
+                .child({
+                    // Two-click destructive consent: restore overwrites the
+                    // live target with backed-up state, so the first click
+                    // arms the exact row and only the second executes.
+                    if let Some(exec) = exec.clone() {
+                        let backup_id = backup.backup_id.clone();
+                        let armed_now = armed_restore
+                            .with_untracked(|armed| armed.as_deref() == Some(backup_id.as_str()));
+                        let armed_state = armed_restore.clone();
+                        let row_for_click = backup.clone();
+                        button()
+                            .px(10.)
+                            .py(5.)
+                            .disabled(row_for_click.verification != "verified")
+                            .child(
+                                text(if armed_now {
+                                    "Confirm restore"
+                                } else {
+                                    "Restore"
+                                })
+                                .text_size(13.),
+                            )
+                            .on_click(move || {
+                                let row_id = row_for_click.backup_id.clone();
+                                let is_armed = armed_state.with_untracked(|armed| {
+                                    armed.as_deref() == Some(row_id.as_str())
+                                });
+                                if !is_armed {
+                                    armed_state.set(Some(row_id));
+                                    return;
+                                }
+                                armed_state.set(None);
+                                let operation_row = row_for_click.clone();
+                                spawn_autoruns_operation(
+                                    &exec,
+                                    format!("Restoring backup {}...", operation_row.backup_id),
+                                    move || execute_backup_restore(operation_row),
+                                );
+                            })
+                    } else {
+                        button()
+                            .px(10.)
+                            .py(5.)
+                            .disabled(true)
+                            .child(text("Restore").text_size(13.))
+                    }
+                })
         })
         .collect::<Vec<_>>();
 
