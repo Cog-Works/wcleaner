@@ -3664,6 +3664,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             })
             .unwrap_or_default();
         let mut restore_acl_failures = 0usize;
+        let mut restore_time_malformed = 0usize;
         let snapshot_root = std::path::PathBuf::from(snapshot);
         deferred.retain(|(target, kind)| {
             if kind == "delete" {
@@ -3813,9 +3814,19 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             .ok()
                             .map(|exe| exe == target)
                             .unwrap_or(false);
-                        let times_exact = is_running_image
-                            || apply_file_times_from_manifest(&integrity, &rel_text, &target)
-                                .unwrap_or(false);
+                        let times_exact = if is_running_image {
+                            // Application is impossible for the running image,
+                            // but malformed metadata must still surface: probe
+                            // the validation outcome and count degradation.
+                            match apply_file_times_from_manifest(&integrity, &rel_text, &target) {
+                                Ok(false) => restore_time_malformed += 1,
+                                _ => {}
+                            }
+                            true
+                        } else {
+                            apply_file_times_from_manifest(&integrity, &rel_text, &target)
+                                .unwrap_or(false)
+                        };
                         if times_exact {
                             if let Some(attrs) = integrity
                                 .iter()
@@ -3876,7 +3887,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                                 .unwrap_or_default();
                             if !apply_file_times_from_manifest(&integrity, &rel_text, &target)? {
-                                restore_acl_failures += 1;
+                                restore_time_malformed += 1;
                             }
                             if let Some(attrs) = integrity
                                 .iter()
@@ -4321,14 +4332,27 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             // the timestamp handle would deny the write; applying anything
             // after timestamps is safe because attribute/SD mutation does not
             // perturb directory timestamps.
-            let mod_ns = entry
-                .get("modified_ticks")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let acc_ns = entry
-                .get("accessed_ticks")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            // Type validation mirrors the file path: a present key with a
+            // non-u64 value is malformed metadata that must surface, not a
+            // silent skip.
+            let mut dir_time_bad = false;
+            let typed_dir = |key: &str, bad: &mut bool| -> u64 {
+                match entry.get(key) {
+                    None => 0,
+                    Some(value) => match value.as_u64() {
+                        Some(v) => v,
+                        None => {
+                            *bad = true;
+                            0
+                        }
+                    },
+                }
+            };
+            let mod_ns = typed_dir("modified_ticks", &mut dir_time_bad);
+            let acc_ns = typed_dir("accessed_ticks", &mut dir_time_bad);
+            if dir_time_bad {
+                restore_time_malformed += 1;
+            }
             if mod_ns > 0 || acc_ns > 0 {
                 // Overflow-proof conversion: corrupt huge values must never
                 // panic recovery; they are malformed metadata.
@@ -4427,9 +4451,10 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let acl_malformed = restore_acl_failures as u64;
-        let acl_note = if acl_uncaptured + acl_malformed > 0 {
+        let time_malformed = restore_time_malformed as u64;
+        let acl_note = if acl_uncaptured + acl_malformed + time_malformed > 0 {
             serde_json::json!(format!(
-                "WARNING: {acl_uncaptured} uncapturable + {acl_malformed} malformed security descriptor(s); ACL fidelity is partial"
+                "WARNING: {acl_uncaptured} uncapturable + {acl_malformed} malformed security descriptor(s) + {time_malformed} malformed timestamp metadata; fidelity is partial"
             ))
         } else {
             serde_json::json!(null)
@@ -4442,12 +4467,14 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         // Both degradation classes type the outcome: uncapturable descriptors
         // are a fidelity limitation the operator must see in the machine-
         // readable result, not only in a warning string.
-        let typed_outcome = if (acl_malformed > 0 || acl_uncaptured > 0) && deferred.is_empty() {
+        let typed_outcome = if (acl_malformed > 0 || acl_uncaptured > 0 || time_malformed > 0)
+            && deferred.is_empty()
+        {
             "restored_with_warnings"
         } else {
             base_outcome
         };
-        if acl_uncaptured + acl_malformed > 0 {
+        if acl_uncaptured + acl_malformed + time_malformed > 0 {
             // Durable audit: the journal is deleted on completion, so the
             // degradation record is appended to a recovery audit log first.
             if let Some(parent) = std::path::Path::new(snapshot).parent() {
@@ -4460,6 +4487,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     "outcome": typed_outcome,
                     "acl_uncaptured": acl_uncaptured,
                     "acl_malformed": acl_malformed,
+                    "time_malformed": time_malformed,
                     "files_restored": restored,
                 });
                 // Fail-closed: an audit that cannot be written means the
