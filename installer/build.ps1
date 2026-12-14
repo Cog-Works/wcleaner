@@ -2,7 +2,7 @@
 # PATH), WiX 6.x as a dotnet global tool (wix 7+ carries a commercial OSMF
 # EULA; v6 is plain open source). Produces installer\wcleaner.msi (x64).
 $ErrorActionPreference = 'Stop'
-$env:PATH = "C:\dotnet;$env:USERPROFILE\.dotnet/tools;$env:PATH"
+$env:PATH = "C:\dotnet;$env:USERPROFILE\.dotnet/tools;$env:USERPROFILE\.cargo\bin;$env:PATH"
 $env:DOTNET_ROOT = 'C:\dotnet'
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
@@ -29,7 +29,15 @@ $crateVersion = (Select-String -Path "$repo\Cargo.toml" -Pattern '^version = "([
 $stamped = Get-Content "$PSScriptRoot\wcleaner.wxs" -Raw
 $stamped = $stamped -replace 'Version="0\.1\.0"', "Version=`"$crateVersion`""
 Set-Content "$PSScriptRoot\wcleaner.stamped.wxs" $stamped -NoNewline
-wix build -arch x64 "$PSScriptRoot\wcleaner.stamped.wxs" -o "$PSScriptRoot\wcleaner.msi"
+# wix resolves the wxs-relative binary paths against the process working
+# directory, not the wxs location — build from the installer directory.
+Push-Location $PSScriptRoot
+try {
+    wix build -arch x64 "$PSScriptRoot\wcleaner.stamped.wxs" -o "$PSScriptRoot\wcleaner.msi"
+    if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
+} finally {
+    Pop-Location
+}
 Remove-Item "$PSScriptRoot\wcleaner.stamped.wxs" -ErrorAction SilentlyContinue
 if ($cert -and $signtool) {
     & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint "$PSScriptRoot\wcleaner.msi" | Out-Null
