@@ -24,7 +24,7 @@ pub use records::{
 };
 pub use session::{
     CaptureSession, cancel_capture_session_state, capture_session_state_path,
-    inspect_capture_session_state,
+    inspect_capture_session_state, reconcile_interrupted_capture_session,
 };
 pub use time::normalized_capture_system_time;
 pub use tracerpt::{parse_tracerpt_xml, parse_tracerpt_xml_detailed};

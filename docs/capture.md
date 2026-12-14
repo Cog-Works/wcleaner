@@ -4,10 +4,10 @@
 
 ## Interface boundary
 
-The crate exposes four groups of functionality:
+The crate exposes these functionality groups:
 
 - ETW session lifecycle through `CaptureSession::start`, `CaptureSession::pause`, `CaptureSession::resume`, `CaptureSession::stop_and_parse`, and `CaptureSession::cancel`.
-- Journaled session-state inspection through `capture_session_state_path`, `inspect_capture_session_state`, and `cancel_capture_session_state`.
+- Journaled session-state inspection and interrupted-owner recovery through `capture_session_state_path`, `inspect_capture_session_state`, `cancel_capture_session_state`, and `reconcile_interrupted_capture_session`.
 - tracerpt XML parsing through `parse_tracerpt_xml_detailed`.
 - Data-record conversion through `captured_change_records`, monitor-exclusion filtering through `captured_change_records_with_exclusions`, and combined monitor conversion options through `captured_change_records_with_options`.
 - Optional post-capture file hashing through `attach_post_capture_file_hashes`.
@@ -56,6 +56,8 @@ Cooperating capture state transitions are serialized through a sibling `<state>.
 
 Capture paths are deliberately single-use. Starting with an existing state, ETL, or XML path fails instead of overwriting evidence. Callers must choose fresh paths or explicitly reconcile/remove the prior artifacts. `CaptureSession::cancel` is explicit, and the path-based cancellation function can be used by another thread/task that knows the state path. Dropping an active session object makes a best-effort ETW stop/delete, but the journal remains interrupted unless cancellation or finalization succeeded.
 
+`reconcile_interrupted_capture_session` is the explicit owner-death/power-loss recovery boundary. For a valid interrupted journal it stops the one journaled ETW session if that kernel session is still running, makes best-effort collector deletion, verifies the session is no longer running, and then journals `Cancelled` so the partial artifacts can never be mistaken for a complete capture. A missing kernel session is accepted because that is the expected post-reboot/power-loss shape. The ETL/XML/state artifacts are preserved for caller-managed forensic inspection or deletion. Malformed journals fail closed without rewriting evidence or guessing which system trace to stop; reconciliation of a terminal journal is an idempotent no-op.
+
 ## Completeness
 
 `CaptureCompleteness` is conservative:
@@ -94,6 +96,15 @@ Cancellation run:
 - cancellation was written after child operations while the capture was still active;
 - completeness remained `cancelled` and session state remained `cancelled` after stop/export;
 - 115 parsed events and 7 scoped records were still available as evidence, including one post-capture hash, but the capture cannot be mistaken for a complete successful capture.
+
+Interrupted-owner reconciliation validation on Windows Server 2022 x64 terminated victim probe processes without running `Drop`, leaving valid `Active` journals and partial ETL artifacts:
+
+- with the kernel trace still running after owner termination, `logman query -ets` confirmed the journaled session before reconciliation; `reconcile_interrupted_capture_session` stopped it, left no running session with that name, preserved the partial ETL, and rewrote the journal to terminal `cancelled`;
+- after pre-stopping the kernel trace to approximate the post-reboot/power-loss shape, reconciliation accepted the missing kernel session, preserved the partial ETL, and again rewrote the journal to terminal `cancelled`;
+- a second reconciliation in both cases was an idempotent `cancelled-discard` no-op;
+- no XML existed because parsing never ran, and unit evidence confirms malformed interrupted journals fail closed without rewriting evidence or guessing a trace identity.
+
+This validates owner-process termination and the missing-kernel-session boundary expected after reboot/power loss. It is not evidence that journal or ETL bytes survive actual storage corruption caused by power loss.
 
 Before provider minimization, post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both real probe modes successfully: the normal run finalized as `complete` with zero lost events/buffers, 606 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions; the cancellation run remained `cancelled` with zero lost events/buffers, 734 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions.
 

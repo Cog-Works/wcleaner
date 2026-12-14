@@ -6,9 +6,10 @@ use clap::Parser;
 use wcleaner_capture::{
     CaptureProvider, CaptureRecordConversionOptions, CaptureRecordExclusions,
     CaptureRecordProcessScope, CaptureSession, CaptureSessionConfig, CapturedChangeRecord,
-    attach_post_capture_file_hashes, cancel_capture_session_state, captured_change_records,
-    captured_change_records_with_exclusions, captured_change_records_with_options,
-    captured_process_instances,
+    attach_post_capture_file_hashes, cancel_capture_session_state, capture_session_state_path,
+    captured_change_records, captured_change_records_with_exclusions,
+    captured_change_records_with_options, captured_process_instances,
+    inspect_capture_session_state, reconcile_interrupted_capture_session,
 };
 
 #[derive(Parser)]
@@ -37,6 +38,12 @@ struct Args {
     registry: bool,
     #[arg(long)]
     hardlink: bool,
+    #[arg(long, hide = true)]
+    interrupted_recovery: bool,
+    #[arg(long, hide = true)]
+    interrupted_victim: bool,
+    #[arg(long, hide = true)]
+    victim_session_name: Option<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -68,6 +75,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .clone()
                 .ok_or("pause child requires --signal-root")?,
         )?;
+        return Ok(());
+    }
+    if args.interrupted_victim {
+        run_interrupted_victim(
+            &args.root,
+            &args
+                .victim_session_name
+                .clone()
+                .ok_or("interrupted victim requires --victim-session-name")?,
+        )?;
+        return Ok(());
+    }
+    if args.interrupted_recovery {
+        run_interrupted_recovery_probe(&args.root)?;
         return Ok(());
     }
 
@@ -311,6 +332,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     );
     Ok(())
+}
+
+fn run_interrupted_victim(
+    root: &std::path::Path,
+    session_name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(root)?;
+    let config = CaptureSessionConfig::file_system(
+        session_name,
+        root.join("capture.etl"),
+        root.join("capture.xml"),
+    );
+    let _session = CaptureSession::start(config)?;
+    std::fs::write(root.join("victim-ready"), b"ready")?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+fn run_interrupted_recovery_probe(
+    root: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(root)?;
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let current_exe = std::env::current_exe()?;
+    let mut cases = Vec::new();
+    for missing_kernel_session in [false, true] {
+        let case_name = if missing_kernel_session {
+            "missing-kernel-session"
+        } else {
+            "live-kernel-session"
+        };
+        let case_root = root.join(case_name);
+        let session_name = format!(
+            "wcint-{}-{unique}-{}",
+            std::process::id(),
+            if missing_kernel_session { "m" } else { "l" }
+        );
+        let mut victim = Command::new(&current_exe)
+            .arg("--root")
+            .arg(&case_root)
+            .arg("--interrupted-victim")
+            .arg("--victim-session-name")
+            .arg(&session_name)
+            .spawn()?;
+        let victim_pid = victim.id();
+        wait_for_probe_file(&case_root.join("victim-ready"))?;
+        let state_path = capture_session_state_path(&case_root.join("capture.etl"));
+        let recovery_after_start = inspect_capture_session_state(&state_path)?;
+        victim.kill()?;
+        let victim_status = victim.wait()?;
+        let running_after_owner_kill = logman_session_running(&session_name)?;
+        if missing_kernel_session {
+            // Approximate the post-reboot boundary: the kernel trace is gone
+            // while the on-disk journal still says Active.
+            let _ = Command::new("logman")
+                .args(["stop", &session_name, "-ets"])
+                .output();
+            let _ = Command::new("logman")
+                .args(["delete", &session_name])
+                .output();
+        }
+        let running_before_reconcile = logman_session_running(&session_name)?;
+        let recovery_after_reconcile = reconcile_interrupted_capture_session(&state_path)?;
+        let recovery_second_reconcile = reconcile_interrupted_capture_session(&state_path)?;
+        let running_after_reconcile = logman_session_running(&session_name)?;
+        let state_json = std::fs::read_to_string(&state_path).unwrap_or_default();
+        cases.push(serde_json::json!({
+            "case": case_name,
+            "session_name": session_name,
+            "victim_pid": victim_pid,
+            "victim_status": victim_status.to_string(),
+            "recovery_after_start": recovery_after_start,
+            "running_after_owner_kill": running_after_owner_kill,
+            "running_before_reconcile": running_before_reconcile,
+            "recovery_after_reconcile": recovery_after_reconcile,
+            "recovery_second_reconcile": recovery_second_reconcile,
+            "running_after_reconcile": running_after_reconcile,
+            "etl_exists": case_root.join("capture.etl").exists(),
+            "xml_exists": case_root.join("capture.xml").exists(),
+            "state_json": state_json,
+        }));
+    }
+    println!("{}", serde_json::json!({ "interrupted_cases": cases }));
+    Ok(())
+}
+
+fn logman_session_running(session_name: &str) -> std::io::Result<bool> {
+    let output = Command::new("logman").args(["query", "-ets"]).output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "logman query -ets failed with {}",
+            output.status
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|name| name == session_name)
+    }))
 }
 
 fn record_target_identity(record: &CapturedChangeRecord) -> Option<&str> {

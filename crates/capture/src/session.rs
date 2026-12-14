@@ -298,6 +298,73 @@ pub fn inspect_capture_session_state(path: &Path) -> Result<CaptureSessionRecove
     })
 }
 
+/// Reconcile a capture whose owner died before cancellation or finalization.
+///
+/// A valid interrupted journal names exactly one ETW session. Reconciliation
+/// stops/deletes only that session when it is still running, then marks the
+/// capture cancelled/discard. Partial ETL/XML artifacts are preserved for the
+/// caller, but they can never be represented as a complete capture. Missing
+/// kernel sessions are expected after reboot/power loss and are not an error.
+/// Malformed journals do not carry trustworthy session identity and therefore
+/// fail closed instead of guessing which system trace to stop.
+pub fn reconcile_interrupted_capture_session(
+    path: &Path,
+) -> Result<CaptureSessionRecovery, CaptureError> {
+    let initial = inspect_capture_session_state(path)?;
+    if initial != CaptureSessionRecovery::InterruptedRequiresReconciliation {
+        return Ok(initial);
+    }
+    let _state_lock = lock_capture_session_state(path)?;
+    let state = read_capture_session_state(path).map_err(|error| {
+        CaptureError::InvalidInput(format!(
+            "interrupted capture journal is malformed; not guessing a trace session to reconcile: {error}"
+        ))
+    })?;
+    if !matches!(
+        state.status,
+        CaptureSessionStatus::Active | CaptureSessionStatus::Paused
+    ) {
+        return inspect_capture_session_state(path);
+    }
+
+    let was_running = trace_session_running(&state.session_name)?;
+    if was_running
+        && let Err(error) = run_command("logman", &["stop", &state.session_name, "-ets"])
+        && trace_session_running(&state.session_name)?
+    {
+        return Err(error);
+    }
+    // `-ets` traces are usually non-persistent, so delete can legitimately
+    // report that no collector definition exists after the stop. Deletion is
+    // best-effort cleanup; the fail-closed boundary is that the kernel trace
+    // is no longer running.
+    let _ = run_command("logman", &["delete", &state.session_name]);
+    if trace_session_running(&state.session_name)? {
+        return Err(CaptureError::InvalidInput(format!(
+            "interrupted capture trace session {} is still running after reconciliation",
+            state.session_name
+        )));
+    }
+    cancel_capture_session_state_unlocked(path)?;
+    inspect_capture_session_state(path)
+}
+
+fn trace_session_running(session_name: &str) -> Result<bool, CaptureError> {
+    let output = Command::new("logman").args(["query", "-ets"]).output()?;
+    if !output.status.success() {
+        return Err(CaptureError::Command {
+            command: "logman query -ets".into(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().into(),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|name| name == session_name)
+    }))
+}
+
 fn current_epoch_nanoseconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -909,6 +976,20 @@ mod tests {
         state.status = CaptureSessionStatus::Active;
         state.lifecycle_events.pop();
         std::fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        assert_eq!(
+            inspect_capture_session_state(&state_path).unwrap(),
+            CaptureSessionRecovery::InterruptedRequiresReconciliation
+        );
+    }
+
+    #[test]
+    fn malformed_interrupted_state_fails_closed_without_rewriting_evidence() {
+        let temporary = tempfile::tempdir().unwrap();
+        let state_path = temporary.path().join("capture.session-state.json");
+        std::fs::write(&state_path, "not-json").unwrap();
+        let error = reconcile_interrupted_capture_session(&state_path).unwrap_err();
+        assert!(matches!(error, CaptureError::InvalidInput(_)));
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), "not-json");
         assert_eq!(
             inspect_capture_session_state(&state_path).unwrap(),
             CaptureSessionRecovery::InterruptedRequiresReconciliation
