@@ -278,8 +278,10 @@ Conversion honesty rules:
   mounts. Paths whose device identity was never observed or changed to a
   conflicting mount during capture remain unresolved loss evidence rather than
   being resolved against the wrong volume. Direct network paths normalize
-  between kernel `\Device\Mup\`/redirector identity and canonical UNC identity;
-  mapped network-drive letter aliases are not yet unified with that identity.
+  between kernel `\Device\Mup\`/redirector identity and canonical UNC
+  identity, including mapped network-drive redirector/session components;
+  records expose the unified canonical UNC identity rather than transient
+  drive-letter spelling.
 - Registry records are included only inside `--registry-scope`; `HKCU` is
   translated through the current user SID for kernel-identity matching, and
   hive forms are canonicalized to portable `HKEY_USERS`/SID-redacted form.

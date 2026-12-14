@@ -113,7 +113,24 @@ pub fn normalize_path_identity_with_volume_map(
     }
     for network_device in ["\\device\\mup\\", "\\device\\lanmanredirector\\"] {
         if let Some(rest) = normalized.strip_prefix(network_device) {
-            normalized = format!("\\\\{rest}");
+            // Mapped network drives interpose redirector/session components
+            // such as `;LanmanRedirector\;Z:0000...` before the real server
+            // and share. Those components are connection mechanics, not file
+            // namespace identity; strip only leading semicolon components.
+            let mut components = rest
+                .split('\\')
+                .filter(|component| !component.is_empty())
+                .peekable();
+            while components
+                .peek()
+                .is_some_and(|component| component.starts_with(';'))
+            {
+                components.next();
+            }
+            let unc_tail = components.collect::<Vec<_>>().join("\\");
+            if !unc_tail.is_empty() {
+                normalized = format!("\\\\{unc_tail}");
+            }
             break;
         }
     }
@@ -500,6 +517,20 @@ mod tests {
         assert_eq!(
             normalize_path_identity_with_volume_map(
                 r"\Device\LanmanRedirector\LocalHost\C$\Dir\File.txt",
+                &volume_map
+            ),
+            expected
+        );
+        assert_eq!(
+            normalize_path_identity_with_volume_map(
+                r"\Device\Mup\;LanmanRedirector\;Z:00000000000284bb\LocalHost\C$\Dir\File.txt",
+                &volume_map
+            ),
+            expected
+        );
+        assert_eq!(
+            normalize_path_identity_with_volume_map(
+                r"\Device\LanmanRedirector\;Z:00000000000284bb\LocalHost\C$\Dir\File.txt",
                 &volume_map
             ),
             expected
