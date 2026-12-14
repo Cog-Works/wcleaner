@@ -3369,12 +3369,35 @@ fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<
     // the rename, not merely the OS cache. sync_all is the fsync equivalent;
     // without it a crash after rename can expose a zero-length journal.
     {
-        let mut file = std::fs::File::create(&tmp)?;
+        // FILE_FLAG_WRITE_THROUGH (0x80000000) keeps intermediate writes out
+        // of the volatile cache so even a crash between write and sync
+        // cannot expose partially flushed content.
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(0x80000000)
+            .open(&tmp)?;
         use std::io::Write as _;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    // The rename itself is only durable once the parent directory metadata
+    // is flushed; without this a power loss after rename can un-happen the
+    // replacement on copy-on-write or journaling edge cases.
+    if let Some(parent) = path.parent() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        if let Ok(dir) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x02000000)
+            .open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// Applies manifest-carrying file timestamps exactly.
@@ -4456,6 +4479,14 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 .map_err(|error| {
                     operational_trace_error(format!(
                         "recovery audit append failed: {error}; journal retained",
+                    ))
+                })?;
+                // The audit record is the durable evidence of a degraded
+                // restore; it must reach stable storage before the journal
+                // it justifies deleting is removed.
+                file.sync_all().map_err(|error| {
+                    operational_trace_error(format!(
+                        "recovery audit flush failed: {error}; journal retained",
                     ))
                 })?;
             }
