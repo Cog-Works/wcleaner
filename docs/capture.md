@@ -9,7 +9,7 @@ The crate exposes four groups of functionality:
 - ETW session lifecycle through `CaptureSession::start`, `CaptureSession::pause`, `CaptureSession::resume`, `CaptureSession::stop_and_parse`, and `CaptureSession::cancel`.
 - Journaled session-state inspection through `capture_session_state_path`, `inspect_capture_session_state`, and `cancel_capture_session_state`.
 - tracerpt XML parsing through `parse_tracerpt_xml_detailed`.
-- Data-record conversion through `captured_change_records` and monitor-exclusion filtering through `captured_change_records_with_exclusions`.
+- Data-record conversion through `captured_change_records`, monitor-exclusion filtering through `captured_change_records_with_exclusions`, and combined monitor conversion options through `captured_change_records_with_options`.
 - Optional post-capture file hashing through `attach_post_capture_file_hashes`.
 
 `CapturedChangeRecord` values contain normalized target identity, raw provider task/event-id evidence, operation classification, optional rename source identity, normalized event time, free-form metadata, and attribution evidence. Kernel registry tracerpt events normally leave `Task` numeric, so the parser uses the rendered opcode name (`OpenKey`, `SetValueKey`, and similar) as provider-task evidence when the task text is absent or zero. Registry mutation paths are resolved conservatively from explicit `KeyName` data when present, otherwise through successful open/create `KeyObject`/`BaseObject` handle identity observed in the same trace. Relative opens are resolved only when the base object already has a resolved path, and object-to-path identity is dropped when the observed open-handle count returns to zero so a later object-address reuse is not guessed. Mutations whose key object was opened before tracing, was never resolved, or was already closed are omitted rather than guessed. Attribution includes the executing process id plus, only when exactly one observed process lifetime matches, the process sequence number, image path, normalized image identity, exact process start/end times, and parent process evidence. Ambiguous, missing, or outside-lifetime evidence is represented explicitly by `CaptureInstanceCorrelation` instead of guessing.
@@ -23,6 +23,14 @@ No record is an executable instruction. File paths, registry paths, value names,
 `CaptureRecordExclusions` is an optional record-conversion filter, not an ETW kernel filter. File and registry exclusion roots use normalized exact-or-descendant identity matching, so sibling names sharing a string prefix do not match. A file rename is excluded when either its destination or recoverable source identity is inside an excluded file subtree. Process exclusions accept exact normalized image paths or filename-only image names such as `cmd.exe`; an exact match excludes records attributed to that process and recursively excludes descendants when parent process-id/sequence evidence resolves unambiguously.
 
 Filtering is deliberately conservative. Records with missing process ids, no observed process start, missing event timestamps, outside-lifetime evidence, overlapping lifetimes, or unresolved ancestors are retained rather than guessed into an exclusion. Exclusions also do not change event capture, tracerpt XML content, lost-event accounting, or completeness: the raw ETL/XML artifacts can still contain system-wide events for the excluded process/path. They are a monitor noise/policy control for converted data records, not proof that excluded data was never written to raw capture artifacts. Consumers with privacy requirements must manage raw artifact retention explicitly.
+
+## Process monitor scope options
+
+`CaptureRecordProcessScope` is an optional conversion-time inclusion control for a monitor root process. `root_process_id` identifies the installer/monitor root observed inside the capture, and `include_descendants` chooses between process-only and process-tree monitoring. `captured_change_records_with_options` returns a `CaptureRecordConversion` containing the records plus input/exclusion/process-scope counts and a root-resolution report, so consumers can distinguish filtering from an empty capture.
+
+The implementation is deliberately fail-closed. The root process id must resolve to exactly one observed process-start instance in the capture. If the process started before capture, no start was observed, or PID reuse produced multiple observed instances, conversion returns zero process-scoped records and reports `no-observed-start` or `ambiguous-process-instances` rather than guessing. Descendant inclusion uses the same process sequence/lifetime parent evidence as attribution; records with missing process ids, missing observed starts/timestamps, overlapping lifetimes, unresolved parents, or ancestors outside the root tree are excluded from a positive inclusion scope. This is the inverse of exclusion semantics: ambiguous evidence is retained for exclusions because removal must not be guessed, but omitted for positive inclusion because membership must not be guessed.
+
+Like monitor exclusions, process scope is conversion-time filtering only. It does not reduce system-wide ETW collection or remove unrelated events from raw ETL/XML artifacts. Product integrations must surface the conversion report and manage raw artifact retention separately.
 
 ## Post-capture file hash metadata
 
@@ -88,6 +96,16 @@ Monitor-exclusion validation on Windows Server 2022 x64 used a real ETW probe wi
 
 Unit evidence additionally covers file/registry sibling-prefix boundaries, exact process image paths, recursive descendant exclusion, and conservative retention of unattributed records.
 
+Process-scope validation on Windows Server 2022 x64 used a real ETW probe in which `powershell.exe` spawned the nested writer beneath `process-scope` while an unrelated direct child wrote beneath `outside-scope`:
+
+- completeness `complete`, zero lost events/buffers, 9,100 parsed events;
+- before process-scope filtering there were 16 scoped records: 8 in each subtree, including the two directory-root records;
+- process-tree scope rooted at the observed `powershell.exe` process retained exactly the 7 nested-writer file operations beneath `process-scope` and removed 9 records: all 7 unrelated operations plus both pre-created directory-root records whose attribution was outside the monitored tree;
+- process-only scope rooted at the same process retained zero records because PowerShell itself did not directly write the files, confirming that descendant operations are not accidentally included in process-only mode;
+- root resolution was `resolved` with exactly one observed root process instance.
+
+Unit evidence additionally covers root-only versus tree inclusion, no-observed-root and ambiguous-PID-reuse fail-closed behavior, and exclusion of descendants whose parent evidence is outside the root tree.
+
 Pause/resume validation on Windows Server 2022 x64 used a synchronized child process whose lifetime began before the pause and continued after resume:
 
 - completeness `complete`, zero lost events/buffers, status `finalized`, and exactly two journaled lifecycle boundaries (`pause` then `resume`);
@@ -106,5 +124,5 @@ Pause/resume validation on Windows Server 2022 x64 used a synchronized child pro
 - Volume normalization maps DOS drive devices such as `\Device\HarddiskVolumeN` to drive-qualified identities where Windows exposes the mapping. Unmapped devices, mount points, and removable-media edge cases require additional VM qualification.
 - Pause boundaries have nanosecond-precision wall-clock timestamps, but ETW timestamp ordering is still subject to kernel clock granularity and buffered-event ordering. Boundary events are therefore excluded conservatively rather than exact-cut guarantees.
 - Pausing reduces active capture and raw paused-interval data, but pause/resume creates additional ETL artifacts and tracerpt input size; resource limits still apply to the merged exported XML.
-- Exclusions are conversion-time filters only; they do not prevent raw system-wide ETW artifacts from containing excluded process/path events. Product deletion/minimization of raw artifacts and user-facing exclusion options remain product-lane decisions.
+- Exclusions and process-scope options are conversion-time filters only; they do not prevent raw system-wide ETW artifacts from containing excluded or out-of-scope process/path events. Product deletion/minimization of raw artifacts and user-facing process/exclusion options remain product-lane decisions.
 - No product CLI/engine/workflow integration is included here; that remains a separate lane.

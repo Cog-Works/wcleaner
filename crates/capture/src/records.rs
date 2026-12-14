@@ -6,7 +6,8 @@ use crate::paths::{
 use crate::processes::ProcessInstanceTable;
 use crate::time::normalized_capture_system_time;
 use crate::types::{
-    CaptureEvent, CaptureOperation, CaptureRecordExclusions, CaptureRecordScope,
+    CaptureEvent, CaptureOperation, CaptureProcessScopeReport, CaptureRecordConversion,
+    CaptureRecordConversionOptions, CaptureRecordExclusions, CaptureRecordScope,
     CapturedChangeRecord, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_REGISTRY_PROVIDER,
 };
 
@@ -23,15 +24,26 @@ pub fn captured_change_records_with_exclusions(
     scope: &CaptureRecordScope,
     exclusions: &CaptureRecordExclusions,
 ) -> Vec<CapturedChangeRecord> {
+    captured_change_records_with_options(
+        events,
+        scope,
+        &CaptureRecordConversionOptions {
+            exclusions: exclusions.clone(),
+            process_scope: None,
+        },
+    )
+    .records
+}
+
+pub fn captured_change_records_with_options(
+    events: &[CaptureEvent],
+    scope: &CaptureRecordScope,
+    options: &CaptureRecordConversionOptions,
+) -> CaptureRecordConversion {
     let process_instances = ProcessInstanceTable::from_events(events);
     let records = captured_change_records_with_process_instances(events, scope, &process_instances);
-    if exclusions.file_roots.is_empty()
-        && exclusions.registry_roots.is_empty()
-        && exclusions.process_image_paths.is_empty()
-        && exclusions.process_image_names.is_empty()
-    {
-        return records;
-    }
+    let input_records = records.len();
+    let exclusions = &options.exclusions;
     let file_roots = exclusions
         .file_roots
         .iter()
@@ -53,7 +65,7 @@ pub fn captured_change_records_with_exclusions(
         .map(|name| name.trim().to_ascii_lowercase())
         .filter(|name| !name.is_empty())
         .collect::<BTreeSet<_>>();
-    records
+    let records = records
         .into_iter()
         .filter(|record| {
             !target_is_excluded(record, &file_roots, &registry_roots)
@@ -63,7 +75,46 @@ pub fn captured_change_records_with_exclusions(
                     &process_image_names,
                 )
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let exclusion_filtered_records = input_records - records.len();
+
+    let Some(process_scope) = options.process_scope else {
+        return CaptureRecordConversion {
+            records,
+            input_records,
+            exclusion_filtered_records,
+            process_scope_excluded_records: 0,
+            process_scope: None,
+        };
+    };
+    let (resolution, root_instance_index, observed_root_instances) =
+        process_instances.root_instance_resolution(process_scope.root_process_id);
+    let before_process_scope = records.len();
+    let records = match root_instance_index {
+        Some(root_instance_index) => records
+            .into_iter()
+            .filter(|record| {
+                process_instances.is_in_process_scope(
+                    &record.attribution,
+                    root_instance_index,
+                    process_scope.include_descendants,
+                )
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    CaptureRecordConversion {
+        process_scope_excluded_records: before_process_scope - records.len(),
+        records,
+        input_records,
+        exclusion_filtered_records,
+        process_scope: Some(CaptureProcessScopeReport {
+            root_process_id: process_scope.root_process_id,
+            include_descendants: process_scope.include_descendants,
+            resolution,
+            observed_root_instances,
+        }),
+    }
 }
 
 fn target_is_excluded(
@@ -431,6 +482,7 @@ fn registry_value_parts(
 mod tests {
     use super::*;
     use crate::types::{CaptureInstanceCorrelation, KERNEL_PROCESS_PROVIDER};
+    use crate::{CaptureProcessRootResolution, CaptureRecordProcessScope};
     use std::path::PathBuf;
 
     fn process_start() -> CaptureEvent {
@@ -895,6 +947,209 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(registry_paths, vec![r"hklm\software\included"]);
+    }
+
+    fn process_scope_fixture_events() -> Vec<CaptureEvent> {
+        vec![
+            detailed_process_start(
+                42,
+                9,
+                7,
+                1,
+                r"C:\Fixture\installer.exe",
+                "2026-12-13T20:30:20.1+00:00",
+            ),
+            detailed_process_start(
+                43,
+                10,
+                42,
+                9,
+                r"C:\Fixture\child.exe",
+                "2026-12-13T20:30:21.1+00:00",
+            ),
+            detailed_process_start(
+                44,
+                11,
+                7,
+                1,
+                r"C:\Fixture\unrelated.exe",
+                "2026-12-13T20:30:22.1+00:00",
+            ),
+            scoped_file_event(42, "2026-12-13T20:30:23Z", r"C:\Fixture\root.txt"),
+            scoped_file_event(43, "2026-12-13T20:30:24Z", r"C:\Fixture\child.txt"),
+            scoped_file_event(44, "2026-12-13T20:30:25Z", r"C:\Fixture\unrelated.txt"),
+            scoped_file_event(45, "2026-12-13T20:30:26Z", r"C:\Fixture\no-start.txt"),
+        ]
+    }
+
+    fn scoped_file_event(process_id: u32, system_time: &str, file_name: &str) -> CaptureEvent {
+        CaptureEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            system_time: Some(system_time.into()),
+            process_id: Some(process_id),
+            task: "Create".into(),
+            file_name: Some(file_name.into()),
+            ..CaptureEvent::default()
+        }
+    }
+
+    fn scoped_file_paths(conversion: &CaptureRecordConversion) -> Vec<String> {
+        conversion
+            .records
+            .iter()
+            .filter_map(|record| match &record.target {
+                CapturedTarget::File {
+                    normalized_path, ..
+                } => Some(normalized_path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn process_tree_scope_includes_root_and_unambiguous_descendants_only() {
+        let conversion = captured_change_records_with_options(
+            &process_scope_fixture_events(),
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: true,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert_eq!(
+            scoped_file_paths(&conversion),
+            vec![r"c:\fixture\root.txt", r"c:\fixture\child.txt"]
+        );
+        assert_eq!(conversion.input_records, 4);
+        assert_eq!(conversion.exclusion_filtered_records, 0);
+        assert_eq!(conversion.process_scope_excluded_records, 2);
+        let report = conversion.process_scope.unwrap();
+        assert_eq!(report.resolution, CaptureProcessRootResolution::Resolved);
+        assert_eq!(report.observed_root_instances, 1);
+    }
+
+    #[test]
+    fn process_only_scope_excludes_even_unambiguous_descendants() {
+        let conversion = captured_change_records_with_options(
+            &process_scope_fixture_events(),
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: false,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert_eq!(scoped_file_paths(&conversion), vec![r"c:\fixture\root.txt"]);
+        assert_eq!(conversion.process_scope_excluded_records, 3);
+    }
+
+    #[test]
+    fn process_scope_fails_closed_without_unique_root_instance() {
+        let no_start = vec![scoped_file_event(
+            42,
+            "2026-12-13T20:30:23Z",
+            r"C:\Fixture\root.txt",
+        )];
+        let conversion = captured_change_records_with_options(
+            &no_start,
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: true,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert!(conversion.records.is_empty());
+        assert_eq!(conversion.process_scope_excluded_records, 1);
+        let report = conversion.process_scope.unwrap();
+        assert_eq!(
+            report.resolution,
+            CaptureProcessRootResolution::NoObservedStart
+        );
+        assert_eq!(report.observed_root_instances, 0);
+
+        let ambiguous = vec![
+            detailed_process_start(
+                42,
+                9,
+                7,
+                1,
+                r"C:\Fixture\first.exe",
+                "2026-12-13T20:30:20.1+00:00",
+            ),
+            detailed_process_start(
+                42,
+                10,
+                7,
+                1,
+                r"C:\Fixture\second.exe",
+                "2026-12-13T20:30:21.1+00:00",
+            ),
+            scoped_file_event(42, "2026-12-13T20:30:22Z", r"C:\Fixture\root.txt"),
+        ];
+        let conversion = captured_change_records_with_options(
+            &ambiguous,
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: true,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert!(conversion.records.is_empty());
+        assert_eq!(conversion.process_scope_excluded_records, 1);
+        let report = conversion.process_scope.unwrap();
+        assert_eq!(
+            report.resolution,
+            CaptureProcessRootResolution::AmbiguousProcessInstances
+        );
+        assert_eq!(report.observed_root_instances, 2);
+    }
+
+    #[test]
+    fn process_tree_scope_excludes_descendant_evidence_outside_root_tree() {
+        let events = vec![
+            detailed_process_start(
+                42,
+                9,
+                7,
+                1,
+                r"C:\Fixture\installer.exe",
+                "2026-12-13T20:30:20.1+00:00",
+            ),
+            detailed_process_start(
+                43,
+                10,
+                99,
+                100,
+                r"C:\Fixture\other-child.exe",
+                "2026-12-13T20:30:21.1+00:00",
+            ),
+            scoped_file_event(43, "2026-12-13T20:30:24Z", r"C:\Fixture\child.txt"),
+        ];
+        let conversion = captured_change_records_with_options(
+            &events,
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: true,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert!(conversion.records.is_empty());
+        assert_eq!(conversion.process_scope_excluded_records, 1);
     }
 
     #[test]

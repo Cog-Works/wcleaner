@@ -17,7 +17,10 @@ mod types;
 pub use error::CaptureError;
 pub use hashes::{POST_CAPTURE_FILE_SHA256_METADATA_KEY, attach_post_capture_file_hashes};
 pub use paths::{normalize_path_identity, registry_path_identity};
-pub use records::{captured_change_records, captured_change_records_with_exclusions};
+pub use records::{
+    captured_change_records, captured_change_records_with_exclusions,
+    captured_change_records_with_options,
+};
 pub use session::{
     CaptureSession, cancel_capture_session_state, capture_session_state_path,
     inspect_capture_session_state,
@@ -27,9 +30,11 @@ pub use tracerpt::{parse_tracerpt_xml, parse_tracerpt_xml_detailed};
 pub use types::{
     CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureAttribution, CaptureBuffering,
     CaptureCompleteness, CaptureCompletenessState, CaptureEvent, CaptureInstanceCorrelation,
-    CaptureOperation, CaptureProvider, CaptureRecordExclusions, CaptureRecordScope,
-    CaptureRecording, CaptureResourceLimits, CaptureSessionConfig, CaptureSessionLifecycleEvent,
-    CaptureSessionLifecycleKind, CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus,
-    CapturedChangeRecord, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER,
-    KERNEL_REGISTRY_PROVIDER, ParsedCaptureTrace, ProcessInstanceEvidence,
+    CaptureOperation, CaptureProcessRootResolution, CaptureProcessScopeReport, CaptureProvider,
+    CaptureRecordConversion, CaptureRecordConversionOptions, CaptureRecordExclusions,
+    CaptureRecordProcessScope, CaptureRecordScope, CaptureRecording, CaptureResourceLimits,
+    CaptureSessionConfig, CaptureSessionLifecycleEvent, CaptureSessionLifecycleKind,
+    CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus, CapturedChangeRecord,
+    CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER, KERNEL_REGISTRY_PROVIDER,
+    ParsedCaptureTrace, ProcessInstanceEvidence,
 };

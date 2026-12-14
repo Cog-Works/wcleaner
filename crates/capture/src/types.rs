@@ -276,3 +276,43 @@ pub struct CaptureRecordExclusions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub process_image_names: Vec<String>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRecordProcessScope {
+    pub root_process_id: u32,
+    pub include_descendants: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureProcessRootResolution {
+    Resolved,
+    NoObservedStart,
+    AmbiguousProcessInstances,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureProcessScopeReport {
+    pub root_process_id: u32,
+    pub include_descendants: bool,
+    pub resolution: CaptureProcessRootResolution,
+    pub observed_root_instances: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRecordConversionOptions {
+    #[serde(default)]
+    pub exclusions: CaptureRecordExclusions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_scope: Option<CaptureRecordProcessScope>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRecordConversion {
+    pub records: Vec<CapturedChangeRecord>,
+    pub input_records: usize,
+    pub exclusion_filtered_records: usize,
+    pub process_scope_excluded_records: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_scope: Option<CaptureProcessScopeReport>,
+}

@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::paths::normalize_path_identity;
 use crate::time::normalized_capture_system_time;
 use crate::types::{
-    CaptureAttribution, CaptureEvent, CaptureInstanceCorrelation, KERNEL_PROCESS_PROVIDER,
-    ProcessInstanceEvidence,
+    CaptureAttribution, CaptureEvent, CaptureInstanceCorrelation, CaptureProcessRootResolution,
+    KERNEL_PROCESS_PROVIDER, ProcessInstanceEvidence,
 };
 
 #[derive(Clone, Debug)]
@@ -202,6 +202,57 @@ impl ProcessInstanceTable {
                 }
             }
             let Some(parent_index) = self.parent_instance_index(instance) else {
+                return false;
+            };
+            current_index = parent_index;
+        }
+    }
+
+    pub(crate) fn root_instance_resolution(
+        &self,
+        root_process_id: u32,
+    ) -> (CaptureProcessRootResolution, Option<usize>, usize) {
+        let candidates = self
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, instance)| instance.process_id == root_process_id)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        match candidates.len() {
+            0 => (CaptureProcessRootResolution::NoObservedStart, None, 0),
+            1 => (
+                CaptureProcessRootResolution::Resolved,
+                Some(candidates[0]),
+                1,
+            ),
+            count => (
+                CaptureProcessRootResolution::AmbiguousProcessInstances,
+                None,
+                count,
+            ),
+        }
+    }
+
+    pub(crate) fn is_in_process_scope(
+        &self,
+        attribution: &CaptureAttribution,
+        root_instance_index: usize,
+        include_descendants: bool,
+    ) -> bool {
+        let Some(mut current_index) = self.attributed_instance_index(attribution) else {
+            return false;
+        };
+        let mut visited = BTreeSet::new();
+        loop {
+            if current_index == root_instance_index {
+                return true;
+            }
+            if !include_descendants || !visited.insert(current_index) {
+                return false;
+            }
+            let Some(parent_index) = self.parent_instance_index(&self.instances[current_index])
+            else {
                 return false;
             };
             current_index = parent_index;

@@ -4,9 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use wcleaner_capture::{
-    CaptureBuffering, CaptureRecordExclusions, CaptureSession, CaptureSessionConfig,
-    CapturedChangeRecord, attach_post_capture_file_hashes, cancel_capture_session_state,
-    captured_change_records, captured_change_records_with_exclusions,
+    CaptureBuffering, CaptureRecordConversionOptions, CaptureRecordExclusions,
+    CaptureRecordProcessScope, CaptureSession, CaptureSessionConfig, CapturedChangeRecord,
+    attach_post_capture_file_hashes, cancel_capture_session_state, captured_change_records,
+    captured_change_records_with_exclusions, captured_change_records_with_options,
 };
 
 #[derive(Parser)]
@@ -25,6 +26,8 @@ struct Args {
     pause_resume: bool,
     #[arg(long)]
     monitor_exclusions: bool,
+    #[arg(long)]
+    process_scope: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -62,9 +65,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = CaptureSession::start(config)?;
     let state_path = session.state_path().to_path_buf();
 
-    if args.pause_resume && args.monitor_exclusions {
-        return Err("--pause-resume and --monitor-exclusions are separate probe modes".into());
+    if [
+        args.pause_resume,
+        args.monitor_exclusions,
+        args.process_scope,
+    ]
+    .into_iter()
+    .filter(|enabled| *enabled)
+    .count()
+        > 1
+    {
+        return Err("probe modes are mutually exclusive".into());
     }
+    let mut process_scope_root_pid = None;
     if args.pause_resume {
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--root")
@@ -120,6 +133,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !included_status.success() {
             return Err(format!("included probe child failed with {included_status}").into());
         }
+    } else if args.process_scope {
+        let process_scope_root = args.root.join("process-scope");
+        let outside_root = args.root.join("outside-scope");
+        std::fs::create_dir_all(&process_scope_root)?;
+        std::fs::create_dir_all(&outside_root)?;
+        let current_exe = std::env::current_exe()?;
+        let nested_script = format!(
+            "& '{}' --root '{}' --child",
+            current_exe.display(),
+            process_scope_root.display()
+        );
+        let mut powershell = Command::new("powershell")
+            .arg("-NoProfile")
+            .arg("-Command")
+            .arg(&nested_script)
+            .spawn()?;
+        process_scope_root_pid = Some(powershell.id());
+        let scoped_status = powershell.wait()?;
+        if !scoped_status.success() {
+            return Err(format!("process-scope probe writer failed with {scoped_status}").into());
+        }
+        let outside_status = Command::new(current_exe)
+            .arg("--root")
+            .arg(&outside_root)
+            .arg("--child")
+            .status()?;
+        if !outside_status.success() {
+            return Err(format!("outside-scope probe writer failed with {outside_status}").into());
+        }
     } else {
         let child_status = Command::new(std::env::current_exe()?)
             .arg("--root")
@@ -144,6 +186,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(record_target_identity)
         .collect::<Vec<_>>();
+    let mut process_scope_tree = None;
+    let mut process_scope_root_only = None;
     let mut records = if args.monitor_exclusions {
         captured_change_records_with_exclusions(
             &recording.trace.events,
@@ -154,6 +198,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..CaptureRecordExclusions::default()
             },
         )
+    } else if args.process_scope {
+        let root_process_id = process_scope_root_pid.ok_or("missing process-scope root pid")?;
+        let tree_conversion = captured_change_records_with_options(
+            &recording.trace.events,
+            &scope,
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id,
+                    include_descendants: true,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        let root_only_conversion = captured_change_records_with_options(
+            &recording.trace.events,
+            &scope,
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id,
+                    include_descendants: false,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        process_scope_root_only = Some((
+            root_only_conversion.records.len(),
+            root_only_conversion.process_scope_excluded_records,
+            root_only_conversion.process_scope,
+        ));
+        let record_count = tree_conversion.records.len();
+        let excluded_count = tree_conversion.process_scope_excluded_records;
+        let report = tree_conversion.process_scope;
+        process_scope_tree = Some((record_count, excluded_count, report));
+        tree_conversion.records
     } else {
         captured_change_records(&recording.trace.events, &scope)
     };
@@ -171,6 +249,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "unfiltered_record_count": unfiltered_record_count,
             "excluded_records_removed": unfiltered_record_count.saturating_sub(records.len()),
             "hashed_record_count": hashed_records,
+            "process_scope_tree": process_scope_tree,
+            "process_scope_root_only": process_scope_root_only,
             "records": records,
             "unfiltered_target_paths": unfiltered_target_paths,
         })
