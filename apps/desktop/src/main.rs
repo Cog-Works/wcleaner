@@ -1903,55 +1903,21 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
         cancel_requested: Some(cancel),
     });
 
-    let patterns = ["*.tmp", "*.dmp", "*.chk", "~*.*"];
+    let mut preview =
+        wcleaner_junk::build_junk_preview(&report, &wcleaner_junk::default_patterns(), &[], None);
+    preview.sort_candidates(wcleaner_junk::JunkPreviewSort::Size);
 
-    let automatic_targets = wcleaner_scanner::automatic_cleanup_targets(
-        &report,
-        &wcleaner_scanner::RegistryScanReport {
-            candidates: Vec::new(),
-            issues: Vec::new(),
-            truncated: false,
-            cancelled: false,
-        },
-    )
-    .into_iter()
-    .filter(|target| matches!(target, wcleaner_core::CleanupTarget::File { .. }))
-    .collect::<Vec<_>>();
-    // The seed binds this execution to this exact scan result: approval is
-    // meaningless if the discovered set changed underneath it.
-    let mut rows = report
-        .candidates
-        .into_iter()
-        .filter(|candidate| {
-            let name = std::path::Path::new(&candidate.path)
-                .file_name()
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_default();
-
-            candidate.logical_bytes > 0
-                && !wcleaner_core::is_protected_user_document_name(&name)
-                && patterns
-                    .iter()
-                    .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &name))
-        })
-        .collect::<Vec<_>>();
-
-    rows.sort_by(|left, right| {
-        right
-            .reclaimable_bytes
-            .cmp(&left.reclaimable_bytes)
-            .then(right.logical_bytes.cmp(&left.logical_bytes))
-            .then(left.path.cmp(&right.path))
-    });
-
-    let eligible_bytes = rows
-        .iter()
-        .map(|candidate| candidate.reclaimable_bytes)
-        .sum();
-
+    // The seed binds this execution to the exact automatic scan-result set:
+    // approval is meaningless if the discovered set changed underneath it.
+    // Rows shown only for manual review are deliberately outside both the
+    // targets and the eligible byte total.
+    let rows = std::mem::take(&mut preview.candidates);
+    let automatic_targets = std::mem::take(&mut preview.automatic_targets);
+    let eligible_bytes = preview.eligible_reclaimable_bytes;
     let target_seed = wcleaner_core::stable_hex_digest(
-        rows.iter()
-            .map(|candidate| candidate.path.as_str())
+        automatic_targets
+            .iter()
+            .map(|target| format!("{target:?}"))
             .collect::<Vec<_>>()
             .join(";")
             .as_bytes(),
@@ -3093,8 +3059,9 @@ fn junk_files_list(
         .h_full()
         .gap(6.)
         .child(text(format!(
-            "{} eligible junk files shown from {} bytes; {} scan issues{}; results capped at 200",
+            "{} junk files shown ({} automatic eligible) from {} eligible bytes; {} scan issues{}; results capped at 200",
             rows.len(),
+            inventory.automatic_targets.len(),
             inventory.eligible_bytes,
             inventory.issue_count,
             if inventory.truncated {

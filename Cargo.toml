@@ -18,6 +18,7 @@ members = [
     "crates/core",
     "crates/fixtures",
     "crates/help",
+    "crates/junk",
     "crates/licensing",
     "crates/scanner",
     "crates/storage",
@@ -45,6 +46,7 @@ wcleaner-catalog-transport = { path = "crates/catalog-transport" }
 wcleaner-core = { path = "crates/core" }
 wcleaner-diagnostics = { path = "crates/diagnostics" }
 wcleaner-help = { path = "crates/help" }
+wcleaner-junk = { path = "crates/junk" }
 wcleaner-engine = { path = "crates/engine" }
 wcleaner-exporters = { path = "crates/exporters" }
 wcleaner-fixtures = { path = "crates/fixtures" }

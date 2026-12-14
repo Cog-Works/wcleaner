@@ -4422,6 +4422,7 @@ dependencies = [
  "wcleaner-exporters",
  "wcleaner-fixtures",
  "wcleaner-help",
+ "wcleaner-junk",
  "wcleaner-scanner",
  "wcleaner-storage",
  "wcleaner-trace-library",
@@ -4452,6 +4453,7 @@ dependencies = [
  "wcleaner-core",
  "wcleaner-engine",
  "wcleaner-exporters",
+ "wcleaner-junk",
  "wcleaner-scanner",
  "wcleaner-storage",
  "wcleaner-trace-library",
@@ -4506,10 +4508,13 @@ dependencies = [
  "walkdir",
  "wcleaner-backup",
  "wcleaner-core",
+ "wcleaner-junk",
+ "wcleaner-scanner",
  "wcleaner-storage",
  "wcleaner-trace-library",
  "wcleaner-tracing",
  "wcleaner-windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4538,6 +4543,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "wcleaner-junk"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "wcleaner-core",
+ "wcleaner-exporters",
+ "wcleaner-scanner",
 ]
 
 [[package]]
