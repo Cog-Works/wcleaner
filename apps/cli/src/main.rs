@@ -1160,6 +1160,17 @@ enum TraceCommand {
         registry_scope: Vec<String>,
         #[arg(long)]
         product_id: Option<String>,
+        /// File roots excluded from converted records (exact or descendant).
+        /// Conversion-time noise filtering only: the raw capture artifacts can
+        /// still contain these events.
+        #[arg(long)]
+        exclude_file_root: Vec<PathBuf>,
+        /// Registry roots excluded from converted records.
+        #[arg(long)]
+        exclude_registry_root: Vec<String>,
+        /// Process image file names excluded from converted records.
+        #[arg(long)]
+        exclude_process_name: Vec<String>,
         #[arg(long, num_args = 1.., required = true)]
         installer: Vec<String>,
     },
@@ -5922,6 +5933,9 @@ fn run() -> anyhow::Result<()> {
                     scope_root,
                     registry_scope,
                     product_id,
+                    exclude_file_root,
+                    exclude_registry_root,
+                    exclude_process_name,
                     installer,
                 },
         } => {
@@ -5993,13 +6007,30 @@ fn run() -> anyhow::Result<()> {
                 // The capture crate scopes one registry root per conversion;
                 // additional roots are applied by post-filtering below.
             }
-            let mut records = wcleaner_capture::captured_change_records(
-                &recording.trace.events,
-                &wcleaner_capture::CaptureRecordScope {
-                    file_root: Some(scope_root.clone()),
-                    registry_root: registry_root.clone(),
-                },
-            );
+            let exclusions = wcleaner_capture::CaptureRecordExclusions {
+                file_roots: exclude_file_root.clone(),
+                registry_roots: exclude_registry_root.clone(),
+                process_image_paths: Vec::new(),
+                process_image_names: exclude_process_name.clone(),
+            };
+            let scope = wcleaner_capture::CaptureRecordScope {
+                file_root: Some(scope_root.clone()),
+                registry_root: registry_root.clone(),
+            };
+            // Exclusions are conversion-time noise/policy filtering only; the
+            // raw capture artifacts still contain the excluded events.
+            let mut records = if exclusions.file_roots.is_empty()
+                && exclusions.registry_roots.is_empty()
+                && exclusions.process_image_names.is_empty()
+            {
+                wcleaner_capture::captured_change_records(&recording.trace.events, &scope)
+            } else {
+                wcleaner_capture::captured_change_records_with_exclusions(
+                    &recording.trace.events,
+                    &scope,
+                    &exclusions,
+                )
+            };
             let hashed_records = wcleaner_capture::attach_post_capture_file_hashes(&mut records);
             let (trace_records, mut conversion_notes, skipped_unscoped) =
                 convert_captured_records(&records, &scope_root, installer_pid);
