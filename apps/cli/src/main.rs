@@ -1389,6 +1389,9 @@ enum TraceCommand {
         output: PathBuf,
         #[arg(long)]
         zip: bool,
+        /// Export a human-readable HTML report instead of the portable archive.
+        #[arg(long)]
+        html: bool,
     },
     Import {
         #[arg(long)]
@@ -7355,13 +7358,22 @@ fn run() -> anyhow::Result<()> {
                     log_id,
                     output,
                     zip,
+                    html,
                 },
         } => {
             let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
+            if zip && html {
+                return Err(target_invalid("--zip and --html are mutually exclusive"));
+            }
             let bytes = if zip {
                 library
                     .export_zip_archive(&log_id)
                     .map_err(|error| target_invalid(format!("export failed: {error}")))?
+            } else if html {
+                library
+                    .export_html(&log_id)
+                    .map_err(|error| target_invalid(format!("export failed: {error}")))?
+                    .into_bytes()
             } else {
                 library
                     .export_archive(&log_id)
