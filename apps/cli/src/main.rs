@@ -7448,6 +7448,7 @@ fn run() -> anyhow::Result<()> {
                 || !exclusions.registry_roots.is_empty()
                 || !exclusions.process_image_names.is_empty();
             let scope_report;
+            let mut unresolved_registry_mutations = 0usize;
             let mut records = if use_options {
                 let conversion = wcleaner_capture::captured_change_records_with_options(
                     &recording.trace.events,
@@ -7458,6 +7459,9 @@ fn run() -> anyhow::Result<()> {
                     },
                 );
                 scope_report = conversion.process_scope;
+                if conversion.unresolved_registry_mutation_events > 0 {
+                    unresolved_registry_mutations = conversion.unresolved_registry_mutation_events;
+                }
                 conversion.records
             } else {
                 scope_report = None;
@@ -7470,6 +7474,11 @@ fn run() -> anyhow::Result<()> {
             // the intentional monitoring gap must stay visible to anyone
             // replaying this log, because changes made during a pause are
             // absent rather than negative evidence.
+            if unresolved_registry_mutations > 0 {
+                conversion_notes.push(format!(
+                    "{unresolved_registry_mutations} registry mutation event(s) carried no key name (pre-opened keys); scoped recall may be incomplete even when kernel completeness is complete"
+                ));
+            }
             if recording.paused_events_excluded > 0 {
                 conversion_notes.push(format!(
                     "capture was paused: {} event(s) excluded inside the monitoring gap; absence of a record is not evidence of absence",
