@@ -7,8 +7,7 @@ use wcleaner_capture::{
     CaptureProvider, CaptureRecordConversionOptions, CaptureRecordExclusions,
     CaptureRecordProcessScope, CaptureSession, CaptureSessionConfig, CapturedChangeRecord,
     attach_post_capture_file_hashes, cancel_capture_session_state, capture_session_state_path,
-    captured_change_records, captured_change_records_with_exclusions,
-    captured_change_records_with_options, captured_process_instances,
+    captured_change_records, captured_change_records_with_options, captured_process_instances,
     inspect_capture_session_state, reconcile_interrupted_capture_session,
 };
 
@@ -40,6 +39,8 @@ struct Args {
     hardlink: bool,
     #[arg(long)]
     preopen_registry: bool,
+    #[arg(long, hide = true)]
+    detached_volume_wait: bool,
     #[arg(long, hide = true)]
     interrupted_recovery: bool,
     #[arg(long, hide = true)]
@@ -86,6 +87,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .victim_session_name
                 .clone()
                 .ok_or("interrupted victim requires --victim-session-name")?,
+        )?;
+        return Ok(());
+    }
+    if args.detached_volume_wait {
+        run_detached_volume_probe(
+            &args.root,
+            &args
+                .signal_root
+                .clone()
+                .ok_or("detached-volume probe requires --signal-root")?,
         )?;
         return Ok(());
     }
@@ -254,16 +265,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Vec<_>>();
     let mut process_scope_tree = None;
     let mut process_scope_root_only = None;
+    let unresolved_file_mutation_events: usize;
+    let unresolved_registry_mutation_events: usize;
     let mut records = if args.monitor_exclusions {
-        captured_change_records_with_exclusions(
+        let conversion = captured_change_records_with_options(
             &recording.trace.events,
             &scope,
-            &CaptureRecordExclusions {
-                file_roots: vec![args.root.join("path-excluded")],
-                process_image_names: vec!["powershell.exe".into()],
-                ..CaptureRecordExclusions::default()
+            &CaptureRecordConversionOptions {
+                exclusions: CaptureRecordExclusions {
+                    file_roots: vec![args.root.join("path-excluded")],
+                    process_image_names: vec!["powershell.exe".into()],
+                    ..CaptureRecordExclusions::default()
+                },
+                ..CaptureRecordConversionOptions::default()
             },
-        )
+        );
+        unresolved_file_mutation_events = conversion.unresolved_file_mutation_events;
+        unresolved_registry_mutation_events = conversion.unresolved_registry_mutation_events;
+        conversion.records
     } else if args.process_scope {
         let root_process_id = process_scope_root_pid.ok_or("missing process-scope root pid")?;
         let tree_conversion = captured_change_records_with_options(
@@ -297,9 +316,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let excluded_count = tree_conversion.process_scope_excluded_records;
         let report = tree_conversion.process_scope;
         process_scope_tree = Some((record_count, excluded_count, report));
+        unresolved_file_mutation_events = tree_conversion.unresolved_file_mutation_events;
+        unresolved_registry_mutation_events = tree_conversion.unresolved_registry_mutation_events;
         tree_conversion.records
     } else {
-        captured_change_records(&recording.trace.events, &scope)
+        let conversion = captured_change_records_with_options(
+            &recording.trace.events,
+            &scope,
+            &CaptureRecordConversionOptions::default(),
+        );
+        unresolved_file_mutation_events = conversion.unresolved_file_mutation_events;
+        unresolved_registry_mutation_events = conversion.unresolved_registry_mutation_events;
+        conversion.records
     };
     let hashed_records = attach_post_capture_file_hashes(&mut records);
     let process_instances = captured_process_instances(&recording.trace.events);
@@ -331,10 +359,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "unfiltered_record_count": unfiltered_record_count,
             "excluded_records_removed": unfiltered_record_count.saturating_sub(records.len()),
             "hashed_record_count": hashed_records,
+            "unresolved_file_mutation_events": unresolved_file_mutation_events,
+            "unresolved_registry_mutation_events": unresolved_registry_mutation_events,
             "process_scope_tree": process_scope_tree,
             "process_scope_root_only": process_scope_root_only,
             "records": records,
             "unfiltered_target_paths": unfiltered_target_paths,
+        })
+    );
+    Ok(())
+}
+
+fn run_detached_volume_probe(
+    root: &std::path::Path,
+    signal_root: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(root)?;
+    std::fs::create_dir_all(signal_root)?;
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let artifact_root =
+        std::env::temp_dir().join(format!("wc-detached-probe-{}-{unique}", std::process::id()));
+    let session_name = format!("wcdet-{}-{unique}", std::process::id());
+    let config = CaptureSessionConfig::file_system(
+        session_name,
+        artifact_root.join("capture.etl"),
+        artifact_root.join("capture.xml"),
+    );
+    let mut session = CaptureSession::start(config)?;
+    run_child_operations(root)?;
+    session.pause()?;
+    std::fs::write(signal_root.join("capture-paused"), b"ready")?;
+    wait_for_probe_file(&signal_root.join("volume-detached"))?;
+    let recording = session.stop_and_parse()?;
+    let scope = wcleaner_capture::CaptureRecordScope {
+        file_root: Some(root.to_path_buf()),
+        registry_root: None,
+    };
+    let conversion = captured_change_records_with_options(
+        &recording.trace.events,
+        &scope,
+        &CaptureRecordConversionOptions::default(),
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "artifact_root": artifact_root,
+            "completeness": recording.completeness,
+            "event_count": recording.trace.events.len(),
+            "record_count": conversion.records.len(),
+            "unresolved_file_mutation_events": conversion.unresolved_file_mutation_events,
+            "unresolved_registry_mutation_events": conversion.unresolved_registry_mutation_events,
+            "records": conversion.records,
         })
     );
     Ok(())

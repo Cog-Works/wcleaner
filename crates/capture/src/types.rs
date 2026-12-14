@@ -380,6 +380,14 @@ pub struct CaptureRecordConversion {
     /// when kernel capture completeness is complete.
     #[serde(default)]
     pub unresolved_registry_mutation_events: usize,
+    /// File mutation events whose namespace identity could not be resolved
+    /// conservatively, either because pathless object/file-key correlation was
+    /// unavailable or because a kernel device path never mapped to a user
+    /// namespace. This count is input-wide and cannot prove scope membership;
+    /// nonzero means scoped file recall may be incomplete even when kernel
+    /// capture completeness is complete.
+    #[serde(default)]
+    pub unresolved_file_mutation_events: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_scope: Option<CaptureProcessScopeReport>,
 }

@@ -15,6 +15,7 @@ use crate::types::{
 struct CaptureRecordExtraction {
     records: Vec<CapturedChangeRecord>,
     unresolved_registry_mutation_events: usize,
+    unresolved_file_mutation_events: usize,
 }
 
 pub fn captured_change_records(
@@ -50,6 +51,7 @@ pub fn captured_change_records_with_options(
     let extraction =
         captured_change_records_with_process_instances(events, scope, &process_instances);
     let unresolved_registry_mutation_events = extraction.unresolved_registry_mutation_events;
+    let unresolved_file_mutation_events = extraction.unresolved_file_mutation_events;
     let records = extraction.records;
     let input_records = records.len();
     let exclusions = &options.exclusions;
@@ -96,6 +98,7 @@ pub fn captured_change_records_with_options(
             exclusion_filtered_records,
             process_scope_excluded_records: 0,
             unresolved_registry_mutation_events,
+            unresolved_file_mutation_events,
             process_scope: None,
         };
     };
@@ -121,6 +124,7 @@ pub fn captured_change_records_with_options(
         input_records,
         exclusion_filtered_records,
         unresolved_registry_mutation_events,
+        unresolved_file_mutation_events,
         process_scope: Some(CaptureProcessScopeReport {
             root_process_id: process_scope.root_process_id,
             include_descendants: process_scope.include_descendants,
@@ -178,6 +182,7 @@ fn captured_change_records_with_process_instances(
     let registry_root_identity = scope.registry_root.as_deref().map(registry_scope_identity);
     let mut records = Vec::new();
     let mut unresolved_registry_mutation_events = 0usize;
+    let mut unresolved_file_mutation_events = 0usize;
     let mut names_by_file_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut names_by_file_object = BTreeMap::new();
     let mut registry_key_paths: BTreeMap<String, String> = BTreeMap::new();
@@ -221,9 +226,14 @@ fn captured_change_records_with_process_instances(
                 .then_some(correlated_name)
                 .flatten();
             let Some(file_name) = event.file_name.as_deref().or(write_name.as_deref()) else {
+                unresolved_file_mutation_events += 1;
                 continue;
             };
             let normalized_path = canonical_file_identity(file_name);
+            if normalized_path.starts_with("\\device\\") || normalized_path.starts_with("device\\")
+            {
+                unresolved_file_mutation_events += 1;
+            }
             let scoped_relative_path = match &file_root_identity {
                 Some(root_identity) => {
                     let Some(relative) = relative_path_identity(&normalized_path, root_identity)
@@ -368,6 +378,7 @@ fn captured_change_records_with_process_instances(
     CaptureRecordExtraction {
         records,
         unresolved_registry_mutation_events,
+        unresolved_file_mutation_events,
     }
 }
 
@@ -1057,6 +1068,32 @@ mod tests {
         );
         assert!(conversion.records.is_empty());
         assert_eq!(conversion.unresolved_registry_mutation_events, 1);
+    }
+
+    #[test]
+    fn unresolved_file_mutations_are_counted_without_fabricating_records() {
+        let pathless_write = CaptureEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 16,
+            task: "Write".into(),
+            file_object: Some("0xffffnever-opened".into()),
+            ..CaptureEvent::default()
+        };
+        let unmapped_device_write = CaptureEvent {
+            file_name: Some(r"\Device\HarddiskVolume99\Fixture\unmapped.txt".into()),
+            ..pathless_write.clone()
+        };
+        let resolved_write = CaptureEvent {
+            file_name: Some(r"C:\Fixture\resolved.txt".into()),
+            ..pathless_write.clone()
+        };
+        let conversion = captured_change_records_with_options(
+            &[pathless_write, unmapped_device_write, resolved_write],
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions::default(),
+        );
+        assert_eq!(conversion.records.len(), 2);
+        assert_eq!(conversion.unresolved_file_mutation_events, 2);
     }
 
     #[test]
