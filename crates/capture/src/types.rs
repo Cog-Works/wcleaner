@@ -373,6 +373,13 @@ pub struct CaptureRecordConversion {
     pub input_records: usize,
     pub exclusion_filtered_records: usize,
     pub process_scope_excluded_records: usize,
+    /// Successful registry mutation events whose target key path could not be
+    /// resolved conservatively. Because the path is unknown, this count is
+    /// input-wide and cannot prove whether the mutation belonged to the
+    /// requested scope; nonzero means scoped recall may be incomplete even
+    /// when kernel capture completeness is complete.
+    #[serde(default)]
+    pub unresolved_registry_mutation_events: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_scope: Option<CaptureProcessScopeReport>,
 }

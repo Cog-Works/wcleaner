@@ -12,12 +12,17 @@ use crate::types::{
     CapturedChangeRecord, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_REGISTRY_PROVIDER,
 };
 
+struct CaptureRecordExtraction {
+    records: Vec<CapturedChangeRecord>,
+    unresolved_registry_mutation_events: usize,
+}
+
 pub fn captured_change_records(
     events: &[CaptureEvent],
     scope: &CaptureRecordScope,
 ) -> Vec<CapturedChangeRecord> {
     let process_instances = ProcessInstanceTable::from_events(events);
-    captured_change_records_with_process_instances(events, scope, &process_instances)
+    captured_change_records_with_process_instances(events, scope, &process_instances).records
 }
 
 pub fn captured_change_records_with_exclusions(
@@ -42,7 +47,10 @@ pub fn captured_change_records_with_options(
     options: &CaptureRecordConversionOptions,
 ) -> CaptureRecordConversion {
     let process_instances = ProcessInstanceTable::from_events(events);
-    let records = captured_change_records_with_process_instances(events, scope, &process_instances);
+    let extraction =
+        captured_change_records_with_process_instances(events, scope, &process_instances);
+    let unresolved_registry_mutation_events = extraction.unresolved_registry_mutation_events;
+    let records = extraction.records;
     let input_records = records.len();
     let exclusions = &options.exclusions;
     let file_roots = exclusions
@@ -87,6 +95,7 @@ pub fn captured_change_records_with_options(
             input_records,
             exclusion_filtered_records,
             process_scope_excluded_records: 0,
+            unresolved_registry_mutation_events,
             process_scope: None,
         };
     };
@@ -111,6 +120,7 @@ pub fn captured_change_records_with_options(
         records,
         input_records,
         exclusion_filtered_records,
+        unresolved_registry_mutation_events,
         process_scope: Some(CaptureProcessScopeReport {
             root_process_id: process_scope.root_process_id,
             include_descendants: process_scope.include_descendants,
@@ -161,12 +171,13 @@ fn captured_change_records_with_process_instances(
     events: &[CaptureEvent],
     scope: &CaptureRecordScope,
     process_instances: &ProcessInstanceTable,
-) -> Vec<CapturedChangeRecord> {
+) -> CaptureRecordExtraction {
     let file_root_identity = scope.file_root.as_ref().map(|root| {
         normalize_path_identity(&canonicalize_path_for_identity(root).display().to_string())
     });
     let registry_root_identity = scope.registry_root.as_deref().map(registry_scope_identity);
     let mut records = Vec::new();
+    let mut unresolved_registry_mutation_events = 0usize;
     let mut names_by_file_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut names_by_file_object = BTreeMap::new();
     let mut registry_key_paths: BTreeMap<String, String> = BTreeMap::new();
@@ -267,6 +278,9 @@ fn captured_change_records_with_process_instances(
             let Some((operation, key_path, value_name)) =
                 registry_mutation(event, &registry_key_paths)
             else {
+                if registry_mutation_needs_key_identity(event) {
+                    unresolved_registry_mutation_events += 1;
+                }
                 continue;
             };
             let normalized_key_path = registry_path_identity(&key_path);
@@ -351,7 +365,18 @@ fn captured_change_records_with_process_instances(
             });
         }
     }
-    records
+    CaptureRecordExtraction {
+        records,
+        unresolved_registry_mutation_events,
+    }
+}
+
+fn registry_mutation_needs_key_identity(event: &CaptureEvent) -> bool {
+    match event.event_id {
+        1 => event.disposition == Some(1),
+        3 | 5 | 6 => true,
+        _ => false,
+    }
 }
 
 fn correlated_kernel_file_name(
@@ -1007,6 +1032,31 @@ mod tests {
         let records =
             captured_change_records(&[open, close, set_value], &CaptureRecordScope::default());
         assert!(records.is_empty());
+    }
+
+    #[test]
+    fn unresolved_registry_mutations_are_counted_without_fabricating_records() {
+        let unresolved_set_value = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 5,
+            status: Some(0),
+            key_object: Some("0xffffpreopened-object".into()),
+            key_name: Some(String::new()),
+            value_name: Some("PreOpenedValue".into()),
+            ..CaptureEvent::default()
+        };
+        let failed_unresolved_delete = CaptureEvent {
+            event_id: 6,
+            status: Some(0xC0000022),
+            ..unresolved_set_value.clone()
+        };
+        let conversion = captured_change_records_with_options(
+            &[unresolved_set_value, failed_unresolved_delete],
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions::default(),
+        );
+        assert!(conversion.records.is_empty());
+        assert_eq!(conversion.unresolved_registry_mutation_events, 1);
     }
 
     #[test]

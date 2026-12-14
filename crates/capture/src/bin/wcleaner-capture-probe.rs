@@ -38,6 +38,8 @@ struct Args {
     registry: bool,
     #[arg(long)]
     hardlink: bool,
+    #[arg(long)]
+    preopen_registry: bool,
     #[arg(long, hide = true)]
     interrupted_recovery: bool,
     #[arg(long, hide = true)]
@@ -89,6 +91,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.interrupted_recovery {
         run_interrupted_recovery_probe(&args.root)?;
+        return Ok(());
+    }
+    if args.preopen_registry {
+        run_preopen_registry_probe(&args.root)?;
         return Ok(());
     }
 
@@ -329,6 +335,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "process_scope_root_only": process_scope_root_only,
             "records": records,
             "unfiltered_target_paths": unfiltered_target_paths,
+        })
+    );
+    Ok(())
+}
+
+fn run_preopen_registry_probe(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(root)?;
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let artifact_root =
+        std::env::temp_dir().join(format!("wc-preopen-probe-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&artifact_root)?;
+    let key_relative = format!(
+        r"Software\WCleanerCaptureProbe\preopen-{}-{unique}",
+        std::process::id()
+    );
+    let registry_root = format!(r"HKCU\{key_relative}");
+    let ready_path = artifact_root.join("preopen-ready");
+    let go_path = artifact_root.join("preopen-go");
+    let done_path = artifact_root.join("preopen-done");
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey({})\n[System.IO.File]::WriteAllText({}, 'ready')\nwhile (-not (Test-Path {})) {{ Start-Sleep -Milliseconds 10 }}\n$key.SetValue('PreOpenedValue', 'one')\n$key.SetValue('PreOpenedValue', 'two')\n$key.DeleteValue('PreOpenedValue')\n$child = $key.CreateSubKey('Child')\n$child.SetValue('ChildValue', 'child')\n$child.Close()\n$key.DeleteSubKey('Child')\n$key.Close()\n[System.IO.File]::WriteAllText({}, 'done')\n",
+        quote(&key_relative),
+        quote(&ready_path.display().to_string()),
+        quote(&go_path.display().to_string()),
+        quote(&done_path.display().to_string()),
+    );
+    let script_path = artifact_root.join("preopen.ps1");
+    std::fs::write(&script_path, script)?;
+    let mut powershell = Command::new("powershell")
+        .arg("-NoProfile")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&script_path)
+        .spawn()?;
+    let powershell_pid = powershell.id();
+    wait_for_probe_file(&ready_path)?;
+
+    let session_name = format!("wcpre-{}-{unique}", std::process::id());
+    let mut config = CaptureSessionConfig::file_system(
+        session_name,
+        artifact_root.join("capture.etl"),
+        artifact_root.join("capture.xml"),
+    );
+    config.providers = vec![CaptureProvider::Process, CaptureProvider::Registry];
+    let session = CaptureSession::start(config)?;
+    std::fs::write(&go_path, b"go")?;
+    wait_for_probe_file(&done_path)?;
+    let powershell_status = powershell.wait()?;
+    let recording = session.stop_and_parse()?;
+    let _ = run_reg(&["delete", &registry_root, "/f"]);
+
+    let scope = wcleaner_capture::CaptureRecordScope {
+        file_root: None,
+        registry_root: Some(registry_root.clone()),
+    };
+    let conversion = captured_change_records_with_options(
+        &recording.trace.events,
+        &scope,
+        &CaptureRecordConversionOptions::default(),
+    );
+    let unresolved_registry_mutation_events = conversion.unresolved_registry_mutation_events;
+    let records = conversion.records;
+    let powershell_registry_events = recording
+        .trace
+        .events
+        .iter()
+        .filter(|event| {
+            event.provider == wcleaner_capture::KERNEL_REGISTRY_PROVIDER
+                && event.process_id == Some(powershell_pid)
+        })
+        .collect::<Vec<_>>();
+    println!(
+        "{}",
+        serde_json::json!({
+            "artifact_root": artifact_root,
+            "registry_root": registry_root,
+            "powershell_pid": powershell_pid,
+            "powershell_status": powershell_status.to_string(),
+            "completeness": recording.completeness,
+            "event_count": recording.trace.events.len(),
+            "record_count": records.len(),
+            "unresolved_registry_mutation_events": unresolved_registry_mutation_events,
+            "records": records,
+            "powershell_registry_events": powershell_registry_events,
         })
     );
     Ok(())
