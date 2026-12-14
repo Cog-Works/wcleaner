@@ -440,17 +440,17 @@ fn normalize_registry_path(path: &str) -> String {
 }
 
 fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
-    false
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 fn path_display(path: &Path) -> String {
@@ -779,12 +779,205 @@ mod tests {
         assert_eq!(
             files
                 .iter()
-                .map(|candidate| candidate.reclaimable_bytes)
+                .map(|candidate| candidate.logical_bytes)
                 .sum::<u64>(),
-            7
+            14
         );
+        let mut reclaimable_by_name = files
+            .iter()
+            .map(|candidate| candidate.reclaimable_bytes)
+            .collect::<Vec<_>>();
+        reclaimable_by_name.sort_unstable();
+        assert_eq!(reclaimable_by_name, vec![0, 7]);
         assert_eq!(total_reclaimable_bytes(&report), 7);
         assert!(report.issues.is_empty(), "{:?}", report.issues);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlinked_scan_root_is_rejected_without_traversing_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("Outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("must-survive.txt"), b"outside").unwrap();
+        let root_link = temp.path().join("RedirectedProfile");
+        std::os::unix::fs::symlink(&outside, &root_link).unwrap();
+
+        let report = scan_file_roots(&FileScanOptions {
+            roots: vec![FileScanRoot::owned_install_path(&root_link, "install key")],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: vec![],
+            max_depth: 8,
+            max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
+        });
+
+        assert!(report.candidates.is_empty(), "{:?}", report.candidates);
+        assert!(
+            report.issues.iter().any(|issue| {
+                issue.path == normalize_path(&root_link.to_string_lossy())
+                    && issue.detail.contains("link or reparse point")
+            }),
+            "{:?}",
+            report.issues
+        );
+        assert!(!report.truncated);
+        assert!(!report.cancelled);
+        assert_eq!(
+            std::fs::read(outside.join("must-survive.txt")).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlinked_directories_are_not_traversed_inside_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Fixture");
+        let outside = temp.path().join("Outside");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(install.join("app.exe"), b"fixture").unwrap();
+        std::fs::write(outside.join("must-survive.txt"), b"outside").unwrap();
+        let child_link = install.join("redirected");
+        std::os::unix::fs::symlink(&outside, &child_link).unwrap();
+
+        let report = scan_file_roots(&FileScanOptions {
+            roots: vec![FileScanRoot::owned_install_path(&install, "install key")],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: vec![],
+            max_depth: 8,
+            max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
+        });
+
+        let link = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == normalize_path(&child_link.to_string_lossy()))
+            .expect("symlink itself should be indexed");
+        assert!(link.is_link);
+        assert!(!link.is_directory);
+        assert_eq!(link.logical_bytes, 0);
+        assert_eq!(link.reclaimable_bytes, 0);
+        assert!(
+            !report
+                .candidates
+                .iter()
+                .any(|candidate| candidate.path.ends_with("must-survive.txt")),
+            "{:?}",
+            report.candidates
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(!report.truncated);
+        assert!(!report.cancelled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_permission_denied_paths_are_reported_and_scan_continues() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct PermissionReset {
+            path: PathBuf,
+            permissions: std::fs::Permissions,
+        }
+
+        impl Drop for PermissionReset {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.path, self.permissions.clone());
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Fixture");
+        let denied_dir = install.join("denied-dir");
+        std::fs::create_dir_all(&denied_dir).unwrap();
+        std::fs::write(install.join("before.txt"), b"before").unwrap();
+        std::fs::write(install.join("after.txt"), b"after").unwrap();
+        std::fs::write(denied_dir.join("hidden.txt"), b"hidden").unwrap();
+        let unreadable = install.join("unreadable.exe");
+        std::fs::write(&unreadable, b"locked").unwrap();
+
+        let dir_reset = PermissionReset {
+            path: denied_dir.clone(),
+            permissions: std::fs::metadata(&denied_dir).unwrap().permissions(),
+        };
+        let file_reset = PermissionReset {
+            path: unreadable.clone(),
+            permissions: std::fs::metadata(&unreadable).unwrap().permissions(),
+        };
+        std::fs::set_permissions(&denied_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let dir_denied = std::fs::read_dir(&denied_dir).is_err();
+        let file_denied = std::fs::File::open(&unreadable).is_err();
+        if !dir_denied && !file_denied {
+            drop(dir_reset);
+            drop(file_reset);
+            return;
+        }
+
+        let report = scan_file_roots(&FileScanOptions {
+            roots: vec![FileScanRoot::owned_install_path(&install, "install key")],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: vec![],
+            max_depth: 8,
+            max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
+        });
+        drop(dir_reset);
+        drop(file_reset);
+
+        assert!(!report.truncated);
+        assert!(!report.cancelled);
+        assert!(!report.issues.is_empty());
+        for (name, bytes) in [("before.txt", 6), ("after.txt", 5)] {
+            let candidate = report
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path.ends_with(name))
+                .unwrap_or_else(|| panic!("{name} missing from scan"));
+            assert_eq!(candidate.logical_bytes, bytes);
+            assert_eq!(candidate.reclaimable_bytes, bytes);
+        }
+        if file_denied {
+            let unreadable_candidate = report
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path.ends_with("unreadable.exe"))
+                .expect("denied file metadata should still be indexed");
+            assert_eq!(unreadable_candidate.logical_bytes, 6);
+            assert_eq!(unreadable_candidate.reclaimable_bytes, 0);
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.path == normalize_path(&unreadable.to_string_lossy())
+                        && issue.detail.contains("file identity unavailable")
+                }),
+                "{:?}",
+                report.issues
+            );
+        }
+        if dir_denied {
+            assert!(
+                !report
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.path.ends_with("hidden.txt")),
+                "{:?}",
+                report.candidates
+            );
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.path == normalize_path(&denied_dir.to_string_lossy())
+                        && issue.detail.contains("traversal failed")
+                }),
+                "{:?}",
+                report.issues
+            );
+        }
     }
 
     #[test]
@@ -950,6 +1143,7 @@ mod tests {
         std::fs::create_dir_all(&install).unwrap();
         let locked = install.join("locked.exe");
         std::fs::write(&locked, b"locked").unwrap();
+        std::fs::write(install.join("after.exe"), b"after").unwrap();
         let wide = locked
             .to_string_lossy()
             .encode_utf16()
@@ -987,6 +1181,9 @@ mod tests {
         assert!(report.candidates.iter().any(|candidate| {
             candidate.path.ends_with("locked.exe") && candidate.reclaimable_bytes == 0
         }));
+        assert!(report.candidates.iter().any(|candidate| {
+            candidate.path.ends_with("after.exe") && candidate.reclaimable_bytes == 5
+        }));
         assert!(
             report
                 .issues
@@ -995,6 +1192,8 @@ mod tests {
             "{:?}",
             report.issues
         );
+        assert!(!report.truncated);
+        assert!(!report.cancelled);
     }
 
     #[test]
