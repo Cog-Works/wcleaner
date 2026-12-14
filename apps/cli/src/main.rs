@@ -693,6 +693,121 @@ fn trace_scope_root(scope: &wcleaner_tracing::TracePathScope) -> Option<PathBuf>
     }
 }
 
+fn sha256_file_hex(path: &std::path::Path) -> Option<String> {
+    use sha2::Digest;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::default();
+    let mut buffer = [0u8; 65536];
+    loop {
+        use std::io::Read;
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// Revalidate traced deletion candidates against live machine state. Records
+/// are data, never instructions: a file whose capture-time SHA-256 no longer
+/// matches was modified after the install (by the user or an updater) and is
+/// never automatically deleted; a traced directory containing files the trace
+/// never created is moved to review rather than deleting unknown user data.
+/// Records without hash evidence fall back to existence/identity checks only,
+/// a documented conservative limitation.
+fn reconcile_traced_targets(
+    targets: &[wcleaner_core::CleanupTarget],
+    records: &[serde_json::Value],
+) -> (Vec<wcleaner_core::CleanupTarget>, Vec<serde_json::Value>) {
+    use std::collections::HashSet;
+    let traced_files: HashSet<String> = targets
+        .iter()
+        .filter_map(|target| match target {
+            wcleaner_core::CleanupTarget::File { path } => Some(path.to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let mut kept = Vec::new();
+    let mut reviews = Vec::new();
+    for (index, target) in targets.iter().enumerate() {
+        let record = records.get(index);
+        match target {
+            wcleaner_core::CleanupTarget::File { path } => {
+                let capture_hash = record
+                    .and_then(|entry| entry.get("post_capture_file_sha256"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string);
+                if let Some(expected) = capture_hash {
+                    let path_buf = std::path::Path::new(path);
+                    if path_buf.exists() {
+                        match sha256_file_hex(path_buf) {
+                            Some(actual) if actual.eq_ignore_ascii_case(&expected) => {
+                                kept.push(target.clone())
+                            }
+                            Some(_) => reviews.push(serde_json::json!({
+                                "target": path,
+                                "reason": "content_changed_since_capture",
+                                "detail": "file content no longer matches the capture-time SHA-256; treated as user-modified and never automatically deleted",
+                            })),
+                            None => reviews.push(serde_json::json!({
+                                "target": path,
+                                "reason": "content_unreadable_at_execution",
+                                "detail": "capture-time hash exists but the file cannot be read now; never guessing",
+                            })),
+                        }
+                    } else {
+                        // Already absent: deletion is idempotently complete.
+                        kept.push(target.clone());
+                    }
+                } else {
+                    kept.push(target.clone());
+                }
+            }
+            wcleaner_core::CleanupTarget::Directory { path } => {
+                let root = std::path::Path::new(path);
+                let mut untraced = Vec::new();
+                if root.is_dir() {
+                    for entry in walkdir::WalkDir::new(root)
+                        .max_depth(8)
+                        .into_iter()
+                        .take(5000)
+                        .flatten()
+                    {
+                        if entry.file_type().is_file() {
+                            let text = entry.path().display().to_string().to_lowercase();
+                            if !traced_files.contains(&text) {
+                                untraced.push(entry.path().display().to_string());
+                                if untraced.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if untraced.is_empty() {
+                    kept.push(target.clone());
+                } else {
+                    reviews.push(serde_json::json!({
+                        "target": path,
+                        "reason": "directory_contains_untraced_files",
+                        "detail": "directory holds files the trace never recorded creating; manual review required rather than deleting unknown data",
+                        "untraced_examples": untraced,
+                    }));
+                }
+            }
+            _ => kept.push(target.clone()),
+        }
+    }
+    (kept, reviews)
+}
+
 fn traced_target_still_present(target: &wcleaner_core::CleanupTarget) -> bool {
     match target {
         wcleaner_core::CleanupTarget::File { path }
@@ -807,6 +922,9 @@ fn plan_traced_uninstall(
                 let mut entry = base;
                 entry["resolved_path"] = serde_json::json!(resolved_text);
                 entry["is_dir"] = serde_json::json!(is_dir);
+                if let Some(hash) = record.metadata.get("post_capture_file_sha256") {
+                    entry["post_capture_file_sha256"] = serde_json::json!(hash);
+                }
                 plan.automatic_records.push(entry);
             }
             NormalizedTarget::RegistryKey { key_path, view } => {
@@ -5826,10 +5944,20 @@ fn run() -> anyhow::Result<()> {
                     "trace log has no deletion targets for the selected mode/records",
                 ));
             }
-            let post_check_targets = plan.deletion_targets.clone();
+            // Reconcile later modifications before any mutation: every trace
+            // record is untrusted input revalidated against live state.
+            let (deletion_targets, reconciled_reviews) =
+                reconcile_traced_targets(&plan.deletion_targets, &plan.automatic_records);
+            if deletion_targets.is_empty() {
+                return Err(blocked_by_state(format!(
+                    "every traced target was reconciled into review ({}); nothing executed rather than guessing",
+                    reconciled_reviews.len()
+                )));
+            }
+            let post_check_targets = deletion_targets.clone();
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::DesktopUninstall,
-                plan.deletion_targets,
+                deletion_targets,
                 &database,
                 "traced-uninstall",
                 wcleaner_core::AccountScope::CurrentUser,
@@ -5843,6 +5971,7 @@ fn run() -> anyhow::Result<()> {
                 "display_name": log.display_name,
                 "mode": mode,
                 "review_records_not_executed": plan.review_records.len(),
+                "reconciled_into_review": reconciled_reviews,
                 "execution": report,
                 "post_execution_residues": residues,
                 "residue_count": residues.len(),

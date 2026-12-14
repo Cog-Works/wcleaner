@@ -149,6 +149,17 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
   `Automatic` records. `Modify`/`Delete`/`Rename` records of pre-existing state
   are never executed in any mode.
 
+- Reconciliation of later modifications (before any mutation): a file whose
+  content no longer matches its capture-time `post_capture_file_sha256`
+  metadata is treated as user-modified and moved to review, never deleted;
+  a traced directory containing files the trace never recorded creating is
+  moved to review with examples rather than deleting unknown user data.
+  Records without hash evidence use existence/identity revalidation only — a
+  documented conservative limitation. Verified live: an exact-content file was
+  deleted, a byte-modified file survived with `content_changed_since_capture`,
+  and a directory containing an untraced user file survived with
+  `directory_contains_untraced_files` while the traced registry key was
+  removed in the same run.
 - Post-execution residue verification: every executed target is re-checked on
   the live machine after the run; `post_execution_residues` lists any that
   still exist (for example locked files deferred for restart), with registry
