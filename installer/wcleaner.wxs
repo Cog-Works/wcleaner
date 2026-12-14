@@ -9,6 +9,20 @@
       <ComponentGroupRef Id="Binaries" />
     </Feature>
 
+    <!-- Installer-invoked update completion: after the files land, the
+         installed CLI itself completes the update journal contract. Deferred
+         execution runs as SYSTEM, which is exactly why the journal is
+         machine-scoped under ProgramData rather than a user profile. A failed
+         completion must not roll back a working install, so the action is
+         non-vital (ignore) — an incomplete journal is recoverable through
+         update recover; a torn-down install is not. -->
+    <CustomAction Id="CompleteUpdateJournal" FileRef="CliFile"
+                  ExeCommand="update complete" Execute="deferred"
+                  Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CompleteUpdateJournal" Before="InstallFinalize" Condition="NOT REMOVE" />
+    </InstallExecuteSequence>
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="WCleaner" />
     </StandardDirectory>

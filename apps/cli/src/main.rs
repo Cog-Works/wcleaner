@@ -2878,7 +2878,11 @@ fn manage_update_schedule(
 }
 
 fn update_journal_path() -> std::path::PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+    // Machine-scoped by design: the install itself is per-machine, and the
+    // completion contract is invoked by the MSI deferred custom action running
+    // as SYSTEM. A user-profile journal would resolve to the SYSTEM profile in
+    // that context and the completion would never see the real journal.
+    std::env::var_os("PROGRAMDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("WCleaner")
@@ -5033,11 +5037,35 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                     journal_path.display()
                 ))
             })?;
+            // Successful completion is terminal for the rollback snapshot:
+            // the upgrade is confirmed working, so the pre-upgrade state it
+            // preserves is dead weight (~100MB per version). Cleanup is
+            // best-effort deliberately — a locked file must not fail an
+            // otherwise-completed update — but the attempt is honest and the
+            // removal targets only the journal-recorded snapshot root.
+            let snapshot_cleaned = journal
+                .get("rollback_snapshot")
+                .and_then(|v| v.as_str())
+                .map(|root| {
+                    let path = std::path::Path::new(root);
+                    if path.starts_with(
+                        std::env::var_os("PROGRAMDATA")
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(std::env::temp_dir)
+                            .join("WCleaner"),
+                    ) {
+                        std::fs::remove_dir_all(path).is_ok()
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "outcome": "upgrade_completed",
                     "version": target_version,
+                    "rollback_snapshot_cleaned": snapshot_cleaned,
                     "note": "installer-invoked completion; journal cleared",
                 }))?
             );
