@@ -4,11 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use wcleaner_capture::{
-    CaptureBuffering, CaptureRecordConversionOptions, CaptureRecordExclusions,
-    CaptureRecordProcessScope, CaptureSession, CaptureSessionConfig, CapturedChangeRecord,
-    attach_post_capture_file_hashes, cancel_capture_session_state, captured_change_records,
-    captured_change_records_with_exclusions, captured_change_records_with_options,
-    captured_process_instances,
+    CaptureRecordConversionOptions, CaptureRecordExclusions, CaptureRecordProcessScope,
+    CaptureSession, CaptureSessionConfig, CapturedChangeRecord, attach_post_capture_file_hashes,
+    cancel_capture_session_state, captured_change_records, captured_change_records_with_exclusions,
+    captured_change_records_with_options, captured_process_instances,
 };
 
 #[derive(Parser)]
@@ -72,16 +71,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let artifact_root =
         std::env::temp_dir().join(format!("wc-capture-probe-{}-{unique}", std::process::id()));
     let session_name = format!("wcprobe-{}-{unique}", std::process::id());
-    let mut config = CaptureSessionConfig::file_system(
+    let config = CaptureSessionConfig::file_system(
         session_name,
         artifact_root.join("capture.etl"),
         artifact_root.join("capture.xml"),
     );
-    config.buffering = CaptureBuffering {
-        buffer_size_kb: Some(256),
-        minimum_buffers: Some(32),
-        maximum_buffers: Some(128),
-    };
     let mut session = CaptureSession::start(config)?;
     let state_path = session.state_path().to_path_buf();
 

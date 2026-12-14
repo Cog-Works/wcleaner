@@ -690,6 +690,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn production_buffering_defaults_are_bounded_and_valid() {
+        let buffering = CaptureBuffering::default();
+        assert_eq!(buffering.buffer_size_kb, Some(128));
+        assert_eq!(buffering.minimum_buffers, Some(32));
+        assert_eq!(buffering.maximum_buffers, Some(512));
+        validate_capture_buffering(&buffering).expect("production buffering defaults");
+    }
+
+    #[test]
+    fn system_buffering_can_be_selected_explicitly() {
+        let buffering = CaptureBuffering::system_default();
+        assert_eq!(buffering.buffer_size_kb, None);
+        assert_eq!(buffering.minimum_buffers, None);
+        assert_eq!(buffering.maximum_buffers, None);
+        validate_capture_buffering(&buffering).expect("system buffering defaults");
+    }
+
+    #[test]
     fn cancellation_is_not_rewritten_as_finalized() {
         let temporary = tempfile::tempdir().unwrap();
         let state_path = temporary.path().join("capture.session-state.json");

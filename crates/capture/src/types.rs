@@ -70,11 +70,35 @@ pub struct CaptureCompleteness {
     pub buffers_lost: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CaptureBuffering {
     pub buffer_size_kb: Option<u32>,
     pub minimum_buffers: Option<u32>,
     pub maximum_buffers: Option<u32>,
+}
+
+impl CaptureBuffering {
+    pub const PRODUCTION_DEFAULT_BUFFER_SIZE_KB: u32 = 128;
+    pub const PRODUCTION_DEFAULT_MINIMUM_BUFFERS: u32 = 32;
+    pub const PRODUCTION_DEFAULT_MAXIMUM_BUFFERS: u32 = 512;
+
+    pub fn system_default() -> Self {
+        Self {
+            buffer_size_kb: None,
+            minimum_buffers: None,
+            maximum_buffers: None,
+        }
+    }
+}
+
+impl Default for CaptureBuffering {
+    fn default() -> Self {
+        Self {
+            buffer_size_kb: Some(Self::PRODUCTION_DEFAULT_BUFFER_SIZE_KB),
+            minimum_buffers: Some(Self::PRODUCTION_DEFAULT_MINIMUM_BUFFERS),
+            maximum_buffers: Some(Self::PRODUCTION_DEFAULT_MAXIMUM_BUFFERS),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

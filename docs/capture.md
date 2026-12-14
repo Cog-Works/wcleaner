@@ -67,7 +67,9 @@ The lost-event and lost-buffer counts are preserved alongside the state. Indepen
 
 `CaptureSessionConfig` carries explicit `CaptureResourceLimits`. The default bound is 128 MiB of exported tracerpt XML and 1,000,000 parsed events; callers can choose different nonzero limits, but zero is rejected before a capture starts. `stop_and_parse` checks the XML byte length before reading it, reads at most the configured byte bound, and rejects event counts above the configured event bound. A resource-limit failure is fail-closed: because finalization is not reached, the journal remains interrupted/restart-boundary-missing rather than complete.
 
-These limits bound capture XML input and in-memory event expansion during parsing. They do not retroactively cap disk already consumed by the active ETL or tracerpt's own conversion working set; callers that need tighter kernel-memory/backing-store behavior must also configure ETW buffering explicitly and choose capture duration/scope conservatively.
+These limits bound capture XML input and in-memory event expansion during parsing. They do not retroactively cap disk already consumed by the active ETL or tracerpt's own conversion working set; callers must still choose capture duration/scope conservatively.
+
+`CaptureBuffering::default()` is an evidence-informed production starting point: 128 KiB ETW buffers with 32 minimum and 512 maximum buffers. This maps to logman `-bs 128 -nb 32 512`. The 32 minimum buffers reserve about 4 MiB before capture; the maximum permits growth to about 64 MiB of buffer capacity under sustained load. The 128/32/512 shape was selected because the WC-06 5,000-file concurrent synthetic measurement completed without event loss using those explicit settings, while default-shaped kernel buffering repeatedly lost events under similar load. This is a loss-reduction policy, not a completeness guarantee: heavy installer or system load can still exhaust buffers, and any nonzero loss remains an incomplete capture. Callers can override any field, or use `CaptureBuffering::system_default()` to leave logman/ETW system defaults unconfigured.
 
 ## Real ETW validation
 
@@ -76,10 +78,10 @@ Validated on Windows Server 2022 x64 with `wcleaner-capture-probe`, which starts
 Normal run:
 
 - completeness `complete`, zero lost events/buffers;
-- 488 parsed events, 7 scoped records, 627,547 XML bytes;
-- two `CreateNewFile` creates, three correlated `Write` modifications, one `RenamePath` rename with source identity, and one `DeletePath` delete;
+- 587 parsed events, 6 scoped records, 755,660 XML bytes;
+- two `CreateNewFile` creates, two correlated `Write` modifications, one `RenamePath` rename with source identity, and one `DeletePath` delete;
 - one remaining created file carried `post_capture_file_sha256` `ef8bfbff5b29225933d6110db9255f052cc8a57d4178abaa669517b5fae97043`, matching the SHA-256 of the probe's persistent content; the renamed-away create and deleted rename destination correctly had no hash;
-- all 7 records had `unique-process-instance` attribution with process id, sequence number, exact start/end times, image path/identity, and parent process evidence.
+- all 6 records had `unique-process-instance` attribution with process id, sequence number, exact start/end times, image path/identity, and parent process evidence.
 
 Cancellation run:
 
@@ -89,27 +91,30 @@ Cancellation run:
 
 Post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both real probe modes successfully: the normal run finalized as `complete` with zero lost events/buffers, 606 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions; the cancellation run remained `cancelled` with zero lost events/buffers, 734 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions.
 
-Monitor-exclusion validation on Windows Server 2022 x64 used a real ETW probe with increased test-harness buffering (256 KiB buffers, 32 minimum/128 maximum) and three synthetic subtrees:
+Monitor-exclusion validation on Windows Server 2022 x64 used a real ETW probe with the production default buffering policy and three synthetic subtrees:
 
-- completeness `complete`, zero lost events/buffers, status `finalized`, 7,367 parsed events, and 9,432,096 XML bytes;
-- before filtering there were 7 file records beneath `process-excluded` from a nested `powershell.exe -> wcleaner-capture-probe.exe` writer chain, 2 records beneath `path-excluded`, and 7 records beneath the `included` control subtree;
-- excluding filename `powershell.exe` plus the `path-excluded` file root removed exactly those 9 file-operation records plus the excluded directory-root record itself (10 total) while all 7 included control operations remained, including one post-capture hash;
+- completeness `complete`, zero lost events/buffers, status `finalized`, 7,104 parsed events, and 9,102,406 XML bytes;
+- before filtering there were 17 scoped-target records: 6 beneath `process-excluded` from a nested `powershell.exe -> wcleaner-capture-probe.exe` writer chain, 2 beneath the `path-excluded` file, 6 beneath the `included` control subtree, and 3 directory-root creates;
+- excluding filename `powershell.exe` plus the `path-excluded` file root removed exactly 9 records: the 6 nested-writer operations, the 2 operations on the excluded file, and the excluded directory-root record itself;
+- all 6 included control file operations plus the included directory root remained, including one post-capture hash;
 - the pre-created `process-excluded` directory record survived because it was created by the unexcluded parent before the excluded process started, confirming that process exclusion is evidence-based rather than a disguised path filter.
 
 Unit evidence additionally covers file/registry sibling-prefix boundaries, exact process image paths, recursive descendant exclusion, and conservative retention of unattributed records.
 
-Process-scope validation on Windows Server 2022 x64 used a real ETW probe in which `powershell.exe` spawned a probe process that spawned the actual writer beneath `process-scope`, while an unrelated writer concurrently wrote 80 distinct files beneath `outside-scope`:
+Process-scope validation on Windows Server 2022 x64 used a real ETW probe with the production default buffering policy in which `powershell.exe` spawned a probe process that spawned the actual writer beneath `process-scope`, while an unrelated writer concurrently wrote 80 distinct files beneath `outside-scope`:
 
-- completeness `complete`, zero lost events/buffers, 12,379 parsed events, and five observed process instances all carrying token evidence;
-- raw process evidence confirmed the exact nested chain `powershell.exe` (pid 7780) -> probe supervisor (pid 820) -> writer (pid 6256); the unrelated writer (pid 8056) overlapped the nested writer's lifetime;
-- before process-scope filtering there were 81 scoped-target records: 1 beneath `process-scope` and 80 beneath `outside-scope`;
-- process-tree scope rooted at the observed `powershell.exe` process retained exactly the nested-writer record and removed all 80 unrelated concurrent-write records;
-- process-only scope rooted at the same process retained zero records because PowerShell itself did not directly write the file, confirming that descendant operations are not accidentally included in process-only mode;
+- completeness `complete`, zero lost events/buffers, 12,268 parsed events, and five observed process instances all carrying token evidence;
+- raw process evidence confirmed the exact nested `powershell.exe -> probe supervisor -> writer` chain, and the unrelated writer overlapped the nested writer's lifetime;
+- before process-scope filtering there were 328 scoped-target records: 6 nested-writer lifecycle records beneath `process-scope` and 322 unrelated records beneath `outside-scope` (the noise writer's rapid create/write/rename/delete lifecycle plus its persistent file);
+- process-tree scope rooted at the observed `powershell.exe` process retained exactly the 6 nested-writer records and removed all 322 unrelated concurrent-write records;
+- process-only scope rooted at the same process retained zero records because PowerShell itself did not directly write the files, confirming that descendant operations are not accidentally included in process-only mode;
 - root resolution was `resolved` with exactly one observed root process instance.
 
-This probe validates nested process-tree membership and concurrent unrelated-write exclusion. It is not a full coverage benchmark for every file operation in a rapid synthetic writer; capture operation coverage and throughput require separate scale/loss measurement.
+This probe validates nested process-tree membership, rapid operation capture under concurrent unrelated-write load, and unrelated-write exclusion at this synthetic scale. It is not a large real-installer throughput benchmark; broader scale/loss measurement remains required.
 
 Unit evidence additionally covers root-only versus tree inclusion, no-observed-root and ambiguous-PID-reuse fail-closed behavior, and exclusion of descendants whose parent evidence is outside the root tree.
+
+Production-buffer validation on Windows Server 2022 x64 used the product `trace capture-run` path with file/process/registry providers and a synthetic installer that remained alive for about eight seconds after writing. Live `logman` inspection showed the active session using 128 KiB buffers; the completed capture had zero lost events/buffers across 59,740 system-wide events and produced the expected 7 scoped records with 2 post-capture hashes. A separate approximately fifteen-second variant reached 187,764,433 tracerpt XML bytes and correctly failed closed at the configured 134,217,728-byte XML resource limit. Together these probes show that the buffering policy reduced loss in the measured workload but does not remove the need for provider/scope minimization, bounded capture duration, and XML/ETL resource limits.
 
 Pause/resume validation on Windows Server 2022 x64 used a synchronized child process whose lifetime began before the pause and continued after resume:
 
