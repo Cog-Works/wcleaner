@@ -32,7 +32,7 @@ Only one explicitly selected category is in scope. Sibling profile data and unre
 
 ## 4. Understand recovery scope
 
-Approved category content is quarantined through the journaled backup/recovery path before deletion. That does not guarantee browser sync behavior: cloud-synced history, cookies, or sessions may return or change independently of local recovery.
+Approved category content is quarantined through the journaled backup/recovery path before deletion. Firefox `history` is different because `places.sqlite` also contains bookmarks: the worker copy-backs `places.sqlite`, plus approved companion `favicons.sqlite` when present, before row-level mutation instead of quarantining those databases. That does not guarantee browser sync behavior: cloud-synced history, cookies, or sessions may return or change independently of local recovery.
 
 If cleanup is interrupted, reconcile and resume the same history database rather than repeating cleanup blindly:
 
@@ -42,7 +42,10 @@ wcleaner-cli recover reconcile --database wcleaner-history.db
 
 ## Current limits
 
-- Chromium and Firefox category layouts are supported only within the documented typed categories.
-- Internet Explorer, legacy Edge, Opera-specific variants beyond the Chromium layout, and all-user profile support are incomplete.
+- Chromium and Firefox category layouts are supported only within the documented typed categories. Microsoft Edge means Chromium Edge.
+- Firefox cache resolves in the parallel local Firefox profile tree rather than the roaming places/cookies profile.
+- Opera Stable uses the current roaming `Default` profile layout; cache and code cache resolve in the parallel local Opera cache tree. The older root-level Opera layout is a discovery fallback without equivalent cleanup evidence.
+- Internet Explorer, legacy EdgeHTML, Opera GX and other Opera variants, and all-user profile support are not implemented.
 - The browser-start race cannot be fully eliminated without browser database locks or supported browser APIs. Closing the browser remains required.
-- Real cleanup, locked-database, populated negative-control, sync, and restore round-trip validation still require disposable browser fixtures; do not treat those destructive paths as fully qualified yet.
+- Firefox row-level cleanup refuses non-empty or ambiguous WAL sidecars. After an abnormal Firefox shutdown, open and close Firefox cleanly, then rescan; shutdown/start races still cannot be fully closed.
+- Real browser-generated profiles, WAL/checkpoint states, shutdown/start races, sync, and restore round-trip validation still require disposable browser fixtures; do not treat those destructive paths as fully qualified yet.

@@ -1116,8 +1116,11 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     "path": resolved.category_path,
                 }));
             }
-            let cleanup_targets =
-                wcleaner_windows::cleanup_targets_for_path(&resolved.category_path)?;
+            let cleanup_targets = wcleaner_windows::browser_privacy_category_cleanup_targets(
+                &resolved.profile,
+                category,
+                &resolved.category_path,
+            )?;
             let mut actual_paths = cleanup_targets
                 .iter()
                 .map(|target| match target {
@@ -1151,43 +1154,142 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             if is_firefox_history {
                 // Firefox stores both history and bookmarks in places.sqlite.
                 // Deleting the whole file would destroy bookmarks, so cleanup
-                // must be row-level: back up the complete original file first,
-                // then delete only history rows inside a transaction. Any place
-                // still referenced by bookmarks or keywords is preserved.
-                if cleanup_targets.len() != 1 {
-                    return Err(
-                        "Firefox history cleanup expects exactly the places.sqlite database; unexpected file set refused"
-                            .into(),
-                    );
-                }
-                let only_path = match &cleanup_targets[0] {
-                    CleanupTarget::File { path } => path.clone(),
-                    _ => {
+                // must be row-level: back up the complete original files first,
+                // then delete only history rows inside one transaction. Any place
+                // still referenced by bookmarks or keywords is preserved. Modern
+                // Firefox also stores page/icon relations in favicons.sqlite;
+                // when present, that approved companion database is cleaned in
+                // the same transaction instead of being left with history URLs.
+                let mut places_target = None;
+                let mut places_path = None;
+                let mut favicons_target = None;
+                let mut favicons_path = None;
+                for target in &cleanup_targets {
+                    let CleanupTarget::File { path } = target else {
                         return Err(
-                            "Firefox history cleanup target is not the places.sqlite file".into(),
-                        )
+                            "Firefox history cleanup target is not a database file".into(),
+                        );
+                    };
+                    let file_name = std::path::Path::new(path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_ascii_lowercase());
+                    match file_name.as_deref() {
+                        Some("places.sqlite") if places_path.is_none() => {
+                            places_target = Some(target);
+                            places_path = Some(path.clone());
+                        }
+                        Some("favicons.sqlite") if favicons_path.is_none() => {
+                            favicons_target = Some(target);
+                            favicons_path = Some(path.clone());
+                        }
+                        _ => {
+                            return Err(
+                                "Firefox history cleanup file set must contain only places.sqlite and optionally favicons.sqlite; mutation refused"
+                                    .into(),
+                            )
+                        }
                     }
-                };
-                let file_name = std::path::Path::new(&only_path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_ascii_lowercase());
-                if file_name.as_deref() != Some("places.sqlite") {
+                }
+                let (Some(places_target), Some(places_path)) = (places_target, places_path)
+                else {
                     return Err(
-                        "Firefox history cleanup target must be places.sqlite; mutation refused"
+                        "Firefox history cleanup target must include places.sqlite; mutation refused"
                             .into(),
                     );
+                };
+                let mut database_paths = vec![&places_path];
+                if let Some(favicons_path) = &favicons_path {
+                    database_paths.push(favicons_path);
                 }
-                let copy = wcleaner_backup::backup_file_copy(
-                    std::path::Path::new(&only_path),
+                for database_path in database_paths {
+                    let metadata = std::fs::symlink_metadata(database_path)
+                        .map_err(|error| format!("Firefox database metadata failed: {error}"))?;
+                    if metadata.file_type().is_symlink() {
+                        return Err(
+                            "Firefox row-level cleanup refuses linked database paths; mutation refused"
+                                .into(),
+                        );
+                    }
+                    if !metadata.is_file() {
+                        return Err(
+                            "Firefox row-level cleanup target is not a database file; mutation refused"
+                                .into(),
+                        );
+                    }
+                }
+                if let Some(favicons_path) = &favicons_path {
+                    let same_profile = std::path::Path::new(favicons_path)
+                        .parent()
+                        .map(|parent| {
+                            wcleaner_core::normalize_path(&parent.to_string_lossy())
+                                == wcleaner_core::normalize_path(
+                                    &resolved.profile.root.to_string_lossy(),
+                                )
+                        })
+                        .unwrap_or(false);
+                    if !same_profile {
+                        return Err(
+                            "Firefox favicons.sqlite is outside the approved profile root; mutation refused"
+                                .into(),
+                        );
+                    }
+                }
+                let places_copy = wcleaner_backup::backup_file_copy(
+                    std::path::Path::new(&places_path),
                     &vault,
                     operation_id,
-                    &cleanup_targets[0],
+                    places_target,
                     request.now_epoch_seconds,
                 )
                 .map_err(|error| {
                     format!("full-file backup failed; no rows were mutated: {error}")
                 })?;
-                let outcome = clean_firefox_places_history_rows(std::path::Path::new(&only_path))?;
+                let favicons_copy = match (&favicons_path, favicons_target) {
+                    (Some(favicons_path), Some(favicons_target)) => Some(
+                        wcleaner_backup::backup_file_copy(
+                            std::path::Path::new(favicons_path),
+                            &vault,
+                            operation_id,
+                            favicons_target,
+                            request.now_epoch_seconds,
+                        )
+                        .map_err(|error| {
+                            format!(
+                                "favicons.sqlite full-file backup failed; no rows were mutated: {error}"
+                            )
+                        })?,
+                    ),
+                    _ => None,
+                };
+                let running =
+                    wcleaner_windows::browser_processes_running(&resolved.profile.browser);
+                if !running.is_empty() {
+                    return Err(format!(
+                        "browser process started before Firefox row-level cleanup; backup was created but no rows were mutated: {:?}",
+                        running
+                            .iter()
+                            .map(|process| process.process_id)
+                            .collect::<Vec<_>>()
+                    ));
+                }
+                let outcome = clean_firefox_places_history_rows(
+                    std::path::Path::new(&places_path),
+                    favicons_path.as_deref().map(std::path::Path::new),
+                )?;
+                let mut completed_targets = vec![serde_json::json!({
+                    "path": places_path,
+                    "file_backup_id": places_copy.backup_id,
+                    "row_level": true,
+                })];
+                if let (Some(favicons_path), Some(favicons_copy)) =
+                    (&favicons_path, &favicons_copy)
+                {
+                    completed_targets.push(serde_json::json!({
+                        "path": favicons_path,
+                        "file_backup_id": favicons_copy.backup_id,
+                        "row_level": true,
+                    }));
+                }
                 return Ok(serde_json::json!({
                     "browser": format!("{:?}", resolved.profile.browser),
                     "profile_id": resolved.profile.profile_id,
@@ -1195,14 +1297,16 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     "category_path": resolved.category_path,
                     "row_level": true,
                     "bookmarks_preserved": true,
-                    "visits_deleted": outcome.0,
-                    "orphan_places_deleted": outcome.1,
-                    "file_backup_id": copy.backup_id,
-                    "completed_targets": [serde_json::json!({
-                        "path": only_path,
-                        "file_backup_id": copy.backup_id,
-                        "row_level": true,
-                    })],
+                    "visits_deleted": outcome.visits_deleted,
+                    "orphan_places_deleted": outcome.orphan_places_deleted,
+                    "input_history_deleted": outcome.input_history_deleted,
+                    "metadata_rows_deleted": outcome.metadata_rows_deleted,
+                    "dependent_rows_deleted": outcome.dependent_rows_deleted,
+                    "orphan_origins_deleted": outcome.orphan_origins_deleted,
+                    "favicon_rows_deleted": outcome.favicon_rows_deleted,
+                    "file_backup_id": places_copy.backup_id,
+                    "favicons_backup_id": favicons_copy.map(|copy| copy.backup_id),
+                    "completed_targets": completed_targets,
                 }));
             }
             let mut results = Vec::new();
@@ -1807,28 +1911,236 @@ fn main() -> anyhow::Result<()> {
     anyhow::bail!("usage: wcleaner-elevated-worker [--ipc SECRET_FILE [--vault VAULT_PATH]]");
 }
 
-/// Row-level Firefox history cleanup inside places.sqlite. Bookmarks and
-/// keyword-referenced places are preserved; only visit rows and places no
-/// longer referenced by any user data are deleted. The database is opened
-/// with a bounded busy timeout; a locked or schema-unexpected database is a
-/// refusal, never a partial mutation (the transaction rolls back).
+/// Row-level Firefox history cleanup inside places.sqlite, with the approved
+/// favicons.sqlite companion attached when present. Bookmarks and
+/// keyword-referenced places are preserved; only visit rows, dependent history
+/// rows, orphaned page/icon rows, and places no longer referenced by any user
+/// data are deleted. The databases are opened with a bounded busy timeout; a
+/// locked or schema-unexpected database is a refusal, never a partial mutation
+/// (the transaction rolls back).
+struct FirefoxPlacesCleanupOutcome {
+    visits_deleted: u64,
+    orphan_places_deleted: u64,
+    input_history_deleted: u64,
+    metadata_rows_deleted: u64,
+    dependent_rows_deleted: u64,
+    orphan_origins_deleted: u64,
+    favicon_rows_deleted: u64,
+}
+
+fn sqlite_table_names(
+    connection: &rusqlite::Connection,
+    schema: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let sql = match schema {
+        Some(schema) => format!("SELECT name FROM {schema}.sqlite_master WHERE type = 'table'"),
+        None => "SELECT name FROM sqlite_master WHERE type = 'table'".to_string(),
+    };
+    let mut statement = connection.prepare(&sql).map_err(|error| {
+        format!(
+            "{} schema read failed: {error}",
+            if schema.is_some() {
+                "favicons.sqlite"
+            } else {
+                "places.sqlite"
+            }
+        )
+    })?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| {
+            format!(
+                "{} schema query failed: {error}",
+                if schema.is_some() {
+                    "favicons.sqlite"
+                } else {
+                    "places.sqlite"
+                }
+            )
+        })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| {
+        format!(
+            "{} schema row failed: {error}",
+            if schema.is_some() {
+                "favicons.sqlite"
+            } else {
+                "places.sqlite"
+            }
+        )
+    })
+}
+
+fn places_table_columns(
+    connection: &rusqlite::Connection,
+    schema: Option<&str>,
+    table: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let escaped_table = table.replace('"', "\"\"");
+    let pragma = match schema {
+        Some(schema) => format!("PRAGMA {schema}.table_info(\"{escaped_table}\")"),
+        None => format!("PRAGMA table_info(\"{escaped_table}\")"),
+    };
+    let mut statement = connection.prepare(&pragma).map_err(|error| {
+        format!(
+            "{} schema read failed: {error}",
+            if schema.is_some() {
+                "favicons.sqlite"
+            } else {
+                "places.sqlite"
+            }
+        )
+    })?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| {
+            format!(
+                "{} schema query failed: {error}",
+                if schema.is_some() {
+                    "favicons.sqlite"
+                } else {
+                    "places.sqlite"
+                }
+            )
+        })?;
+    let mut columns = std::collections::BTreeSet::new();
+    for row in rows {
+        columns.insert(row.map_err(|error| {
+            format!(
+                "{} schema row failed: {error}",
+                if schema.is_some() {
+                    "favicons.sqlite"
+                } else {
+                    "places.sqlite"
+                }
+            )
+        })?);
+    }
+    Ok(columns)
+}
+
+fn require_places_columns(
+    columns_by_table: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    database_name: &str,
+    table: &str,
+    required: &[&str],
+) -> Result<(), String> {
+    let Some(columns) = columns_by_table.get(table) else {
+        return Err(format!(
+            "{database_name} schema is unexpected (missing {table}); row-level cleanup refused"
+        ));
+    };
+    for column in required {
+        if !columns.contains(*column) {
+            return Err(format!(
+                "{database_name} schema is unexpected ({table} missing {column}); row-level cleanup refused"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn url_host_and_port(url: &str) -> &str {
+    let bytes = url.as_bytes();
+    let mut start = 0usize;
+    for index in 0..bytes.len().min(64) {
+        if bytes[index] == b':' {
+            start = if index + 2 < bytes.len()
+                && bytes[index + 1] == b'/'
+                && bytes[index + 2] == b'/'
+            {
+                index + 3
+            } else {
+                index + 1
+            };
+            break;
+        }
+    }
+    let mut host_start = start;
+    let mut end = bytes.len();
+    for (index, byte) in bytes.iter().enumerate().skip(start) {
+        if matches!(byte, b'/' | b'?' | b'#') {
+            end = index;
+            break;
+        }
+        if *byte == b'@' {
+            host_start = index + 1;
+        }
+    }
+    &url[host_start..end]
+}
+
+fn fixed_root_icon_host(icon_url: &str) -> &str {
+    let host = url_host_and_port(icon_url);
+    host.strip_prefix("www.").unwrap_or(host)
+}
+
+fn delete_unreferenced_root_icons(
+    transaction: &rusqlite::Transaction<'_>,
+    schema: &str,
+    surviving_hosts: &std::collections::BTreeSet<String>,
+    label: &str,
+) -> Result<u64, String> {
+    let rows = {
+        let mut statement = transaction
+            .prepare(&format!(
+                "SELECT id, icon_url FROM {schema}.moz_icons WHERE root != 0 AND NOT EXISTS (SELECT 1 FROM {schema}.moz_icons_to_pages WHERE {schema}.moz_icons_to_pages.icon_id = {schema}.moz_icons.id)"
+            ))
+            .map_err(|error| format!("{label} query failed: {error}"))?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| format!("{label} query failed: {error}"))?
+            .collect::<Result<Vec<_>, rusqlite::Error>>()
+            .map_err(|error| format!("{label} query failed: {error}"))?
+    };
+    let mut statement = transaction
+        .prepare(&format!("DELETE FROM {schema}.moz_icons WHERE id = ?1"))
+        .map_err(|error| format!("{label} failed: {error}"))?;
+    let mut deleted = 0u64;
+    for (id, icon_url) in rows {
+        let fixed_host = fixed_root_icon_host(&icon_url);
+        let www_host = format!("www.{fixed_host}");
+        if !surviving_hosts.contains(fixed_host) && !surviving_hosts.contains(&www_host) {
+            deleted += statement
+                .execute([id])
+                .map_err(|error| format!("{label} failed: {error}"))? as u64;
+        }
+    }
+    Ok(deleted)
+}
+
+fn execute_places_count(
+    transaction: &rusqlite::Transaction<'_>,
+    sql: &str,
+    label: &str,
+) -> Result<u64, String> {
+    transaction
+        .execute(sql, [])
+        .map(|count| count as u64)
+        .map_err(|error| format!("{label} failed; transaction rolled back: {error}"))
+}
+
 fn clean_firefox_places_history_rows(
     database_path: &std::path::Path,
-) -> Result<(u64, u64), String> {
-    let connection = rusqlite::Connection::open(database_path)
+    favicons_database_path: Option<&std::path::Path>,
+) -> Result<FirefoxPlacesCleanupOutcome, String> {
+    let mut connection = rusqlite::Connection::open(database_path)
         .map_err(|error| format!("places.sqlite open failed; no rows mutated: {error}"))?;
     connection
         .busy_timeout(std::time::Duration::from_secs(3))
         .map_err(|error| format!("places.sqlite busy timeout setup failed: {error}"))?;
-    let tables = {
-        let mut statement = connection
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .map_err(|error| format!("places.sqlite schema read failed: {error}"))?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|error| format!("places.sqlite schema query failed: {error}"))?;
-        rows.filter_map(|row| row.ok()).collect::<Vec<_>>()
-    };
+    connection.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+    if let Some(favicons_path) = favicons_database_path {
+        let favicons_path = favicons_path
+            .to_str()
+            .ok_or_else(|| "favicons.sqlite path is not Unicode; cleanup refused".to_string())?;
+        let escaped_path = favicons_path.replace('\'', "''");
+        connection
+            .execute_batch(&format!("ATTACH DATABASE '{escaped_path}' AS favicons"))
+            .map_err(|error| format!("favicons.sqlite attach failed; no rows mutated: {error}"))?;
+    }
+    let tables = sqlite_table_names(&connection, None)?;
     for required in ["moz_places", "moz_historyvisits", "moz_bookmarks"] {
         if !tables.iter().any(|table| table == required) {
             return Err(format!(
@@ -1836,36 +2148,302 @@ fn clean_firefox_places_history_rows(
             ));
         }
     }
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(|error| format!("places.sqlite transaction failed; no rows mutated: {error}"))?;
-    let visits_deleted = transaction
-        .execute("DELETE FROM moz_historyvisits", [])
-        .map_err(|error| {
-            format!("history visit deletion failed; transaction rolled back: {error}")
-        })? as u64;
-    if tables.iter().any(|table| table == "moz_inputhistory") {
-        transaction
-            .execute("DELETE FROM moz_inputhistory", [])
-            .map_err(|error| {
-                format!("input history deletion failed; transaction rolled back: {error}")
-            })?;
+    let mut columns_by_table = std::collections::BTreeMap::new();
+    for table in &tables {
+        columns_by_table.insert(
+            table.clone(),
+            places_table_columns(&connection, None, table)?,
+        );
     }
+    for (table, required) in [
+        ("moz_places", &["id", "url"][..]),
+        ("moz_historyvisits", &["id", "place_id"][..]),
+        ("moz_bookmarks", &["fk"][..]),
+    ] {
+        require_places_columns(&columns_by_table, "places.sqlite", table, required)?;
+    }
+    for (table, required) in [
+        ("moz_inputhistory", &["place_id"][..]),
+        ("moz_keywords", &["place_id"][..]),
+        ("moz_historyvisits_extra", &["visit_id"][..]),
+        ("moz_places_metadata", &["place_id"][..]),
+        ("moz_places_metadata_search_queries", &["id"][..]),
+        ("moz_annos", &["place_id"][..]),
+        ("moz_places_extra", &["place_id"][..]),
+        ("moz_newtab_shortcuts_interaction", &["place_id"][..]),
+        ("moz_origins", &["id", "prefix", "host"][..]),
+        ("moz_pages_w_icons", &["id", "page_url"][..]),
+        ("moz_icons_to_pages", &["page_id", "icon_id"][..]),
+        ("moz_icons", &["id", "root", "icon_url"][..]),
+    ] {
+        if columns_by_table.contains_key(table) {
+            require_places_columns(&columns_by_table, "places.sqlite", table, required)?;
+        }
+    }
+    if columns_by_table.contains_key("moz_origins") {
+        require_places_columns(
+            &columns_by_table,
+            "places.sqlite",
+            "moz_places",
+            &["origin_id"],
+        )?;
+    }
+    let icon_table_count = ["moz_pages_w_icons", "moz_icons_to_pages", "moz_icons"]
+        .iter()
+        .filter(|table| columns_by_table.contains_key(**table))
+        .count();
+    if icon_table_count != 0 && icon_table_count != 3 {
+        return Err(
+            "places.sqlite schema is unexpected (incomplete icon tables); row-level cleanup refused"
+                .into(),
+        );
+    }
+    if icon_table_count == 3 && !columns_by_table.contains_key("moz_origins") {
+        return Err(
+            "places.sqlite schema is unexpected (icon tables without origins); row-level cleanup refused"
+                .into(),
+        );
+    }
+    if columns_by_table.contains_key("moz_places_metadata_search_queries")
+        && !columns_by_table.contains_key("moz_places_metadata")
+    {
+        return Err(
+            "places.sqlite schema is unexpected (metadata search queries without metadata); row-level cleanup refused"
+                .into(),
+        );
+    }
+
+    let favicons_columns_by_table = if favicons_database_path.is_some() {
+        let favicons_tables = sqlite_table_names(&connection, Some("favicons"))?;
+        for required in ["moz_pages_w_icons", "moz_icons_to_pages", "moz_icons"] {
+            if !favicons_tables.iter().any(|table| table == required) {
+                return Err(format!(
+                    "favicons.sqlite schema is unexpected (missing {required}); row-level cleanup refused"
+                ));
+            }
+        }
+        let mut favicons_columns_by_table = std::collections::BTreeMap::new();
+        for table in &favicons_tables {
+            favicons_columns_by_table.insert(
+                table.clone(),
+                places_table_columns(&connection, Some("favicons"), table)?,
+            );
+        }
+        for (table, required) in [
+            ("moz_pages_w_icons", &["id", "page_url"][..]),
+            ("moz_icons_to_pages", &["page_id", "icon_id"][..]),
+            ("moz_icons", &["id", "root", "icon_url"][..]),
+        ] {
+            require_places_columns(
+                &favicons_columns_by_table,
+                "favicons.sqlite",
+                table,
+                required,
+            )?;
+        }
+        Some(favicons_columns_by_table)
+    } else {
+        None
+    };
+    let favicons_enabled = favicons_columns_by_table.is_some();
+
+    let transaction = connection.unchecked_transaction().map_err(|error| {
+        format!("Firefox database transaction failed; no rows mutated: {error}")
+    })?;
+    let mut dependent_rows_deleted = 0u64;
+    let metadata_rows_deleted = if columns_by_table.contains_key("moz_places_metadata") {
+        execute_places_count(
+            &transaction,
+            "DELETE FROM moz_places_metadata",
+            "places metadata deletion",
+        )?
+    } else {
+        0
+    };
+    if columns_by_table.contains_key("moz_places_metadata_search_queries") {
+        dependent_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM moz_places_metadata_search_queries",
+            "metadata search query deletion",
+        )?;
+    }
+    if columns_by_table.contains_key("moz_historyvisits_extra") {
+        dependent_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM moz_historyvisits_extra",
+            "history visit metadata deletion",
+        )?;
+    }
+    let visits_deleted = execute_places_count(
+        &transaction,
+        "DELETE FROM moz_historyvisits",
+        "history visit deletion",
+    )?;
     let mut exclusions = vec!["SELECT fk FROM moz_bookmarks WHERE fk IS NOT NULL".to_string()];
-    if tables.iter().any(|table| table == "moz_keywords") {
-        exclusions.push("SELECT place_id FROM moz_keywords".to_string());
+    if columns_by_table.contains_key("moz_keywords") {
+        exclusions.push("SELECT place_id FROM moz_keywords WHERE place_id IS NOT NULL".to_string());
     }
     let delete_sql = format!(
         "DELETE FROM moz_places WHERE id NOT IN ({})",
         exclusions.join(") AND id NOT IN (")
     );
-    let places_deleted = transaction.execute(&delete_sql, []).map_err(|error| {
-        format!("orphan place deletion failed; transaction rolled back: {error}")
-    })? as u64;
+    let orphan_places_deleted =
+        execute_places_count(&transaction, &delete_sql, "orphan place deletion")?;
+    let mut surviving_place_updates = Vec::new();
+    if columns_by_table["moz_places"].contains("visit_count") {
+        surviving_place_updates.push("visit_count = 0");
+    }
+    if columns_by_table["moz_places"].contains("last_visit_date") {
+        surviving_place_updates.push("last_visit_date = NULL");
+    }
+    if columns_by_table["moz_places"].contains("recalc_frecency") {
+        surviving_place_updates.push("recalc_frecency = 1");
+    }
+    if columns_by_table["moz_places"].contains("recalc_alt_frecency") {
+        surviving_place_updates.push("recalc_alt_frecency = 1");
+    }
+    if !surviving_place_updates.is_empty() {
+        execute_places_count(
+            &transaction,
+            &format!(
+                "UPDATE moz_places SET {}",
+                surviving_place_updates.join(", ")
+            ),
+            "surviving place visit-state reset",
+        )?;
+    }
+    let input_history_deleted = if columns_by_table.contains_key("moz_inputhistory") {
+        execute_places_count(
+            &transaction,
+            "DELETE FROM moz_inputhistory WHERE NOT EXISTS (SELECT 1 FROM moz_places WHERE moz_places.id = moz_inputhistory.place_id)",
+            "orphan input history deletion",
+        )?
+    } else {
+        0
+    };
+    if columns_by_table.contains_key("moz_annos") {
+        dependent_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM moz_annos WHERE NOT EXISTS (SELECT 1 FROM moz_places WHERE moz_places.id = moz_annos.place_id)",
+            "orphan place annotation deletion",
+        )?;
+    }
+    if columns_by_table.contains_key("moz_places_extra") {
+        dependent_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM moz_places_extra WHERE NOT EXISTS (SELECT 1 FROM moz_places WHERE moz_places.id = moz_places_extra.place_id)",
+            "orphan place metadata deletion",
+        )?;
+    }
+    if columns_by_table.contains_key("moz_newtab_shortcuts_interaction") {
+        dependent_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM moz_newtab_shortcuts_interaction WHERE NOT EXISTS (SELECT 1 FROM moz_places WHERE moz_places.id = moz_newtab_shortcuts_interaction.place_id)",
+            "orphan newtab interaction deletion",
+        )?;
+    }
+    if icon_table_count == 3 {
+        dependent_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM moz_pages_w_icons WHERE NOT EXISTS (SELECT 1 FROM moz_places WHERE moz_places.url = moz_pages_w_icons.page_url)",
+            "orphan icon page deletion",
+        )?;
+        dependent_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM moz_icons_to_pages WHERE NOT EXISTS (SELECT 1 FROM moz_pages_w_icons WHERE moz_pages_w_icons.id = moz_icons_to_pages.page_id)",
+            "orphan icon mapping deletion",
+        )?;
+        dependent_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM moz_icons WHERE root = 0 AND NOT EXISTS (SELECT 1 FROM moz_icons_to_pages WHERE moz_icons_to_pages.icon_id = moz_icons.id)",
+            "orphan icon deletion",
+        )?;
+    }
+    let mut favicon_rows_deleted = 0u64;
+    if favicons_enabled {
+        favicon_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM favicons.moz_pages_w_icons WHERE NOT EXISTS (SELECT 1 FROM main.moz_places WHERE main.moz_places.url = favicons.moz_pages_w_icons.page_url)",
+            "orphan favicon page deletion",
+        )?;
+        favicon_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM favicons.moz_icons_to_pages WHERE NOT EXISTS (SELECT 1 FROM favicons.moz_pages_w_icons WHERE favicons.moz_pages_w_icons.id = favicons.moz_icons_to_pages.page_id)",
+            "orphan favicon mapping deletion",
+        )?;
+        favicon_rows_deleted += execute_places_count(
+            &transaction,
+            "DELETE FROM favicons.moz_icons WHERE root = 0 AND NOT EXISTS (SELECT 1 FROM favicons.moz_icons_to_pages WHERE favicons.moz_icons_to_pages.icon_id = favicons.moz_icons.id)",
+            "orphan favicon deletion",
+        )?;
+    }
+    let orphan_origins_deleted = if columns_by_table.contains_key("moz_origins") {
+        let deleted = execute_places_count(
+            &transaction,
+            "DELETE FROM moz_origins WHERE NOT EXISTS (SELECT 1 FROM moz_places WHERE moz_places.origin_id = moz_origins.id)",
+            "orphan origin deletion",
+        )?;
+        let mut surviving_origin_updates = Vec::new();
+        if columns_by_table["moz_origins"].contains("recalc_frecency") {
+            surviving_origin_updates.push("recalc_frecency = 1");
+        }
+        if columns_by_table["moz_origins"].contains("recalc_alt_frecency") {
+            surviving_origin_updates.push("recalc_alt_frecency = 1");
+        }
+        if !surviving_origin_updates.is_empty() {
+            execute_places_count(
+                &transaction,
+                &format!(
+                    "UPDATE moz_origins SET {}",
+                    surviving_origin_updates.join(", ")
+                ),
+                "surviving origin frecency invalidation",
+            )?;
+        }
+        deleted
+    } else {
+        0
+    };
+    let surviving_origin_hosts = if columns_by_table.contains_key("moz_origins") {
+        let mut statement = transaction
+            .prepare("SELECT host FROM moz_origins")
+            .map_err(|error| format!("surviving origin query failed: {error}"))?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("surviving origin query failed: {error}"))?
+            .collect::<Result<std::collections::BTreeSet<_>, rusqlite::Error>>()
+            .map_err(|error| format!("surviving origin query failed: {error}"))?
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    if icon_table_count == 3 {
+        dependent_rows_deleted += delete_unreferenced_root_icons(
+            &transaction,
+            "main",
+            &surviving_origin_hosts,
+            "orphan root icon deletion",
+        )?;
+    }
+    if favicons_enabled {
+        favicon_rows_deleted += delete_unreferenced_root_icons(
+            &transaction,
+            "favicons",
+            &surviving_origin_hosts,
+            "orphan root favicon deletion",
+        )?;
+    }
     transaction
         .commit()
         .map_err(|error| format!("places.sqlite commit failed: {error}"))?;
-    Ok((visits_deleted, places_deleted))
+    Ok(FirefoxPlacesCleanupOutcome {
+        visits_deleted,
+        orphan_places_deleted,
+        input_history_deleted,
+        metadata_rows_deleted,
+        dependent_rows_deleted,
+        orphan_origins_deleted,
+        favicon_rows_deleted,
+    })
 }
 
 #[cfg(test)]
