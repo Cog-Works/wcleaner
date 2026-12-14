@@ -169,6 +169,24 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
 Still unverified: real captured installer traces (pending the production
 capture crate) and desktop-UI surfacing of trace logs.
 
+## Integrated vendor+trace uninstall
+
+`uninstall execute --traced-log <log-id>` combines the two pipelines into the
+full Revo-style flow: the vendor uninstaller runs first through the journaled
+engine, then post-uninstall cleanup uses the trace log's reconciled automatic
+records instead of heuristic leftover scanning. Every traced target is
+revalidated against live machine state before mutation: files whose content no
+longer matches the capture-time SHA-256 are treated as user-modified and never
+automatically deleted, traced targets that are live directories holding files
+the trace never recorded are moved to review (never executed), and a notice is
+printed whenever reconciliation withdraws targets. Deletion order is
+deepest-first so children are quarantined before parent directories. The
+heuristic scan still runs for reporting, but its candidates are not executed
+when `--traced-log` is given. Verified live on Windows Server 2022 x64 with a
+real ETW capture of a synthetic installer: vendor uninstall completed, all four
+traced install artifacts were removed, and a user-created file inside the
+install directory survived (negative control).
+
 ## Free-space privacy wipe (WC-65 slice)
 
 `wipe free-space --drive C: --confirm-irreversible [--passes 1-3]
