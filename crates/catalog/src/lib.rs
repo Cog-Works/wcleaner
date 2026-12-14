@@ -1,11 +1,13 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
+use fs2::FileExt as _;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
@@ -146,6 +148,8 @@ pub struct CachePruneReport {
     pub retained_index_versions: Vec<u64>,
     pub removed_index_files: usize,
     pub removed_bundle_objects: usize,
+    #[serde(default)]
+    pub removed_partial_downloads: usize,
     pub removed_bytes: u64,
 }
 
@@ -213,6 +217,8 @@ pub enum CatalogError {
     InvalidTrustConfiguration(String),
     #[error("invalid catalog cache maintenance input: {0}")]
     InvalidCacheMaintenance(String),
+    #[error("catalog cache update is already in progress")]
+    CacheUpdateInProgress,
 }
 
 impl TrustedKeys {
@@ -599,6 +605,16 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex(&hasher.finalize())
 }
 
+pub struct CatalogUpdateLock {
+    file: File,
+}
+
+impl Drop for CatalogUpdateLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 pub struct CatalogCache {
     root: PathBuf,
 }
@@ -606,6 +622,26 @@ pub struct CatalogCache {
 impl CatalogCache {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    pub fn lock_update(&self) -> Result<CatalogUpdateLock, CatalogError> {
+        std::fs::create_dir_all(&self.root)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("catalog-update.lock"))?;
+        file.try_lock_exclusive().map_err(|error| {
+            let contended = fs2::lock_contended_error();
+            if error.kind() == contended.kind() && error.raw_os_error() == contended.raw_os_error()
+            {
+                CatalogError::CacheUpdateInProgress
+            } else {
+                CatalogError::Io(error)
+            }
+        })?;
+        Ok(CatalogUpdateLock { file })
     }
 
     pub fn install_bundle(&self, bundle: &CatalogBundle) -> Result<BundleDescriptor, CatalogError> {
@@ -777,6 +813,7 @@ impl CatalogCache {
                 "at least one signed index version must be retained".into(),
             ));
         }
+        let _update_lock = self.lock_update()?;
         let index_dir = self.root.join("indexes");
         let mut valid_indexes = Vec::new();
         let mut invalid_index_paths = Vec::new();
@@ -830,6 +867,7 @@ impl CatalogCache {
             retained_index_versions: retained_versions.iter().copied().collect(),
             removed_index_files: 0,
             removed_bundle_objects: 0,
+            removed_partial_downloads: 0,
             removed_bytes: 0,
         };
         let mut index_paths_to_remove = invalid_index_paths;
@@ -852,11 +890,20 @@ impl CatalogCache {
             for entry in std::fs::read_dir(bundle_dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                if !entry.file_type()?.is_file()
-                    || !path
-                        .extension()
-                        .is_some_and(|extension| extension == "bundle")
-                {
+                let is_bundle = path
+                    .extension()
+                    .is_some_and(|extension| extension == "bundle");
+                let is_partial = path
+                    .extension()
+                    .is_some_and(|extension| extension == "partial");
+                if !entry.file_type()?.is_file() || (!is_bundle && !is_partial) {
+                    continue;
+                }
+                if is_partial {
+                    report.removed_bytes +=
+                        std::fs::metadata(&path).map(|metadata| metadata.len())?;
+                    std::fs::remove_file(path)?;
+                    report.removed_partial_downloads += 1;
                     continue;
                 }
                 let digest = path
@@ -1183,6 +1230,7 @@ mod tests {
         assert_eq!(report.retained_index_versions, vec![2]);
         assert_eq!(report.removed_index_files, 2);
         assert_eq!(report.removed_bundle_objects, 2);
+        assert_eq!(report.removed_partial_downloads, 1);
         assert!(report.removed_bytes > 0);
         assert!(!old_index_path.exists());
         assert!(!invalid_index_path.exists());
@@ -1201,7 +1249,7 @@ mod tests {
                 .join(format!("{}.bundle", current_descriptor.sha256))
                 .exists()
         );
-        assert!(partial_path.exists());
+        assert!(!partial_path.exists());
         assert_eq!(
             cache
                 .load_last_known_good(&trusted_keys(), 150)
@@ -1209,6 +1257,27 @@ mod tests {
                 .index_version,
             2
         );
+    }
+
+    #[test]
+    fn catalog_update_lock_blocks_concurrent_update_and_prune_until_released() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let lock = cache.lock_update().unwrap();
+        assert!(matches!(
+            cache.lock_update(),
+            Err(CatalogError::CacheUpdateInProgress)
+        ));
+        assert!(matches!(
+            cache.prune_unused(&trusted_keys(), 150, 1),
+            Err(CatalogError::CacheUpdateInProgress)
+        ));
+        drop(lock);
+        assert!(cache.lock_update().is_ok());
+        assert!(matches!(
+            cache.prune_unused(&trusted_keys(), 150, 1),
+            Err(CatalogError::NoUsableIndex)
+        ));
     }
 
     #[test]

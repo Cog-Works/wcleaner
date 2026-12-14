@@ -248,14 +248,18 @@ impl<T: StaticTransport> CatalogDownloader<T> {
         now_epoch_seconds: u64,
         mut should_cancel: impl FnMut() -> bool,
     ) -> Result<CatalogDownloadReport, TransportError> {
+        if should_cancel() {
+            return Err(TransportError::Cancelled);
+        }
         if base_urls.is_empty() {
             return Err(TransportError::InvalidBaseUrl(
                 "at least one catalog mirror is required".into(),
             ));
         }
+        let _update_lock = cache.lock_update()?;
         let mut failures = Vec::new();
         for base_url in base_urls {
-            match self.download_and_install_with_cancellation(
+            match self.download_and_install_locked(
                 base_url,
                 cache,
                 keys,
@@ -297,6 +301,24 @@ impl<T: StaticTransport> CatalogDownloader<T> {
         if should_cancel() {
             return Err(TransportError::Cancelled);
         }
+        let _update_lock = cache.lock_update()?;
+        self.download_and_install_locked(
+            base_url,
+            cache,
+            keys,
+            now_epoch_seconds,
+            &mut should_cancel,
+        )
+    }
+
+    fn download_and_install_locked(
+        &self,
+        base_url: &str,
+        cache: &CatalogCache,
+        keys: &TrustedKeys,
+        now_epoch_seconds: u64,
+        should_cancel: &mut impl FnMut() -> bool,
+    ) -> Result<CatalogDownloadReport, TransportError> {
         let base_url = validate_base_url(base_url)?;
         let index_url = join_static_url(&base_url, "index.json")?;
         let index_bytes = self.transport.get(&index_url, self.max_index_bytes)?;
@@ -318,7 +340,7 @@ impl<T: StaticTransport> CatalogDownloader<T> {
                 continue;
             }
             let response_bytes =
-                self.download_bundle_resumable(&base_url, descriptor, cache, &mut should_cancel)?;
+                self.download_bundle_resumable(&base_url, descriptor, cache, should_cancel)?;
             bundle_bytes_downloaded = bundle_bytes_downloaded.saturating_add(response_bytes);
             bundles_installed += 1;
         }
@@ -525,7 +547,7 @@ mod tests {
 
     use sha2::Digest as _;
     use wcleaner_catalog::{
-        BundleDescriptor, CATALOG_SCHEMA_VERSION, CatalogBundle, CatalogIndexPayload,
+        BundleDescriptor, CATALOG_SCHEMA_VERSION, CatalogBundle, CatalogError, CatalogIndexPayload,
         CatalogRecord, descriptor_for_bundle_bytes, encode_bundle_compressed, sign_index_payload,
         signing_key_from_seed_hex, trusted_key_from_hex,
     };
@@ -891,6 +913,31 @@ mod tests {
         ));
         assert!(elapsed >= Duration::from_millis(100));
         assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn active_update_lock_prevents_network_download() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: BTreeMap::new(),
+            calls: calls.clone(),
+            cancel_flag: None,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CatalogCache::new(temp.path());
+        let _lock = cache.lock_update().unwrap();
+        let result = CatalogDownloader::new(transport).download_and_install(
+            "http://catalog.test",
+            &cache,
+            &trusted_keys(),
+            150,
+        );
+        assert!(matches!(
+            result,
+            Err(TransportError::Catalog(CatalogError::CacheUpdateInProgress))
+        ));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!temp.path().join("indexes").exists());
     }
 
     #[test]

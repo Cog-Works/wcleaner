@@ -56,6 +56,7 @@ base64 = "0.23.1"
 ctrlc = "3.4.5"
 clap = { version = "4.5.53", features = ["derive"] }
 flate2 = "1.1.11"
+fs2 = "0.4.3"
 regex = "1.12.2"
 roxmltree = "0.21.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
