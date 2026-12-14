@@ -139,6 +139,14 @@ impl CatalogMatcher {
             })
             .cloned()
             .collect::<Vec<_>>();
+        let exact_revoked = ranked_candidates(query, &self.revoked_records)
+            .into_iter()
+            .filter(|candidate| {
+                candidate.identity_exact
+                    && candidate.mismatches.is_empty()
+                    && candidate.missing_dimensions.is_empty()
+            })
+            .collect::<Vec<_>>();
         let mut explanations = Vec::new();
         if self.freshness == CatalogFreshness::Stale {
             explanations.push(
@@ -165,6 +173,17 @@ impl CatalogMatcher {
             (
                 CatalogMatchOutcome::Ambiguous { candidates: exact },
                 MatchRecommendation::ReviewCatalogCandidates,
+            )
+        } else if let Some(candidate) = exact_revoked.first() {
+            explanations.push(
+                "an exact catalog record was revoked and must not be replayed, even when other active records are similar"
+                    .into(),
+            );
+            (
+                CatalogMatchOutcome::Revoked {
+                    candidate: candidate.clone(),
+                },
+                MatchRecommendation::DoNotReplayRevokedRecord,
             )
         } else if !active.is_empty() {
             let unverified = active
@@ -635,6 +654,22 @@ mod tests {
             report.outcome,
             CatalogMatchOutcome::Revoked { .. }
         ));
+        assert_eq!(
+            report.recommendation,
+            MatchRecommendation::DoNotReplayRevokedRecord
+        );
+    }
+
+    #[test]
+    fn exact_revoked_record_outranks_similar_mismatched_active_records() {
+        let active = record("fixture-active", "2.0.0");
+        let revoked = record("fixture-revoked", "1.0.0");
+        let matcher = matcher(vec![active], vec![revoked], CatalogFreshness::Fresh);
+        let report = matcher.match_program(&query(Some("1.0.0")));
+        let CatalogMatchOutcome::Revoked { candidate } = report.outcome else {
+            panic!("expected revoked outcome");
+        };
+        assert_eq!(candidate.record.record_id, "fixture-revoked");
         assert_eq!(
             report.recommendation,
             MatchRecommendation::DoNotReplayRevokedRecord

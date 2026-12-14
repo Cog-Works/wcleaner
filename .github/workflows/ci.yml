@@ -29,6 +29,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+      - name: Catalog benchmark regression gate
+        run: python scripts/check_catalog_benchmark_ci.py
       - name: Build x64 artifacts
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4

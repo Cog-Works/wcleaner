@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "case_id": "ci-exact-contoso-widget-1-0",
+      "target_id": "contoso-widget",
+      "tier": "core",
+      "query": {
+        "product_id": "contoso-widget",
+        "display_name": "Contoso Widget",
+        "version": "1.0",
+        "locale": "en-US",
+        "architecture": "X64"
+      },
+      "expected": "exact"
+    },
+    {
+      "case_id": "ci-ambiguous-contoso-widget-missing-version",
+      "target_id": "contoso-widget",
+      "tier": "core",
+      "query": {
+        "product_id": "contoso-widget",
+        "display_name": "Contoso Widget",
+        "locale": "en-US",
+        "architecture": "X64"
+      },
+      "expected": "ambiguous"
+    },
+    {
+      "case_id": "ci-mismatched-contoso-widget-version",
+      "target_id": "contoso-widget",
+      "tier": "core",
+      "query": {
+        "product_id": "contoso-widget",
+        "display_name": "Contoso Widget",
+        "version": "1.1",
+        "locale": "en-US",
+        "architecture": "X64"
+      },
+      "expected": "mismatched"
+    },
+    {
+      "case_id": "ci-mismatched-contoso-widget-locale",
+      "target_id": "contoso-widget",
+      "tier": "extended",
+      "query": {
+        "product_id": "contoso-widget",
+        "display_name": "Contoso Widget",
+        "version": "1.0",
+        "locale": "de-DE",
+        "architecture": "X64"
+      },
+      "expected": "mismatched"
+    },
+    {
+      "case_id": "ci-mismatched-contoso-widget-architecture",
+      "target_id": "contoso-widget",
+      "tier": "extended",
+      "query": {
+        "product_id": "contoso-widget",
+        "display_name": "Contoso Widget",
+        "version": "1.0",
+        "locale": "en-US",
+        "architecture": "X86"
+      },
+      "expected": "mismatched"
+    },
+    {
+      "case_id": "ci-revoked-legacy-widget-1-0",
+      "target_id": "legacy-widget",
+      "tier": "long-tail",
+      "query": {
+        "product_id": "legacy-widget",
+        "display_name": "Legacy Widget",
+        "version": "1.0",
+        "locale": "en-US",
+        "architecture": "X64"
+      },
+      "expected": "revoked"
+    },
+    {
+      "case_id": "ci-no-match-unknown-product",
+      "target_id": "unknown-product",
+      "tier": "long-tail",
+      "query": {
+        "product_id": "unknown-product",
+        "display_name": "Unknown Product",
+        "version": "9.9",
+        "locale": "en-US",
+        "architecture": "X64"
+      },
+      "expected": "no-match"
+    }
+  ]
+}

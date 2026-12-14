@@ -3,3 +3,4 @@
 Cargo.lock.bak
 /.env
 /fixtures/generated
+/catalog/*.lock

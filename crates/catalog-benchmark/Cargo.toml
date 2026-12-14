@@ -15,9 +15,9 @@ thiserror.workspace = true
 wcleaner-catalog.workspace = true
 wcleaner-catalog-matching.workspace = true
 wcleaner-catalog-pipeline.workspace = true
+wcleaner-core.workspace = true
 wcleaner-tracing.workspace = true
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile.workspace = true
-wcleaner-core.workspace = true

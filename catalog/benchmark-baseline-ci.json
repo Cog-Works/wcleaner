@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "benchmark": {
+    "total_cases": 7,
+    "correct_cases": 7,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "cases": [
+      {
+        "case_id": "ci-exact-contoso-widget-1-0",
+        "target_id": "contoso-widget",
+        "tier": "core",
+        "version": "1.0",
+        "expected": "exact",
+        "actual": "exact",
+        "correct": true,
+        "false_positive": false,
+        "false_negative": false,
+        "recommendation": "UseCatalogTrace",
+        "explanations": [
+          "product identity, version, locale, and architecture all match exactly"
+        ]
+      },
+      {
+        "case_id": "ci-ambiguous-contoso-widget-missing-version",
+        "target_id": "contoso-widget",
+        "tier": "core",
+        "version": "<missing>",
+        "expected": "ambiguous",
+        "actual": "ambiguous",
+        "correct": true,
+        "false_positive": false,
+        "false_negative": false,
+        "recommendation": "ReviewCatalogCandidates",
+        "explanations": [
+          "identity is fuzzy/incomplete or at least one version, locale, or architecture dimension is unverified or ambiguous"
+        ]
+      },
+      {
+        "case_id": "ci-mismatched-contoso-widget-version",
+        "target_id": "contoso-widget",
+        "tier": "core",
+        "version": "1.1",
+        "expected": "mismatched",
+        "actual": "mismatched",
+        "correct": true,
+        "false_positive": false,
+        "false_negative": false,
+        "recommendation": "ReviewMismatchedRecords",
+        "explanations": [
+          "similar catalog records exist, but at least one supplied dimension mismatches; replay is not allowed silently"
+        ]
+      },
+      {
+        "case_id": "ci-mismatched-contoso-widget-locale",
+        "target_id": "contoso-widget",
+        "tier": "extended",
+        "version": "1.0",
+        "expected": "mismatched",
+        "actual": "mismatched",
+        "correct": true,
+        "false_positive": false,
+        "false_negative": false,
+        "recommendation": "ReviewMismatchedRecords",
+        "explanations": [
+          "similar catalog records exist, but at least one supplied dimension mismatches; replay is not allowed silently"
+        ]
+      },
+      {
+        "case_id": "ci-mismatched-contoso-widget-architecture",
+        "target_id": "contoso-widget",
+        "tier": "extended",
+        "version": "1.0",
+        "expected": "mismatched",
+        "actual": "mismatched",
+        "correct": true,
+        "false_positive": false,
+        "false_negative": false,
+        "recommendation": "ReviewMismatchedRecords",
+        "explanations": [
+          "similar catalog records exist, but at least one supplied dimension mismatches; replay is not allowed silently"
+        ]
+      },
+      {
+        "case_id": "ci-revoked-legacy-widget-1-0",
+        "target_id": "legacy-widget",
+        "tier": "long-tail",
+        "version": "1.0",
+        "expected": "revoked",
+        "actual": "revoked",
+        "correct": true,
+        "false_positive": false,
+        "false_negative": false,
+        "recommendation": "DoNotReplayRevokedRecord",
+        "explanations": [
+          "an exact catalog record was revoked and must not be replayed, even when other active records are similar"
+        ]
+      },
+      {
+        "case_id": "ci-no-match-unknown-product",
+        "target_id": "unknown-product",
+        "tier": "long-tail",
+        "version": "9.9",
+        "expected": "no-match",
+        "actual": "no-match",
+        "correct": true,
+        "false_positive": false,
+        "false_negative": false,
+        "recommendation": "FallbackToLocalTraceOrForcedReview",
+        "explanations": [
+          "no catalog record matches the installed product; use local tracing or forced-removal review instead"
+        ]
+      }
+    ],
+    "per_version": [
+      {
+        "version": "1.0",
+        "total": 4,
+        "correct": 4,
+        "misses": 0,
+        "false_positives": 0,
+        "false_negatives": 0
+      },
+      {
+        "version": "1.1",
+        "total": 1,
+        "correct": 1,
+        "misses": 0,
+        "false_positives": 0,
+        "false_negatives": 0
+      },
+      {
+        "version": "9.9",
+        "total": 1,
+        "correct": 1,
+        "misses": 0,
+        "false_positives": 0,
+        "false_negatives": 0
+      },
+      {
+        "version": "<missing>",
+        "total": 1,
+        "correct": 1,
+        "misses": 0,
+        "false_positives": 0,
+        "false_negatives": 0
+      }
+    ],
+    "per_tier": [
+      {
+        "tier": "core",
+        "total": 3,
+        "correct": 3,
+        "misses": 0
+      },
+      {
+        "tier": "extended",
+        "total": 2,
+        "correct": 2,
+        "misses": 0
+      },
+      {
+        "tier": "long-tail",
+        "total": 2,
+        "correct": 2,
+        "misses": 0
+      }
+    ]
+  },
+  "regressions": []
+}

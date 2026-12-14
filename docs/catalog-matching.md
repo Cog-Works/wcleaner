@@ -11,7 +11,7 @@ WC-56 adds `wcleaner-catalog-matching`, a local-only matcher over the validated 
   - `Exact`: display identity matches exactly, version/locale/architecture are present and exact, and any supplied product ID also matches; fuzzy containment can never become exact.
   - `Ambiguous`: identity is incomplete/fuzzy, multiple records fit, or a required version/locale/architecture dimension is unverified.
   - `Mismatched`: similar records exist but supplied product/version/locale/architecture data conflicts; mismatches are machine-readable and must be explained before custom review.
-  - `Revoked`: the best-matching record is revoked and must not be replayed.
+  - `Revoked`: an exact record is revoked and must not be replayed, or no active candidate exists and the best-matching record is revoked.
   - `NoMatch`: no suitable catalog record exists; the recommendation is local tracing or forced-removal review, not silent catalog replay.
 - Offline freshness propagation. A stale last-known-good cache can still be inspected offline, but even exact matches are downgraded to review rather than automatic catalog use.
 - Cache integrity issues are carried into match reports as explanations.
@@ -22,7 +22,7 @@ WC-56 adds `wcleaner-catalog-matching`, a local-only matcher over the validated 
 - No inventory upload or network dependency exists in this crate.
 - Fuzzy display-name containment and token overlap are only candidate discovery mechanisms; they never produce an exact replay decision.
 - Any product, version, locale, or architecture mismatch blocks silent replay and returns `ReviewMismatchedRecords`.
-- Revoked records return `DoNotReplayRevokedRecord` even if all dimensions match.
+- An exact revoked record returns `DoNotReplayRevokedRecord` before merely similar active mismatches can obscure the withdrawal. Fuzzy or incomplete revoked records never override active records as exact proof of identity.
 - No-match returns `FallbackToLocalTraceOrForcedReview`; it does not guess a neighboring vendor/product record.
 
 ## Current gaps
