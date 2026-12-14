@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt as _;
@@ -887,13 +888,50 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .and_then(|name| name.to_str())
         .unwrap_or("catalog-maintenance-state");
     let temporary = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
-    std::fs::write(&temporary, bytes)?;
+    write_durable_file(&temporary, bytes)?;
     match replace_temporary_file(&temporary, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => sync_parent_directory(path),
         Err(error) => {
             let _ = std::fs::remove_file(&temporary);
             Err(error)
         }
+    }
+}
+
+fn write_durable_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+        options.custom_flags(FILE_FLAG_WRITE_THROUGH);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let directory = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(parent)?;
+        directory.sync_all()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(parent)?.sync_all()
     }
 }
 
