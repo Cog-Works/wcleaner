@@ -50,6 +50,13 @@ enum DesktopModule {
     Settings,
 }
 
+/// Keyboard-shortcut actions: Ctrl+1..Ctrl+0 switch modules, F5 refreshes
+/// inventories. Actions bubble from the root keymap; unhandled keystrokes
+/// fall through to focus navigation unchanged.
+struct SwitchModuleAction(DesktopModule);
+
+struct RefreshInventoryAction;
+
 #[derive(Clone)]
 
 struct JunkInventory {
@@ -1291,8 +1298,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cancel_state: cancel_state.clone(),
                 })
             });
+            let mut shortcut_handles: Option<(BackgroundPool, TaskSpawner)> = None;
             let refresh_control = match pool_result {
                 Ok(pool) => {
+                    shortcut_handles.replace((pool.clone(), cx.tasks.clone()));
                     let pool_retained = pool.clone();
 
                     cx.on_closed(move || drop(pool_retained));
@@ -1394,11 +1403,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let content_armed = armed_uninstall.clone();
 
+            // Keyboard shortcuts: Ctrl+1..Ctrl+9,Ctrl+0 switch modules in nav
+            // order; F5 refreshes inventories through the exact same pipeline
+            // as the Refresh button. Unhandled keystrokes bubble unchanged.
+            let modules_in_order = [
+                DesktopModule::Programs,
+                DesktopModule::Hunter,
+                DesktopModule::WindowsApps,
+                DesktopModule::BrowserExtensions,
+                DesktopModule::BrowserCleaner,
+                DesktopModule::Backups,
+                DesktopModule::JunkFiles,
+                DesktopModule::Tools,
+                DesktopModule::Autoruns,
+                DesktopModule::TraceLogs,
+                DesktopModule::Settings,
+            ];
+            let control = zgx::input::Modifiers {
+                control: true,
+                ..Default::default()
+            };
+            let digit_keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+            let mut keymap = zgx::actions::Keymap::new().bind(
+                zgx::actions::KeyBinding::new(
+                    [zgx::actions::Keystroke::new(
+                        zgx::input::Key::Function(5),
+                        zgx::input::Modifiers::default(),
+                    )],
+                    zgx::actions::Action::new(RefreshInventoryAction),
+                )
+                .expect("single-stroke F5 binding"),
+            );
+            for (index, module_kind) in modules_in_order.iter().enumerate() {
+                let Some(digit) = digit_keys.get(index) else {
+                    break;
+                };
+                keymap = keymap.bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character((*digit).into()),
+                            control,
+                        )],
+                        zgx::actions::Action::new(SwitchModuleAction(module_kind.clone())),
+                    )
+                    .expect("single-stroke module binding"),
+                );
+            }
+            let shortcut_module = module.clone();
+            let shortcut_scan_running = scan_running.clone();
+            let shortcut_cancel = cancel_state.clone();
+            let shortcut_data = desktop_data.clone();
+            let shortcut_status = inventory_status.clone();
             let view = cx.render(
                 row()
                     .w_full()
                     .h_full()
                     .bg(rgb(palette.content_bg))
+                    .keymap(keymap)
+                    .on_action(move |action: &SwitchModuleAction, action_cx| {
+                        shortcut_module.set(action.0.clone());
+                        action_cx.prevent_default();
+                        action_cx.stop_propagation();
+                    })
+                    .on_action(move |action: &RefreshInventoryAction, action_cx| {
+                        let _ = action;
+                        if let Some((pool, tasks)) = shortcut_handles.as_ref() {
+                            start_desktop_inventory_load(
+                                pool,
+                                tasks,
+                                shortcut_data.clone(),
+                                shortcut_status.clone(),
+                                shortcut_scan_running.clone(),
+                                shortcut_cancel.clone(),
+                            );
+                        }
+                        action_cx.prevent_default();
+                        action_cx.stop_propagation();
+                    })
                     .child(module_navigation(palette, module.clone(), refresh_control))
                     .child(switch(
                         move || {
