@@ -35,6 +35,8 @@ enum DesktopModule {
 
     BrowserExtensions,
 
+    BrowserCleaner,
+
     Backups,
 
     JunkFiles,
@@ -105,6 +107,8 @@ struct DesktopData {
 
     windows_apps: Rc<Vec<wcleaner_windows::StoreAppEntry>>,
 
+    privacy_rows: Rc<Vec<BrowserPrivacyRow>>,
+
     operation_history: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
 
     trace_logs: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
@@ -141,6 +145,8 @@ impl DesktopData {
 
             windows_apps: Rc::new(Vec::new()),
 
+            privacy_rows: Rc::new(Vec::new()),
+
             operation_history: Rc::new(Vec::new()),
 
             trace_logs: Rc::new(Vec::new()),
@@ -172,6 +178,8 @@ struct DesktopDataLoad {
     operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
 
     trace_logs: Vec<wcleaner_trace_library::TraceLogSummary>,
+
+    privacy_rows: Vec<BrowserPrivacyRow>,
 }
 
 enum DesktopLoadOutcome {
@@ -191,6 +199,59 @@ fn load_trace_log_summaries() -> Vec<wcleaner_trace_library::TraceLogSummary> {
     wcleaner_trace_library::TraceLibrary::new(root)
         .list()
         .unwrap_or_default()
+}
+
+fn load_browser_privacy_rows(cancel: Arc<AtomicBool>) -> Vec<BrowserPrivacyRow> {
+    let mut rows = Vec::new();
+    for root in wcleaner_windows::browser_profile_roots_for_current_user() {
+        if cancel.load(Ordering::Acquire) {
+            return rows;
+        }
+        let categories: Vec<(&'static str, &'static str)> = match root.browser {
+            wcleaner_browser::BrowserKind::Firefox => vec![
+                ("history", "places.sqlite"),
+                ("cookies", "cookies.sqlite"),
+                ("cache", "cache2"),
+            ],
+            wcleaner_browser::BrowserKind::Chrome
+            | wcleaner_browser::BrowserKind::Edge
+            | wcleaner_browser::BrowserKind::Opera => vec![
+                ("history", "History"),
+                ("cookies", "Network/Cookies"),
+                ("cache", "Cache"),
+            ],
+            wcleaner_browser::BrowserKind::InternetExplorer => vec![],
+        };
+        let running = !wcleaner_windows::browser_processes_running(&root.browser).is_empty();
+        for (category, child) in categories {
+            let path = root.root.join(child);
+            if !path.exists() {
+                continue;
+            }
+            let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+                roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
+                    &path,
+                    "browser privacy category",
+                )],
+                intensity: wcleaner_core::ScanIntensity::Safe,
+                custom_exclusions: Vec::new(),
+                max_depth: 6,
+                max_entries: 5_000,
+                cancel_after_entries: None,
+                cancel_requested: Some(cancel.clone()),
+            });
+            rows.push(BrowserPrivacyRow {
+                browser: format!("{:?}", root.browser),
+                profile_id: root.profile_id.clone(),
+                category,
+                path: path.display().to_string(),
+                entries: report.candidates.len(),
+                reclaimable_bytes: wcleaner_scanner::total_reclaimable_bytes(&report),
+                browser_running: running,
+            });
+        }
+    }
+    rows
 }
 
 fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
@@ -270,6 +331,10 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         return DesktopLoadOutcome::Cancelled;
     }
 
+    let privacy_rows = load_browser_privacy_rows(cancel.clone());
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
     DesktopLoadOutcome::Loaded(Box::new(DesktopDataLoad {
         tools,
 
@@ -294,6 +359,8 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         hunter_windows,
 
         entries,
+
+        privacy_rows,
     }))
 }
 
@@ -321,6 +388,8 @@ impl DesktopData {
             hunter_windows: Rc::new(loaded.hunter_windows),
 
             windows_apps: Rc::new(loaded.windows_apps),
+
+            privacy_rows: Rc::new(loaded.privacy_rows),
 
             operation_history: Rc::new(loaded.operation_history),
 
@@ -1027,6 +1096,54 @@ fn execute_traced_uninstall_log(log_id: String) -> Result<String, String> {
     .map(|text| format!("{text} across {target_count} target(s)"))
 }
 
+/// Execute one browser privacy category cleanup through the shared planner
+/// and journaled pipeline. Firefox history is row-level inside the worker
+/// (bookmarks preserved); everything is backed up before mutation.
+fn execute_browser_privacy_cleanup(
+    browser: String,
+    profile_id: String,
+    category: String,
+) -> Result<String, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let (plan, _preview) = wcleaner_engine::browser::plan_browser_category_cleanup(
+        &browser,
+        &profile_id,
+        &category,
+        "desktop-browser-clean",
+        now,
+    )?;
+    let approval = wcleaner_core::Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope: plan.account_scope.clone(),
+        granted_by_sid: plan.requested_by_sid.clone(),
+        expires_epoch_seconds: now + 300,
+    };
+    let mut executor =
+        wcleaner_engine::ElevatedItemExecutor::connect_with_error(&plan, &approval, now)
+            .map_err(|error| error.to_string())?;
+    let mut store = wcleaner_storage::Store::open(desktop_history_database())
+        .map_err(|error| error.to_string())?;
+    let report = wcleaner_engine::execute_plan(
+        &mut store,
+        &plan,
+        &approval,
+        &mut executor,
+        &mut || false,
+        now,
+    )
+    .map_err(|error| error.to_string())?;
+    if report.failed_items > 0 {
+        return Err("cleanup completed with failed item(s); see operation history".to_string());
+    }
+    Ok(format!(
+        "{category} cleaned for {browser} profile {profile_id}; recoverable backup journaled"
+    ))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1237,6 +1354,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &status,
                                 browser_extensions_list(
                                     data.browser_inventory.clone(),
+                                    &search,
+                                    content_exec.clone(),
+                                    content_armed.clone(),
+                                ),
+                            ),
+
+                            DesktopModule::BrowserCleaner => module_shell(
+                                "Browser cleaner",
+                                query.clone(),
+                                &status,
+                                browser_privacy_list(
+                                    data.privacy_rows.clone(),
                                     &search,
                                     content_exec.clone(),
                                     content_armed.clone(),
@@ -1665,6 +1794,127 @@ fn trace_logs_list(
         .children_vec(rows)
 }
 
+fn browser_privacy_list(
+    rows: Rc<Vec<BrowserPrivacyRow>>,
+    search: &str,
+    exec: Option<Rc<DesktopExec>>,
+    armed_clean: Signal<Option<String>>,
+) -> View {
+    let filtered = rows
+        .iter()
+        .filter(|row| {
+            search.is_empty()
+                || row.browser.to_lowercase().contains(search)
+                || row.profile_id.to_lowercase().contains(search)
+                || row.category.contains(search)
+        })
+        .take(200)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let rows = filtered
+        .into_iter()
+        .map(|entry| {
+            let running_note = if entry.browser_running {
+                "browser running - cleanup blocked"
+            } else {
+                "browser not running"
+            };
+            row()
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .gap(12.)
+                .items_center()
+                .child(
+                    column()
+                        .w_full()
+                        .gap(2.)
+                        .child(
+                            text(format!(
+                                "{} · {} · {}",
+                                entry.browser, entry.profile_id, entry.category
+                            ))
+                            .text_size(15.),
+                        )
+                        .child(
+                            text(format!(
+                                "{} entries · reclaimable {} bytes · {} · {}",
+                                entry.entries, entry.reclaimable_bytes, running_note, entry.path
+                            ))
+                            .text_size(12.),
+                        ),
+                )
+                .child({
+                    // Two-click destructive consent armed on the exact
+                    // browser/profile/category triple; disabled while the
+                    // browser runs because the worker would refuse anyway.
+                    if let Some(exec) = exec.clone() {
+                        let arm_key =
+                            format!("{}|{}|{}", entry.browser, entry.profile_id, entry.category);
+                        let armed_now = armed_clean
+                            .with_untracked(|armed| armed.as_deref() == Some(arm_key.as_str()));
+                        let armed_state = armed_clean.clone();
+                        let entry_click = entry.clone();
+                        button()
+                            .px(10.)
+                            .py(5.)
+                            .disabled(entry.browser_running || entry.entries == 0)
+                            .child(
+                                text(if armed_now {
+                                    "Confirm cleanup"
+                                } else {
+                                    "Clean"
+                                })
+                                .text_size(13.),
+                            )
+                            .on_click(move || {
+                                let key = arm_key.clone();
+                                let is_armed = armed_state
+                                    .with_untracked(|armed| armed.as_deref() == Some(key.as_str()));
+                                if !is_armed {
+                                    armed_state.set(Some(key));
+                                    return;
+                                }
+                                armed_state.set(None);
+                                let operation = entry_click.clone();
+                                spawn_autoruns_operation(
+                                    &exec,
+                                    format!(
+                                        "Cleaning {} {} for {}...",
+                                        operation.browser, operation.category, operation.profile_id
+                                    ),
+                                    move || {
+                                        execute_browser_privacy_cleanup(
+                                            operation.browser.clone(),
+                                            operation.profile_id.clone(),
+                                            operation.category.to_string(),
+                                        )
+                                    },
+                                );
+                            })
+                    } else {
+                        button()
+                            .px(10.)
+                            .py(5.)
+                            .disabled(true)
+                            .child(text("Clean").text_size(13.))
+                    }
+                })
+        })
+        .collect::<Vec<_>>();
+
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!(
+            "{} privacy categories shown across discovered browser profiles; Firefox history cleanup is row-level and preserves bookmarks",
+            rows.len()
+        )))
+        .children_vec(rows)
+}
+
 fn module_navigation(selected: Signal<DesktopModule>, refresh_control: View) -> View {
     column()
         .w(220.)
@@ -1698,6 +1948,11 @@ fn module_navigation(selected: Signal<DesktopModule>, refresh_control: View) -> 
             selected.clone(),
             DesktopModule::BrowserExtensions,
             "Browser extensions",
+        ))
+        .child(nav_button(
+            selected.clone(),
+            DesktopModule::BrowserCleaner,
+            "Browser cleaner",
         ))
         .child(nav_button(
             selected.clone(),
@@ -2053,6 +2308,24 @@ fn browser_extensions_list(
             rows.len()
         )))
         .children_vec(rows)
+}
+
+#[derive(Clone)]
+
+struct BrowserPrivacyRow {
+    browser: String,
+
+    profile_id: String,
+
+    category: &'static str,
+
+    path: String,
+
+    entries: usize,
+
+    reclaimable_bytes: u64,
+
+    browser_running: bool,
 }
 
 #[derive(Clone)]
