@@ -1142,10 +1142,24 @@ fn convert_captured_records(
         if let Some(pid) = record.attribution.process_id {
             metadata.insert("attribution_process_id".to_string(), pid.to_string());
         }
-        if let Some(instance) = &record.attribution.process_instance
-            && let Some(image) = &instance.image_path
-        {
-            metadata.insert("attribution_image_path".to_string(), image.clone());
+        if let Some(instance) = &record.attribution.process_instance {
+            if let Some(sequence) = instance.sequence_number {
+                metadata.insert(
+                    "attribution_process_sequence".to_string(),
+                    sequence.to_string(),
+                );
+            }
+            if let Some(image) = instance
+                .image_identity
+                .as_ref()
+                .or(instance.image_path.as_ref())
+            {
+                metadata.insert("attribution_image_path".to_string(), image.clone());
+            }
+            metadata.insert(
+                "attribution_process_start_time".to_string(),
+                instance.started_system_time.clone(),
+            );
         }
         if let Some(source) = &record.source_normalized_path {
             metadata.insert("rename_source".to_string(), source.clone());
@@ -9144,6 +9158,20 @@ fn run() -> anyhow::Result<()> {
                 wcleaner_tracing::TracePathScope,
                 &str,
             )> = vec![
+                (
+                    std::env::var_os("SystemRoot").map(|root| {
+                        let mut path = std::path::PathBuf::from(root);
+                        path.push("System32");
+                        path.into_os_string()
+                    }),
+                    wcleaner_tracing::TracePathScope::System,
+                    "<SYSTEM32>",
+                ),
+                (
+                    std::env::var_os("SystemRoot"),
+                    wcleaner_tracing::TracePathScope::Windows,
+                    "<WINDOWS>",
+                ),
                 (
                     std::env::var_os("ProgramFiles"),
                     wcleaner_tracing::TracePathScope::ProgramFiles,

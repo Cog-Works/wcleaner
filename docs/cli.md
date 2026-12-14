@@ -266,7 +266,8 @@ preserving all 6 records of a captured log.
 starts a journaled ETW capture session, launches the installer, waits for it,
 stops and parses the capture, converts scoped records into a validated
 normalized trace (deduplicated, post-capture SHA-256 hashes attached,
-attribution evidence preserved as metadata), and installs it as an immutable
+non-executable process id/sequence/start-time/image-path attribution metadata
+preserved with privacy-scoped image paths), and installs it as an immutable
 trace-library log ready for `trace plan-uninstall` / `trace execute-uninstall`.
 
 Conversion honesty rules:
@@ -318,9 +319,30 @@ registry extraction work end to end: the created `HKCU` key and `InstallDir`
 value classified as `Create`/`Automatic`, and integrated vendor+trace uninstall
 exited 0 with install files removed, the created key removed, and a user-created
 file inside the install directory preserved as a negative control.
-Resource-breach handling in product integration, nested/elevated installer
-qualification, reboot/power-loss boundaries, and mounted/removable media
-qualification remain capture-layer validation items.
+
+Nested installer validation on the same platform used `trace capture-run
+--scope-to-installer --scope-include-descendants` with a synthetic non-elevated
+`cmd.exe -> powershell.exe -> powershell.exe/cmd.exe` installer chain and an
+independent pre-started noise writer triggered during the same capture. Kernel
+completeness was `complete` with zero lost events/buffers across 14,642 events;
+the process-scope root resolved exactly once. The validated log contained 11
+records (7 automatic, 4 review): parent, child, and grandchild file creates plus
+their event-level modify review records, the synthetic registry key/`InstallDir`,
+and the child-created `ChildValue`. The unrelated writer's `noise.txt` existed
+inside the scope root after the run but was absent from every normalized record.
+Exported attribution metadata distinguished the parent PowerShell writer
+(process id 8988, sequence 10788), child PowerShell writer (process id 5324,
+sequence 10789), and grandchild `cmd.exe` writer (process id 9464, sequence
+10790), each with exact process-start-time evidence and privacy-scoped image
+paths such as `<SYSTEM32>/cmd.exe` and
+`<SYSTEM32>/windowspowershell/v1.0/powershell.exe`. Input-wide unresolved file
+and registry mutation counts remained visible in conversion notes (8 and 5),
+and the disposable tree/registry/log fixtures were removed after evidence
+capture. This validates synthetic nested non-elevated process-tree capture and
+unrelated-write exclusion through the product integration. Elevated nested
+installers, real vendor/MSI installer qualification, reboot/power-loss
+boundaries, broader resource tuning, and mounted/removable media qualification
+remain open.
 
 ## Update trust chain
 

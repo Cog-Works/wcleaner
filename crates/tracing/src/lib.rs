@@ -355,6 +355,32 @@ fn validate_record_metadata(record: &NormalizedTraceRecord) -> Result<(), TraceV
             "post-capture file hash metadata is not canonical lowercase SHA-256 hex".into(),
         ));
     }
+    for key in ["attribution_process_id", "attribution_process_sequence"] {
+        if let Some(value) = record.metadata.get(key)
+            && (value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Err(TraceValidationError::InvalidNormalizedTrace(
+                "capture attribution process identifiers must be decimal digits".into(),
+            ));
+        }
+    }
+    if let Some(value) = record.metadata.get("attribution_process_start_time")
+        && (value.is_empty()
+            || value.len() > 128
+            || !value.contains('T')
+            || value.chars().any(char::is_control))
+    {
+        return Err(TraceValidationError::InvalidNormalizedTrace(
+            "capture attribution process start time is malformed".into(),
+        ));
+    }
+    if let Some(value) = record.metadata.get("attribution_image_path")
+        && (value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control))
+    {
+        return Err(TraceValidationError::InvalidNormalizedTrace(
+            "capture attribution image path is malformed".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -711,7 +737,7 @@ fn normalize_record(capture: &TraceCapture, record: &TraceRecord) -> NormalizedT
         before_state: record.before_state.clone(),
         ownership_confidence: record.ownership_confidence,
         shared_resource: record.shared_resource,
-        metadata: redacted_metadata(&record.metadata),
+        metadata: redacted_metadata(&record.metadata, capture),
         disposition,
         review_reasons,
     }
@@ -829,12 +855,33 @@ fn redact_registry_identity(key_path: &str, user_sid: Option<&str>) -> String {
     }
 }
 
-fn redacted_metadata(metadata: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+fn redacted_metadata(
+    metadata: &BTreeMap<String, String>,
+    capture: &TraceCapture,
+) -> BTreeMap<String, String> {
     metadata
         .iter()
         .filter(|(key, _)| retained_metadata_key(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
+        .map(|(key, value)| {
+            let value = if key == "attribution_image_path" {
+                scoped_metadata_path(value, &capture.path_scopes)
+            } else {
+                value.clone()
+            };
+            (key.clone(), value)
+        })
         .collect()
+}
+
+fn scoped_metadata_path(path: &str, mappings: &[PathScopeMapping]) -> String {
+    let (scoped, _) = scoped_file_path(path, mappings);
+    if scoped.relative_path == "." {
+        scoped.placeholder
+    } else if scoped.scope == TracePathScope::Unmapped {
+        scoped.relative_path
+    } else {
+        format!("{}/{}", scoped.placeholder, scoped.relative_path)
+    }
 }
 
 fn retained_metadata_key(key: &str) -> bool {
@@ -848,6 +895,10 @@ fn retained_metadata_key(key: &str) -> bool {
             | "product_id"
             | "publisher"
             | "version"
+            | "attribution_image_path"
+            | "attribution_process_id"
+            | "attribution_process_sequence"
+            | "attribution_process_start_time"
     )
 }
 
@@ -965,6 +1016,16 @@ mod tests {
             metadata: BTreeMap::from([
                 ("product_id".into(), "{FIXTURE}".into()),
                 ("post_capture_file_sha256".into(), "b".repeat(64)),
+                ("attribution_process_id".into(), "4242".into()),
+                ("attribution_process_sequence".into(), "977".into()),
+                (
+                    "attribution_process_start_time".into(),
+                    "2026-12-14T13:46:23.378649500+00:00".into(),
+                ),
+                (
+                    "attribution_image_path".into(),
+                    r"C:\Users\Ada\Tools\setup.exe".into(),
+                ),
                 ("command_line".into(), "secret setup invocation".into()),
                 ("operator_profile".into(), r"C:\Users\Ada".into()),
             ]),
@@ -995,6 +1056,10 @@ mod tests {
         assert!(encoded.contains("<UserProfile>"));
         assert!(!encoded.contains("Ada"));
         assert!(encoded.contains("post_capture_file_sha256"));
+        assert!(encoded.contains("attribution_process_id"));
+        assert!(encoded.contains("attribution_process_sequence"));
+        assert!(encoded.contains("attribution_process_start_time"));
+        assert!(encoded.contains("<UserProfile>/Tools/setup.exe"));
         assert!(!encoded.contains("command_line"));
         assert!(!encoded.contains("operator_profile"));
     }
@@ -1168,6 +1233,24 @@ mod tests {
             .insert("post_capture_file_sha256".into(), "NOT-A-DIGEST".into());
         assert!(matches!(
             validate_normalized_trace(&invalid_post_capture_hash, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut invalid_attribution_pid = normalized.clone();
+        invalid_attribution_pid.records[0]
+            .metadata
+            .insert("attribution_process_id".into(), "pid-42".into());
+        assert!(matches!(
+            validate_normalized_trace(&invalid_attribution_pid, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut invalid_attribution_start = normalized.clone();
+        invalid_attribution_start.records[0]
+            .metadata
+            .insert("attribution_process_start_time".into(), "not-a-time".into());
+        assert!(matches!(
+            validate_normalized_trace(&invalid_attribution_start, 100_000),
             Err(TraceValidationError::InvalidNormalizedTrace(_))
         ));
 
