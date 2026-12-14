@@ -4299,33 +4299,129 @@ pub fn cleanup_targets_for_path(
 }
 
 pub fn browser_profile_roots_for_current_user() -> Vec<wcleaner_browser::BrowserProfileRoot> {
-    let mut roots = Vec::new();
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let local = std::path::Path::new(&local_app_data);
-        roots.extend(wcleaner_browser::discover_chromium_profile_roots(
-            wcleaner_browser::BrowserKind::Chrome,
-            &local.join("Google").join("Chrome").join("User Data"),
-        ));
-        roots.extend(wcleaner_browser::discover_chromium_profile_roots(
-            wcleaner_browser::BrowserKind::Edge,
-            &local.join("Microsoft").join("Edge").join("User Data"),
-        ));
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    let roaming_app_data = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    wcleaner_browser::discover_browser_profile_roots(
+        local_app_data.as_deref(),
+        roaming_app_data.as_deref(),
+    )
+}
+
+pub struct WindowsInternetExplorerRegistryProvider;
+
+fn open_internet_explorer_registry_key(
+    hive: wcleaner_browser::InternetExplorerRegistryHive,
+    view: wcleaner_browser::InternetExplorerRegistryView,
+    key_path: &str,
+) -> Result<Option<Key>, String> {
+    let registry_view = match view {
+        wcleaner_browser::InternetExplorerRegistryView::X64 => RegistryView::X64,
+        wcleaner_browser::InternetExplorerRegistryView::X86 => RegistryView::X86,
+    };
+    let root = match hive {
+        wcleaner_browser::InternetExplorerRegistryHive::CurrentUser => "HKCU",
+        wcleaner_browser::InternetExplorerRegistryHive::LocalMachine => "HKLM",
+    };
+    let full_path = format!(r"{root}\{key_path}");
+    match open_registry_path_raw(&registry_view, &full_path, false) {
+        Ok(key) => Ok(Some(key)),
+        Err(error) if registry_error_is_not_found(&error) => Ok(None),
+        Err(error) => Err(error.to_string()),
     }
-    if let Ok(roaming_app_data) = std::env::var("APPDATA") {
-        let roaming = std::path::Path::new(&roaming_app_data);
-        let opera = roaming.join("Opera Software").join("Opera Stable");
-        if opera.is_dir() {
-            roots.push(wcleaner_browser::discover_opera_profile_root(&opera));
+}
+
+impl wcleaner_browser::InternetExplorerRegistryProvider
+    for WindowsInternetExplorerRegistryProvider
+{
+    fn subkeys(
+        &self,
+        hive: wcleaner_browser::InternetExplorerRegistryHive,
+        view: wcleaner_browser::InternetExplorerRegistryView,
+        key_path: &str,
+    ) -> Result<Vec<String>, String> {
+        let Some(key) = open_internet_explorer_registry_key(hive, view, key_path)? else {
+            return Ok(Vec::new());
+        };
+        key.keys()
+            .map(|keys| keys.collect())
+            .map_err(|error| error.to_string())
+    }
+
+    fn values(
+        &self,
+        hive: wcleaner_browser::InternetExplorerRegistryHive,
+        view: wcleaner_browser::InternetExplorerRegistryView,
+        key_path: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let Some(key) = open_internet_explorer_registry_key(hive, view, key_path)? else {
+            return Ok(Vec::new());
+        };
+        let values = key.values().map_err(|error| error.to_string())?;
+        Ok(values
+            .map(|(name, value)| {
+                let text = String::try_from(value.clone()).unwrap_or_else(|_| {
+                    value
+                        .as_ref()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                });
+                (name, text)
+            })
+            .collect())
+    }
+
+    fn string_value(
+        &self,
+        hive: wcleaner_browser::InternetExplorerRegistryHive,
+        view: wcleaner_browser::InternetExplorerRegistryView,
+        key_path: &str,
+        value_name: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(key) = open_internet_explorer_registry_key(hive, view, key_path)? else {
+            return Ok(None);
+        };
+        match key.get_string(value_name) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if registry_error_is_not_found(&error) => Ok(None),
+            Err(error) => Err(error.to_string()),
         }
-        roots.extend(wcleaner_browser::discover_firefox_profile_roots(
-            &roaming.join("Mozilla").join("Firefox").join("Profiles"),
-        ));
     }
-    roots.sort_by(|left, right| {
-        format!("{:?}|{}", left.browser, left.profile_id)
-            .cmp(&format!("{:?}|{}", right.browser, right.profile_id))
-    });
-    roots
+
+    fn dword_value(
+        &self,
+        hive: wcleaner_browser::InternetExplorerRegistryHive,
+        view: wcleaner_browser::InternetExplorerRegistryView,
+        key_path: &str,
+        value_name: &str,
+    ) -> Result<Option<u32>, String> {
+        let Some(key) = open_internet_explorer_registry_key(hive, view, key_path)? else {
+            return Ok(None);
+        };
+        match key.get_u32(value_name) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if registry_error_is_not_found(&error) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+pub fn inventory_internet_explorer_addons_for_current_user()
+-> wcleaner_browser::BrowserInventoryReport {
+    wcleaner_browser::inventory_internet_explorer_addons(&WindowsInternetExplorerRegistryProvider)
+}
+
+pub fn browser_inventory_for_roots(
+    roots: &[wcleaner_browser::BrowserProfileRoot],
+) -> wcleaner_browser::BrowserInventoryReport {
+    let mut report = wcleaner_browser::inventory_browser_profiles(roots);
+    report.merge(inventory_internet_explorer_addons_for_current_user());
+    report
+}
+
+pub fn browser_inventory_for_current_user() -> wcleaner_browser::BrowserInventoryReport {
+    let roots = browser_profile_roots_for_current_user();
+    browser_inventory_for_roots(&roots)
 }
 
 #[derive(Debug, thiserror::Error)]

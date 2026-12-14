@@ -302,9 +302,7 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         return DesktopLoadOutcome::Cancelled;
     }
 
-    let browser_inventory = wcleaner_browser::inventory_browser_profiles(
-        &wcleaner_windows::browser_profile_roots_for_current_user(),
-    );
+    let browser_inventory = wcleaner_windows::browser_inventory_for_current_user();
 
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
@@ -825,7 +823,7 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
 /// is unsafe.
 fn execute_firefox_extension_removal(stable_id: &str) -> Result<String, String> {
     let roots = wcleaner_windows::browser_profile_roots_for_current_user();
-    let report = wcleaner_browser::inventory_browser_profiles(&roots);
+    let report = wcleaner_windows::browser_inventory_for_roots(&roots);
     let matches = report
         .extensions
         .iter()
