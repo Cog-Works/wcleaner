@@ -2577,6 +2577,84 @@ pub fn schedule_boot_file_delete(target: &std::path::Path) -> Result<(), String>
     .map_err(|error| format!("MoveFileExW delayed deletion failed: {error}"))
 }
 
+/// Capture the raw self-relative security descriptor bytes of a file.
+/// Byte-exact fidelity: no SDDL conversion, no parsing. None means capture
+/// failed and callers must treat ACL fidelity as unavailable, never fabricated.
+pub fn security_descriptor_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetFileSecurityW,
+        OWNER_SECURITY_INFORMATION,
+    };
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let info =
+        OWNER_SECURITY_INFORMATION.0 | GROUP_SECURITY_INFORMATION.0 | DACL_SECURITY_INFORMATION.0;
+    let mut needed = 0u32;
+    let _ = unsafe { GetFileSecurityW(PCWSTR(wide.as_ptr()), info, None, 0, &mut needed) };
+    if needed == 0 || needed > 1024 * 1024 {
+        return None;
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    let mut written = 0u32;
+    let ok = unsafe {
+        GetFileSecurityW(
+            PCWSTR(wide.as_ptr()),
+            info,
+            Some(windows::Win32::Security::PSECURITY_DESCRIPTOR(
+                buffer.as_mut_ptr() as *mut _,
+            )),
+            needed,
+            &mut written,
+        )
+    };
+    if ok.as_bool() { Some(buffer) } else { None }
+}
+
+/// Apply raw self-relative security descriptor bytes exactly. Fails closed.
+pub fn apply_security_descriptor_bytes(
+    path: &std::path::Path,
+    descriptor: &[u8],
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, SetFileSecurityW,
+    };
+    use windows::core::PCWSTR;
+    if descriptor.is_empty() || descriptor.len() > 1024 * 1024 {
+        return Err("security descriptor size invalid".to_string());
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let info = OBJECT_SECURITY_INFORMATION(
+        OWNER_SECURITY_INFORMATION.0 | GROUP_SECURITY_INFORMATION.0 | DACL_SECURITY_INFORMATION.0,
+    );
+    let mut owned = descriptor.to_vec();
+    let ok = unsafe {
+        SetFileSecurityW(
+            PCWSTR(wide.as_ptr()),
+            info,
+            windows::Win32::Security::PSECURITY_DESCRIPTOR(owned.as_mut_ptr() as *mut _),
+        )
+    };
+    if ok.as_bool() {
+        Ok(())
+    } else {
+        Err(format!(
+            "SetFileSecurityW failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
 /// Apply Win32 file attributes exactly as captured. Fails closed.
 pub fn set_file_attributes(path: &std::path::Path, attributes: u32) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt as _;

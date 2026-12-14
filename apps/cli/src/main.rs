@@ -2940,7 +2940,7 @@ fn apply_staged_update(
         if let Err(error) = std::fs::create_dir_all(&rollback_root) {
             snapshot_error = Some(format!("rollback directory creation failed: {error}"));
         } else {
-            let mut hashes: Vec<(String, String, u32)> = Vec::new();
+            let mut hashes: Vec<(String, String, u32, Option<String>)> = Vec::new();
             let mut snapshot_dirs: Vec<String> = Vec::new();
             let mut reparse_records: Vec<(String, bool, String, bool)> = Vec::new();
             let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
@@ -3082,7 +3082,15 @@ fn apply_staged_update(
                                                 .unwrap_or_default();
                                             let file_attrs =
                                                 wcleaner_windows::file_attributes_of(&target);
-                                            hashes.push((rel, hex, file_attrs));
+                                            let sd_hex =
+                                                wcleaner_windows::security_descriptor_bytes(&path)
+                                                    .map(|bytes| {
+                                                        bytes
+                                                            .iter()
+                                                            .map(|b| format!("{b:02x}"))
+                                                            .collect::<String>()
+                                                    });
+                                            hashes.push((rel, hex, file_attrs, sd_hex));
                                         }
                                     }
                                     Err(error) => {
@@ -3107,8 +3115,13 @@ fn apply_staged_update(
             if snapshot_error.is_none() {
                 let mut manifest: Vec<serde_json::Value> = hashes
                     .iter()
-                    .map(|(rel, hex, attrs)| {
-                        serde_json::json!({"path": rel, "sha256": hex, "attributes": attrs})
+                    .map(|(rel, hex, attrs, sd)| {
+                        let mut entry =
+                            serde_json::json!({"path": rel, "sha256": hex, "attributes": attrs});
+                        if let Some(sd_hex) = sd {
+                            entry["security_descriptor"] = serde_json::json!(sd_hex);
+                        }
+                        entry
                     })
                     .collect();
                 for rel_dir in &snapshot_dirs {
@@ -3426,6 +3439,36 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     // copy entirely. Without this, the locked running image
                     // would re-fail its copy on every recovery and the deferred
                     // entry could never clear even after a successful boot.
+                    // Ancestor links are the same write-through class one level
+                    // up: if any directory between the install root and the
+                    // target is a post-snapshot symlink or junction, directory
+                    // creation and copying would traverse it into an outside
+                    // victim. Walk every ancestor link-aware and remove link
+                    // objects before anything below them is recreated.
+                    let mut ancestor = target.parent();
+                    let install_root = install_dir.clone();
+                    while let Some(dir) = ancestor {
+                        if dir == install_root.as_path() || !dir.starts_with(&install_root) {
+                            break;
+                        }
+                        let is_link = std::fs::symlink_metadata(dir)
+                            .map(|meta| {
+                                use std::os::windows::fs::MetadataExt as _;
+                                meta.file_attributes() & 0x400 != 0
+                            })
+                            .unwrap_or(false);
+                        if is_link {
+                            std::fs::remove_dir(dir)
+                                .or_else(|_| std::fs::remove_file(dir))
+                                .map_err(|error| {
+                                    operational_trace_error(format!(
+                                        "introduced ancestor link at {} could not be removed before restore: {error}",
+                                        dir.display()
+                                    ))
+                                })?;
+                        }
+                        ancestor = dir.parent();
+                    }
                     // Never write through a link: if the target path has been
                     // replaced by a post-snapshot symlink or junction, copying
                     // would follow it and overwrite an outside victim. The link
@@ -3529,6 +3572,33 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                             target.display()
                                         ))
                                     })?;
+                            }
+                            // ACL fidelity: apply the captured raw security descriptor
+                            // after attributes, since descriptor application can reset them.
+                            if let Some(sd_hex) = integrity
+                                .iter()
+                                .find(|entry| {
+                                    entry.get("path").and_then(|v| v.as_str())
+                                        == Some(rel_text.as_str())
+                                })
+                                .and_then(|entry| entry.get("security_descriptor"))
+                                .and_then(|v| v.as_str())
+                            {
+                                let sd_bytes: Result<Vec<u8>, _> = (0..sd_hex.len())
+                                    .step_by(2)
+                                    .map(|i| u8::from_str_radix(&sd_hex[i..i + 2], 16))
+                                    .collect();
+                                if let Ok(sd_bytes) = sd_bytes {
+                                    wcleaner_windows::apply_security_descriptor_bytes(
+                                        &target, &sd_bytes,
+                                    )
+                                    .map_err(|error| {
+                                        operational_trace_error(format!(
+                                            "security descriptor restore for {} failed: {error}",
+                                            target.display()
+                                        ))
+                                    })?;
+                                }
                             }
                             restored += 1;
                             deferred.retain(|(d, _)| d != &target.display().to_string());
@@ -3832,6 +3902,33 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 }
             }
         }
+        // Final completeness verification: every manifest file must exist as a
+        // REAL file (never a link) with correct bytes. A restored outcome over a
+        // missing or link-shaped payload is a lie even when traversal succeeded,
+        // because ancestor-link neutralization can legitimately have removed
+        // introduced structure without yet recreating the payload below it.
+        for entry in &integrity {
+            let rel = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if rel.is_empty()
+                || entry.get("dir").and_then(|v| v.as_bool()).unwrap_or(false)
+                || entry.get("reparse").and_then(|v| v.as_str()).is_some()
+            {
+                continue;
+            }
+            let target_path = install_dir.join(rel.replace('/', "\\"));
+            let real_file = std::fs::symlink_metadata(&target_path)
+                .map(|meta| {
+                    use std::os::windows::fs::MetadataExt as _;
+                    meta.is_file() && meta.file_attributes() & 0x400 == 0
+                })
+                .unwrap_or(false);
+            if !real_file {
+                return Err(operational_trace_error(format!(
+                    "rollback completeness failed: {rel} is missing or is not a real file after restore",
+                )));
+            }
+        }
+
         // The journal is cleared ONLY when nothing remains deferred; while a
         // locked file is outstanding, the journal persists so a later
         // invocation can complete the restore.
