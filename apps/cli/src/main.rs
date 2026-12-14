@@ -3377,11 +3377,17 @@ fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<
     std::fs::rename(&tmp, path)
 }
 
+/// Applies manifest-carrying file timestamps exactly.
+///
+/// Returns Ok(true) when times were applied (or no times exist in the
+/// manifest), Ok(false) when the metadata itself is type-malformed — a
+/// degraded condition the caller must count and surface rather than treat
+/// as success or absence. Operational failures remain hard errors.
 fn apply_file_times_from_manifest(
     integrity: &[serde_json::Value],
     rel: &str,
     target: &std::path::Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     // File timestamp fidelity comes from the integrity manifest (nanosecond
     // precision captured at snapshot time), never from the snapshot copy's own
     // metadata, which copy semantics may have perturbed. Missing keys mean the
@@ -3391,22 +3397,37 @@ fn apply_file_times_from_manifest(
         .iter()
         .find(|e| e.get("path").and_then(|v| v.as_str()) == Some(rel))
     else {
-        return Ok(());
+        return Ok(true);
     };
-    let mod_ns = entry
-        .get("modified_ns")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let acc_ns = entry
-        .get("accessed_ns")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    // Type validation: a present key with a non-u64 value (string, negative,
+    // float) is malformed snapshot metadata, not absence — the caller counts
+    // it rather than silently skipping restoration.
+    let mut malformed = false;
+    let typed = |key: &str, malformed: &mut bool| -> Option<u64> {
+        match entry.get(key) {
+            None => None,
+            Some(value) => match value.as_u64() {
+                Some(v) => Some(v),
+                None => {
+                    *malformed = true;
+                    None
+                }
+            },
+        }
+    };
+    let mod_ns = typed("modified_ns", &mut malformed).unwrap_or(0);
+    let acc_ns = typed("accessed_ns", &mut malformed).unwrap_or(0);
+    if malformed {
+        return Ok(false);
+    }
     if mod_ns == 0 && acc_ns == 0 {
-        return Ok(());
+        return Ok(true);
     }
     let to_time = |ns: u64| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns));
     let (Some(mod_t), Some(acc_t)) = (to_time(mod_ns), to_time(acc_ns)) else {
-        return Ok(());
+        // Values outside the representable range are malformed-value metadata,
+        // degraded like malformed types rather than silently skipped.
+        return Ok(false);
     };
     let times = std::fs::FileTimes::new()
         .set_modified(mod_t)
@@ -3426,7 +3447,7 @@ fn apply_file_times_from_manifest(
             target.display()
         ))
     })?;
-    Ok(())
+    Ok(true)
 }
 
 fn decode_security_descriptor_hex(sd_hex: &str) -> Option<Vec<u8>> {
@@ -3753,7 +3774,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             .unwrap_or(false);
                         let times_exact = is_running_image
                             || apply_file_times_from_manifest(&integrity, &rel_text, &target)
-                                .is_ok();
+                                .unwrap_or(false);
                         if times_exact {
                             if let Some(attrs) = integrity
                                 .iter()
@@ -3813,7 +3834,9 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 .strip_prefix(&snapshot_root)
                                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                                 .unwrap_or_default();
-                            apply_file_times_from_manifest(&integrity, &rel_text, &target)?;
+                            if !apply_file_times_from_manifest(&integrity, &rel_text, &target)? {
+                                restore_acl_failures += 1;
+                            }
                             if let Some(attrs) = integrity
                                 .iter()
                                 .find(|entry| {
@@ -3910,8 +3933,15 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                         .strip_prefix(&snapshot_root)
                                         .map(|r| r.to_string_lossy().replace('\\', "/"))
                                         .unwrap_or_default();
-                                    apply_file_times_from_manifest(&integrity, &rel, &boot_stage)
-                                        .map_err(|error| {
+                                    // Byte content is what the boot replacement must
+                                    // guarantee; malformed time metadata degrades but
+                                    // must not block the deferral itself.
+                                    let _ = apply_file_times_from_manifest(
+                                        &integrity,
+                                        &rel,
+                                        &boot_stage,
+                                    )
+                                    .map_err(|error| {
                                         format!("boot staging timestamp failed: {error}")
                                     })?;
                                     Ok(boot_stage.clone())
