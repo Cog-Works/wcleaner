@@ -1690,6 +1690,73 @@ pub fn browser_processes_running(browser: &wcleaner_browser::BrowserKind) -> Vec
         .collect()
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct VolumeSpaceInfo {
+    pub drive_root: String,
+    pub drive_type: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Read-only volume identity and free-space probe used by free-space privacy
+/// wipe planning. Network volumes are never supported for wiping; removable
+/// media require explicit opt-in because validation targets disposable fixed
+/// volumes only.
+pub fn volume_space_info(drive_root: &str) -> Result<VolumeSpaceInfo, String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+    let normalized = drive_root.trim().trim_end_matches('\\');
+    if normalized.len() != 2
+        || !normalized.ends_with(':')
+        || !normalized
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        return Err(format!(
+            "drive root must be a simple drive letter like C:, got {drive_root:?}"
+        ));
+    }
+    let root_text = format!("{normalized}\\");
+    let wide: Vec<u16> = root_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+    let type_name = match drive_type {
+        0 => "unknown",
+        1 => "invalid",
+        2 => "removable",
+        3 => "fixed",
+        4 => "network",
+        5 => "cdrom",
+        6 => "ramdisk",
+        other => return Err(format!("unrecognized drive type {other}")),
+    };
+    if type_name == "invalid" || type_name == "unknown" {
+        return Err(format!("drive {normalized} is not a valid volume"));
+    }
+    let mut free_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes as *mut u64 as *mut _,
+            &mut total_bytes as *mut u64 as *mut _,
+            &mut total_free as *mut u64 as *mut _,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "GetDiskFreeSpaceExW failed for {normalized}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(VolumeSpaceInfo {
+        drive_root: normalized.to_string(),
+        drive_type: type_name.to_string(),
+        free_bytes,
+        total_bytes,
+    })
+}
+
 #[cfg(test)]
 #[test]
 fn service_addition_validation_rejects_bad_input() {

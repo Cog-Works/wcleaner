@@ -158,3 +158,31 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
 Still unverified: real captured installer traces (pending the production
 capture crate) and desktop-UI surfacing of trace logs.
 
+## Free-space privacy wipe (WC-65 slice)
+
+`wipe free-space --drive C: --confirm-irreversible [--passes 1-3]
+[--max-fill-mb <cap>] [--min-free-mb <margin>] [--allow-removable]` overwrites
+currently unallocated volume space by allocating and zero-filling a temporary
+file, then removing it. Safeguards and honest semantics:
+
+- Fixed volumes only by default; network/CD/unknown volumes are refused
+  (exit 5), removable media require explicit `--allow-removable`.
+- A configurable minimum free-space margin (default 1024 MiB) is never
+  crossed; the run refuses to start unless free space exceeds twice the
+  margin. `--confirm-irreversible` is required (exit 3 otherwise).
+- Cancellation stops between chunks and the fill file is always removed —
+  including error and cancellation paths (exit 6). Fill files abandoned by
+  hard interruption are recovered on the next invocation (only files matching
+  this tool's own naming are removed).
+- Output states the honest limitations: no physical erasure guarantee on
+  SSD/flash/copy-on-write/wear-leveled media; snapshots, shadow copies,
+  backups, and journaling may retain copies; live files are never deleted —
+  only unallocated space is overwritten.
+
+Live evidence (Windows Server 2022 x64, C: fixed volume): exit 3 without
+`--confirm-irreversible`, exit 4 for a nonexistent drive, a 16 MiB capped pass
+wrote exactly the cap and cleaned its workspace, and a synthetic stale fill
+file (4 MiB, prior naming) was recovered and reported on the next run.
+Disposable-volume multi-pass validation on truly disposable media remains
+outstanding per acceptance criteria.
+

@@ -83,6 +83,10 @@ enum Command {
         #[command(subcommand)]
         command: PrivacyHistoryCommand,
     },
+    Wipe {
+        #[command(subcommand)]
+        command: WipeCommand,
+    },
     SecureDelete {
         #[arg(long)]
         path: PathBuf,
@@ -887,6 +891,24 @@ enum BrowserCommand {
         max_depth: usize,
         #[arg(long, default_value_t = 20_000)]
         max_entries: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum WipeCommand {
+    FreeSpace {
+        #[arg(long)]
+        drive: String,
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=3))]
+        passes: u32,
+        #[arg(long)]
+        confirm_irreversible: bool,
+        #[arg(long)]
+        max_fill_mb: Option<u64>,
+        #[arg(long, default_value_t = 1024)]
+        min_free_mb: u64,
+        #[arg(long)]
+        allow_removable: bool,
     },
 }
 
@@ -6338,6 +6360,150 @@ fn run() -> anyhow::Result<()> {
                 )?
             };
             print_operation_output(&report)?;
+        }
+        Command::Wipe {
+            command:
+                WipeCommand::FreeSpace {
+                    drive,
+                    passes,
+                    confirm_irreversible,
+                    max_fill_mb,
+                    min_free_mb,
+                    allow_removable,
+                },
+        } => {
+            if !confirm_irreversible {
+                return Err(approval_required(
+                    "free-space wiping is irreversible for previously deleted data and requires --confirm-irreversible after reviewing the media limitations",
+                ));
+            }
+            let info = wcleaner_windows::volume_space_info(&drive)
+                .map_err(|error| target_invalid(format!("drive rejected: {error}")))?;
+            match info.drive_type.as_str() {
+                "fixed" => {}
+                "removable" if allow_removable => {}
+                other => {
+                    return Err(blocked_by_state(format!(
+                        "free-space wiping is supported only on fixed volumes (or removable media with --allow-removable); {drive} is {other}"
+                    )));
+                }
+            }
+            let margin_bytes = min_free_mb.saturating_mul(1024 * 1024);
+            if margin_bytes == 0 {
+                return Err(target_invalid(
+                    "min free margin must be positive so the volume is never filled completely",
+                ));
+            }
+            if info.free_bytes < margin_bytes.saturating_mul(2) {
+                return Err(blocked_by_state(format!(
+                    "insufficient free space: {} bytes free but at least twice the {} byte margin is required",
+                    info.free_bytes, margin_bytes
+                )));
+            }
+            let wipe_dir = PathBuf::from(format!("{}\\", info.drive_root)).join("WCleanerWipeTemp");
+            std::fs::create_dir_all(&wipe_dir).map_err(|error| {
+                blocked_by_state(format!(
+                    "cannot create wipe workspace {}: {error}; elevation may be required for the volume root",
+                    wipe_dir.display()
+                ))
+            })?;
+            // Recover space abandoned by any interrupted earlier run before
+            // starting; only files matching this tool's own fill-file naming
+            // are removed.
+            let mut recovered_bytes = 0u64;
+            if let Ok(entries) = std::fs::read_dir(&wipe_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("WipeFill-") && name.ends_with(".tmp") {
+                        recovered_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            let cancel = cli_cancellation_token()?;
+            let chunk = vec![0u8; 8 * 1024 * 1024];
+            let started = std::time::Instant::now();
+            let mut pass_reports = Vec::new();
+            let mut cancelled = false;
+            'passes: for pass in 1..=passes {
+                let fill_path =
+                    wipe_dir.join(format!("WipeFill-{}-{pass}.tmp", std::process::id()));
+                let mut written = 0u64;
+                let outcome = (|| -> Result<String, String> {
+                    let mut file = std::fs::File::create(&fill_path)
+                        .map_err(|error| format!("cannot create fill file: {error}"))?;
+                    loop {
+                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err("cancelled".to_string());
+                        }
+                        let current = wcleaner_windows::volume_space_info(&drive)
+                            .map_err(|error| error.to_string())?;
+                        let headroom = current.free_bytes.saturating_sub(margin_bytes);
+                        if headroom < chunk.len() as u64 {
+                            return Ok("margin-reached".to_string());
+                        }
+                        if let Some(cap) = max_fill_mb
+                            && written >= cap.saturating_mul(1024 * 1024)
+                        {
+                            return Ok("test-cap-reached".to_string());
+                        }
+                        use std::io::Write;
+                        file.write_all(&chunk)
+                            .map_err(|error| format!("write failed: {error}"))?;
+                        written += chunk.len() as u64;
+                    }
+                })();
+                // The fill file is always removed, including write-error and
+                // cancellation paths: temporary space must be recovered on
+                // every interruption.
+                let _ = std::fs::remove_file(&fill_path);
+                match outcome {
+                    Ok(reason) => {
+                        pass_reports.push(serde_json::json!({
+                            "pass": pass,
+                            "written_bytes": written,
+                            "stop_reason": reason,
+                        }));
+                    }
+                    Err(error) if error == "cancelled" => {
+                        pass_reports.push(serde_json::json!({
+                            "pass": pass,
+                            "written_bytes": written,
+                            "stop_reason": "cancelled",
+                        }));
+                        cancelled = true;
+                        break 'passes;
+                    }
+                    Err(error) => {
+                        return Err(anyhow::anyhow!(format!(
+                            "pass {pass} failed after {} bytes; fill file was removed: {error}",
+                            pass_reports.len()
+                        )));
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir(&wipe_dir);
+            let output = serde_json::json!({
+                "drive": info.drive_root,
+                "drive_type": info.drive_type,
+                "cancelled": cancelled,
+                "passes": pass_reports,
+                "recovered_stale_bytes": recovered_bytes,
+                "duration_seconds": started.elapsed().as_secs(),
+                "honest_limitations": [
+                    "overwriting free space is not a physical erasure guarantee on SSD, flash, copy-on-write, or wear-leveled media",
+                    "volume snapshots, shadow copies, backups, and filesystem journaling may retain copies of previously deleted data",
+                    "this tool never deletes live files; it only allocates and overwrites currently unallocated space",
+                    "interrupted runs recover temporary space on the next invocation and immediately on cancellation"
+                ],
+            });
+            if cancelled {
+                println!("{}", serde_json::to_string_pretty(&output)?);
+                return Err(operation_cancelled(
+                    "free-space wipe cancelled; temporary fill space was recovered",
+                ));
+            }
+            println!("{}", serde_json::to_string_pretty(&output)?);
         }
         Command::SecureDelete {
             path,
