@@ -2971,8 +2971,34 @@ fn apply_staged_update(
             snapshot_error = Some(format!("rollback directory creation failed: {error}"));
         } else {
             let mut hashes: Vec<(String, String, u32, Option<String>)> = Vec::new();
-            let mut snapshot_dirs: Vec<String> = Vec::new();
+            // Directory fidelity: attributes, security descriptors, and
+            // timestamps for every directory including the install root,
+            // exactly as for files: (rel, attrs, sd_hex, modified, accessed),
+            // times in epoch seconds (0 when unreadable).
+            let mut snapshot_dirs: Vec<(String, u32, Option<String>, u64, u64)> = Vec::new();
             let mut reparse_records: Vec<(String, bool, String, bool)> = Vec::new();
+            // The install root itself carries fidelity metadata too; its
+            // manifest path is the empty relative path.
+            let root_meta = std::fs::symlink_metadata(dir).ok();
+            let epoch_of_root = |result: std::io::Result<std::time::SystemTime>| {
+                result
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            };
+            let (root_mod, root_acc) = match &root_meta {
+                Some(m) => (epoch_of_root(m.modified()), epoch_of_root(m.accessed())),
+                None => (0, 0),
+            };
+            snapshot_dirs.push((
+                String::new(),
+                wcleaner_windows::file_attributes_of(dir),
+                wcleaner_windows::security_descriptor_bytes(dir)
+                    .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                root_mod,
+                root_acc,
+            ));
             let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
                 vec![(dir.clone(), rollback_root.clone())];
             while let Some((src_dir, dst_dir)) = stack.pop() {
@@ -3042,12 +3068,35 @@ fn apply_staged_update(
                             }
                             let target = dst_dir.join(entry.file_name());
                             if path.is_dir() {
-                                snapshot_dirs.push(
+                                let dir_meta = std::fs::symlink_metadata(&path).ok();
+                                let epoch_of = |result: std::io::Result<std::time::SystemTime>| {
+                                    result
+                                        .ok()
+                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0)
+                                };
+                                let (mod_t, acc_t) = match &dir_meta {
+                                    Some(m) => (epoch_of(m.modified()), epoch_of(m.accessed())),
+                                    None => (0, 0),
+                                };
+                                snapshot_dirs.push((
                                     target
                                         .strip_prefix(&rollback_root)
                                         .map(|r| r.to_string_lossy().replace('\\', "/"))
                                         .unwrap_or_default(),
-                                );
+                                    wcleaner_windows::file_attributes_of(&path),
+                                    wcleaner_windows::security_descriptor_bytes(&path).map(
+                                        |bytes| {
+                                            bytes
+                                                .iter()
+                                                .map(|b| format!("{b:02x}"))
+                                                .collect::<String>()
+                                        },
+                                    ),
+                                    mod_t,
+                                    acc_t,
+                                ));
                                 match std::fs::create_dir_all(&target) {
                                     Ok(()) => stack.push((path, target)),
                                     Err(error) => {
@@ -3154,10 +3203,18 @@ fn apply_staged_update(
                         entry
                     })
                     .collect();
-                for rel_dir in &snapshot_dirs {
-                    if !rel_dir.is_empty() {
-                        manifest.push(serde_json::json!({"path": rel_dir, "dir": true}));
+                for (rel_dir, attrs, sd, mod_t, acc_t) in &snapshot_dirs {
+                    let mut entry = serde_json::json!({
+                        "path": rel_dir,
+                        "dir": true,
+                        "attributes": attrs,
+                        "modified_epoch": mod_t,
+                        "accessed_epoch": acc_t,
+                    });
+                    if let Some(sd_hex) = sd {
+                        entry["security_descriptor"] = serde_json::json!(sd_hex);
                     }
+                    manifest.push(entry);
                 }
                 for (rel, is_junction, target_text, target_is_dir) in &reparse_records {
                     manifest.push(serde_json::json!({
@@ -3170,7 +3227,11 @@ fn apply_staged_update(
                 // Honest ACL degradation: count files whose security descriptor
                 // could not be captured. The snapshot is still restorable, but
                 // the operator must know ACL fidelity is partial rather than exact.
-                acl_uncaptured = hashes.iter().filter(|(_, _, _, sd)| sd.is_none()).count();
+                acl_uncaptured = hashes.iter().filter(|(_, _, _, sd)| sd.is_none()).count()
+                    + snapshot_dirs
+                        .iter()
+                        .filter(|(_, _, sd, _, _)| sd.is_none())
+                        .count();
                 let manifest_bytes = serde_json::to_string_pretty(&manifest).unwrap_or_default();
                 {
                     use sha2::Digest as _;
@@ -3221,9 +3282,9 @@ fn apply_staged_update(
     if let Some(parent) = journal_path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    atomic_write_file(&journal_path, &serde_json::to_string_pretty(&journal)?).map_err(|error| {
-        operational_trace_error(format!("update journal write failed: {error}"))
-    })?;
+    atomic_write_file(&journal_path, &serde_json::to_string_pretty(&journal)?).map_err(
+        |error| operational_trace_error(format!("update journal write failed: {error}")),
+    )?;
     // Launch detached so the installer can replace this running binary; the
     // process must not be a child that dies with us.
     let lower = staged_package.to_ascii_lowercase();
@@ -3386,7 +3447,11 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         use sha2::Digest as _;
         for entry in &integrity {
             let rel = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if rel.is_empty()
+            let is_dir_entry = entry.get("dir").and_then(|v| v.as_bool()).unwrap_or(false);
+            // The empty relative path is valid exclusively for directory
+            // entries: it denotes the install root itself. Every other entry
+            // must carry a real root-relative path.
+            if (rel.is_empty() && !is_dir_entry)
                 || rel.contains("..")
                 || rel.starts_with('/')
                 || rel.starts_with('\\')
@@ -4008,6 +4073,76 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 }
             }
         }
+        // Directory metadata fidelity: apply captured attributes, security
+        // descriptors, and timestamps to every snapshot directory including
+        // the install root. Deepest-first ordering is required: applying a
+        // parent must come after its children so child restoration does not
+        // perturb an already-restored parent timestamp. Missing keys mean the
+        // snapshot predates directory fidelity and are skipped, not errors.
+        let mut dir_entries: Vec<&serde_json::Value> = integrity
+            .iter()
+            .filter(|e| e.get("dir").and_then(|v| v.as_bool()).unwrap_or(false))
+            .collect();
+        dir_entries.sort_by_key(|e| {
+            let path = e.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            std::cmp::Reverse(path.matches('/').count())
+        });
+        for entry in dir_entries {
+            let rel = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let target = if rel.is_empty() {
+                install_dir.clone()
+            } else {
+                install_dir.join(rel.replace('/', "\\"))
+            };
+            if !target.is_dir() {
+                continue;
+            }
+            if let Some(sd_hex) = entry.get("security_descriptor").and_then(|v| v.as_str()) {
+                match decode_security_descriptor_hex(sd_hex) {
+                    Some(sd_bytes) => {
+                        wcleaner_windows::apply_security_descriptor_bytes(&target, &sd_bytes)
+                            .map_err(|error| {
+                                operational_trace_error(format!(
+                                    "directory security descriptor restore for {} failed: {error}",
+                                    target.display()
+                                ))
+                            })?;
+                    }
+                    None => restore_acl_failures += 1,
+                }
+            }
+            if let Some(attrs) = entry.get("attributes").and_then(|v| v.as_u64()) {
+                wcleaner_windows::set_file_attributes(&target, attrs as u32).map_err(|error| {
+                    operational_trace_error(format!(
+                        "directory attribute restore for {} failed: {error}",
+                        target.display()
+                    ))
+                })?;
+            }
+            let mod_t = entry
+                .get("modified_epoch")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let acc_t = entry
+                .get("accessed_epoch")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if mod_t > 0 || acc_t > 0 {
+                let times = std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mod_t))
+                    .set_accessed(std::time::UNIX_EPOCH + std::time::Duration::from_secs(acc_t));
+                // Directories only open for metadata mutation with
+                // FILE_FLAG_BACKUP_SEMANTICS; a plain write open fails.
+                use std::os::windows::fs::OpenOptionsExt as _;
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(0x02000000)
+                    .open(&target)
+                {
+                    let _ = file.set_times(times);
+                }
+            }
+        }
         // Final completeness verification: every manifest file must exist as a
         // REAL file (never a link) with correct bytes. A restored outcome over a
         // missing or link-shaped payload is a lie even when traversal succeeded,
@@ -4124,7 +4259,11 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     .open(parent.join("recovery-audit.log"))
                 {
                     use std::io::Write as _;
-                    let _ = writeln!(file, "{}", serde_json::to_string(&audit).unwrap_or_default());
+                    let _ = writeln!(
+                        file,
+                        "{}",
+                        serde_json::to_string(&audit).unwrap_or_default()
+                    );
                 }
             }
         }
