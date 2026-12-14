@@ -13,9 +13,9 @@ Copy-Item target\release\wcleaner-cli.exe, target\release\wcleaner-desktop.exe, 
 # production updates verify signer identity, and Authenticode on the payload
 # binaries (not only the MSI wrapper) is required for the signed-update contract.
 $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Select-Object -First 1
-$signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kitsin\*d\signtool.exe' -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
+$signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
 if ($cert -and $signtool) {
-    foreach ($f in Get-ChildItem "$PSScriptRootin\*.exe") {
+    foreach ($f in Get-ChildItem "$PSScriptRoot\bin\*.exe") {
         & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint $f.FullName | Out-Null
     }
     Write-Output "binaries signed with $($cert.Subject)"
