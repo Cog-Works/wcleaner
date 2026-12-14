@@ -6176,7 +6176,8 @@ fn run() -> anyhow::Result<()> {
                 Err(error) => {
                     drop(session);
                     return Err(target_invalid(format!(
-                        "installer failed to launch: {error}"
+                        "installer failed to launch: {error}; capture artifacts kept in {}",
+                        artifact_root.display()
                     )));
                 }
             };
@@ -6189,8 +6190,12 @@ fn run() -> anyhow::Result<()> {
             let recording = match session.stop_and_parse() {
                 Ok(recording) => recording,
                 Err(error) => {
+                    // ETL/XML artifacts are deliberately kept: the journal
+                    // stays interrupted and the raw capture remains
+                    // inspectable for diagnosis rather than vanishing.
                     return Err(blocked_by_state(format!(
-                        "capture stop/parse failed (journal stays interrupted for inspection): {error}"
+                        "capture stop/parse failed (journal stays interrupted for inspection; artifacts kept in {}): {error}",
+                        artifact_root.display()
                     )));
                 }
             };
