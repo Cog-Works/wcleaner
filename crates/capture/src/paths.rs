@@ -55,6 +55,30 @@ pub fn relative_path_identity(path: &str, root_identity: &str) -> Option<String>
         .map(str::to_string)
 }
 
+/// Normalize an operator-facing registry scope/exclusion root. Kernel events
+/// identify the current-user hive as `HKEY_USERS\<sid>`, so `HKCU` and
+/// `HKEY_CURRENT_USER` aliases are expanded through the process token before
+/// identity comparison. If the SID cannot be resolved the alias remains
+/// unmatched rather than guessing.
+pub fn registry_scope_identity(path: &str) -> String {
+    let portable = path.trim().replace('/', "\\").to_lowercase();
+    for alias in ["hkcu", "hkey_current_user"] {
+        if portable == alias {
+            if let Some(sid) = current_user_sid() {
+                return registry_path_identity(&format!("hkusers\\{sid}"));
+            }
+            break;
+        }
+        if let Some(rest) = portable.strip_prefix(&format!("{alias}\\")) {
+            if let Some(sid) = current_user_sid() {
+                return registry_path_identity(&format!("hkusers\\{sid}\\{rest}"));
+            }
+            break;
+        }
+    }
+    registry_path_identity(path)
+}
+
 pub fn registry_path_identity(path: &str) -> String {
     let mut identity = path.trim().replace('/', "\\").to_lowercase();
     while identity.contains("\\\\") {
@@ -89,6 +113,65 @@ pub fn strip_registry_root(path_identity: &str, root_identity: &str) -> Option<S
         .strip_prefix(root_identity)
         .and_then(|rest| rest.strip_prefix('\\'))
         .map(str::to_string)
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        // SAFETY: the token handle is opened, queried, and closed in this
+        // scope. The information buffer is sized by the first expected-failure
+        // query before being interpreted as TOKEN_USER.
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let query_result = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if query_result == 0 {
+            return None;
+        }
+        let token_user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut string_sid = null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut string_sid) == 0 || string_sid.is_null()
+        {
+            return None;
+        }
+        // SAFETY: ConvertSidToStringSidW returned a valid null-terminated
+        // LocalAlloc buffer. It is read only up to its terminator and freed
+        // exactly once after the owned string is produced.
+        let mut length = 0usize;
+        while *string_sid.add(length) != 0 {
+            length += 1;
+        }
+        let result = String::from_utf16_lossy(std::slice::from_raw_parts(string_sid, length));
+        let _ = LocalFree(string_sid.cast());
+        Some(result)
+    }
+}
+
+#[cfg(not(windows))]
+fn current_user_sid() -> Option<String> {
+    None
 }
 
 fn volume_device_map() -> &'static BTreeMap<String, String> {
@@ -155,6 +238,20 @@ mod tests {
         assert_eq!(
             registry_path_identity(r"\Registry\Machine\Software\Fixture"),
             r"hklm\software\fixture"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_scope_identity_expands_current_user_aliases() {
+        let sid = current_user_sid().expect("current user SID");
+        assert_eq!(
+            registry_scope_identity(r"HKCU\Software\Fixture"),
+            format!("hkusers\\{}\\software\\fixture", sid.to_lowercase())
+        );
+        assert_eq!(
+            registry_scope_identity(r"HKEY_CURRENT_USER\Software\Fixture"),
+            format!("hkusers\\{}\\software\\fixture", sid.to_lowercase())
         );
     }
 }

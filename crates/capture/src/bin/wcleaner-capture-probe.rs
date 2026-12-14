@@ -4,10 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use wcleaner_capture::{
-    CaptureRecordConversionOptions, CaptureRecordExclusions, CaptureRecordProcessScope,
-    CaptureSession, CaptureSessionConfig, CapturedChangeRecord, attach_post_capture_file_hashes,
-    cancel_capture_session_state, captured_change_records, captured_change_records_with_exclusions,
-    captured_change_records_with_options, captured_process_instances,
+    CaptureProvider, CaptureRecordConversionOptions, CaptureRecordExclusions,
+    CaptureRecordProcessScope, CaptureSession, CaptureSessionConfig, CapturedChangeRecord,
+    attach_post_capture_file_hashes, cancel_capture_session_state, captured_change_records,
+    captured_change_records_with_exclusions, captured_change_records_with_options,
+    captured_process_instances,
 };
 
 #[derive(Parser)]
@@ -32,6 +33,8 @@ struct Args {
     monitor_exclusions: bool,
     #[arg(long)]
     process_scope: bool,
+    #[arg(long)]
+    registry: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -71,11 +74,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let artifact_root =
         std::env::temp_dir().join(format!("wc-capture-probe-{}-{unique}", std::process::id()));
     let session_name = format!("wcprobe-{}-{unique}", std::process::id());
-    let config = CaptureSessionConfig::file_system(
+    let mut config = CaptureSessionConfig::file_system(
         session_name,
         artifact_root.join("capture.etl"),
         artifact_root.join("capture.xml"),
     );
+    if args.registry {
+        config.providers.push(CaptureProvider::Registry);
+    }
+    let registry_root = args.registry.then(|| {
+        format!(
+            r"HKCU\Software\WCleanerCaptureProbe\{}-{unique}",
+            std::process::id()
+        )
+    });
     let mut session = CaptureSession::start(config)?;
     let state_path = session.state_path().to_path_buf();
 
@@ -83,6 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.pause_resume,
         args.monitor_exclusions,
         args.process_scope,
+        args.registry,
     ]
     .into_iter()
     .filter(|enabled| *enabled)
@@ -147,6 +160,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !included_status.success() {
             return Err(format!("included probe child failed with {included_status}").into());
         }
+    } else if args.registry {
+        run_registry_operations(
+            registry_root
+                .as_deref()
+                .ok_or("registry mode missing registry root")?,
+        )?;
     } else if args.process_scope {
         let process_scope_root = args.root.join("process-scope");
         let outside_root = args.root.join("outside-scope");
@@ -193,7 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let recording = session.stop_and_parse()?;
     let scope = wcleaner_capture::CaptureRecordScope {
         file_root: Some(args.root.clone()),
-        registry_root: None,
+        registry_root: registry_root.clone(),
     };
     let unfiltered_records = captured_change_records(&recording.trace.events, &scope);
     let unfiltered_record_count = unfiltered_records.len();
@@ -267,6 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         serde_json::json!({
             "artifact_root": artifact_root,
+            "registry_root": registry_root,
             "completeness": recording.completeness,
             "session_state": recording.session_state,
             "trace_bytes": recording.trace_bytes,
@@ -329,6 +349,26 @@ fn run_pause_child_operations(
     wait_for_probe_file(&signal_root.join("resume-now"))?;
     std::fs::write(root.join("probe-after-resume.txt"), b"after-resume")?;
     Ok(())
+}
+
+fn run_registry_operations(root: &str) -> Result<(), Box<dyn std::error::Error>> {
+    run_reg(&["add", root, "/v", "InstallDir", "/d", "one", "/f"])?;
+    run_reg(&["add", root, "/v", "InstallDir", "/d", "two", "/f"])?;
+    let child = format!("{root}\\Child");
+    run_reg(&["add", &child, "/v", "ChildValue", "/d", "child", "/f"])?;
+    run_reg(&["add", root, "/v", "Temporary", "/d", "temp", "/f"])?;
+    run_reg(&["delete", root, "/v", "Temporary", "/f"])?;
+    run_reg(&["delete", &child, "/f"])?;
+    run_reg(&["delete", root, "/f"])?;
+    Ok(())
+}
+
+fn run_reg(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let output = Command::new("reg.exe").args(args).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!("reg.exe {} failed with {}", args.join(" "), output.status).into())
 }
 
 fn run_noise_child_operations(root: &std::path::Path) -> std::io::Result<()> {

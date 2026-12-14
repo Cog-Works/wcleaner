@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::paths::{
     canonicalize_path_for_identity, normalize_path_identity, registry_path_identity,
-    relative_path_identity, strip_registry_root,
+    registry_scope_identity, relative_path_identity, strip_registry_root,
 };
 use crate::processes::ProcessInstanceTable;
 use crate::time::normalized_capture_system_time;
@@ -55,7 +55,7 @@ pub fn captured_change_records_with_options(
     let registry_roots = exclusions
         .registry_roots
         .iter()
-        .map(|root| registry_path_identity(root))
+        .map(|root| registry_scope_identity(root))
         .collect::<BTreeSet<_>>();
     let process_image_paths = exclusions
         .process_image_paths
@@ -165,13 +165,14 @@ fn captured_change_records_with_process_instances(
     let file_root_identity = scope.file_root.as_ref().map(|root| {
         normalize_path_identity(&canonicalize_path_for_identity(root).display().to_string())
     });
-    let registry_root_identity = scope.registry_root.as_deref().map(registry_path_identity);
+    let registry_root_identity = scope.registry_root.as_deref().map(registry_scope_identity);
     let mut records = Vec::new();
     let mut names_by_file_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut names_by_file_object = BTreeMap::new();
     let mut registry_key_paths: BTreeMap<String, String> = BTreeMap::new();
     let mut registry_open_handles: BTreeMap<String, usize> = BTreeMap::new();
     let mut created_registry_key_paths: BTreeSet<String> = BTreeSet::new();
+    let mut written_registry_values: BTreeSet<(String, String)> = BTreeSet::new();
 
     for (event_index, event) in events.iter().enumerate() {
         if event.provider == KERNEL_FILE_PROVIDER {
@@ -278,16 +279,35 @@ fn captured_change_records_with_process_instances(
                                     .strip_prefix(&normalized_key_path)
                                     .is_some_and(|rest| rest.starts_with('\\'))
                         });
+                        written_registry_values.retain(|(key_path, _)| {
+                            key_path != &normalized_key_path
+                                && !key_path
+                                    .strip_prefix(&normalized_key_path)
+                                    .is_some_and(|rest| rest.starts_with('\\'))
+                        });
                     }
                     _ => {}
                 }
-            } else if operation == CaptureOperation::Modify
-                && registry_key_has_created_ancestor(
-                    &normalized_key_path,
-                    &created_registry_key_paths,
-                )
-            {
-                operation = CaptureOperation::Create;
+            } else if let Some(value_name) = &value_name {
+                let value_identity = (normalized_key_path.clone(), value_name.to_lowercase());
+                if operation == CaptureOperation::Modify
+                    && registry_key_has_created_ancestor(
+                        &normalized_key_path,
+                        &created_registry_key_paths,
+                    )
+                    && !written_registry_values.contains(&value_identity)
+                {
+                    operation = CaptureOperation::Create;
+                }
+                match operation {
+                    CaptureOperation::Create | CaptureOperation::Modify => {
+                        written_registry_values.insert(value_identity);
+                    }
+                    CaptureOperation::Delete => {
+                        written_registry_values.remove(&value_identity);
+                    }
+                    _ => {}
+                }
             }
             let scoped_relative_path = match &registry_root_identity {
                 Some(root_identity) => {
@@ -945,6 +965,37 @@ mod tests {
             records[1].target,
             CapturedTarget::RegistryValue { .. }
         ));
+    }
+
+    #[test]
+    fn repeated_value_writes_under_captured_new_keys_become_modify_records() {
+        let create_key = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 1,
+            status: Some(0),
+            disposition: Some(1),
+            key_object: Some("0xfffffixture-object".into()),
+            base_object: Some("0x0".into()),
+            base_name: Some(String::new()),
+            relative_name: Some(r"\REGISTRY\USER\S-1-5-21-100\Software\FxTracedApp".into()),
+            ..CaptureEvent::default()
+        };
+        let set_value = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 5,
+            status: Some(0),
+            key_object: Some("0xfffffixture-object".into()),
+            key_name: Some(String::new()),
+            value_name: Some("InstallDir".into()),
+            ..CaptureEvent::default()
+        };
+        let records = captured_change_records(
+            &[create_key, set_value.clone(), set_value],
+            &CaptureRecordScope::default(),
+        );
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1].operation, CaptureOperation::Create);
+        assert_eq!(records[2].operation, CaptureOperation::Modify);
     }
 
     #[test]
