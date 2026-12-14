@@ -1201,9 +1201,18 @@ fn convert_captured_records(
                 // TraceTarget::File takes the full machine path; normalization
                 // maps it onto portable scopes itself.
                 identity = format!("file:{}", normalized_path.to_lowercase());
+                // Kernel file mutation events do not carry a reliable final
+                // directory bit. For create records, post-capture live state is
+                // the least-lossy evidence available at the same point where
+                // file hashes are collected; absent or already-replaced paths
+                // remain file-shaped rather than guessed as directories.
+                let is_dir = matches!(&record.operation, CaptureOperation::Create)
+                    && std::fs::metadata(normalized_path)
+                        .map(|metadata| metadata.is_dir())
+                        .unwrap_or(false);
                 target = TraceTarget::File {
                     path: normalized_path.clone(),
-                    is_dir: false,
+                    is_dir,
                 };
             }
             CapturedTarget::RegistryKey {

@@ -284,6 +284,10 @@ Conversion honesty rules:
   identity, including mapped network-drive redirector/session components;
   records expose the unified canonical UNC identity rather than transient
   drive-letter spelling.
+- Created directory targets use post-capture live-state verification for the
+  portable `is_dir` bit because kernel file mutation events do not carry a
+  reliable final object type. Absent or already-replaced paths remain
+  file-shaped rather than guessed as directories.
 - Registry records are included only inside `--registry-scope`; `HKCU` is
   translated through the current user SID for kernel-identity matching, and
   hive forms are canonicalized to portable `HKEY_USERS`/SID-redacted form.
@@ -351,16 +355,19 @@ and HKLM keys; created a child `cmd.exe` file write; and also wrote a
 negative-control tree at `C:\WCBroadOutside...` outside every portable scope.
 An independent pre-started noise writer wrote ProgramData and HKCU noise
 during the same capture. Kernel completeness was `complete` with zero lost
-events/buffers across 13,540 events; the installer root pid 4100 resolved
+events/buffers across 11,839 events; the installer root pid 9108 resolved
 exactly once. The installed archive contained 26 records (14 automatic, 12
 review), including all three intended portable file locations, the HKCU key
 as `HKEY_USERS\<UserSid>`, the HKLM key, and the child write attributed to
-`<SYSTEM32>/cmd.exe` pid 6472. The outside-root tree and independent noise
+`<SYSTEM32>/cmd.exe` pid 3368. The outside-root tree and independent noise
 were absent; exactly 3 records were counted as excluded because they were
 outside supported portable scope/machine-independent registry identity. The
 archive installed successfully in the trace library, proving validation did
-not reject the broad portable output. Raw input-wide loss remained explicit:
-13 file and 3 registry mutation events could not be conservatively correlated
+not reject the broad portable output. The three install-root directory records
+round-tripped as `is_dir: true` through post-capture live-state verification
+while file payloads remained `is_dir: false`. Raw input-wide loss
+remained explicit:
+8 file and 3 registry mutation events could not be conservatively correlated
 or carried no key name. Installer-internal PowerShell profile/cache writes
 were also captured, demonstrating that broad capture is faithful
 process-attributed evidence rather than a semantic installer-only filter.
