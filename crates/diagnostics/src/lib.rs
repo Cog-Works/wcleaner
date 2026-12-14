@@ -444,6 +444,12 @@ impl Redactor {
         );
         text = self.replace_regex(
             &text,
+            r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b",
+            "credential",
+            |_| "<redacted-token>".into(),
+        );
+        text = self.replace_regex(
+            &text,
             r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
             "email-address",
             |_| "<email-address>".into(),
@@ -653,6 +659,34 @@ mod tests {
                 .redaction_counts
                 .contains_key("network-path")
         );
+    }
+
+    #[test]
+    fn common_bare_token_formats_do_not_leak() {
+        let mut input = input();
+        input.sections[0].entries.push(DiagnosticEntry::Text {
+            label: "bare-tokens".into(),
+            value: concat!(
+                "github=ghp_1234567890abcdefghijABCDEFGHIJ ",
+                "aws=AKIAABCDEFGHIJKLMNOP ",
+                "slack=xoxb-123456789012-abcdefghijkl ",
+                "google=AIza1234567890abcdefghijklmnopqrstuvwxy ",
+                "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz"
+            )
+            .into(),
+        });
+        let prepared = prepare_export(input).unwrap();
+        for leaked in [
+            "ghp_1234567890abcdefghijABCDEFGHIJ",
+            "AKIAABCDEFGHIJKLMNOP",
+            "xoxb-123456789012-abcdefghijkl",
+            "AIza1234567890abcdefghijklmnopqrstuvwxy",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz",
+        ] {
+            assert!(!prepared.review_text.contains(leaked), "leaked {leaked}");
+        }
+        assert!(prepared.review_text.contains("<redacted-token>"));
+        assert!(prepared.export.redaction_counts.contains_key("credential"));
     }
 
     #[test]

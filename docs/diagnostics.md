@@ -6,7 +6,7 @@
 
 - Versioned `DiagnosticExport` JSON schema for application identity, operating-system identity, diagnostic sections, operation summaries, errors, and redaction counts.
 - Recursive redaction of JSON strings and object keys before the review text is produced. Redaction covers:
-  - credential-like assignments such as passwords, tokens, secrets, API keys, and authorization values, including separator-prefixed forms such as `client_secret` and `access_token`; `Bearer`/`Basic` authorization tokens and complete single-line `Digest` authorization parameters;
+  - credential-like assignments such as passwords, tokens, secrets, API keys, and authorization values, including separator-prefixed forms such as `client_secret` and `access_token`; `Bearer`/`Basic` authorization tokens and complete single-line `Digest` authorization parameters; common bare GitHub/AWS/Slack/Google API-key and JWT-shaped token formats;
   - complete and unterminated PEM private-key blocks;
   - email addresses;
   - Windows security identifiers;
