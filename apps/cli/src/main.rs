@@ -4222,8 +4222,58 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             } else {
                 install_dir.join(rel.replace('/', "\\"))
             };
-            if !target.is_dir() {
-                continue;
+            // Link-aware completeness: a manifest directory must exist as a
+            // REAL directory after restore. A reparse link at its path is
+            // introduced state (and a write-through vector for anything
+            // restored beneath it), so it is neutralized and replaced with
+            // the real directory; target-following checks would falsely
+            // accept it.
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    // Directory links yield to remove_dir, file symlinks only
+                    // to remove_file; trying both covers either kind.
+                    std::fs::remove_dir(&target)
+                        .or_else(|_| std::fs::remove_file(&target))
+                        .map_err(|error| {
+                            operational_trace_error(format!(
+                                "introduced directory reparse removal for {} failed: {error}",
+                                target.display()
+                            ))
+                        })?;
+                    std::fs::create_dir_all(&target).map_err(|error| {
+                        operational_trace_error(format!(
+                            "directory recreation for {} failed: {error}",
+                            target.display()
+                        ))
+                    })?;
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    // A non-directory non-link file occupies the path:
+                    // introduced state blocking restoration.
+                    std::fs::remove_file(&target).map_err(|error| {
+                        operational_trace_error(format!(
+                            "introduced path obstruction removal for {} failed: {error}",
+                            target.display()
+                        ))
+                    })?;
+                    std::fs::create_dir_all(&target).map_err(|error| {
+                        operational_trace_error(format!(
+                            "directory recreation for {} failed: {error}",
+                            target.display()
+                        ))
+                    })?;
+                }
+                Err(_) => {
+                    // Missing entirely (e.g. an empty snapshot directory
+                    // nothing else recreated): create it.
+                    std::fs::create_dir_all(&target).map_err(|error| {
+                        operational_trace_error(format!(
+                            "directory creation for {} failed: {error}",
+                            target.display()
+                        ))
+                    })?;
+                }
             }
             // Ordering is significant: timestamps first, then security
             // descriptor, attributes last. Applying read-only before opening
