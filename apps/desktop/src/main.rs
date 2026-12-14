@@ -42,6 +42,8 @@ enum DesktopModule {
     Tools,
 
     Autoruns,
+
+    TraceLogs,
 }
 
 #[derive(Clone)]
@@ -96,6 +98,8 @@ struct DesktopData {
     windows_apps: Rc<Vec<wcleaner_windows::StoreAppEntry>>,
 
     operation_history: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
+
+    trace_logs: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
 }
 
 impl PartialEq for DesktopData {
@@ -130,6 +134,8 @@ impl DesktopData {
             windows_apps: Rc::new(Vec::new()),
 
             operation_history: Rc::new(Vec::new()),
+
+            trace_logs: Rc::new(Vec::new()),
         }
     }
 }
@@ -156,12 +162,27 @@ struct DesktopDataLoad {
     windows_apps: Vec<wcleaner_windows::StoreAppEntry>,
 
     operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
+
+    trace_logs: Vec<wcleaner_trace_library::TraceLogSummary>,
 }
 
 enum DesktopLoadOutcome {
     Loaded(Box<DesktopDataLoad>),
 
     Cancelled,
+}
+
+fn load_trace_log_summaries() -> Vec<wcleaner_trace_library::TraceLogSummary> {
+    let root = if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        std::path::PathBuf::from(base)
+            .join("WCleaner")
+            .join("TraceLibrary")
+    } else {
+        return Vec::new();
+    };
+    wcleaner_trace_library::TraceLibrary::new(root)
+        .list()
+        .unwrap_or_default()
 }
 
 fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
@@ -235,6 +256,12 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         return DesktopLoadOutcome::Cancelled;
     }
 
+    let trace_logs = load_trace_log_summaries();
+
+    if cancel.load(Ordering::Acquire) {
+        return DesktopLoadOutcome::Cancelled;
+    }
+
     DesktopLoadOutcome::Loaded(Box::new(DesktopDataLoad {
         tools,
 
@@ -253,6 +280,8 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         windows_apps,
 
         operation_history,
+
+        trace_logs,
 
         hunter_windows,
 
@@ -286,6 +315,8 @@ impl DesktopData {
             windows_apps: Rc::new(loaded.windows_apps),
 
             operation_history: Rc::new(loaded.operation_history),
+
+            trace_logs: Rc::new(loaded.trace_logs),
         }
     }
 }
@@ -601,6 +632,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &search,
                                 ),
                             ),
+
+                            DesktopModule::TraceLogs => module_shell(
+                                "Tracing logs",
+                                query.clone(),
+                                &status,
+                                trace_logs_list(data.trace_logs.clone(), &search),
+                            ),
                         },
                     )),
             );
@@ -836,6 +874,68 @@ fn inventory_entries() -> Vec<InstallEntry> {
     wcleaner_windows::discover_desktop_installs().unwrap_or_default()
 }
 
+fn trace_logs_list(
+    entries: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
+
+    search: &str,
+) -> View {
+    let filtered = entries
+        .iter()
+        .filter(|entry| {
+            search.is_empty()
+                || entry.log_id.to_lowercase().contains(search)
+                || entry.display_name.to_lowercase().contains(search)
+                || entry
+                    .product_id
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(search)
+        })
+        .take(200)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let rows = filtered
+        .into_iter()
+        .map(|entry| {
+            column()
+                .w_full()
+                .p(8.)
+                .gap(4.)
+                .bg(rgb(0x1b2733))
+                .child(text(entry.display_name).text_size(16.))
+                .child(
+                    text(format!(
+                        "{} · {} records · automatic {} · review {} · blocked {}",
+                        entry.log_id,
+                        entry.record_count,
+                        entry.automatic_records,
+                        entry.review_records,
+                        entry.blocked_records
+                    ))
+                    .text_size(13.),
+                )
+                .child(
+                    text(
+                        "Read-only library view. Plan and execute traced uninstalls with the CLI: wcleaner-cli trace plan-uninstall --log-id <id>",
+                    )
+                    .text_size(12.),
+                )
+        })
+        .collect::<Vec<_>>();
+
+    column()
+        .w_full()
+        .h_full()
+        .gap(6.)
+        .child(text(format!(
+            "{} trace logs shown; read-only local library; results are capped at 200",
+            rows.len()
+        )))
+        .children_vec(rows)
+}
+
 fn module_navigation(selected: Signal<DesktopModule>, refresh_control: View) -> View {
     column()
         .w(220.)
@@ -886,9 +986,14 @@ fn module_navigation(selected: Signal<DesktopModule>, refresh_control: View) -> 
             "Windows tools",
         ))
         .child(nav_button(
-            selected,
+            selected.clone(),
             DesktopModule::Autoruns,
             "Startup programs",
+        ))
+        .child(nav_button(
+            selected,
+            DesktopModule::TraceLogs,
+            "Tracing logs",
         ))
         .child(refresh_control)
 }

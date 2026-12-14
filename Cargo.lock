@@ -4408,6 +4408,7 @@ dependencies = [
  "wcleaner-exporters",
  "wcleaner-scanner",
  "wcleaner-storage",
+ "wcleaner-trace-library",
  "wcleaner-windows",
  "zgx",
  "zgx-desktop",

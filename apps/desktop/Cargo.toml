@@ -13,6 +13,7 @@ wcleaner-core.workspace = true
 wcleaner-exporters.workspace = true
 wcleaner-scanner.workspace = true
 wcleaner-storage.workspace = true
+wcleaner-trace-library.workspace = true
 wcleaner-windows.workspace = true
 zgx.workspace = true
 zgx-desktop.workspace = true
