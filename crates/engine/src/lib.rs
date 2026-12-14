@@ -1,3 +1,5 @@
+pub mod traced;
+
 use serde::Serialize;
 use thiserror::Error;
 use wcleaner_core::{

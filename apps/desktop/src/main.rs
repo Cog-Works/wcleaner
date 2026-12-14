@@ -972,6 +972,61 @@ fn execute_backup_restore(row: BackupRow) -> Result<String, String> {
     }
 }
 
+/// Execute the traced uninstall for one library log through the exact shared
+/// planning pipeline as the CLI: decode the validated archive, plan in
+/// complete mode, refuse wholesale on blocked/unresolvable records, reconcile
+/// against live state (post-install modifications and untraced directory
+/// contents become review-only), then run the journaled engine. Deepest-first
+/// ordering removes children before their parent directories.
+fn execute_traced_uninstall_log(log_id: String) -> Result<String, String> {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("WCleaner")
+        .join("TraceLibrary");
+    let library = wcleaner_trace_library::TraceLibrary::new(&root);
+    let bytes = library
+        .export_archive(&log_id)
+        .map_err(|error| format!("trace log unavailable: {error}"))?;
+    let log = wcleaner_trace_library::decode_trace_log(&bytes)
+        .map_err(|error| format!("trace log invalid: {error}"))?;
+    let plan = wcleaner_engine::traced::plan_traced_uninstall(&log, "complete", &[]);
+    if !plan.unresolvable_records.is_empty() || !plan.blocked_records.is_empty() {
+        return Err(format!(
+            "trace log has {} blocked and {} unresolvable record(s); execution refused rather than guessing",
+            plan.blocked_records.len(),
+            plan.unresolvable_records.len()
+        ));
+    }
+    let (mut targets, review_records) = wcleaner_engine::traced::reconcile_traced_targets(
+        &plan.deletion_targets,
+        &plan.automatic_records,
+    );
+    targets.sort_by_key(|target| {
+        let text = match target {
+            wcleaner_core::CleanupTarget::File { path }
+            | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
+            wcleaner_core::CleanupTarget::RegistryKey { path, .. } => path.clone(),
+            wcleaner_core::CleanupTarget::RegistryValue { key_path, .. } => key_path.clone(),
+            _ => String::new(),
+        };
+        std::cmp::Reverse(text.matches('\\').count())
+    });
+    let target_count = targets.len();
+    let outcome = execute_desktop_targets(
+        wcleaner_core::Module::TracedPrograms,
+        targets,
+        AccountScope::CurrentUser,
+        "desktop-traced-uninstall",
+        &log_id,
+    )?;
+    Ok(format!(
+        "{outcome}; {} record(s) remain review-only (post-install modifications or untraced contents are never auto-deleted)",
+        review_records.len() + plan.review_records.len()
+    ))
+    .map(|text| format!("{text} across {target_count} target(s)"))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1236,7 +1291,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Tracing logs",
                                 query.clone(),
                                 &status,
-                                trace_logs_list(data.trace_logs.clone(), &search),
+                                trace_logs_list(
+                                    data.trace_logs.clone(),
+                                    &search,
+                                    content_exec.clone(),
+                                    content_armed.clone(),
+                                ),
                             ),
                         },
                     )),
@@ -1503,6 +1563,10 @@ fn trace_logs_list(
     entries: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
 
     search: &str,
+
+    exec: Option<Rc<DesktopExec>>,
+
+    armed_uninstall: Signal<Option<String>>,
 ) -> View {
     let filtered = entries
         .iter()
@@ -1541,12 +1605,52 @@ fn trace_logs_list(
                     ))
                     .text_size(13.),
                 )
-                .child(
-                    text(
-                        "Read-only library view. Plan and execute traced uninstalls with the CLI: wcleaner-cli trace plan-uninstall --log-id <id>",
-                    )
-                    .text_size(12.),
-                )
+                .child(row().gap(10.).items_center().child({
+                    // Two-click destructive consent armed on the exact log
+                    // id; execution decodes, plans, reconciles, and runs
+                    // through the shared journaled engine.
+                    if let Some(exec) = exec.clone() {
+                        let log_id = entry.log_id.clone();
+                        let armed_now = armed_uninstall
+                            .with_untracked(|armed| armed.as_deref() == Some(log_id.as_str()));
+                        let armed_state = armed_uninstall.clone();
+                        let log_id_click = log_id.clone();
+                        button()
+                            .px(10.)
+                            .py(5.)
+                            .disabled(entry.automatic_records == 0)
+                            .child(
+                                text(if armed_now {
+                                    "Confirm traced uninstall"
+                                } else {
+                                    "Uninstall traced program"
+                                })
+                                .text_size(13.),
+                            )
+                            .on_click(move || {
+                                let id = log_id_click.clone();
+                                let is_armed = armed_state
+                                    .with_untracked(|armed| armed.as_deref() == Some(id.as_str()));
+                                if !is_armed {
+                                    armed_state.set(Some(id));
+                                    return;
+                                }
+                                armed_state.set(None);
+                                let operation_id = log_id_click.clone();
+                                spawn_autoruns_operation(
+                                    &exec,
+                                    format!("Running traced uninstall for {}...", log_id_click),
+                                    move || execute_traced_uninstall_log(operation_id),
+                                );
+                            })
+                    } else {
+                        button()
+                            .px(10.)
+                            .py(5.)
+                            .disabled(true)
+                            .child(text("Uninstall traced program").text_size(13.))
+                    }
+                }))
         })
         .collect::<Vec<_>>();
 
@@ -1555,7 +1659,7 @@ fn trace_logs_list(
         .h_full()
         .gap(6.)
         .child(text(format!(
-            "{} trace logs shown; read-only local library; results are capped at 200",
+            "{} trace logs shown; local library; results are capped at 200",
             rows.len()
         )))
         .children_vec(rows)
