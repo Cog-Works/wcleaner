@@ -100,6 +100,10 @@ pub fn captured_change_records(
                 }
                 _ => {}
             }
+            if event.event_id == 3 && registry_event_key_path(event, &registry_key_paths).is_none()
+            {
+                created_registry_key_paths.clear();
+            }
             let Some((operation, key_path, value_name)) =
                 registry_mutation(event, &registry_key_paths)
             else {
@@ -645,6 +649,40 @@ mod tests {
         );
         assert_eq!(records.len(), 3);
         assert_eq!(records[2].operation, CaptureOperation::Modify);
+    }
+
+    #[test]
+    fn unresolved_delete_keys_invalidate_value_creation_inference() {
+        let create_key = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 1,
+            status: Some(0),
+            disposition: Some(1),
+            key_object: Some("0xfffffixture-object".into()),
+            relative_name: Some(r"\REGISTRY\USER\S-1-5-21-100\Software\FxTracedApp".into()),
+            ..CaptureEvent::default()
+        };
+        let unresolved_delete = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 3,
+            status: Some(0),
+            key_object: Some("0xffffunknown-object".into()),
+            ..CaptureEvent::default()
+        };
+        let set_value = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 5,
+            status: Some(0),
+            key_object: Some("0xfffffixture-object".into()),
+            value_name: Some("InstallDir".into()),
+            ..CaptureEvent::default()
+        };
+        let records = captured_change_records(
+            &[create_key, unresolved_delete, set_value],
+            &CaptureRecordScope::default(),
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].operation, CaptureOperation::Modify);
     }
 
     #[test]
