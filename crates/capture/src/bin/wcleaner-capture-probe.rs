@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use wcleaner_capture::{
-    CaptureSession, CaptureSessionConfig, cancel_capture_session_state, captured_change_records,
+    CaptureSession, CaptureSessionConfig, attach_post_capture_file_hashes,
+    cancel_capture_session_state, captured_change_records,
 };
 
 #[derive(Parser)]
@@ -49,13 +50,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cancel_capture_session_state(&state_path)?;
     }
     let recording = session.stop_and_parse()?;
-    let records = captured_change_records(
+    let mut records = captured_change_records(
         &recording.trace.events,
         &wcleaner_capture::CaptureRecordScope {
             file_root: Some(args.root),
             registry_root: None,
         },
     );
+    let hashed_records = attach_post_capture_file_hashes(&mut records);
     println!(
         "{}",
         serde_json::json!({
@@ -64,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "trace_bytes": recording.trace_bytes,
             "event_count": recording.trace.events.len(),
             "record_count": records.len(),
+            "hashed_record_count": hashed_records,
             "records": records,
         })
     );
@@ -71,6 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_child_operations(root: &std::path::Path) -> std::io::Result<()> {
+    let persistent = root.join("probe-persistent.txt");
+    std::fs::write(&persistent, b"persistent-post-capture-content")?;
     let created = root.join("probe-created.txt");
     let renamed = root.join("probe-renamed.txt");
     std::fs::write(&created, b"created")?;

@@ -293,6 +293,7 @@ pub fn validate_normalized_trace(
         }
         previous = Some(record.sequence);
         validate_before_state_evidence(record.before_state.as_ref())?;
+        validate_record_metadata(record)?;
         validate_record_review_evidence(record)?;
         validate_replay_disposition(record)?;
         validate_normalized_operation_target(&record.operation, &record.target)?;
@@ -334,6 +335,24 @@ fn validate_before_state_evidence(
     {
         return Err(TraceValidationError::InvalidNormalizedTrace(
             "before-state digest is not canonical lowercase SHA-256 hex".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_canonical_sha256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn validate_record_metadata(record: &NormalizedTraceRecord) -> Result<(), TraceValidationError> {
+    if let Some(digest) = record.metadata.get("post_capture_file_sha256")
+        && !is_canonical_sha256(digest)
+    {
+        return Err(TraceValidationError::InvalidNormalizedTrace(
+            "post-capture file hash metadata is not canonical lowercase SHA-256 hex".into(),
         ));
     }
     Ok(())
@@ -775,6 +794,7 @@ fn retained_metadata_key(key: &str) -> bool {
             | "installer_id"
             | "locale"
             | "package_id"
+            | "post_capture_file_sha256"
             | "product_id"
             | "publisher"
             | "version"
@@ -894,6 +914,7 @@ mod tests {
             complete: true,
             metadata: BTreeMap::from([
                 ("product_id".into(), "{FIXTURE}".into()),
+                ("post_capture_file_sha256".into(), "b".repeat(64)),
                 ("command_line".into(), "secret setup invocation".into()),
                 ("operator_profile".into(), r"C:\Users\Ada".into()),
             ]),
@@ -923,6 +944,7 @@ mod tests {
         let encoded = serde_json::to_string(&first).unwrap();
         assert!(encoded.contains("<UserProfile>"));
         assert!(!encoded.contains("Ada"));
+        assert!(encoded.contains("post_capture_file_sha256"));
         assert!(!encoded.contains("command_line"));
         assert!(!encoded.contains("operator_profile"));
     }
@@ -1074,6 +1096,15 @@ mod tests {
         *sha256 = "not-a-sha256-digest".into();
         assert!(matches!(
             validate_normalized_trace(&invalid_digest, 100_000),
+            Err(TraceValidationError::InvalidNormalizedTrace(_))
+        ));
+
+        let mut invalid_post_capture_hash = normalized.clone();
+        invalid_post_capture_hash.records[0]
+            .metadata
+            .insert("post_capture_file_sha256".into(), "NOT-A-DIGEST".into());
+        assert!(matches!(
+            validate_normalized_trace(&invalid_post_capture_hash, 100_000),
             Err(TraceValidationError::InvalidNormalizedTrace(_))
         ));
 

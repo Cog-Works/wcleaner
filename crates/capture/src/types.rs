@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -218,6 +219,7 @@ pub struct CapturedChangeRecord {
     pub system_time: Option<String>,
     pub source_normalized_path: Option<String>,
     pub attribution: CaptureAttribution,
+    pub metadata: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

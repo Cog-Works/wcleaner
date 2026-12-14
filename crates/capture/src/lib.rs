@@ -5,6 +5,7 @@
 //! cleanup planning, approval, or privileged-operation workflow types.
 
 mod error;
+mod hashes;
 mod paths;
 mod processes;
 mod records;
@@ -14,6 +15,7 @@ mod tracerpt;
 mod types;
 
 pub use error::CaptureError;
+pub use hashes::{POST_CAPTURE_FILE_SHA256_METADATA_KEY, attach_post_capture_file_hashes};
 pub use paths::{normalize_path_identity, registry_path_identity};
 pub use records::captured_change_records;
 pub use session::{

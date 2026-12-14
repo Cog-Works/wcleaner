@@ -10,10 +10,17 @@ The crate exposes four groups of functionality:
 - Journaled session-state inspection through `capture_session_state_path`, `inspect_capture_session_state`, and `cancel_capture_session_state`.
 - tracerpt XML parsing through `parse_tracerpt_xml_detailed`.
 - Data-record conversion through `captured_change_records`.
+- Optional post-capture file hashing through `attach_post_capture_file_hashes`.
 
-`CapturedChangeRecord` values contain normalized target identity, raw provider task/event-id evidence, operation classification, optional rename source identity, normalized event time, and attribution evidence. Attribution includes the executing process id plus, only when exactly one observed process lifetime matches, the process sequence number, image path, normalized image identity, exact process start/end times, and parent process evidence. Ambiguous, missing, or outside-lifetime evidence is represented explicitly by `CaptureInstanceCorrelation` instead of guessing.
+`CapturedChangeRecord` values contain normalized target identity, raw provider task/event-id evidence, operation classification, optional rename source identity, normalized event time, free-form metadata, and attribution evidence. Attribution includes the executing process id plus, only when exactly one observed process lifetime matches, the process sequence number, image path, normalized image identity, exact process start/end times, and parent process evidence. Ambiguous, missing, or outside-lifetime evidence is represented explicitly by `CaptureInstanceCorrelation` instead of guessing.
 
 No record is an executable instruction. File paths, registry paths, value names, image paths, and parent relationships are serialized data only.
+
+## Post-capture file hash metadata
+
+The metadata key `post_capture_file_sha256` is the WC-53 reconciliation convention for file content at the end of capture. When present, its value must be exactly 64 lowercase ASCII hexadecimal characters encoding the SHA-256 digest of the regular file's bytes. `attach_post_capture_file_hashes` adds it only to file records whose operation is `Create` or whose operation is a `Rename` destination, and only when the target still exists as a regular non-symlink file and can be read. It streams file content rather than loading whole files into memory.
+
+The helper must run immediately after `stop_and_parse` and before the consuming workflow stores or acts on the records. If it is delayed, the digest may describe post-capture user or unrelated-process modification rather than installer output; consumers must therefore treat it as capture evidence, not proof. A missing key means no hash evidence is available (for example because the file was renamed away, deleted, absent, a directory, a symlink, or unreadable) and reconciliation must use the conservative existence/identity fallback. WC-51 trace normalization retains this exact metadata key, and shared normalized-trace validation rejects values that are not canonical lowercase SHA-256 hex.
 
 ## Lifecycle and re-entrancy
 
@@ -39,15 +46,16 @@ Validated on Windows Server 2022 x64 with `wcleaner-capture-probe`, which starts
 Normal run:
 
 - completeness `complete`, zero lost events/buffers;
-- 668 parsed events, 5 scoped records, 861,643 XML bytes;
-- one `CreateNewFile` create, two correlated `Write` modifications, one `RenamePath` rename with source identity, and one `DeletePath` delete;
-- all 5 records had `unique-process-instance` attribution with process id, sequence number, exact start/end times, image path/identity, and parent process evidence.
+- 488 parsed events, 7 scoped records, 627,547 XML bytes;
+- two `CreateNewFile` creates, three correlated `Write` modifications, one `RenamePath` rename with source identity, and one `DeletePath` delete;
+- one remaining created file carried `post_capture_file_sha256` `ef8bfbff5b29225933d6110db9255f052cc8a57d4178abaa669517b5fae97043`, matching the SHA-256 of the probe's persistent content; the renamed-away create and deleted rename destination correctly had no hash;
+- all 7 records had `unique-process-instance` attribution with process id, sequence number, exact start/end times, image path/identity, and parent process evidence.
 
 Cancellation run:
 
 - cancellation was written after child operations while the capture was still active;
 - completeness remained `cancelled` and session state remained `cancelled` after stop/export;
-- 630 parsed events and 5 scoped records were still available as evidence, but the capture cannot be mistaken for a complete successful capture.
+- 654 parsed events and 7 scoped records were still available as evidence, including one post-capture hash, but the capture cannot be mistaken for a complete successful capture.
 
 ## Current limits
 

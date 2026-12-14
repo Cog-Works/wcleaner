@@ -75,6 +75,7 @@ pub fn captured_change_records(
                     .and_then(normalized_capture_system_time),
                 source_normalized_path: rename_source.as_deref().map(normalize_path_identity),
                 attribution: process_instances.attribution(event),
+                metadata: BTreeMap::new(),
             });
         } else if event.provider == KERNEL_REGISTRY_PROVIDER {
             if event.status != Some(0) {
@@ -118,6 +119,7 @@ pub fn captured_change_records(
                     .and_then(normalized_capture_system_time),
                 source_normalized_path: None,
                 attribution: process_instances.attribution(event),
+                metadata: BTreeMap::new(),
             });
         }
     }
