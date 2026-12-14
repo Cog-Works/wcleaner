@@ -2988,7 +2988,7 @@ fn apply_staged_update(
                 result
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
+                    .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
                     .unwrap_or(0)
             };
             let (root_mod, root_acc) = match &root_meta {
@@ -3077,7 +3077,7 @@ fn apply_staged_update(
                                     result
                                         .ok()
                                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_secs())
+                                        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
                                         .unwrap_or(0)
                                 };
                                 let (mod_t, acc_t) = match &dir_meta {
@@ -3212,8 +3212,8 @@ fn apply_staged_update(
                         "path": rel_dir,
                         "dir": true,
                         "attributes": attrs,
-                        "modified_epoch": mod_t,
-                        "accessed_epoch": acc_t,
+                        "modified_ns": mod_t,
+                        "accessed_ns": acc_t,
                     });
                     if let Some(sd_hex) = sd {
                         entry["security_descriptor"] = serde_json::json!(sd_hex);
@@ -3336,7 +3336,15 @@ fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<
             .unwrap_or_else(|| "journal".into()),
         std::process::id()
     ));
-    std::fs::write(&tmp, contents)?;
+    // Power-loss durability: the payload must reach stable storage before
+    // the rename, not merely the OS cache. sync_all is the fsync equivalent;
+    // without it a crash after rename can expose a zero-length journal.
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        use std::io::Write as _;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+    }
     std::fs::rename(&tmp, path)
 }
 
@@ -4101,6 +4109,64 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             if !target.is_dir() {
                 continue;
             }
+            // Ordering is significant: timestamps first, then security
+            // descriptor, attributes last. Applying read-only before opening
+            // the timestamp handle would deny the write; applying anything
+            // after timestamps is safe because attribute/SD mutation does not
+            // perturb directory timestamps.
+            let mod_ns = entry
+                .get("modified_ns")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    entry.get("modified_epoch")
+                        .and_then(|v| v.as_u64())
+                        .map(|s| s.saturating_mul(1_000_000_000))
+                })
+                .unwrap_or(0);
+            let acc_ns = entry
+                .get("accessed_ns")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    entry.get("accessed_epoch")
+                        .and_then(|v| v.as_u64())
+                        .map(|s| s.saturating_mul(1_000_000_000))
+                })
+                .unwrap_or(0);
+            if mod_ns > 0 || acc_ns > 0 {
+                // Overflow-proof conversion: corrupt huge values must never
+                // panic recovery; they are malformed metadata.
+                let to_time = |ns: u64| {
+                    std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns))
+                };
+                match (to_time(mod_ns), to_time(acc_ns)) {
+                    (Some(mod_t), Some(acc_t)) => {
+                        let times = std::fs::FileTimes::new()
+                            .set_modified(mod_t)
+                            .set_accessed(acc_t);
+                        // Directories only open for metadata mutation with
+                        // FILE_FLAG_BACKUP_SEMANTICS; failures are fail-closed,
+                        // never ignored.
+                        use std::os::windows::fs::OpenOptionsExt as _;
+                        let file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .custom_flags(0x02000000)
+                            .open(&target)
+                            .map_err(|error| {
+                                operational_trace_error(format!(
+                                    "directory timestamp handle for {} failed: {error}",
+                                    target.display()
+                                ))
+                            })?;
+                        file.set_times(times).map_err(|error| {
+                            operational_trace_error(format!(
+                                "directory timestamp restore for {} failed: {error}",
+                                target.display()
+                            ))
+                        })?;
+                    }
+                    _ => restore_acl_failures += 1,
+                }
+            }
             if let Some(sd_hex) = entry.get("security_descriptor").and_then(|v| v.as_str()) {
                 match decode_security_descriptor_hex(sd_hex) {
                     Some(sd_bytes) => {
@@ -4122,29 +4188,6 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                         target.display()
                     ))
                 })?;
-            }
-            let mod_t = entry
-                .get("modified_epoch")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let acc_t = entry
-                .get("accessed_epoch")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if mod_t > 0 || acc_t > 0 {
-                let times = std::fs::FileTimes::new()
-                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mod_t))
-                    .set_accessed(std::time::UNIX_EPOCH + std::time::Duration::from_secs(acc_t));
-                // Directories only open for metadata mutation with
-                // FILE_FLAG_BACKUP_SEMANTICS; a plain write open fails.
-                use std::os::windows::fs::OpenOptionsExt as _;
-                if let Ok(file) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(0x02000000)
-                    .open(&target)
-                {
-                    let _ = file.set_times(times);
-                }
             }
         }
         // Final completeness verification: every manifest file must exist as a
@@ -4237,7 +4280,10 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         } else {
             "restore_partially_deferred"
         };
-        let typed_outcome = if acl_malformed > 0 && deferred.is_empty() {
+        // Both degradation classes type the outcome: uncapturable descriptors
+        // are a fidelity limitation the operator must see in the machine-
+        // readable result, not only in a warning string.
+        let typed_outcome = if (acl_malformed > 0 || acl_uncaptured > 0) && deferred.is_empty() {
             "restored_with_warnings"
         } else {
             base_outcome
@@ -4257,18 +4303,26 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     "acl_malformed": acl_malformed,
                     "files_restored": restored,
                 });
-                if let Ok(mut file) = std::fs::OpenOptions::new()
+                // Fail-closed: an audit that cannot be written means the
+                // degradation record would vanish with the journal. Refuse
+                // before deletion so the journal survives for retry.
+                let mut file = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(parent.join("recovery-audit.log"))
-                {
-                    use std::io::Write as _;
-                    let _ = writeln!(
-                        file,
-                        "{}",
-                        serde_json::to_string(&audit).unwrap_or_default()
-                    );
-                }
+                    .map_err(|error| {
+                        operational_trace_error(format!(
+                            "recovery audit write failed: {error}; journal retained",
+                        ))
+                    })?;
+                use std::io::Write as _;
+                writeln!(file, "{}", serde_json::to_string(&audit).unwrap_or_default()).map_err(
+                    |error| {
+                        operational_trace_error(format!(
+                            "recovery audit append failed: {error}; journal retained",
+                        ))
+                    },
+                )?;
             }
         }
         return Ok(serde_json::json!({
@@ -4696,14 +4750,21 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             // steps are fail-closed: write or delete errors are reported.
             let mut completed = journal.clone();
             completed["state"] = serde_json::json!("upgrade_completed");
-            atomic_write_file(&journal_path, &serde_json::to_string_pretty(&completed)?).map_err(
-                |error| {
+            let completed_text = serde_json::to_string_pretty(&completed)?;
+            if atomic_write_file(&journal_path, &completed_text).is_err() {
+                // Fallback ordering contract: when the atomic replace fails
+                // (for example a scanner holds the journal open without delete
+                // sharing), the completion marker must still land. An in-place
+                // write succeeds under read/write sharing where a replace cannot;
+                // the tiny crash window is the price of never stranding a
+                // completed upgrade in the interrupted state.
+                std::fs::write(&journal_path, &completed_text).map_err(|error| {
                     operational_trace_error(format!(
                         "completion marker write failed for {}: {error}",
                         journal_path.display()
                     ))
-                },
-            )?;
+                })?;
+            }
             std::fs::remove_file(&journal_path).map_err(|error| {
                 operational_trace_error(format!(
                     "journal deletion after completion failed for {}: {error}",
