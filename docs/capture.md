@@ -14,6 +14,8 @@ The crate exposes four groups of functionality:
 
 `CapturedChangeRecord` values contain normalized target identity, raw provider task/event-id evidence, operation classification, optional rename source identity, normalized event time, free-form metadata, and attribution evidence. Kernel registry tracerpt events normally leave `Task` numeric, so the parser uses the rendered opcode name (`OpenKey`, `SetValueKey`, and similar) as provider-task evidence when the task text is absent or zero. Registry mutation paths are resolved conservatively from explicit `KeyName` data when present, otherwise through successful open/create `KeyObject`/`BaseObject` handle identity observed in the same trace. Relative opens are resolved only when the base object already has a resolved path, and object-to-path identity is dropped when the observed open-handle count returns to zero so a later object-address reuse is not guessed. Mutations whose key object was opened before tracing, was never resolved, or was already closed are omitted rather than guessed. Attribution includes the executing process id plus, only when exactly one observed process lifetime matches, the process sequence number, image path, normalized image identity, exact process start/end times, parent process evidence, and process token elevation type/elevated-state evidence when tracerpt exposes it. Ambiguous, missing, or outside-lifetime evidence is represented explicitly by `CaptureInstanceCorrelation` instead of guessing. When both sides of a parent-child process-start boundary expose token elevation evidence and it differs, the parent chain is treated as unresolved: process-tree inclusion must not cross an observed privilege boundary, and recursive process exclusions must not silently cross it either. Exact parent process-sequence evidence takes precedence over reused-PID lifetime matching, so a token-incompatible exact parent cannot be bypassed by substituting an older compatible instance of the same PID. Missing token evidence is preserved as absent data rather than treated as proof either way.
 
+Pathless file write/rename correlation prefers a uniquely observed file-key path over a reusable file-object address. `NameDelete` events remove only the deleted link/name from file-key identity, so a rename does not make the pre- and post-rename names permanently ambiguous; multiple surviving names (for example hard links) remain ambiguous unless handle-specific file-object evidence disambiguates the open path. File-object mapping is a fallback because object addresses can be reused and object close events are intentionally not collected for noise reduction.
+
 Registry operation classification is deliberately asymmetric. A successful `CreateKey` event with new-key disposition (`1`) is key `Create`; an opened-existing disposition is not creation. `SetValueKey` is normally `Modify` because the event does not prove whether that value existed before capture. The one conservative exception is exact lifetime evidence: when the containing key, or an ancestor of it, was verifiably created earlier in the same capture, values written beneath it could not have pre-existed the capture and are classified as `Create`. Observed deletion of that created key or an ancestor removes the inference unless a later captured create re-establishes it; an unresolved delete-key event conservatively invalidates all currently inferred key creations because capture cannot prove which key was removed. All other value writes remain `Modify` and require review/revalidation.
 
 No record is an executable instruction. File paths, registry paths, value names, image paths, and parent relationships are serialized data only.
@@ -80,36 +82,36 @@ Validated on Windows Server 2022 x64 with `wcleaner-capture-probe`, which starts
 Normal run:
 
 - completeness `complete`, zero lost events/buffers;
-- 89 parsed events, 6 scoped records, 124,253 XML bytes;
-- two `CreateNewFile` creates, two correlated `Write` modifications, one `RenamePath` rename with source identity, and one `DeletePath` delete;
+- 90 parsed events, 7 scoped records, 125,420 XML bytes;
+- two `CreateNewFile` creates, three correlated `Write` modifications, one `RenamePath` rename with source identity, and one `DeletePath` delete;
 - one remaining created file carried `post_capture_file_sha256` `ef8bfbff5b29225933d6110db9255f052cc8a57d4178abaa669517b5fae97043`, matching the SHA-256 of the probe's persistent content; the renamed-away create and deleted rename destination correctly had no hash;
-- all 6 records had `unique-process-instance` attribution with process id, sequence number, exact start/end times, image path/identity, and parent process evidence.
+- all 7 records had `unique-process-instance` attribution with process id, sequence number, exact start/end times, image path/identity, and parent process evidence.
 
 Cancellation run:
 
 - cancellation was written after child operations while the capture was still active;
 - completeness remained `cancelled` and session state remained `cancelled` after stop/export;
-- 113 parsed events and 6 scoped records were still available as evidence, including one post-capture hash, but the capture cannot be mistaken for a complete successful capture.
+- 115 parsed events and 7 scoped records were still available as evidence, including one post-capture hash, but the capture cannot be mistaken for a complete successful capture.
 
 Before provider minimization, post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both real probe modes successfully: the normal run finalized as `complete` with zero lost events/buffers, 606 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions; the cancellation run remained `cancelled` with zero lost events/buffers, 734 parsed events, 7 scoped records, 1 post-capture hash, and zero pause exclusions.
 
 Monitor-exclusion validation on Windows Server 2022 x64 used a real ETW probe with the production default buffering policy and three synthetic subtrees:
 
-- completeness `complete`, zero lost events/buffers, status `finalized`, 1,001 parsed events, and 1,432,378 XML bytes;
-- before filtering there were 17 scoped-target records: 6 beneath `process-excluded` from a nested `powershell.exe -> wcleaner-capture-probe.exe` writer chain, 2 beneath the `path-excluded` file, 6 beneath the `included` control subtree, and 3 directory-root creates;
-- excluding filename `powershell.exe` plus the `path-excluded` file root removed exactly 9 records: the 6 nested-writer operations, the 2 operations on the excluded file, and the excluded directory-root record itself;
-- all 6 included control file operations plus the included directory root remained, including one post-capture hash;
+- completeness `complete`, zero lost events/buffers, status `finalized`, 986 parsed events, and 1,412,642 XML bytes;
+- before filtering there were 19 scoped-target records: 7 beneath `process-excluded` from a nested `powershell.exe -> wcleaner-capture-probe.exe` writer chain, 2 beneath the `path-excluded` file, 7 beneath the `included` control subtree, and 3 directory-root creates;
+- excluding filename `powershell.exe` plus the `path-excluded` file root removed exactly 10 records: the 7 nested-writer operations, the 2 operations on the excluded file, and the excluded directory-root record itself;
+- all 7 included control file operations plus the included directory root remained, including one post-capture hash;
 - the pre-created `process-excluded` directory record survived because it was created by the unexcluded parent before the excluded process started, confirming that process exclusion is evidence-based rather than a disguised path filter.
 
 Unit evidence additionally covers file/registry sibling-prefix boundaries, exact process image paths, recursive descendant exclusion, and conservative retention of unattributed records.
 
 Process-scope validation on Windows Server 2022 x64 used a real ETW probe with the production default buffering policy in which `powershell.exe` spawned a probe process that spawned the actual writer beneath `process-scope`, while an unrelated writer concurrently wrote 80 distinct files beneath `outside-scope`:
 
-- completeness `complete`, zero lost events/buffers, 2,078 parsed events, and five observed process instances all carrying token evidence;
+- completeness `complete`, zero lost events/buffers, 2,045 parsed events, and five observed process instances all carrying token evidence;
 - raw process evidence confirmed the exact nested `powershell.exe -> probe supervisor -> writer` chain, and the unrelated writer overlapped the nested writer's lifetime;
-- before process-scope filtering there were 328 scoped-target records: 6 nested-writer lifecycle records beneath `process-scope` and 322 unrelated records beneath `outside-scope` (the noise writer's rapid create/write/rename/delete lifecycle plus its persistent file);
-- process-tree scope rooted at the observed `powershell.exe` process retained exactly the 6 nested-writer records and removed all 322 unrelated concurrent-write records;
-- process-only scope rooted at the same process retained zero records because PowerShell itself did not directly write the files, confirming that descendant operations are not accidentally included in process-only mode;
+- before process-scope filtering there were 409 scoped-target records: 7 nested-writer lifecycle records beneath `process-scope` and 402 unrelated records beneath `outside-scope` (the noise writer's rapid create/two-write/rename/delete lifecycle plus its persistent file);
+- process-tree scope rooted at the observed `powershell.exe` process retained exactly the 7 nested-writer records and removed all 402 unrelated concurrent-write records;
+- process-only scope rooted at the same process retained zero records and excluded all 409 because PowerShell itself did not directly write the files, confirming that descendant operations are not accidentally included in process-only mode;
 - root resolution was `resolved` with exactly one observed root process instance.
 
 This probe validates nested process-tree membership, rapid operation capture under concurrent unrelated-write load, and unrelated-write exclusion at this synthetic scale. It is not a large real-installer throughput benchmark; broader scale/loss measurement remains required.
@@ -118,7 +120,7 @@ Unit evidence additionally covers root-only versus tree inclusion, no-observed-r
 
 Production-buffer validation before keyword minimization on Windows Server 2022 x64 used the product `trace capture-run` path with file/process/registry providers and a synthetic installer that remained alive for about eight seconds after writing. Live `logman` inspection showed the active session using 128 KiB buffers; the completed capture had zero lost events/buffers across 59,740 system-wide events and produced the expected 7 scoped records with 2 post-capture hashes. A separate approximately fifteen-second variant reached 187,764,433 tracerpt XML bytes and correctly failed closed at the configured 134,217,728-byte XML resource limit. Together these probes showed that buffering reduced loss in the measured workload but did not remove the need for provider/scope minimization, bounded capture duration, and XML/ETL resource limits.
 
-Provider-minimization validation on the same platform repeated the approximately fifteen-second product capture with live `logman` inspection confirming file `0x1e90`, process `0x10`, registry `0x7301`, and 128 KiB buffers. The capture completed with zero lost events/buffers across 18,028 system-wide events and still produced the expected 7 scoped records with 2 post-capture hashes instead of exceeding the XML resource limit. A quick mixed file+HKCU capture completed zero-loss with 680 events, 5 automatic file records, 2 review registry records, and 2 hashes. In the production-default probes above, keyword minimization reduced the normal probe from 587 to 89 parsed events and the concurrent process-scope probe from 12,268 to 2,078 parsed events while preserving the same record-level outcomes. These are paired implementation-validation data points on one VM, not throughput guarantees.
+Provider-minimization validation on the same platform repeated the approximately fifteen-second product capture with live `logman` inspection confirming file `0x1e90`, process `0x10`, registry `0x7301`, and 128 KiB buffers. The capture completed with zero lost events/buffers across 18,028 system-wide events and still produced the expected 7 scoped records with 2 post-capture hashes instead of exceeding the XML resource limit. A quick mixed file+HKCU capture completed zero-loss with 680 events, 5 automatic file records, 2 review registry records, and 2 hashes. In the production-default probes above, keyword minimization reduced the normal probe from 587 to 90 parsed events and the concurrent process-scope probe from 12,268 to 2,045 parsed events; subsequent file-key lifecycle correlation then recovered the second rapid write modification as well, so these runs capture the full expected synthetic event-level lifecycle. These are paired implementation-validation data points on one VM, not throughput guarantees.
 
 Pause/resume validation on Windows Server 2022 x64 used a synchronized child process whose lifetime began before the pause and continued after resume:
 
@@ -132,7 +134,7 @@ Pause/resume validation on Windows Server 2022 x64 used a synchronized child pro
 ## Current limits
 
 - The crate does not consolidate repeated write events; consumers receive event-level records with stable event indexes and must consolidate according to their workflow.
-- Rename/write source correlation uses observed file-object/file-key identity and intentionally omits ambiguous hard-link cases.
+- Rename/write source correlation prefers unique file-key identity, tracks `NameDelete` link removal, and uses file-object mapping only as fallback. Multiple surviving hard-link names, missing file-key evidence, and object-address reuse without fresh open evidence remain conservative correlation limits.
 - File operation classification is ETW evidence plus conservative task/event mapping. Namespace-cache `NameCreate`/`NameDelete` events are not treated as authoritative file creation/deletion by themselves.
 - Registry parsing and records are implemented, but live registry mutation recall has not been validated on the developer machine because real registry mutation tests require a disposable VM.
 - Volume normalization maps DOS drive devices such as `\Device\HarddiskVolumeN` to drive-qualified identities where Windows exposes the mapping. File scope and exclusion roots are canonicalized through their longest existing ancestor before identity comparison, so Windows 8.3 short-name forms such as `ADMINI~1` and long forms such as `Administrator` compare as the same directory even when the captured leaf no longer exists. Unmapped devices, mount points, removable-media edge cases, and short aliases inside components that never existed during conversion require additional VM qualification.

@@ -184,10 +184,19 @@ fn captured_change_records_with_process_instances(
                 names_by_file_object.insert(file_object.clone(), file_name.clone());
             }
             if let (Some(file_key), Some(file_name)) = (&event.file_key, &event.file_name) {
-                names_by_file_key
-                    .entry(file_key.clone())
-                    .or_default()
-                    .insert(file_name.clone());
+                if event.task == "NameDelete" {
+                    if let Some(names) = names_by_file_key.get_mut(file_key) {
+                        names.remove(file_name);
+                        if names.is_empty() {
+                            names_by_file_key.remove(file_key);
+                        }
+                    }
+                } else {
+                    names_by_file_key
+                        .entry(file_key.clone())
+                        .or_default()
+                        .insert(file_name.clone());
+                }
             }
 
             let Some(operation) = file_operation(event) else {
@@ -327,16 +336,16 @@ fn correlated_kernel_file_name(
     names_by_file_key: &BTreeMap<String, BTreeSet<String>>,
 ) -> Option<String> {
     event
-        .file_object
+        .file_key
         .as_deref()
-        .and_then(|file_object| names_by_file_object.get(file_object))
+        .and_then(|file_key| names_by_file_key.get(file_key))
+        .filter(|names| names.len() == 1)
+        .and_then(|names| names.iter().next())
         .or_else(|| {
             event
-                .file_key
+                .file_object
                 .as_deref()
-                .and_then(|file_key| names_by_file_key.get(file_key))
-                .filter(|names| names.len() == 1)
-                .and_then(|names| names.iter().next())
+                .and_then(|file_object| names_by_file_object.get(file_object))
         })
         .cloned()
 }
@@ -640,6 +649,138 @@ mod tests {
         assert_eq!(
             records[0].source_normalized_path.as_deref(),
             Some(r"c:\fixture\before.txt")
+        );
+    }
+
+    #[test]
+    fn pathless_write_prefers_unique_file_key_over_reused_file_object() {
+        let events = vec![
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 12,
+                task: "Create".into(),
+                file_name: Some(r"C:\Fixture\stale-object.txt".into()),
+                file_object: Some("obj".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 10,
+                task: "NameCreate".into(),
+                file_name: Some(r"C:\Fixture\stable-key.txt".into()),
+                file_key: Some("key".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 16,
+                task: "Write".into(),
+                file_object: Some("obj".into()),
+                file_key: Some("key".into()),
+                ..CaptureEvent::default()
+            },
+        ];
+        let records = captured_change_records(&events, &CaptureRecordScope::default());
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].target,
+            CapturedTarget::File {
+                normalized_path: r"c:\fixture\stable-key.txt".into(),
+                scoped_relative_path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn file_key_name_delete_allows_post_rename_write_identity() {
+        let events = vec![
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 10,
+                task: "NameCreate".into(),
+                file_name: Some(r"C:\Fixtureefore.txt".into()),
+                file_key: Some("key".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 11,
+                task: "NameDelete".into(),
+                file_name: Some(r"C:\Fixtureefore.txt".into()),
+                file_key: Some("key".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 10,
+                task: "NameCreate".into(),
+                file_name: Some(r"C:\Fixture\after.txt".into()),
+                file_key: Some("key".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 16,
+                task: "Write".into(),
+                file_key: Some("key".into()),
+                ..CaptureEvent::default()
+            },
+        ];
+        let records = captured_change_records(&events, &CaptureRecordScope::default());
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].target,
+            CapturedTarget::File {
+                normalized_path: r"c:\fixture\after.txt".into(),
+                scoped_relative_path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn pathless_write_falls_back_to_file_object_when_file_key_is_ambiguous() {
+        let events = vec![
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 10,
+                task: "NameCreate".into(),
+                file_name: Some(r"C:\Fixture\hardlink-a.txt".into()),
+                file_key: Some("key".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 10,
+                task: "NameCreate".into(),
+                file_name: Some(r"C:\Fixture\hardlink-b.txt".into()),
+                file_key: Some("key".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 12,
+                task: "Create".into(),
+                file_name: Some(r"C:\Fixture\hardlink-a.txt".into()),
+                file_object: Some("obj".into()),
+                ..CaptureEvent::default()
+            },
+            CaptureEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 16,
+                task: "Write".into(),
+                file_object: Some("obj".into()),
+                file_key: Some("key".into()),
+                ..CaptureEvent::default()
+            },
+        ];
+        let records = captured_change_records(&events, &CaptureRecordScope::default());
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].target,
+            CapturedTarget::File {
+                normalized_path: r"c:\fixture\hardlink-a.txt".into(),
+                scoped_relative_path: None,
+            }
         );
     }
 
