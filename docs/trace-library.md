@@ -12,6 +12,7 @@
   - safe portable log identifiers;
   - non-empty bounded display names;
   - strictly increasing unique record sequences;
+  - portable target shape, including Windows reserved device names, alternate-stream colons, control characters, trailing dot/space components, overlong file/registry components, and root-only or empty-component registry keys;
   - canonical lowercase SHA-256 before-state digests; sorted unique review reasons with objective shared-resource/ownership/before-state/rename target-type and file-shape evidence consistency and exact automatic/review/blocked disposition consistency and replay summaries that exactly match record dispositions;
   - scoped portable file paths with no unmapped scope, absolute path, drive component, backslash, empty component, or parent traversal; nested relative paths use forward slashes, an exact `.` represents the scoped root itself, embedded `.` components remain rejected, and placeholders must be symbolic angle-bracketed labels rather than path-like text;
   - portable registry roots limited to `HKCU`, `HKLM`, or user-SID-redacted `HKU` forms;

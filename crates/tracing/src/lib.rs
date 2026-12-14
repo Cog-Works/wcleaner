@@ -497,9 +497,9 @@ fn validate_normalized_target(target: &NormalizedTarget) -> Result<(), TraceVali
             ..
         } => {
             validate_registry_key(key_path)?;
-            if value_name.len() > 512 {
+            if value_name.len() > 512 || value_name.chars().any(char::is_control) {
                 return Err(TraceValidationError::InvalidNormalizedTrace(
-                    "registry value name is too long".into(),
+                    "registry value name is too long or contains control characters".into(),
                 ));
             }
             Ok(())
@@ -531,36 +531,93 @@ fn validate_scoped_path(path: &ScopedPath) -> Result<(), TraceValidationError> {
     if !valid_path_placeholder(&path.placeholder)
         || matches!(path.scope, TracePathScope::Unmapped)
         || path.relative_path.trim().is_empty()
+        || path.relative_path.chars().count() > 4_096
+        || path.relative_path.chars().any(|character| {
+            character.is_control() || matches!(character, '<' | '>' | '"' | '|' | '?' | '*' | ':')
+        })
         || path.relative_path.starts_with('/')
-        || path.relative_path.contains('\\')
+        || path.relative_path.contains(char::from(92))
         || (!is_root
             && path
                 .relative_path
                 .split('/')
-                .any(|component| component.is_empty() || component == "." || component == ".."))
-        || path.relative_path.as_bytes().get(1) == Some(&b':')
+                .any(invalid_portable_file_component))
     {
         return Err(invalid());
     }
     Ok(())
 }
 
+fn invalid_portable_file_component(component: &str) -> bool {
+    if component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.encode_utf16().count() > 255
+        || component.ends_with(['.', ' '])
+    {
+        return true;
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    let stem = stem.to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_registry_key(key_path: &str) -> Result<(), TraceValidationError> {
+    let invalid = || {
+        TraceValidationError::InvalidNormalizedTrace(
+            "registry trace target is outside supported portable registry roots".into(),
+        )
+    };
+    if key_path.trim().is_empty()
+        || key_path.chars().count() > 2_048
+        || key_path.chars().any(char::is_control)
+    {
+        return Err(invalid());
+    }
     let normalized = key_path.replace('/', "\\").to_uppercase();
-    let valid_root = [
+    let remainder = [
         "HKCU\\",
         "HKLM\\",
         "HKEY_CURRENT_USER\\",
         "HKEY_LOCAL_MACHINE\\",
-        "HKU\\<USERSID>\\",
-        "HKEY_USERS\\<USERSID>\\",
+        r"HKU\<USERSID>\",
+        r"HKEY_USERS\<USERSID>\",
     ]
     .iter()
-    .any(|prefix| normalized.starts_with(prefix));
-    if !valid_root || normalized.split('\\').any(|component| component == "..") {
-        return Err(TraceValidationError::InvalidNormalizedTrace(
-            "registry trace target is outside supported portable registry roots".into(),
-        ));
+    .find_map(|prefix| normalized.strip_prefix(prefix));
+    let Some(remainder) = remainder else {
+        return Err(invalid());
+    };
+    if remainder.is_empty()
+        || normalized.split(char::from(92)).any(|component| {
+            component.is_empty() || component == ".." || component.encode_utf16().count() > 255
+        })
+    {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -1163,6 +1220,70 @@ mod tests {
             validate_normalized_trace(&unredacted, 100_000),
             Err(TraceValidationError::InvalidNormalizedTrace(_))
         ));
+    }
+
+    #[test]
+    fn shared_validation_rejects_malformed_portable_targets() {
+        let input = capture(vec![file_record(
+            1,
+            TraceOperation::Create,
+            Some(TraceBeforeState::Absent),
+        )]);
+        let normalized = normalize_trace(&input).unwrap();
+        validate_normalized_trace(&normalized, 100_000).unwrap();
+
+        for relative_path in [
+            "Fixture/CON".to_string(),
+            "Fixture/con.txt".to_string(),
+            "Fixture/NUL".to_string(),
+            "Fixture/file.txt:stream".to_string(),
+            "Fixture/trailing.".to_string(),
+            "Fixture/trailing ".to_string(),
+            format!("Fixture/control{}.txt", '\u{7}'),
+            format!("Fixture/{}", "a".repeat(256)),
+        ] {
+            let mut malformed = normalized.clone();
+            let NormalizedTarget::File { path, .. } = &mut malformed.records[0].target else {
+                panic!("fixture target must be a file");
+            };
+            path.relative_path = relative_path;
+            assert!(
+                matches!(
+                    validate_normalized_trace(&malformed, 100_000),
+                    Err(TraceValidationError::InvalidNormalizedTrace(_))
+                ),
+                "malformed portable file path was accepted"
+            );
+        }
+
+        let long_key_component = format!(r"HKCU\{}", "a".repeat(256));
+        for key_path in [
+            r"HKCU\".to_string(),
+            format!("HKCU{}{}Software", char::from(92), char::from(92)),
+            r"HKCU\Software\..".to_string(),
+            format!(r"HKCU\Software\{}", '\u{7}'),
+            long_key_component,
+        ] {
+            let mut malformed = normalized.clone();
+            malformed.records[0].target = NormalizedTarget::RegistryKey {
+                key_path,
+                view: RegistryView::X64,
+            };
+            assert!(
+                matches!(
+                    validate_normalized_trace(&malformed, 100_000),
+                    Err(TraceValidationError::InvalidNormalizedTrace(_))
+                ),
+                "malformed portable registry key was accepted"
+            );
+        }
+
+        let mut valid_registry = normalized.clone();
+        valid_registry.records[0].target = NormalizedTarget::RegistryKey {
+            key_path: r"HKCU\Software\Fixture".into(),
+            view: RegistryView::X64,
+        };
+        validate_normalized_trace(&valid_registry, 100_000).unwrap();
     }
 
     #[test]
