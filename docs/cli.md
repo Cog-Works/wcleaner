@@ -151,15 +151,23 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
 - Mode selection: `--mode custom --select 1` removed only the selected record
   (unselected file, directory, and registry targets survived); custom without
   `--select` exits 4. `--mode advanced` completed the remaining automatic and
-  review-flagged `Create` records. Default `complete` mode executes only
-  `Automatic` records. `Modify`/`Delete`/`Rename` records of pre-existing state
-  are never executed in any mode.
+  review-flagged `Create` records — except shared-resource records: broad
+  mode consent is not item-specific ownership evidence, so `shared_resource`
+  or `SharedModification` records stay review-only in every mode and execute
+  only through exact per-record custom `--select`. Default `complete` mode
+  executes only `Automatic` records. `Modify`/`Delete`/`Rename` records of
+  pre-existing state are never executed in any mode. Regression matrix on a
+  fixture with automatic, shared-review, and low-confidence-review creates:
+  complete executed 1 (both review records survived), advanced executed 2
+  (the non-shared low-confidence create executed while the shared resource
+  survived), custom `--select` removed only the explicitly selected record.
 
 - Reconciliation of later modifications (before any mutation): a file whose
   content no longer matches its capture-time `post_capture_file_sha256`
   metadata is treated as user-modified and moved to review, never deleted;
-  a traced directory containing files the trace never recorded creating is
-  moved to review with examples rather than deleting unknown user data.
+  a traced directory containing files the trace never recorded creating —
+  or files reconciled as user-modified — is itself moved to review with
+  examples rather than deleting protected data through recursion.
   Records without hash evidence use existence/identity revalidation only — a
   documented conservative limitation. Verified live: an exact-content file was
   deleted, a byte-modified file survived with `content_changed_since_capture`,
@@ -246,6 +254,7 @@ preserving all 6 records of a captured log.
 `trace capture-run --log-id <id> --display-name <name> --scope-root <dir>
 [--registry-scope <hive\path>] [--product-id <id>] [--exclude-file-root <dir>]
 [--exclude-registry-root <hive\path>] [--exclude-process-name <name>]
+[--scope-process-pid <pid>] [--scope-include-descendants]
 --installer <exe> [args...]`
 starts a journaled ETW capture session, launches the installer, waits for it,
 stops and parses the capture, converts scoped records into a validated
@@ -263,6 +272,12 @@ Conversion honesty rules:
   hive forms are canonicalized to portable `HKEY_USERS`/SID-redacted form.
 - Rename destinations convert to created artifacts (correct for uninstall);
   the source path is kept as metadata evidence.
+- Exclusions and process scoping are conversion-time filtering only: raw
+  capture artifacts remain system-wide. `--scope-process-pid` restricts
+  converted records to the installer process tree with fail-closed root
+  resolution — an unobserved start or reused pid yields zero scoped records
+  with explicit reasons in the output rather than attribution guesses, and
+  parent-child inference never crosses an observed token privilege boundary.
 - Capture completeness propagates: incomplete/cancelled captures mark every
   record for review through the normalization pipeline. Pause gaps are explicit:
   output reports `paused_events_excluded` and conversion notes when pause
