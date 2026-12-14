@@ -3298,25 +3298,38 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         let mut boot_scheduled: Vec<String> = Vec::new();
         let mut boot_deletions_scheduled: Vec<String> = Vec::new();
         let mut boot_schedule_failures: Vec<String> = Vec::new();
-        let mut deferred: Vec<String> = journal
+        // Deferred entries are typed: replacement entries complete when the
+        // target matches the snapshot bytes; deletion entries complete when the
+        // target is absent (link-aware: symlink_metadata, never target-following).
+        // Legacy flat strings are replacement entries.
+        let mut deferred: Vec<(String, String)> = journal
             .get("deferred_locked_files")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .filter_map(|v| {
+                        if let Some(path) = v.as_str() {
+                            Some((path.to_string(), "replace".to_string()))
+                        } else {
+                            let path = v.get("path").and_then(|p| p.as_str())?;
+                            let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("replace");
+                            Some((path.to_string(), kind.to_string()))
+                        }
+                    })
                     .collect()
             })
             .unwrap_or_default();
         let snapshot_root = std::path::PathBuf::from(snapshot);
-        // A deferred file completed by a previous boot replacement no longer
-        // differs from the snapshot; drop it so the journal can clear.
-        deferred.retain(|target| {
+        deferred.retain(|(target, kind)| {
+            if kind == "delete" {
+                return std::fs::symlink_metadata(std::path::Path::new(target)).is_ok();
+            }
             let target_path = std::path::Path::new(target);
             let rel = target_path
                 .strip_prefix(&install_dir)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            let snap_file = snapshot_root.join(rel.replace('/', "\\"));
+            let snap_file = snapshot_root.join(rel.replace("/", "\\"));
             match (std::fs::read(target_path), std::fs::read(&snap_file)) {
                 (Ok(current), Ok(expected)) => current != expected,
                 _ => true,
@@ -3328,7 +3341,10 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             let entries = std::fs::read_dir(&src_dir).map_err(|error| {
                 operational_trace_error(format!("rollback snapshot unreadable: {error}"))
             })?;
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    operational_trace_error(format!("restore traversal entry failed: {error}"))
+                })?;
                 let path = entry.path();
                 if path
                     .file_name()
@@ -3349,7 +3365,12 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 }
                 let target = dst_dir.join(entry.file_name());
                 if path.is_dir() {
-                    let _ = std::fs::create_dir_all(&target);
+                    std::fs::create_dir_all(&target).map_err(|error| {
+                        operational_trace_error(format!(
+                            "restore directory creation for {} failed: {error}",
+                            target.display()
+                        ))
+                    })?;
                     stack.push((path, target));
                 } else if path.is_file() {
                     match std::fs::copy(&path, &target) {
@@ -3368,7 +3389,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                     .and_then(|file| file.set_times(times));
                             }
                             restored += 1;
-                            deferred.retain(|d| d != &target.display().to_string());
+                            deferred.retain(|(d, _)| d != &target.display().to_string());
                         }
                         Err(error) => {
                             let is_running_image = std::env::current_exe()
@@ -3376,8 +3397,14 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 .map(|exe| exe == target)
                                 .unwrap_or(false);
                             if is_running_image {
-                                if !deferred.contains(&target.display().to_string()) {
-                                    deferred.push(target.display().to_string());
+                                if !deferred
+                                    .iter()
+                                    .any(|(d, _)| d == &target.display().to_string())
+                                {
+                                    deferred.push((
+                                        target.display().to_string(),
+                                        "replace".to_string(),
+                                    ));
                                 }
                                 // The canonical completion mechanism for a
                                 // locked running image: schedule the
@@ -3420,7 +3447,11 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 continue;
             }
             let link = install_dir.join(rel.replace("/", "\\"));
-            let needs_create = if link.exists() {
+            // Link-aware existence: a broken junction still exists as a link
+            // even when its target does not. exists()/is_dir() follow the
+            // target and report wrong answers for exactly those cases.
+            let link_present = std::fs::symlink_metadata(&link).is_ok();
+            let needs_create = if link_present {
                 match wcleaner_windows::reparse_point_target(&link) {
                     Ok((_, existing)) => existing != target_text,
                     Err(_) => true,
@@ -3429,12 +3460,38 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 true
             };
             if needs_create {
-                if link.exists() {
-                    let _ = std::fs::remove_dir_all(&link);
+                if link_present {
+                    // remove_dir on a reparse link removes only the link;
+                    // contents are never traversed. Failure is fail-closed:
+                    // a half-restored link must never pass silently.
+                    if let Err(error) = std::fs::remove_dir(&link) {
+                        return Err(operational_trace_error(format!(
+                            "reparse link removal for {} failed: {error}",
+                            link.display()
+                        )));
+                    }
                 }
                 let is_junction = reparse_kind == Some("junction");
-                if wcleaner_windows::create_reparse_link(&link, target_text, is_junction).is_ok() {
-                    reparse_restored += 1;
+                wcleaner_windows::create_reparse_link(&link, target_text, is_junction).map_err(
+                    |error| {
+                        operational_trace_error(format!(
+                            "reparse link creation for {} failed: {error}",
+                            link.display()
+                        ))
+                    },
+                )?;
+                // Post-create verification: the link must resolve to exactly
+                // the captured target before restore may report success.
+                match wcleaner_windows::reparse_point_target(&link) {
+                    Ok((_, verified)) if verified == target_text => {
+                        reparse_restored += 1;
+                    }
+                    other => {
+                        return Err(operational_trace_error(format!(
+                            "reparse link verification for {} failed: {other:?}",
+                            link.display()
+                        )));
+                    }
                 }
             }
         }
@@ -3510,8 +3567,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                     // (keeping the journal open) and removal is
                                     // scheduled at boot when possible.
                                     let display = path.display().to_string();
-                                    if !deferred.contains(&display) {
-                                        deferred.push(display.clone());
+                                    if !deferred.iter().any(|(d, _)| d == &display) {
+                                        deferred.push((display.clone(), "delete".to_string()));
                                     }
                                     match wcleaner_windows::schedule_boot_file_delete(&path) {
                                         Ok(()) => boot_deletions_scheduled.push(display),
@@ -3550,7 +3607,12 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         } else {
             let mut updated = journal.clone();
             updated["state"] = serde_json::json!("restore_deferred");
-            updated["deferred_locked_files"] = serde_json::json!(deferred.clone());
+            updated["deferred_locked_files"] = serde_json::json!(
+                deferred
+                    .iter()
+                    .map(|(path, kind)| serde_json::json!({"path": path, "kind": kind}))
+                    .collect::<Vec<_>>()
+            );
             updated["pending_boot_replacements"] = serde_json::json!(boot_scheduled.clone());
             updated["pending_boot_deletions"] = serde_json::json!(boot_deletions_scheduled.clone());
             let _ = std::fs::write(&journal_path, serde_json::to_string_pretty(&updated)?);
@@ -3559,7 +3621,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             "outcome": if deferred.is_empty() { "restored" } else { "restore_partially_deferred" },
             "files_restored": restored,
             "introduced_files_removed": removed_new,
-            "deferred_locked_files": deferred,
+            "deferred_locked_files": deferred.iter().map(|(path, kind)| format!("{kind}:{path}")).collect::<Vec<_>>(),
             "boot_replacements_scheduled": boot_scheduled,
             "boot_deletions_scheduled": boot_deletions_scheduled,
             "reparse_points_restored": reparse_restored,
