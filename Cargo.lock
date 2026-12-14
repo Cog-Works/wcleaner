@@ -4293,6 +4293,7 @@ name = "wcleaner-capture"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "fs2",
  "roxmltree",
  "serde",
  "serde_json",

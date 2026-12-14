@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fs2::FileExt as _;
+
 use crate::error::CaptureError;
 use crate::tracerpt::parse_tracerpt_xml_detailed;
 use crate::types::{
@@ -22,6 +24,7 @@ impl CaptureSession {
     pub fn start(config: CaptureSessionConfig) -> Result<Self, CaptureError> {
         validate_capture_config(&config)?;
         let state_path = capture_session_state_path(&config.etl_path);
+        let _state_lock = lock_capture_session_state(&state_path)?;
         if state_path.exists() || config.etl_path.exists() || config.xml_path.exists() {
             return Err(CaptureError::InvalidInput(
                 "capture paths already exist; choose fresh paths or reconcile the prior capture"
@@ -81,7 +84,7 @@ impl CaptureSession {
         let create_result = run_command("logman", &create_arg_refs);
         let _ = std::fs::remove_file(&providers_path);
         if let Err(error) = create_result {
-            let _ = cancel_capture_session_state(&state_path);
+            let _ = cancel_capture_session_state_unlocked(&state_path);
             return Err(error);
         }
         Ok(Self {
@@ -201,6 +204,14 @@ pub fn cancel_capture_session_state(path: &Path) -> Result<bool, CaptureError> {
     if !path.exists() {
         return Ok(false);
     }
+    let _state_lock = lock_capture_session_state(path)?;
+    cancel_capture_session_state_unlocked(path)
+}
+
+fn cancel_capture_session_state_unlocked(path: &Path) -> Result<bool, CaptureError> {
+    if !path.exists() {
+        return Ok(false);
+    }
     let mut state = read_capture_session_state(path)?;
     if state.status != CaptureSessionStatus::Active {
         return Ok(false);
@@ -211,6 +222,7 @@ pub fn cancel_capture_session_state(path: &Path) -> Result<bool, CaptureError> {
 }
 
 fn finalize_capture_session_state(path: &Path) -> Result<(), CaptureError> {
+    let _state_lock = lock_capture_session_state(path)?;
     let mut state = read_capture_session_state(path)?;
     if state.status != CaptureSessionStatus::Active {
         return Ok(());
@@ -230,11 +242,88 @@ fn write_capture_session_state(
     state: &CaptureSessionState,
 ) -> Result<(), CaptureError> {
     validate_capture_session_state(state)?;
-    if let Some(parent) = path.parent() {
+    write_atomic(path, &serde_json::to_vec_pretty(state)?)?;
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(state)?)?;
-    Ok(())
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("capture-session-state");
+    let temporary = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    std::fs::write(&temporary, bytes)?;
+    match replace_temporary_file(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let source = wide(temporary);
+    let destination = wide(path);
+    // SAFETY: both pointers reference null-terminated UTF-16 buffers that live for the call.
+    // Same-directory replacement uses the documented replace-existing and write-through flags.
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::rename(temporary, path)
+}
+
+fn lock_capture_session_state(path: &Path) -> Result<std::fs::File, CaptureError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(capture_session_state_lock_path(path))?;
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+fn capture_session_state_lock_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("capture-session-state");
+    path.with_file_name(format!("{file_name}.lock"))
 }
 
 fn validate_capture_session_state(state: &CaptureSessionState) -> Result<(), CaptureError> {
@@ -399,6 +488,50 @@ mod tests {
             inspect_capture_session_state(&state_path).unwrap(),
             CaptureSessionRecovery::CancelledDiscard
         );
+        assert!(capture_session_state_lock_path(&state_path).exists());
+        assert!(
+            !std::fs::read_dir(temporary.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-")),
+            "state replacement must not leave temporary journal files"
+        );
+    }
+
+    #[test]
+    fn concurrent_cancel_and_finalize_transitions_leave_valid_terminal_state() {
+        let temporary = tempfile::tempdir().unwrap();
+        let state_path = temporary.path().join("capture.session-state.json");
+        write_capture_session_state(
+            &state_path,
+            &CaptureSessionState {
+                schema_version: CAPTURE_SESSION_STATE_SCHEMA_VERSION,
+                session_name: "wc-test".into(),
+                owner_process_id: 1,
+                started_epoch_seconds: 1,
+                status: CaptureSessionStatus::Active,
+            },
+        )
+        .unwrap();
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let path = state_path.clone();
+            threads.push(std::thread::spawn(move || {
+                cancel_capture_session_state(&path).map(|_| ())
+            }));
+            let path = state_path.clone();
+            threads.push(std::thread::spawn(move || {
+                finalize_capture_session_state(&path)
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        let recovery = inspect_capture_session_state(&state_path).unwrap();
+        assert!(matches!(
+            recovery,
+            CaptureSessionRecovery::CancelledDiscard | CaptureSessionRecovery::Finalized
+        ));
     }
 
     #[test]

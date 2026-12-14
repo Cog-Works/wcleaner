@@ -28,6 +28,8 @@ The helper must run immediately after `stop_and_parse` and before the consuming 
 
 A capture writes an `Active` session-state marker before starting the ETW trace. A start failure transitions that marker to `Cancelled` because no capture was established. Successful parsing transitions only a still-active marker to `Finalized`; a concurrent or explicit cancellation is never rewritten as finalized. Malformed, missing-schema, or still-active state is reported as `InterruptedRequiresReconciliation`, never as complete.
 
+Cooperating capture state transitions are serialized through a sibling `<state>.lock` file. Startup holds that lock across the artifact-exists check, initial journal write, and `logman` create attempt so concurrent cooperating starts cannot both pass the freshness check and overwrite one another's journal; cancellation/finalization lock their read-modify-write transitions. Journal updates are written to a same-directory temporary file and then replace the prior state file, so a writer crash cannot expose partially written JSON. This is cooperative local hardening, not protection against non-cooperating local writers or a power-loss durability guarantee.
+
 Capture paths are deliberately single-use. Starting with an existing state, ETL, or XML path fails instead of overwriting evidence. Callers must choose fresh paths or explicitly reconcile/remove the prior artifacts. `CaptureSession::cancel` is explicit, and the path-based cancellation function can be used by another thread/task that knows the state path. Dropping an active session object makes a best-effort ETW stop/delete, but the journal remains interrupted unless cancellation or finalization succeeded.
 
 ## Completeness
@@ -64,6 +66,8 @@ Cancellation run:
 - cancellation was written after child operations while the capture was still active;
 - completeness remained `cancelled` and session state remained `cancelled` after stop/export;
 - 654 parsed events and 7 scoped records were still available as evidence, including one post-capture hash, but the capture cannot be mistaken for a complete successful capture.
+
+Post-locking/atomic-journal validation on Windows Server 2022 x64 repeated both real probe modes successfully: the normal run finalized as `complete` with zero lost events/buffers, 618 parsed events, 7 scoped records, and 1 post-capture hash; the cancellation run remained `cancelled` with zero lost events/buffers, 735 parsed events, 7 scoped records, and 1 post-capture hash.
 
 ## Current limits
 
