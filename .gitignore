@@ -5,3 +5,5 @@ Cargo.lock.bak
 /fixtures/generated
 /catalog/*.lock
 installer/bin/
+installer/*.msi
+installer/*.wixpdb
