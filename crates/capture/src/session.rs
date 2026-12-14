@@ -1191,6 +1191,35 @@ fn run_command_with_conversion_output_limit(
     )
 }
 
+const CONVERSION_PIPE_RETAINED_BYTES: usize = 64 * 1024;
+
+fn spawn_bounded_pipe_reader(
+    mut pipe: impl Read + Send + 'static,
+    exceeded: Arc<AtomicBool>,
+) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut retained = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(_) => break,
+            };
+            total_bytes = total_bytes.saturating_add(read);
+            if total_bytes > CONVERSION_PIPE_RETAINED_BYTES {
+                exceeded.store(true, Ordering::SeqCst);
+            }
+            let remaining = CONVERSION_PIPE_RETAINED_BYTES.saturating_sub(retained.len());
+            if remaining > 0 {
+                retained.extend_from_slice(&chunk[..read.min(remaining)]);
+            }
+        }
+        retained
+    })
+}
+
 fn run_command_with_working_set_limit_inner(
     program: &str,
     args: &[&str],
@@ -1229,24 +1258,17 @@ fn run_command_with_working_set_limit_inner(
         let _ = child.wait();
         return Err(error);
     }
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| std::io::Error::other("child stdout pipe unavailable"))?;
-    let mut stderr = child
+    let stderr = child
         .stderr
         .take()
         .ok_or_else(|| std::io::Error::other("child stderr pipe unavailable"))?;
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
+    let pipe_limit_exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_reader = spawn_bounded_pipe_reader(stdout, pipe_limit_exceeded.clone());
+    let stderr_reader = spawn_bounded_pipe_reader(stderr, pipe_limit_exceeded.clone());
     let command = format!("{program} {}", args.join(" "));
     let started = std::time::Instant::now();
     let maximum_conversion_duration = Duration::from_millis(maximum_conversion_milliseconds);
@@ -1268,6 +1290,15 @@ fn run_command_with_working_set_limit_inner(
             let _ = stderr_reader.join();
             return Err(CaptureError::ResourceLimit(format!(
                 "{command} exceeded the OS-enforced conversion memory limit of {maximum_working_set_bytes} bytes"
+            )));
+        }
+        if pipe_limit_exceeded.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(CaptureError::ResourceLimit(format!(
+                "{command} exceeded the conversion diagnostic output limit of {CONVERSION_PIPE_RETAINED_BYTES} bytes per pipe"
             )));
         }
         if let Some((output_path, maximum_output_bytes)) = output_limit {
@@ -2025,6 +2056,42 @@ mod tests {
         }
         std::hint::black_box(&chunks);
         thread::sleep(Duration::from_secs(5));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conversion_pipe_writer_helper() {
+        if std::env::var_os("WCLEANER_CONVERSION_PIPE_WRITER").is_none() {
+            return;
+        }
+        let chunk = [b'x'; 8192];
+        let mut stderr = std::io::stderr();
+        for _ in 0..20 {
+            stderr.write_all(&chunk).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conversion_pipe_output_is_bounded() {
+        let executable = std::env::current_exe().unwrap();
+        let program = executable.to_str().unwrap();
+        let error = run_command_with_working_set_limit_inner(
+            program,
+            &[
+                "session::tests::conversion_pipe_writer_helper",
+                "--exact",
+                "--nocapture",
+            ],
+            u64::MAX,
+            u64::MAX,
+            &[("WCLEANER_CONVERSION_PIPE_WRITER", "1")],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, CaptureError::ResourceLimit(message) if message.contains("diagnostic output"))
+        );
     }
 
     #[cfg(windows)]
