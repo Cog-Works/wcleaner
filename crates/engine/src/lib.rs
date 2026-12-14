@@ -1,4 +1,5 @@
 pub mod browser;
+pub mod hunter;
 pub mod traced;
 
 use serde::Serialize;

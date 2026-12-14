@@ -1144,6 +1144,30 @@ fn execute_browser_privacy_cleanup(
     ))
 }
 
+/// Execute a hunter-targeted vendor uninstall: the window identity is
+/// re-enumerated live at execution time and must still bind the clicked pid
+/// to exactly one inventory entry; a closed, ambiguous, or retargeted window
+/// refuses rather than guessing. Execution then reuses the exact vendor
+/// uninstall pipeline as Programs rows.
+fn execute_hunter_uninstall(pid: u32) -> Result<String, String> {
+    let entries =
+        wcleaner_windows::discover_desktop_installs().map_err(|error| error.to_string())?;
+    let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
+    let (stable_id, _) = wcleaner_engine::hunter::resolve_hunter_stable_id(&windows, pid, None)?;
+    let matches = entries
+        .iter()
+        .filter(|entry| entry.stable_id == stable_id)
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err(format!(
+            "stable install ID must resolve to exactly one entry, found {}",
+            matches.len()
+        ));
+    }
+    let entry = matches[0].clone();
+    execute_vendor_uninstall_entry(&entry)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1326,7 +1350,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Hunter mode",
                                 query.clone(),
                                 &status,
-                                hunter_windows_list(data.hunter_windows.clone(), &search),
+                                hunter_windows_list(
+                                    data.hunter_windows.clone(),
+                                    &search,
+                                    content_exec.clone(),
+                                    content_armed.clone(),
+                                ),
                             ),
 
                             DesktopModule::WindowsApps => module_shell(
@@ -3043,6 +3072,10 @@ fn hunter_windows_list(
     entries: Rc<Vec<wcleaner_windows::HunterWindowIdentity>>,
 
     search: &str,
+
+    exec: Option<Rc<DesktopExec>>,
+
+    armed_uninstall: Signal<Option<String>>,
 ) -> View {
     let filtered = entries
         .iter()
@@ -3107,6 +3140,53 @@ fn hunter_windows_list(
                     .w(220.)
                     .text_size(12.),
                 )
+                .child({
+                    // Two-click destructive consent armed on the exact pid;
+                    // execution re-enumerates windows live and refuses if the
+                    // window closed, retargeted, or is ambiguous. Only rows
+                    // with exactly one install match can execute.
+                    if let Some(exec) = exec.clone() {
+                        let pid = entry.process_id;
+                        let arm_key = format!("hunter-pid-{pid}");
+                        let armed_now = armed_uninstall
+                            .with_untracked(|armed| armed.as_deref() == Some(arm_key.as_str()));
+                        let armed_state = armed_uninstall.clone();
+                        let single_match = entry.install_matches.len() == 1;
+                        button()
+                            .px(10.)
+                            .py(5.)
+                            .disabled(!single_match)
+                            .child(
+                                text(if armed_now {
+                                    "Confirm uninstall"
+                                } else {
+                                    "Uninstall"
+                                })
+                                .text_size(13.),
+                            )
+                            .on_click(move || {
+                                let key = arm_key.clone();
+                                let is_armed = armed_state
+                                    .with_untracked(|armed| armed.as_deref() == Some(key.as_str()));
+                                if !is_armed {
+                                    armed_state.set(Some(key));
+                                    return;
+                                }
+                                armed_state.set(None);
+                                spawn_autoruns_operation(
+                                    &exec,
+                                    format!("Running hunter uninstall for pid {pid}..."),
+                                    move || execute_hunter_uninstall(pid),
+                                );
+                            })
+                    } else {
+                        button()
+                            .px(10.)
+                            .py(5.)
+                            .disabled(true)
+                            .child(text("Uninstall").text_size(13.))
+                    }
+                })
         })
         .collect::<Vec<_>>();
 
@@ -3115,7 +3195,7 @@ fn hunter_windows_list(
         .h_full()
         .gap(6.)
         .child(text(format!(
-            "{} windows shown; read-only identity resolution; results are capped at 200",
+            "{} windows shown; rows with exactly one install match can uninstall; results are capped at 200",
             rows.len()
         )))
         .children_vec(rows)

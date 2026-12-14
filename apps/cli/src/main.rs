@@ -2484,51 +2484,6 @@ fn scan_forced_removal_target(
     })
 }
 
-fn resolve_hunter_stable_id(
-    windows: &[wcleaner_windows::HunterWindowIdentity],
-    pid: u32,
-    stable_id: Option<&str>,
-) -> anyhow::Result<(String, Vec<wcleaner_windows::HunterWindowIdentity>)> {
-    let matching_windows = windows
-        .iter()
-        .filter(|window| window.process_id == pid)
-        .cloned()
-        .collect::<Vec<_>>();
-    if matching_windows.is_empty() {
-        return Err(target_invalid(format!(
-            "hunter process id does not identify a live visible window: {pid}"
-        )));
-    }
-    let mut matched_ids = matching_windows
-        .iter()
-        .flat_map(|window| {
-            window
-                .install_matches
-                .iter()
-                .map(|install| install.stable_id.clone())
-        })
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    matched_ids.sort();
-    if let Some(expected) = stable_id {
-        if matched_ids.iter().any(|candidate| candidate == expected) {
-            return Ok((expected.to_string(), matching_windows));
-        }
-        return Err(target_invalid(format!(
-            "live hunter target does not match approved stable install ID {expected}; matched {}",
-            matched_ids.join(", ")
-        )));
-    }
-    if matched_ids.len() != 1 {
-        return Err(target_invalid(format!(
-            "hunter target is ambiguous or unmatched; expected exactly one install match, found {}",
-            matched_ids.len()
-        )));
-    }
-    Ok((matched_ids[0].clone(), matching_windows))
-}
-
 fn resolve_vendor_batch_entries(
     entries: &[wcleaner_core::InstallEntry],
     stable_ids: &[String],
@@ -3524,8 +3479,12 @@ fn run() -> anyhow::Result<()> {
             }
             let entries = wcleaner_windows::discover_desktop_installs()?;
             let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
-            let (stable_id, matching_windows) =
-                resolve_hunter_stable_id(&windows, pid, stable_id.as_deref())?;
+            let (stable_id, matching_windows) = wcleaner_engine::hunter::resolve_hunter_stable_id(
+                &windows,
+                pid,
+                stable_id.as_deref(),
+            )
+            .map_err(target_invalid)?;
             let output = execute_vendor_uninstall_batch(
                 &entries,
                 std::slice::from_ref(&stable_id),
@@ -7342,18 +7301,48 @@ mod tests {
             install_matches: vec![install("one"), install("two")],
             ambiguous: true,
         };
-        assert!(resolve_hunter_stable_id(std::slice::from_ref(&window), 42, None).is_err());
-        assert!(resolve_hunter_stable_id(std::slice::from_ref(&window), 42, Some("one")).is_ok());
         assert!(
-            resolve_hunter_stable_id(std::slice::from_ref(&window), 42, Some("other")).is_err()
+            wcleaner_engine::hunter::resolve_hunter_stable_id(
+                std::slice::from_ref(&window),
+                42,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            wcleaner_engine::hunter::resolve_hunter_stable_id(
+                std::slice::from_ref(&window),
+                42,
+                Some("one")
+            )
+            .is_ok()
+        );
+        assert!(
+            wcleaner_engine::hunter::resolve_hunter_stable_id(
+                std::slice::from_ref(&window),
+                42,
+                Some("other")
+            )
+            .is_err()
         );
         window.install_matches = vec![install("one")];
         window.ambiguous = false;
-        let (stable_id, windows) =
-            resolve_hunter_stable_id(std::slice::from_ref(&window), 42, None).unwrap();
+        let (stable_id, windows) = wcleaner_engine::hunter::resolve_hunter_stable_id(
+            std::slice::from_ref(&window),
+            42,
+            None,
+        )
+        .unwrap();
         assert_eq!(stable_id, "one");
         assert_eq!(windows.len(), 1);
-        assert!(resolve_hunter_stable_id(std::slice::from_ref(&window), 43, None).is_err());
+        assert!(
+            wcleaner_engine::hunter::resolve_hunter_stable_id(
+                std::slice::from_ref(&window),
+                43,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
