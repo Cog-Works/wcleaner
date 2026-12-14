@@ -1253,6 +1253,10 @@ enum JunkCommand {
         max_entries: usize,
         #[arg(long)]
         min_age_days: Option<u64>,
+        /// Named disposable-location presets: temp, dumps, error-reports,
+        /// thumbnails, windows-update. Repeatable; combined with --root.
+        #[arg(long)]
+        preset: Vec<String>,
         #[arg(long, value_enum, default_value_t = JunkScanSort::Size)]
         sort: JunkScanSort,
         #[arg(long = "cleanup-target")]
@@ -1271,6 +1275,10 @@ enum JunkCommand {
         max_entries: usize,
         #[arg(long)]
         min_age_days: Option<u64>,
+        /// Named disposable-location presets: temp, dumps, error-reports,
+        /// thumbnails, windows-update. Repeatable; combined with --root.
+        #[arg(long)]
+        preset: Vec<String>,
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
         #[arg(long)]
@@ -3723,6 +3731,63 @@ fn run_settings_command(command: SettingsCommand) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn expand_junk_presets(presets: &[String]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for preset in presets {
+        let mut push = |path: PathBuf| {
+            if !roots.contains(&path) {
+                roots.push(path);
+            }
+        };
+        match preset.as_str() {
+            // Every preset location is a well-known disposable Windows store;
+            // none may ever contain operator-authored content by design.
+            "temp" => {
+                if let Some(temp) = std::env::var_os("TEMP") {
+                    push(PathBuf::from(temp));
+                }
+                push(PathBuf::from(r"C:\Windows\Temp"));
+            }
+            "dumps" => {
+                push(PathBuf::from(r"C:\Windows\Minidump"));
+                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                    push(PathBuf::from(local).join("CrashDumps"));
+                }
+            }
+            "error-reports" => {
+                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                    push(
+                        PathBuf::from(local)
+                            .join("Microsoft")
+                            .join("Windows")
+                            .join("WER"),
+                    );
+                }
+                push(PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER"));
+            }
+            "thumbnails" => {
+                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                    push(
+                        PathBuf::from(local)
+                            .join("Microsoft")
+                            .join("Windows")
+                            .join("Explorer"),
+                    );
+                }
+            }
+            "windows-update" => {
+                push(PathBuf::from(r"C:\Windows\SoftwareDistribution\Download"));
+            }
+            other => {
+                return Err(target_invalid(format!(
+                    "unknown junk preset {other:?}; known presets: temp, dumps, error-reports, thumbnails, windows-update"
+                )));
+            }
+        }
+    }
+    Ok(roots)
 }
 
 fn main() -> std::process::ExitCode {
@@ -7025,6 +7090,7 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     min_age_days,
+                    preset,
                     database,
                     approve,
                     approve_automatic_cleanup,
@@ -7037,7 +7103,8 @@ fn run() -> anyhow::Result<()> {
                     "junk cleanup requires --approve and --approve-automatic-cleanup after reviewing scan output",
                 ));
             }
-            let roots = if root.is_empty() {
+            let preset_roots = expand_junk_presets(&preset)?;
+            let mut roots = if root.is_empty() && preset_roots.is_empty() {
                 let mut roots = Vec::new();
                 if let Some(temp) = std::env::var_os("TEMP") {
                     roots.push(PathBuf::from(temp));
@@ -7047,6 +7114,11 @@ fn run() -> anyhow::Result<()> {
             } else {
                 root
             };
+            for preset_root in preset_roots {
+                if !roots.contains(&preset_root) {
+                    roots.push(preset_root);
+                }
+            }
             let patterns = if patterns.is_empty() {
                 vec![
                     "*.tmp".into(),
@@ -7166,11 +7238,13 @@ fn run() -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     min_age_days,
+                    preset,
                     sort,
                     selected_cleanup_targets,
                 },
         } => {
-            let roots = if root.is_empty() {
+            let preset_roots = expand_junk_presets(&preset)?;
+            let mut roots = if root.is_empty() && preset_roots.is_empty() {
                 let mut roots = Vec::new();
                 if let Some(temp) = std::env::var_os("TEMP") {
                     roots.push(PathBuf::from(temp));
@@ -7180,6 +7254,11 @@ fn run() -> anyhow::Result<()> {
             } else {
                 root
             };
+            for preset_root in preset_roots {
+                if !roots.contains(&preset_root) {
+                    roots.push(preset_root);
+                }
+            }
             let patterns = if patterns.is_empty() {
                 vec![
                     "*.tmp".into(),
