@@ -2935,6 +2935,7 @@ fn apply_staged_update(
         } else {
             let mut hashes: Vec<(String, String)> = Vec::new();
             let mut snapshot_dirs: Vec<String> = Vec::new();
+            let mut reparse_records: Vec<(String, bool, String)> = Vec::new();
             let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
                 vec![(dir.clone(), rollback_root.clone())];
             while let Some((src_dir, dst_dir)) = stack.pop() {
@@ -2952,6 +2953,25 @@ fn apply_staged_update(
                                 })
                                 .unwrap_or(true);
                             if is_reparse {
+                                // Reparse points are never followed, but they are
+                                // product-ownable state: capture the link target so
+                                // restore can recreate it exactly.
+                                match wcleaner_windows::reparse_point_target(&path) {
+                                    Ok((is_junction, target_text)) => {
+                                        let rel = path
+                                            .strip_prefix(dir)
+                                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                            .unwrap_or_default();
+                                        reparse_records.push((rel, is_junction, target_text));
+                                    }
+                                    Err(error) => {
+                                        snapshot_error = Some(format!(
+                                            "reparse capture of {} failed: {error}",
+                                            path.display()
+                                        ));
+                                        break;
+                                    }
+                                }
                                 continue;
                             }
                             let target = dst_dir.join(entry.file_name());
@@ -3026,6 +3046,13 @@ fn apply_staged_update(
                     if !rel_dir.is_empty() {
                         manifest.push(serde_json::json!({"path": rel_dir, "dir": true}));
                     }
+                }
+                for (rel, is_junction, target_text) in &reparse_records {
+                    manifest.push(serde_json::json!({
+                        "path": rel,
+                        "reparse": if *is_junction { "junction" } else { "symlink" },
+                        "target": target_text,
+                    }));
                 }
                 let manifest_bytes = serde_json::to_string_pretty(&manifest).unwrap_or_default();
                 {
@@ -3168,7 +3195,12 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             .get("integrity_manifest_sha256")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if !expected_manifest.is_empty() {
+        if expected_manifest.is_empty() {
+            return Err(operational_trace_error(
+                "journal carries no integrity manifest hash; refusing to restore an unverifiable snapshot",
+            ));
+        }
+        {
             use sha2::Digest as _;
             let digest = sha2::Sha256::digest(&integrity_bytes);
             let actual_manifest = digest
@@ -3189,12 +3221,19 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         use sha2::Digest as _;
         for entry in &integrity {
             let rel = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains(':') {
+            if rel.is_empty()
+                || rel.contains("..")
+                || rel.starts_with('/')
+                || rel.starts_with('\\')
+                || rel.contains(':')
+            {
                 return Err(operational_trace_error(
                     "integrity manifest carries an unsafe relative path",
                 ));
             }
-            if entry.get("dir").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if entry.get("dir").and_then(|v| v.as_bool()).unwrap_or(false)
+                || entry.get("reparse").and_then(|v| v.as_str()).is_some()
+            {
                 continue;
             }
             let expected = entry.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
@@ -3216,6 +3255,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         let mut restored = 0usize;
         let mut removed_new = 0usize;
         let mut boot_scheduled: Vec<String> = Vec::new();
+        let mut boot_deletions_scheduled: Vec<String> = Vec::new();
         let mut boot_schedule_failures: Vec<String> = Vec::new();
         let mut deferred: Vec<String> = journal
             .get("deferred_locked_files")
@@ -3311,12 +3351,48 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 }
             }
         }
+        // Restore captured reparse points before the introduced-state scan:
+        // a junction the original install carried is product state, never
+        // introduced clutter.
+        let mut reparse_restored = 0usize;
+        for entry in &integrity {
+            let rel = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if entry.get("reparse").and_then(|v| v.as_str()) != Some("junction") {
+                continue;
+            }
+            let target_text = entry.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            if rel.is_empty() || target_text.is_empty() {
+                continue;
+            }
+            let link = install_dir.join(rel.replace("/", "\\"));
+            let needs_create = if link.exists() {
+                match wcleaner_windows::reparse_point_target(&link) {
+                    Ok((_, existing)) => existing != target_text,
+                    Err(_) => true,
+                }
+            } else {
+                true
+            };
+            if needs_create {
+                if link.exists() {
+                    let _ = std::fs::remove_dir_all(&link);
+                }
+                if wcleaner_windows::create_junction(&link, target_text).is_ok() {
+                    reparse_restored += 1;
+                }
+            }
+        }
         // Remove files the interrupted install introduced: anything in the
         // install tree that the snapshot does not carry is post-snapshot
         // state, never operator data (the install directory is product-owned).
         let mut snap_files: std::collections::BTreeSet<String> = integrity
             .iter()
             .filter(|e| !e.get("dir").and_then(|v| v.as_bool()).unwrap_or(false))
+            .filter_map(|e| e.get("path").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        let snap_reparse: std::collections::BTreeSet<String> = integrity
+            .iter()
+            .filter(|e| e.get("reparse").and_then(|v| v.as_str()).is_some())
             .filter_map(|e| e.get("path").and_then(|v| v.as_str()).map(str::to_string))
             .collect();
         let snap_dirs: std::collections::BTreeSet<String> = integrity
@@ -3340,6 +3416,25 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                         })
                         .unwrap_or(true);
                     if is_reparse {
+                        // An introduced reparse point is not skipped: the link
+                        // itself is product-ownable state the install created,
+                        // and removing the link never touches its target. A
+                        // reparse point the snapshot carries is restored below;
+                        // anything else is introduced and removed here.
+                        let rel = path
+                            .strip_prefix(&install_dir)
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default();
+                        if !snap_reparse.contains(&rel) {
+                            let link_removal = if path.is_dir() {
+                                std::fs::remove_dir(&path)
+                            } else {
+                                std::fs::remove_file(&path)
+                            };
+                            if link_removal.is_ok() {
+                                removed_new += 1;
+                            }
+                        }
                         continue;
                     }
                     if path.is_dir() {
@@ -3353,11 +3448,21 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                         if !snap_files.contains(&rel) {
                             match std::fs::remove_file(&path) {
                                 Ok(()) => removed_new += 1,
-                                Err(_) => {
-                                    // Locked introduced files (e.g. the new
-                                    // running image) cannot be removed in
-                                    // place; they are overwritten by the
-                                    // restored copy or removed on next boot.
+                                Err(delete_error) => {
+                                    // A locked introduced file must never be
+                                    // silently ignored: it is tracked as deferred
+                                    // (keeping the journal open) and removal is
+                                    // scheduled at boot when possible.
+                                    let display = path.display().to_string();
+                                    if !deferred.contains(&display) {
+                                        deferred.push(display.clone());
+                                    }
+                                    match wcleaner_windows::schedule_boot_file_delete(&path) {
+                                        Ok(()) => boot_deletions_scheduled.push(display),
+                                        Err(schedule_error) => boot_schedule_failures.push(format!(
+                                            "{display} delete: {schedule_error} (original: {delete_error})"
+                                        )),
+                                    }
                                 }
                             }
                         }
@@ -3391,6 +3496,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             updated["state"] = serde_json::json!("restore_deferred");
             updated["deferred_locked_files"] = serde_json::json!(deferred.clone());
             updated["pending_boot_replacements"] = serde_json::json!(boot_scheduled.clone());
+            updated["pending_boot_deletions"] = serde_json::json!(boot_deletions_scheduled.clone());
             let _ = std::fs::write(&journal_path, serde_json::to_string_pretty(&updated)?);
         }
         return Ok(serde_json::json!({
@@ -3399,6 +3505,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             "introduced_files_removed": removed_new,
             "deferred_locked_files": deferred,
             "boot_replacements_scheduled": boot_scheduled,
+            "boot_deletions_scheduled": boot_deletions_scheduled,
+            "reparse_points_restored": reparse_restored,
             "boot_replacement_failures": boot_schedule_failures,
             "note": "locked running files are replaced at next boot via MoveFileEx; journal clears only when no deferred files remain",
         }));

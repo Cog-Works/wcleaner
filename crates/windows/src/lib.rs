@@ -2562,6 +2562,79 @@ pub fn schedule_boot_file_replace(
     .map_err(|error| format!("MoveFileExW delayed replacement failed: {error}"))
 }
 
+pub fn schedule_boot_file_delete(target: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+    use windows::core::HSTRING;
+    // A null destination schedules deletion at boot before any process can
+    // lock the file again.
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(target.as_os_str()),
+            None,
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    }
+    .map_err(|error| format!("MoveFileExW delayed deletion failed: {error}"))
+}
+
+pub fn reparse_point_target(path: &std::path::Path) -> Result<(bool, String), String> {
+    // Narrow adapter: PowerShell reads the reparse target without following it.
+    let path_text = path.display().to_string();
+    if path_text.len() > 1024 || path_text.contains('\n') || path_text.contains('\r') {
+        return Err("reparse path rejected".to_string());
+    }
+    let escaped = path_text.replace('\'', "''");
+    let script = format!(
+        "$i = Get-Item -LiteralPath '{escaped}' -Force; if ($i.LinkType) {{ Write-Output $i.LinkType; Write-Output ($i.Target -join '|') }} else {{ Write-Output 'NOT-REPARSE' }}"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .map_err(|error| format!("reparse query spawn failed: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "reparse query failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    let kind = lines.next().unwrap_or("").trim();
+    match kind {
+        "Junction" => Ok((true, lines.next().unwrap_or("").trim().to_string())),
+        "SymbolicLink" => Ok((false, lines.next().unwrap_or("").trim().to_string())),
+        other => Err(format!("not a reparse point: {other}")),
+    }
+}
+
+pub fn create_junction(link: &std::path::Path, target: &str) -> Result<(), String> {
+    let link_text = link.display().to_string();
+    if link_text.len() > 1024 || target.len() > 1024 {
+        return Err("junction input too long".to_string());
+    }
+    for text in [link_text.as_str(), target] {
+        if text.contains('\n') || text.contains('\r') {
+            return Err("junction input rejected".to_string());
+        }
+    }
+    let escaped_link = link_text.replace('\'', "''");
+    let escaped_target = target.replace('\'', "''");
+    let script = format!(
+        "New-Item -ItemType Junction -Path '{escaped_link}' -Target '{escaped_target}' -Force | Out-Null"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .map_err(|error| format!("junction creation spawn failed: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "junction creation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
 pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSignature, String> {
     let display = path.to_string_lossy().replace('\'', "''");
     if display.len() > 1024 || display.contains(['\n', '\r']) {
