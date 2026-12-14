@@ -1790,6 +1790,186 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn junk_execution_removes_automatic_file_and_preserves_negative_controls() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Fixture");
+        let excluded = root.join("excluded");
+        let wildcard_excluded = root.join("excluded-wildcard");
+        std::fs::create_dir_all(&excluded).unwrap();
+        std::fs::create_dir_all(&wildcard_excluded).unwrap();
+        let automatic = root.join("automatic.tmp");
+        let protected = root.join("notes.docx");
+        let excluded_file = excluded.join("keep.tmp");
+        let wildcard_excluded_file = wildcard_excluded.join("keep-wildcard.tmp");
+        std::fs::write(&automatic, vec![1u8; 11]).unwrap();
+        std::fs::write(&protected, vec![2u8; 17]).unwrap();
+        std::fs::write(&excluded_file, vec![3u8; 13]).unwrap();
+        std::fs::write(&wildcard_excluded_file, vec![4u8; 19]).unwrap();
+
+        let exclusion = excluded.to_string_lossy().to_string();
+        let wildcard_exclusion = root.join("excluded-wild*").to_string_lossy().to_string();
+        let scan = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+            roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
+                &root,
+                "junk engine fixture",
+            )],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: vec![exclusion.clone(), wildcard_exclusion.clone()],
+            max_depth: 8,
+            max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
+        });
+        assert!(scan.issues.is_empty(), "{:?}", scan.issues);
+        let preview = wcleaner_junk::build_junk_preview(
+            &scan,
+            &["*".into()],
+            &[exclusion, wildcard_exclusion],
+            None,
+        );
+        assert_eq!(preview.automatic_targets.len(), 1);
+        assert_eq!(preview.eligible_reclaimable_bytes, 11);
+
+        let mut store = Store::in_memory().unwrap();
+        let plan = OperationPlan {
+            id: "op-junk-negative-controls".into(),
+            module: Module::JunkFiles,
+            account_scope: AccountScope::CurrentUser,
+            scan_intensity: Some(ScanIntensity::Safe),
+            targets: preview.automatic_targets.clone(),
+            requested_by_sid: "S-1-5-user".into(),
+            created_epoch_seconds: 1,
+        };
+        let vault = temp.path().join("vault");
+        let mut executor = QuarantineExecutor {
+            vault: &vault,
+            operation_id: &plan.id,
+            now_epoch_seconds: 2,
+        };
+        let execution = execute_plan(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(execution.completed_items, 1);
+        assert_eq!(execution.failed_items, 0);
+        assert!(!automatic.exists());
+        assert_eq!(std::fs::read(&excluded_file).unwrap(), vec![3u8; 13]);
+        assert_eq!(
+            std::fs::read(&wildcard_excluded_file).unwrap(),
+            vec![4u8; 19]
+        );
+        assert_eq!(std::fs::read(&protected).unwrap(), vec![2u8; 17]);
+        let items = store.all_operation_items(&plan.id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "completed");
+        let payload: serde_json::Value = serde_json::from_str(&items[0].payload_json).unwrap();
+        let backup_id = payload["backup_id"].as_str().unwrap();
+        wcleaner_backup::verify_backup(&vault, backup_id).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_junk_file_fails_execution_without_false_success_or_mutation() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+            OPEN_EXISTING,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Fixture");
+        std::fs::create_dir_all(&root).unwrap();
+        let locked = root.join("locked.tmp");
+        std::fs::write(&locked, b"locked-junk").unwrap();
+        let wide = locked
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        // SAFETY: `wide` is a null-terminated UTF-16 buffer that outlives the
+        // call. Optional pointer parameters are null and no template handle is
+        // used. The returned handle is checked before CloseHandle.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+
+        let scan = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+            roots: vec![wcleaner_scanner::FileScanRoot::owned_install_path(
+                &root,
+                "locked junk fixture",
+            )],
+            intensity: ScanIntensity::Safe,
+            custom_exclusions: Vec::new(),
+            max_depth: 8,
+            max_entries: 100,
+            cancel_after_entries: None,
+            cancel_requested: None,
+        });
+        let preview = wcleaner_junk::build_junk_preview(&scan, &["*.tmp".into()], &[], None);
+        assert_eq!(preview.automatic_targets.len(), 1);
+
+        let mut store = Store::in_memory().unwrap();
+        let plan = OperationPlan {
+            id: "op-junk-locked".into(),
+            module: Module::JunkFiles,
+            account_scope: AccountScope::CurrentUser,
+            scan_intensity: Some(ScanIntensity::Safe),
+            targets: preview.automatic_targets.clone(),
+            requested_by_sid: "S-1-5-user".into(),
+            created_epoch_seconds: 1,
+        };
+        let vault = temp.path().join("vault");
+        let mut executor = QuarantineExecutor {
+            vault: &vault,
+            operation_id: &plan.id,
+            now_epoch_seconds: 2,
+        };
+        let execution_result = execute_plan(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            2,
+        );
+        // SAFETY: `handle` was successfully returned by CreateFileW and is
+        // closed exactly once after execution.
+        unsafe {
+            CloseHandle(handle);
+        }
+        let execution = execution_result.unwrap();
+
+        assert_eq!(execution.completed_items, 0);
+        assert_eq!(execution.failed_items, 1);
+        assert!(!execution.cancelled);
+        assert_eq!(std::fs::read(&locked).unwrap(), b"locked-junk");
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("failed")
+        );
+        let items = store.all_operation_items(&plan.id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "failed");
+    }
+
     #[test]
     fn quarantine_executor_round_trips_a_disposable_file_fixture() {
         let temp = tempfile::tempdir().unwrap();

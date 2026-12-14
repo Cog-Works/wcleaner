@@ -13,6 +13,7 @@ wcleaner-capture.workspace = true
 wcleaner-core.workspace = true
 wcleaner-diagnostics.workspace = true
 wcleaner-help.workspace = true
+wcleaner-junk.workspace = true
 wcleaner-engine.workspace = true
 wcleaner-exporters.workspace = true
 wcleaner-fixtures.workspace = true

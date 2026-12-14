@@ -20,12 +20,13 @@ Review the JSON before cleaning:
 
 - `candidates` are matching regular files, not every file under the root;
 - `automatic_candidate_count` is the count eligible for the current automatic path;
-- manual-review candidates are not consent to delete;
+- manual-review candidates are visible evidence but are not consent to delete;
+- `reclaimable_bytes`/`eligible_reclaimable_bytes` are the exact automatic eligible byte total; `review_*` totals include manual-review rows;
 - `approval_fingerprint` binds approval to the exact automatic target set;
 - `truncated`, `issues`, or `cancelled` mean the scan is incomplete evidence and must be resolved or rescanned;
 - protected user-document names are excluded even if their extension matches a pattern.
 
-Use `--exclude` only for paths you intentionally want to preserve, and understand that exclusions change the fingerprinted target set.
+Use `--exclude` only for paths you intentionally want to preserve. Exact directory exclusions cover descendants, and `*`/`?` wildcard directory-path patterns are supported. Exclusions change the fingerprinted target set.
 
 ## 2. Clean only the reviewed automatic set
 
@@ -49,6 +50,7 @@ wcleaner-cli recover reconcile --database wcleaner-history.db
 
 ## Current limits
 
-- Cleanup currently uses conservative automatic regular-file targets only; directories, broad drive presets, browser/application-specific categories, and interactive per-file selection are not complete.
+- Cleanup currently uses conservative automatic regular-file targets only; directories are never recursively targeted merely because their names match.
+- Guided zgx controls for custom include/exclude patterns, age filters, and drive/folder selection are incomplete; use the CLI for those options.
 - The scan does not follow links and has depth/entry bounds, so a truncated result is not complete evidence.
-- Real negative-control and destructive cleanup validation still require disposable volumes. Do not use production data as a test fixture.
+- Interrupted cleanup/restart recovery and standard-user UAC prompt/denial behavior remain unverified. Real negative-control and destructive cleanup validation must use disposable volumes. Do not use production data as a test fixture.
