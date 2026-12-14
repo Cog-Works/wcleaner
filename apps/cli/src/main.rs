@@ -2935,7 +2935,7 @@ fn apply_staged_update(
         } else {
             let mut hashes: Vec<(String, String)> = Vec::new();
             let mut snapshot_dirs: Vec<String> = Vec::new();
-            let mut reparse_records: Vec<(String, bool, String)> = Vec::new();
+            let mut reparse_records: Vec<(String, bool, String, bool)> = Vec::new();
             let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
                 vec![(dir.clone(), rollback_root.clone())];
             while let Some((src_dir, dst_dir)) = stack.pop() {
@@ -2974,7 +2974,16 @@ fn apply_staged_update(
                                             .strip_prefix(dir)
                                             .map(|r| r.to_string_lossy().replace('\\', "/"))
                                             .unwrap_or_default();
-                                        reparse_records.push((rel, is_junction, target_text));
+                                        // Directory-vs-file fidelity is captured from the link itself.
+                                        let target_is_dir = std::fs::metadata(&path)
+                                            .map(|meta| meta.is_dir())
+                                            .unwrap_or(false);
+                                        reparse_records.push((
+                                            rel,
+                                            is_junction,
+                                            target_text,
+                                            target_is_dir,
+                                        ));
                                     }
                                     Err(error) => {
                                         snapshot_error = Some(format!(
@@ -3088,11 +3097,12 @@ fn apply_staged_update(
                         manifest.push(serde_json::json!({"path": rel_dir, "dir": true}));
                     }
                 }
-                for (rel, is_junction, target_text) in &reparse_records {
+                for (rel, is_junction, target_text, target_is_dir) in &reparse_records {
                     manifest.push(serde_json::json!({
                         "path": rel,
                         "reparse": if *is_junction { "junction" } else { "symlink" },
                         "target": target_text,
+                        "target_is_dir": target_is_dir,
                     }));
                 }
                 let manifest_bytes = serde_json::to_string_pretty(&manifest).unwrap_or_default();
@@ -3472,14 +3482,22 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     }
                 }
                 let is_junction = reparse_kind == Some("junction");
-                wcleaner_windows::create_reparse_link(&link, target_text, is_junction).map_err(
-                    |error| {
-                        operational_trace_error(format!(
-                            "reparse link creation for {} failed: {error}",
-                            link.display()
-                        ))
-                    },
-                )?;
+                let target_is_dir = entry
+                    .get("target_is_dir")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                wcleaner_windows::create_reparse_link(
+                    &link,
+                    target_text,
+                    is_junction,
+                    target_is_dir,
+                )
+                .map_err(|error| {
+                    operational_trace_error(format!(
+                        "reparse link creation for {} failed: {error}",
+                        link.display()
+                    ))
+                })?;
                 // Post-create verification: the link must resolve to exactly
                 // the captured target before restore may report success.
                 match wcleaner_windows::reparse_point_target(&link) {
@@ -3539,13 +3557,22 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             .map(|r| r.to_string_lossy().replace('\\', "/"))
                             .unwrap_or_default();
                         if !snap_reparse.contains(&rel) {
-                            let link_removal = if path.is_dir() {
-                                std::fs::remove_dir(&path)
-                            } else {
-                                std::fs::remove_file(&path)
-                            };
-                            if link_removal.is_ok() {
-                                removed_new += 1;
+                            // The kind of link cannot be derived from is_dir(): a
+                            // broken junction reports false because the target is
+                            // dead, yet it is a directory link. remove_dir on a
+                            // junction or directory symlink removes only the link;
+                            // remove_file covers file symlinks. Try both in that
+                            // order and fail closed when neither succeeds.
+                            let removal =
+                                std::fs::remove_dir(&path).or_else(|_| std::fs::remove_file(&path));
+                            match removal {
+                                Ok(()) => removed_new += 1,
+                                Err(error) => {
+                                    return Err(operational_trace_error(format!(
+                                        "introduced reparse link removal for {} failed: {error}",
+                                        path.display()
+                                    )));
+                                }
                             }
                         }
                         continue;
@@ -3596,7 +3623,20 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
             if !snap_dirs.contains(&rel) {
-                let _ = std::fs::remove_dir(&dir);
+                // Failure on a genuinely empty directory means the rollback is
+                // not clean; non-empty leftovers are fine (their files were
+                // either restored into or are still locked).
+                if let Err(error) = std::fs::remove_dir(&dir) {
+                    let still_empty = std::fs::read_dir(&dir)
+                        .map(|mut remaining| remaining.next().is_none())
+                        .unwrap_or(false);
+                    if still_empty {
+                        return Err(operational_trace_error(format!(
+                            "introduced directory removal for {} failed: {error}",
+                            dir.display()
+                        )));
+                    }
+                }
             }
         }
         // The journal is cleared ONLY when nothing remains deferred; while a

@@ -2608,42 +2608,60 @@ pub fn reparse_point_target(path: &std::path::Path) -> Result<(bool, String), St
 }
 
 pub fn create_junction(link: &std::path::Path, target: &str) -> Result<(), String> {
-    create_reparse_link(link, target, true)
+    create_reparse_link(link, target, true, true)
 }
 
+/// Create a junction or symlink exactly. `target_is_dir` selects the directory
+/// form for symlinks; Windows treats file and directory symlinks as different
+/// objects, so round-tripping without the distinction corrupts fidelity.
+/// Implemented through cmd mklink because it is the canonical shell-free
+/// link-creation surface: /J for junctions, /D for directory symlinks, bare
+/// for file symlinks.
 pub fn create_reparse_link(
     link: &std::path::Path,
     target: &str,
     junction: bool,
+    target_is_dir: bool,
 ) -> Result<(), String> {
     let link_text = link.display().to_string();
     if link_text.len() > 1024 || target.len() > 1024 {
-        return Err("junction input too long".to_string());
+        return Err("link input too long".to_string());
     }
     for text in [link_text.as_str(), target] {
-        if text.contains('\n') || text.contains('\r') {
-            return Err("junction input rejected".to_string());
+        if text.contains('\n') || text.contains('\r') || text.contains('&') || text.contains('|') {
+            // & and | are cmd metacharacters; rejecting them keeps the
+            // invocation non-evaluative even before quoting.
+            return Err("link input rejected".to_string());
         }
     }
-    let escaped_link = link_text.replace('\'', "''");
-    let escaped_target = target.replace('\'', "''");
-    let item_type = if junction { "Junction" } else { "SymbolicLink" };
-    let script = format!(
-        "New-Item -ItemType {item_type} -Path '{escaped_link}' -Target '{escaped_target}' -Force | Out-Null"
-    );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
+    if junction && !target_is_dir {
+        return Err("junctions are always directory links".to_string());
+    }
+    // cmd builtin; arguments are double-quoted. The junction/symlink target
+    // need not exist for mklink /D or bare mklink (dead-target links are
+    // legitimate round-trip state).
+    let flag = if junction {
+        "/J "
+    } else if target_is_dir {
+        "/D "
+    } else {
+        ""
+    };
+    let command_line = format!("mklink {}\"{}\" \"{}\"", flag, link_text, target);
+    let output = std::process::Command::new("cmd")
+        .args(["/c", &command_line])
         .output()
-        .map_err(|error| format!("junction creation spawn failed: {error}"))?;
+        .map_err(|error| format!("link creation spawn failed: {error}"))?;
     if output.status.success() {
         Ok(())
     } else {
         Err(format!(
-            "junction creation failed: {}",
+            "link creation failed: {}",
             String::from_utf8_lossy(&output.stderr)
         ))
     }
 }
+
 pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSignature, String> {
     let display = path.to_string_lossy().replace('\'', "''");
     if display.len() > 1024 || display.contains(['\n', '\r']) {
