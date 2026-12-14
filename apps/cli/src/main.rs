@@ -3259,6 +3259,18 @@ fn apply_staged_update(
     }))
 }
 
+fn decode_security_descriptor_hex(sd_hex: &str) -> Option<Vec<u8>> {
+    // One decoder for every restore path: odd length or non-hex content is
+    // malformed snapshot metadata, never a panic and never a silent skip.
+    if !sd_hex.len().is_multiple_of(2) || !sd_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..sd_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&sd_hex[i..i + 2], 16).ok())
+        .collect()
+}
+
 fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_json::Value> {
     let journal_path = update_journal_path();
     let Ok(text) = std::fs::read_to_string(&journal_path) else {
@@ -3288,7 +3300,12 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             .map(|state| state == "upgrade_completed")
             .unwrap_or(false);
         if completed {
-            let _ = std::fs::remove_file(&journal_path);
+            std::fs::remove_file(&journal_path).map_err(|error| {
+                operational_trace_error(format!(
+                    "completed-update journal deletion failed for {}: {error}",
+                    journal_path.display()
+                ))
+            })?;
             return Ok(serde_json::json!({
                 "outcome": "upgrade_completed",
                 "version": target_version,
@@ -3410,6 +3427,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     .collect()
             })
             .unwrap_or_default();
+        let mut restore_acl_failures = 0usize;
         let snapshot_root = std::path::PathBuf::from(snapshot);
         deferred.retain(|(target, kind)| {
             if kind == "delete" {
@@ -3587,20 +3605,21 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             .and_then(|entry| entry.get("security_descriptor"))
                             .and_then(|v| v.as_str())
                         {
-                            let sd_bytes: Result<Vec<u8>, _> = (0..sd_hex.len())
-                                .step_by(2)
-                                .map(|i| u8::from_str_radix(&sd_hex[i..i + 2], 16))
-                                .collect();
-                            if let Ok(sd_bytes) = sd_bytes {
-                                wcleaner_windows::apply_security_descriptor_bytes(
-                                    &target, &sd_bytes,
-                                )
-                                .map_err(|error| {
-                                    operational_trace_error(format!(
-                                        "security descriptor restore for {} failed: {error}",
-                                        target.display()
-                                    ))
-                                })?;
+                            match decode_security_descriptor_hex(sd_hex) {
+                                Some(sd_bytes) => {
+                                    wcleaner_windows::apply_security_descriptor_bytes(
+                                        &target, &sd_bytes,
+                                    )
+                                    .map_err(|error| {
+                                        operational_trace_error(format!(
+                                            "security descriptor restore for {} failed: {error}",
+                                            target.display()
+                                        ))
+                                    })?;
+                                }
+                                // Malformed snapshot metadata degrades fidelity;
+                                // it must surface exactly like an uncapturable ACL.
+                                None => restore_acl_failures += 1,
                             }
                         }
                         restored += 1;
@@ -3656,26 +3675,19 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 .and_then(|entry| entry.get("security_descriptor"))
                                 .and_then(|v| v.as_str())
                             {
-                                // Odd-length or trailing-truncated hex must never
-                                // panic recovery: require even length and full pairs.
-                                let sd_bytes: Result<Vec<u8>, _> = if sd_hex.len() % 2 == 0 {
-                                    (0..sd_hex.len())
-                                        .step_by(2)
-                                        .map(|i| u8::from_str_radix(&sd_hex[i..i + 2], 16))
-                                        .collect()
-                                } else {
-                                    Err(u8::from_str_radix("zz", 16).unwrap_err())
-                                };
-                                if let Ok(sd_bytes) = sd_bytes {
-                                    wcleaner_windows::apply_security_descriptor_bytes(
-                                        &target, &sd_bytes,
-                                    )
-                                    .map_err(|error| {
-                                        operational_trace_error(format!(
-                                            "security descriptor restore for {} failed: {error}",
-                                            target.display()
-                                        ))
-                                    })?;
+                                match decode_security_descriptor_hex(sd_hex) {
+                                    Some(sd_bytes) => {
+                                        wcleaner_windows::apply_security_descriptor_bytes(
+                                            &target, &sd_bytes,
+                                        )
+                                        .map_err(|error| {
+                                            operational_trace_error(format!(
+                                                "security descriptor restore for {} failed: {error}",
+                                                target.display()
+                                            ))
+                                        })?;
+                                    }
+                                    None => restore_acl_failures += 1,
                                 }
                             }
                             restored += 1;
@@ -4017,7 +4029,12 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             if let Some(root) = std::path::Path::new(snapshot).parent() {
                 let _ = std::fs::remove_dir_all(root.join("boot-staging"));
             }
-            let _ = std::fs::remove_file(&journal_path);
+            std::fs::remove_file(&journal_path).map_err(|error| {
+                operational_trace_error(format!(
+                    "restored-update journal deletion failed for {}: {error}",
+                    journal_path.display()
+                ))
+            })?;
         } else {
             let mut updated = journal.clone();
             updated["state"] = serde_json::json!("restore_deferred");
@@ -4037,7 +4054,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         let acl_uncaptured = journal
             .get("rollback_acl_uncaptured")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            + restore_acl_failures as u64;
         let acl_note = if acl_uncaptured > 0 {
             serde_json::json!(format!(
                 "WARNING: {acl_uncaptured} file(s) had uncapturable security descriptors; ACL fidelity is partial"
@@ -4462,7 +4480,27 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                     env!("CARGO_PKG_VERSION")
                 )));
             }
-            let _ = std::fs::remove_file(&journal_path);
+            // Completion is a durable two-step contract: first record
+            // state=upgrade_completed inside the journal itself, so even a
+            // failed deletion leaves a journal that correctly reads as
+            // completed rather than interrupted; only then remove it. Both
+            // steps are fail-closed: write or delete errors are reported.
+            let mut completed = journal.clone();
+            completed["state"] = serde_json::json!("upgrade_completed");
+            std::fs::write(&journal_path, serde_json::to_string_pretty(&completed)?).map_err(
+                |error| {
+                    operational_trace_error(format!(
+                        "completion marker write failed for {}: {error}",
+                        journal_path.display()
+                    ))
+                },
+            )?;
+            std::fs::remove_file(&journal_path).map_err(|error| {
+                operational_trace_error(format!(
+                    "journal deletion after completion failed for {}: {error}",
+                    journal_path.display()
+                ))
+            })?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
