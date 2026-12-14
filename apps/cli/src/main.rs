@@ -2924,27 +2924,70 @@ fn apply_staged_update(
         if let Err(error) = std::fs::create_dir_all(&rollback_root) {
             snapshot_error = Some(format!("rollback directory creation failed: {error}"));
         } else {
-            match std::fs::read_dir(dir) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file() {
-                            let target = rollback_root.join(entry.file_name());
-                            match std::fs::copy(&path, &target) {
-                                Ok(_) => snapshot_files += 1,
-                                Err(error) => {
-                                    snapshot_error = Some(format!(
-                                        "snapshot copy of {} failed: {error}",
-                                        path.display()
-                                    ));
-                                    break;
+            let mut hashes: Vec<(String, String)> = Vec::new();
+            let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+                vec![(dir.clone(), rollback_root.clone())];
+            while let Some((src_dir, dst_dir)) = stack.pop() {
+                match std::fs::read_dir(&src_dir) {
+                    Ok(entries) => {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            let target = dst_dir.join(entry.file_name());
+                            if path.is_dir() {
+                                if std::fs::create_dir_all(&target).is_ok() {
+                                    stack.push((path, target));
+                                }
+                            } else if path.is_file() {
+                                match std::fs::copy(&path, &target) {
+                                    Ok(_) => {
+                                        snapshot_files += 1;
+                                        // Integrity record: relative path +
+                                        // sha256, verified before restore so
+                                        // a tampered or partial snapshot can
+                                        // never be restored over the install.
+                                        if let Ok(bytes) = std::fs::read(&target) {
+                                            use sha2::Digest as _;
+                                            let digest = sha2::Sha256::digest(&bytes);
+                                            let hex = digest
+                                                .iter()
+                                                .map(|byte| format!("{byte:02x}"))
+                                                .collect::<String>();
+                                            let rel = target
+                                                .strip_prefix(&rollback_root)
+                                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                                .unwrap_or_default();
+                                            hashes.push((rel, hex));
+                                        }
+                                    }
+                                    Err(error) => {
+                                        snapshot_error = Some(format!(
+                                            "snapshot copy of {} failed: {error}",
+                                            path.display()
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+                    Err(error) => {
+                        snapshot_error = Some(format!("install directory unreadable: {error}"));
+                    }
                 }
-                Err(error) => {
-                    snapshot_error = Some(format!("install directory unreadable: {error}"));
+                if snapshot_error.is_some() {
+                    break;
+                }
+            }
+            if snapshot_error.is_none() {
+                let manifest: Vec<serde_json::Value> = hashes
+                    .iter()
+                    .map(|(rel, hex)| serde_json::json!({"path": rel, "sha256": hex}))
+                    .collect();
+                if let Err(error) = std::fs::write(
+                    rollback_root.join("snapshot-integrity.json"),
+                    serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+                ) {
+                    snapshot_error = Some(format!("integrity manifest write failed: {error}"));
                 }
             }
         }
@@ -3058,48 +3101,149 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             .ok()
             .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
             .ok_or_else(|| operational_trace_error("cannot resolve installation directory"))?;
-        let mut restored = 0usize;
-        let mut deferred: Vec<String> = Vec::new();
-        let entries = std::fs::read_dir(snapshot).map_err(|error| {
-            operational_trace_error(format!("rollback snapshot unreadable: {error}"))
+        // Verify snapshot integrity before restoring anything: a tampered or
+        // partial snapshot must never overwrite the installation.
+        let integrity_path = std::path::Path::new(snapshot).join("snapshot-integrity.json");
+        let integrity_text = std::fs::read_to_string(&integrity_path).map_err(|error| {
+            operational_trace_error(format!("snapshot integrity manifest unreadable: {error}"))
         })?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let target = install_dir.join(entry.file_name());
-                // The running executable cannot be overwritten in place; it
-                // is restored by the re-launched installer or on next boot.
-                // Every other installation file restores immediately.
-                match std::fs::copy(&path, &target) {
-                    Ok(_) => restored += 1,
-                    Err(error) => {
-                        let is_running_image = std::env::current_exe()
-                            .ok()
-                            .map(|exe| exe == target)
-                            .unwrap_or(false);
-                        if is_running_image {
-                            // Windows locks the running executable image. The
-                            // binary itself is restored by the rollback
-                            // installer relaunch or on next boot; every other
-                            // installation file restores immediately.
-                            deferred.push(target.display().to_string());
-                        } else {
-                            return Err(operational_trace_error(format!(
-                                "restore of {} failed after {restored} files: {error}",
-                                target.display()
-                            )));
+        let integrity: Vec<serde_json::Value> =
+            serde_json::from_str(&integrity_text).map_err(|error| {
+                operational_trace_error(format!("integrity manifest corrupt: {error}"))
+            })?;
+        use sha2::Digest as _;
+        for entry in &integrity {
+            let rel = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let expected = entry.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+            if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains(':') {
+                return Err(operational_trace_error(
+                    "integrity manifest carries an unsafe relative path",
+                ));
+            }
+            let file_path = std::path::Path::new(snapshot).join(rel.replace('/' as char, "\\"));
+            let bytes = std::fs::read(&file_path).map_err(|error| {
+                operational_trace_error(format!("snapshot file {rel} unreadable: {error}"))
+            })?;
+            let digest = sha2::Sha256::digest(&bytes);
+            let hex = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if hex != expected {
+                return Err(operational_trace_error(format!(
+                    "snapshot file {rel} fails integrity verification; refusing to restore a tampered snapshot"
+                )));
+            }
+        }
+        let mut restored = 0usize;
+        let mut removed_new = 0usize;
+        let mut deferred: Vec<String> = journal
+            .get("deferred_locked_files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let snapshot_root = std::path::PathBuf::from(snapshot);
+        let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+            vec![(snapshot_root.clone(), install_dir.clone())];
+        while let Some((src_dir, dst_dir)) = stack.pop() {
+            let entries = std::fs::read_dir(&src_dir).map_err(|error| {
+                operational_trace_error(format!("rollback snapshot unreadable: {error}"))
+            })?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .map(|n| n == "snapshot-integrity.json")
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let target = dst_dir.join(entry.file_name());
+                if path.is_dir() {
+                    let _ = std::fs::create_dir_all(&target);
+                    stack.push((path, target));
+                } else if path.is_file() {
+                    match std::fs::copy(&path, &target) {
+                        Ok(_) => {
+                            restored += 1;
+                            deferred.retain(|d| d != &target.display().to_string());
+                        }
+                        Err(error) => {
+                            let is_running_image = std::env::current_exe()
+                                .ok()
+                                .map(|exe| exe == target)
+                                .unwrap_or(false);
+                            if is_running_image {
+                                if !deferred.contains(&target.display().to_string()) {
+                                    deferred.push(target.display().to_string());
+                                }
+                            } else {
+                                return Err(operational_trace_error(format!(
+                                    "restore of {} failed after {restored} files: {error}",
+                                    target.display()
+                                )));
+                            }
                         }
                     }
                 }
             }
         }
-        let _ = std::fs::remove_file(&journal_path);
+        // Remove files the interrupted install introduced: anything in the
+        // install tree that the snapshot does not carry is post-snapshot
+        // state, never operator data (the install directory is product-owned).
+        let mut snap_files: std::collections::BTreeSet<String> = integrity
+            .iter()
+            .filter_map(|e| e.get("path").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        snap_files.insert("snapshot-integrity.json".into());
+        let mut scan: Vec<std::path::PathBuf> = vec![install_dir.clone()];
+        while let Some(dir) = scan.pop() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        scan.push(path);
+                    } else if path.is_file() {
+                        let rel = path
+                            .strip_prefix(&install_dir)
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default();
+                        if !snap_files.contains(&rel) {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => removed_new += 1,
+                                Err(_) => {
+                                    // Locked introduced files (e.g. the new
+                                    // running image) cannot be removed in
+                                    // place; they are overwritten by the
+                                    // restored copy or removed on next boot.
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The journal is cleared ONLY when nothing remains deferred; while a
+        // locked file is outstanding, the journal persists so a later
+        // invocation can complete the restore.
+        if deferred.is_empty() {
+            let _ = std::fs::remove_file(&journal_path);
+        } else {
+            let mut updated = journal.clone();
+            updated["state"] = serde_json::json!("restore_deferred");
+            updated["deferred_locked_files"] = serde_json::json!(deferred);
+            let _ = std::fs::write(&journal_path, serde_json::to_string_pretty(&updated)?);
+        }
         return Ok(serde_json::json!({
-            "outcome": "restored",
+            "outcome": if deferred.is_empty() { "restored" } else { "restore_partially_deferred" },
             "files_restored": restored,
-            "from_version": journal.get("previous_version"),
+            "introduced_files_removed": removed_new,
             "deferred_locked_files": deferred,
-            "note": "pre-upgrade installation restored; journal cleared; locked running binaries restore on next launch or boot",
+            "note": "journal clears only when no deferred files remain; rerun update recover to complete a deferred restore",
         }));
     }
     Ok(serde_json::json!({
