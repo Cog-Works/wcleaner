@@ -274,6 +274,26 @@ pub fn plan_traced_uninstall(
         }
         let selected = select.is_empty() || select.contains(&record.sequence);
         let include_review_creates = mode == "advanced" || mode == "custom";
+        // Shared-resource records are never executed on broad mode consent:
+        // AGENTS.md requires shared items to be skipped rather than guessed,
+        // and a mode flag is not item-specific ownership evidence. Only an
+        // exact per-record custom selection can execute one, because that is
+        // the user pointing at the individual record with its shared-resource
+        // review reason visible in the plan output.
+        let shared = record.shared_resource
+            || record
+                .review_reasons
+                .iter()
+                .any(|reason| matches!(reason, wcleaner_tracing::ReviewReason::SharedModification));
+        let explicitly_selected = !select.is_empty() && select.contains(&record.sequence);
+        if shared && !(mode == "custom" && explicitly_selected) {
+            let mut entry = base;
+            entry["reason"] = serde_json::json!(
+                "shared-resource record preserved in every mode except exact per-record custom selection"
+            );
+            plan.review_records.push(entry);
+            continue;
+        }
         if record.disposition != ReplayDisposition::Automatic {
             if !(include_review_creates && selected) {
                 plan.review_records.push(base);
