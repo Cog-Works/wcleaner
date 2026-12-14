@@ -321,8 +321,9 @@ exited 0 with install files removed, the created key removed, and a user-created
 file inside the install directory preserved as a negative control.
 
 Nested installer validation on the same platform used `trace capture-run
---scope-to-installer --scope-include-descendants` with a synthetic non-elevated
-`cmd.exe -> powershell.exe -> powershell.exe/cmd.exe` installer chain and an
+--scope-to-installer --scope-include-descendants` with a synthetic
+`cmd.exe -> powershell.exe -> powershell.exe/cmd.exe` installer chain launched
+from the elevated CLI validation process (high integrity level) and an
 independent pre-started noise writer triggered during the same capture. Kernel
 completeness was `complete` with zero lost events/buffers across 14,642 events;
 the process-scope root resolved exactly once. The validated log contained 11
@@ -338,11 +339,11 @@ paths such as `<SYSTEM32>/cmd.exe` and
 `<SYSTEM32>/windowspowershell/v1.0/powershell.exe`. Input-wide unresolved file
 and registry mutation counts remained visible in conversion notes (8 and 5),
 and the disposable tree/registry/log fixtures were removed after evidence
-capture. This validates synthetic nested non-elevated process-tree capture and
-unrelated-write exclusion through the product integration. Elevated nested
-installers, real vendor/MSI installer qualification, reboot/power-loss
-boundaries, broader resource tuning, and mounted/removable media qualification
-remain open.
+capture. This validates synthetic same-token elevated process-tree capture and
+unrelated-write exclusion through the product integration; it does not cross a
+UAC/service privilege boundary. Real vendor/MSI installer qualification,
+privilege-changing installer brokers, reboot/power-loss boundaries, broader
+resource tuning, and mounted/removable media qualification remain open.
 
 ## Update trust chain
 
