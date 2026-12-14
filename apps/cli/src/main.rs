@@ -1171,6 +1171,13 @@ enum TraceCommand {
         /// Process image file names excluded from converted records.
         #[arg(long)]
         exclude_process_name: Vec<String>,
+        /// Restrict converted records to this process id (the installer),
+        /// fail-closed when its start was not observed or the pid was reused.
+        #[arg(long)]
+        scope_process_pid: Option<u32>,
+        /// Include unambiguous descendant processes of --scope-process-pid.
+        #[arg(long)]
+        scope_include_descendants: bool,
         #[arg(long, num_args = 1.., required = true)]
         installer: Vec<String>,
     },
@@ -5936,6 +5943,8 @@ fn run() -> anyhow::Result<()> {
                     exclude_file_root,
                     exclude_registry_root,
                     exclude_process_name,
+                    scope_process_pid,
+                    scope_include_descendants,
                     installer,
                 },
         } => {
@@ -6017,19 +6026,32 @@ fn run() -> anyhow::Result<()> {
                 file_root: Some(scope_root.clone()),
                 registry_root: registry_root.clone(),
             };
-            // Exclusions are conversion-time noise/policy filtering only; the
-            // raw capture artifacts still contain the excluded events.
-            let mut records = if exclusions.file_roots.is_empty()
-                && exclusions.registry_roots.is_empty()
-                && exclusions.process_image_names.is_empty()
-            {
-                wcleaner_capture::captured_change_records(&recording.trace.events, &scope)
-            } else {
-                wcleaner_capture::captured_change_records_with_exclusions(
+            // Exclusions and process scoping are conversion-time filtering
+            // only; the raw capture artifacts remain system-wide.
+            let process_scope =
+                scope_process_pid.map(|pid| wcleaner_capture::CaptureRecordProcessScope {
+                    root_process_id: pid,
+                    include_descendants: scope_include_descendants,
+                });
+            let use_options = process_scope.is_some()
+                || !exclusions.file_roots.is_empty()
+                || !exclusions.registry_roots.is_empty()
+                || !exclusions.process_image_names.is_empty();
+            let scope_report;
+            let mut records = if use_options {
+                let conversion = wcleaner_capture::captured_change_records_with_options(
                     &recording.trace.events,
                     &scope,
-                    &exclusions,
-                )
+                    &wcleaner_capture::CaptureRecordConversionOptions {
+                        exclusions: exclusions.clone(),
+                        process_scope,
+                    },
+                );
+                scope_report = conversion.process_scope;
+                conversion.records
+            } else {
+                scope_report = None;
+                wcleaner_capture::captured_change_records(&recording.trace.events, &scope)
             };
             let hashed_records = wcleaner_capture::attach_post_capture_file_hashes(&mut records);
             let (trace_records, mut conversion_notes, skipped_unscoped) =
@@ -6137,6 +6159,7 @@ fn run() -> anyhow::Result<()> {
                     "capture_completeness": recording.completeness,
                     "capture_events": recording.trace.events.len(),
                     "paused_events_excluded": recording.paused_events_excluded,
+                    "process_scope": scope_report,
                     "hashed_file_records": hashed_records,
                     "skipped_unscoped_records": skipped_unscoped,
                     "conversion_notes": conversion_notes,
