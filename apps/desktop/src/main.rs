@@ -2176,6 +2176,27 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
                 })
         })
         .collect::<Vec<_>>();
+    let module_rows = wcleaner_core::settings::KNOWN_MODULE_IDS
+        .iter()
+        .map(|module_id| {
+            let status = status.clone();
+            let module_id = (*module_id).to_string();
+            button()
+                .px(8.)
+                .py(4.)
+                .child(text(module_id.clone()).text_size(scaled_font(11.)))
+                .on_click(move || {
+                    let mut settings = wcleaner_core::settings::load_settings();
+                    settings.start_module = module_id.clone();
+                    match wcleaner_core::settings::save_settings(&settings) {
+                        Ok(()) => status.set(format!(
+                            "Start module set to {module_id}; takes effect on next launch"
+                        )),
+                        Err(error) => status.set(format!("Could not save settings: {error}")),
+                    };
+                })
+        })
+        .collect::<Vec<_>>();
     column()
         .w_full()
         .h_full()
@@ -2194,6 +2215,8 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
         .child(row().gap(8.).children_vec(theme_rows))
         .child(text("Font scale").text_size(scaled_font(15.)))
         .child(row().gap(8.).children_vec(scale_rows))
+        .child(text("Start module").text_size(scaled_font(15.)))
+        .child(row().gap(6.).children_vec(module_rows))
         .child(
             text("Settings are validated before saving and never carry cleanup consent; changes apply on next launch.")
                 .text_size(scaled_font(12.)),
