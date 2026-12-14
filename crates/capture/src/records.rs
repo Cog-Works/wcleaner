@@ -25,6 +25,7 @@ pub fn captured_change_records(
     let mut names_by_file_object = BTreeMap::new();
     let mut registry_key_paths: BTreeMap<String, String> = BTreeMap::new();
     let mut registry_open_handles: BTreeMap<String, usize> = BTreeMap::new();
+    let mut created_registry_key_paths: BTreeSet<String> = BTreeSet::new();
 
     for (event_index, event) in events.iter().enumerate() {
         if event.provider == KERNEL_FILE_PROVIDER {
@@ -105,6 +106,30 @@ pub fn captured_change_records(
                 continue;
             };
             let normalized_key_path = registry_path_identity(&key_path);
+            let mut operation = operation;
+            if value_name.is_none() {
+                match operation {
+                    CaptureOperation::Create => {
+                        created_registry_key_paths.insert(normalized_key_path.clone());
+                    }
+                    CaptureOperation::Delete => {
+                        created_registry_key_paths.retain(|created| {
+                            created != &normalized_key_path
+                                && !created
+                                    .strip_prefix(&normalized_key_path)
+                                    .is_some_and(|rest| rest.starts_with('\\'))
+                        });
+                    }
+                    _ => {}
+                }
+            } else if operation == CaptureOperation::Modify
+                && registry_key_has_created_ancestor(
+                    &normalized_key_path,
+                    &created_registry_key_paths,
+                )
+            {
+                operation = CaptureOperation::Create;
+            }
             let scoped_relative_path = match &registry_root_identity {
                 Some(root_identity) => {
                     let Some(relative) = strip_registry_root(&normalized_key_path, root_identity)
@@ -174,6 +199,18 @@ fn file_operation(event: &CaptureEvent) -> Option<CaptureOperation> {
         (16, _) | (17, _) => Some(CaptureOperation::Modify),
         _ => None,
     }
+}
+
+fn registry_key_has_created_ancestor(
+    key_path: &str,
+    created_registry_key_paths: &BTreeSet<String>,
+) -> bool {
+    created_registry_key_paths.iter().any(|created| {
+        key_path == created
+            || key_path
+                .strip_prefix(created)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    })
 }
 
 fn registry_mutation(
@@ -537,6 +574,117 @@ mod tests {
         let records =
             captured_change_records(&[open, close, set_value], &CaptureRecordScope::default());
         assert!(records.is_empty());
+    }
+
+    #[test]
+    fn values_under_captured_new_keys_are_create_records() {
+        let create_key = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 1,
+            status: Some(0),
+            disposition: Some(1),
+            key_object: Some("0xfffffixture-object".into()),
+            base_object: Some("0x0".into()),
+            base_name: Some(String::new()),
+            relative_name: Some(r"\REGISTRY\USER\S-1-5-21-100\Software\FxTracedApp".into()),
+            ..CaptureEvent::default()
+        };
+        let set_value = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 5,
+            status: Some(0),
+            key_object: Some("0xfffffixture-object".into()),
+            key_name: Some(String::new()),
+            value_name: Some("InstallDir".into()),
+            ..CaptureEvent::default()
+        };
+        let records =
+            captured_change_records(&[create_key, set_value], &CaptureRecordScope::default());
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].operation, CaptureOperation::Create);
+        assert!(matches!(
+            records[0].target,
+            CapturedTarget::RegistryKey { .. }
+        ));
+        assert_eq!(records[1].operation, CaptureOperation::Create);
+        assert!(matches!(
+            records[1].target,
+            CapturedTarget::RegistryValue { .. }
+        ));
+    }
+
+    #[test]
+    fn deleted_created_keys_do_not_infer_later_value_creation() {
+        let create_key = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 1,
+            status: Some(0),
+            disposition: Some(1),
+            key_object: Some("0xfffffixture-object".into()),
+            relative_name: Some(r"\REGISTRY\USER\S-1-5-21-100\Software\FxTracedApp".into()),
+            ..CaptureEvent::default()
+        };
+        let delete_key = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 3,
+            status: Some(0),
+            key_object: Some("0xfffffixture-object".into()),
+            ..CaptureEvent::default()
+        };
+        let set_value = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 5,
+            status: Some(0),
+            key_object: Some("0xfffffixture-object".into()),
+            value_name: Some("InstallDir".into()),
+            ..CaptureEvent::default()
+        };
+        let records = captured_change_records(
+            &[create_key, delete_key, set_value],
+            &CaptureRecordScope::default(),
+        );
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2].operation, CaptureOperation::Modify);
+    }
+
+    #[test]
+    fn opened_existing_keys_do_not_infer_value_creation() {
+        let open_existing_as_create = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 1,
+            status: Some(0),
+            disposition: Some(2),
+            key_object: Some("0xfffffixture-object".into()),
+            relative_name: Some(r"\REGISTRY\USER\S-1-5-21-100\Software\FxTracedApp".into()),
+            ..CaptureEvent::default()
+        };
+        let set_value = CaptureEvent {
+            provider: KERNEL_REGISTRY_PROVIDER.into(),
+            event_id: 5,
+            status: Some(0),
+            key_object: Some("0xfffffixture-object".into()),
+            value_name: Some("InstallDir".into()),
+            ..CaptureEvent::default()
+        };
+        let records = captured_change_records(
+            &[open_existing_as_create, set_value],
+            &CaptureRecordScope::default(),
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].operation, CaptureOperation::Modify);
+    }
+
+    #[test]
+    fn created_key_ancestor_matching_uses_registry_path_boundaries() {
+        let created = BTreeSet::from([r"hkusers\s-1\software\fixture".to_string()]);
+        assert!(registry_key_has_created_ancestor(
+            r"hkusers\s-1\software\fixture\child",
+            &created
+        ));
+        assert!(!registry_key_has_created_ancestor(
+            r"hkusers\s-1\software\fixture2\child",
+            &created
+        ));
     }
 
     fn registry_open(
