@@ -277,7 +277,9 @@ Conversion honesty rules:
   merged with the stop/inactive-boundary mapping — not the machine's parse-time
   mounts. Paths whose device identity was never observed or changed to a
   conflicting mount during capture remain unresolved loss evidence rather than
-  being resolved against the wrong volume.
+  being resolved against the wrong volume. Direct network paths normalize
+  between kernel `\Device\Mup\`/redirector identity and canonical UNC identity;
+  mapped network-drive letter aliases are not yet unified with that identity.
 - Registry records are included only inside `--registry-scope`; `HKCU` is
   translated through the current user SID for kernel-identity matching, and
   hive forms are canonicalized to portable `HKEY_USERS`/SID-redacted form.

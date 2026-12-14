@@ -102,9 +102,26 @@ pub fn normalize_path_identity_with_volume_map(
     path: &str,
     volume_map: &BTreeMap<String, String>,
 ) -> String {
-    let mut normalized = path.replace('/', "\\").to_ascii_lowercase();
-    if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
+    let mut normalized = path.trim().replace('/', "\\").to_ascii_lowercase();
+    if let Some(rest) = normalized.strip_prefix("\\\\?\\unc\\") {
+        // Extended UNC identity keeps its namespace-leading double backslash.
+        // Kernel FileIO events expose the same namespace below \Device\Mup
+        // (or the redirector device), so both forms must compare equal.
+        normalized = format!("\\\\{rest}");
+    } else if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
         normalized = rest.to_string();
+    }
+    for network_device in ["\\device\\mup\\", "\\device\\lanmanredirector\\"] {
+        if let Some(rest) = normalized.strip_prefix(network_device) {
+            normalized = format!("\\\\{rest}");
+            break;
+        }
+    }
+    if normalized.starts_with("\\\\") {
+        return format!(
+            "\\\\{}",
+            normalized.trim_start_matches('\\').trim_end_matches('\\')
+        );
     }
     if normalized.starts_with("\\device\\harddiskvolume") {
         for (device, drive) in volume_map {
@@ -455,6 +472,46 @@ mod tests {
         assert_eq!(
             canonical_file_identity(&short_missing),
             canonical_file_identity(&long_missing.display().to_string())
+        );
+    }
+
+    #[test]
+    fn unc_network_identities_match_kernel_and_canonical_forms() {
+        let volume_map = BTreeMap::new();
+        let expected = r"\\localhost\c$\dir\file.txt";
+        assert_eq!(
+            normalize_path_identity_with_volume_map(
+                r"\Device\Mup\LocalHost\C$\Dir\File.txt",
+                &volume_map
+            ),
+            expected
+        );
+        assert_eq!(
+            normalize_path_identity_with_volume_map(
+                r"\\?\UNC\LocalHost\C$\Dir\File.txt",
+                &volume_map
+            ),
+            expected
+        );
+        assert_eq!(
+            normalize_path_identity_with_volume_map("//localhost/C$/Dir/File.txt", &volume_map),
+            expected
+        );
+        assert_eq!(
+            normalize_path_identity_with_volume_map(
+                r"\Device\LanmanRedirector\LocalHost\C$\Dir\File.txt",
+                &volume_map
+            ),
+            expected
+        );
+        assert_eq!(
+            relative_path_identity_with_volume_map(
+                r"\Device\Mup\LocalHost\C$\Dir\File.txt",
+                r"\\localhost\c$\dir",
+                &volume_map
+            )
+            .as_deref(),
+            Some("file.txt")
         );
     }
 

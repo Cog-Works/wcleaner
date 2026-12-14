@@ -6,12 +6,21 @@ use crate::paths::{
     relative_path_identity_with_volume_map, snapshot_volume_device_map, strip_registry_root,
 };
 use crate::processes::ProcessInstanceTable;
-use crate::time::normalized_capture_system_time;
+use crate::time::{capture_system_time_epoch_nanoseconds, normalized_capture_system_time};
 use crate::types::{
     CaptureEvent, CaptureOperation, CaptureProcessScopeReport, CaptureRecordConversion,
     CaptureRecordConversionOptions, CaptureRecordExclusions, CaptureRecordScope,
     CapturedChangeRecord, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_REGISTRY_PROVIDER,
 };
+
+type DeleteObservationKey = (
+    String,
+    String,
+    Option<u32>,
+    Option<u32>,
+    Option<String>,
+    Option<String>,
+);
 
 struct CaptureRecordExtraction {
     records: Vec<CapturedChangeRecord>,
@@ -209,6 +218,7 @@ fn captured_change_records_with_process_instances(
     let mut registry_open_handles: BTreeMap<String, usize> = BTreeMap::new();
     let mut created_registry_key_paths: BTreeSet<String> = BTreeSet::new();
     let mut written_registry_values: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut delete_observations: BTreeMap<DeleteObservationKey, u64> = BTreeMap::new();
 
     for (event_index, event) in events.iter().enumerate() {
         if event.provider == KERNEL_FILE_PROVIDER {
@@ -253,6 +263,36 @@ fn captured_change_records_with_process_instances(
             if normalized_path.starts_with("\\device\\") || normalized_path.starts_with("device\\")
             {
                 unresolved_file_mutation_events += 1;
+            }
+            if operation == CaptureOperation::Delete
+                && let (Some(epoch), Some(object_or_key)) = (
+                    event
+                        .system_time
+                        .as_deref()
+                        .and_then(capture_system_time_epoch_nanoseconds),
+                    event.file_object.clone().or_else(|| event.file_key.clone()),
+                )
+            {
+                // Network redirectors can emit both legacy and extended
+                // delete-disposition events for one logical delete. They share
+                // object identity, path, thread, and near-identical timestamps;
+                // collapsing those facets is not write consolidation. Distinct
+                // objects or later operations remain separate records.
+                let key = (
+                    normalized_path.clone(),
+                    event.task.clone(),
+                    event.process_id,
+                    event.thread_id,
+                    Some(object_or_key),
+                    event.file_key.clone(),
+                );
+                if delete_observations
+                    .get(&key)
+                    .is_some_and(|previous| epoch.abs_diff(*previous) <= 1_000_000)
+                {
+                    continue;
+                }
+                delete_observations.insert(key, epoch);
             }
             let scoped_relative_path = match &file_root_identity {
                 Some(root_identity) => {
@@ -736,6 +776,40 @@ mod tests {
             records[0].source_normalized_path.as_deref(),
             Some(r"c:\fixture\before.txt")
         );
+    }
+
+    #[test]
+    fn duplicate_delete_facets_share_object_identity_but_distinct_deletes_do_not() {
+        let delete = |object: &str, time: &str| CaptureEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 26,
+            system_time: Some(time.into()),
+            process_id: Some(42),
+            thread_id: Some(100),
+            task: "DeletePath".into(),
+            file_name: Some(r"\\localhost\c$\fixture\removed.txt".into()),
+            file_object: Some(object.into()),
+            file_key: Some("key".into()),
+            ..CaptureEvent::default()
+        };
+        let duplicate_facets = captured_change_records(
+            &[
+                delete("object", "2026-12-13T20:30:25.0000000Z"),
+                delete("object", "2026-12-13T20:30:25.0000100Z"),
+            ],
+            &CaptureRecordScope::default(),
+        );
+        assert_eq!(duplicate_facets.len(), 1);
+        assert_eq!(duplicate_facets[0].operation, CaptureOperation::Delete);
+
+        let distinct_objects = captured_change_records(
+            &[
+                delete("object-a", "2026-12-13T20:30:25.0000000Z"),
+                delete("object-b", "2026-12-13T20:30:25.0000100Z"),
+            ],
+            &CaptureRecordScope::default(),
+        );
+        assert_eq!(distinct_objects.len(), 2);
     }
 
     #[test]
