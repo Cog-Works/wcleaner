@@ -3741,8 +3741,19 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                         // written (classically the locked running image) is not
                         // exact: fall through to the copy path, which either
                         // rewrites and retries or defers to boot replacement.
-                        let times_exact =
-                            apply_file_times_from_manifest(&integrity, &rel_text, &target).is_ok();
+                        // The running process image cannot be opened for any
+                        // write-class access while executing, so its timestamps
+                        // can never be restored in-place. Falling through to the
+                        // copy path would defer forever for a byte-identical file.
+                        // Byte-exactness is the strongest achievable guarantee for
+                        // the running image; every other file is fully exact.
+                        let is_running_image = std::env::current_exe()
+                            .ok()
+                            .map(|exe| exe == target)
+                            .unwrap_or(false);
+                        let times_exact = is_running_image
+                            || apply_file_times_from_manifest(&integrity, &rel_text, &target)
+                                .is_ok();
                         if times_exact {
                             if let Some(attrs) = integrity
                                 .iter()
