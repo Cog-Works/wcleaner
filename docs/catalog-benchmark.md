@@ -15,7 +15,7 @@
   - per-version misses and error counts;
   - per-tier misses, including long-tail behavior;
   - the matcher recommendation and explanations for every case.
-- `compare_match_reports` reports regressions when a case correct in a baseline report becomes incorrect in a current report.
+- `compare_match_reports` reports regressions when a case correct in a baseline report becomes incorrect in a current report, and reports `missing-current-case` coverage regressions when such a case is absent from the current report instead of silently dropping it from the gate.
 - `evaluate_cleanup` compares observed residual counts with reference limits and reports pass rate, failures, and per-version cleanup statistics.
 - `evaluate_maintenance` deterministically classifies records as current, refresh-due, withdrawal-review, withdraw, or already withdrawn from capture age and consecutive refresh failures.
 - `evaluate_maintenance_plan` derives those states from validated production-manifest capture provenance plus persistent refresh evidence, emits a schema-versioned maintenance plan, and counts each action. A successful refresh moves freshness forward from the original capture to the refresh-success time; refresh evidence that predates the original capture or lies in the future fails closed.
@@ -49,7 +49,7 @@ wcleaner-catalog-benchmark evaluate-matches `
   --baseline previous-report.json
 ```
 
-`evaluate-matches` loads the last usable signed catalog offline, evaluates the schema-versioned benchmark case set, writes a schema-versioned run report, and compares regressions against either a prior run file or a bare `MatchBenchmarkReport` baseline. With `--fail-on-regression`, the command still writes the complete report first and then exits nonzero when any previously correct case regressed; without that flag it remains a non-failing operator report. `catalog/benchmark-cases.example.json` documents the input format only; it is not measured coverage.
+`evaluate-matches` loads the last usable signed catalog offline, evaluates the schema-versioned benchmark case set, writes a schema-versioned run report, and compares regressions against either a prior run file or a bare `MatchBenchmarkReport` baseline. With `--fail-on-regression`, the command still writes the complete report first and then exits nonzero when any previously correct case regressed or was omitted from the current case results; without that flag it remains a non-failing operator report. `catalog/benchmark-cases.example.json` documents the input format only; it is not measured coverage.
 
 Passing trusted keys on the command line is an operator/testing convenience. `evaluate-matches` instead accepts exactly one `--trusted-key-store <PATH>` using the schema-one pinning format documented in `docs/catalog-transport.md`; combining or omitting both trust forms fails closed. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
 

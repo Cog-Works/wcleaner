@@ -140,13 +140,27 @@ pub struct MatchBenchmarkReport {
     pub per_tier: Vec<MatchTierStats>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BenchmarkRegressionKind {
+    OutcomeChanged,
+    MissingCurrentCase,
+}
+
+fn default_regression_kind() -> BenchmarkRegressionKind {
+    BenchmarkRegressionKind::OutcomeChanged
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkRegression {
     pub case_id: String,
     pub target_id: String,
     pub version: String,
+    #[serde(default = "default_regression_kind")]
+    pub kind: BenchmarkRegressionKind,
     pub baseline_actual: MatchOutcomeKind,
-    pub current_actual: MatchOutcomeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_actual: Option<MatchOutcomeKind>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -427,13 +441,23 @@ pub fn compare_match_reports(
         .iter()
         .filter(|baseline_case| baseline_case.correct)
         .filter_map(|baseline_case| {
-            let current_case = current_by_id.get(baseline_case.case_id.as_str())?;
+            let Some(current_case) = current_by_id.get(baseline_case.case_id.as_str()) else {
+                return Some(BenchmarkRegression {
+                    case_id: baseline_case.case_id.clone(),
+                    target_id: baseline_case.target_id.clone(),
+                    version: baseline_case.version.clone(),
+                    kind: BenchmarkRegressionKind::MissingCurrentCase,
+                    baseline_actual: baseline_case.actual,
+                    current_actual: None,
+                });
+            };
             (!current_case.correct).then(|| BenchmarkRegression {
                 case_id: baseline_case.case_id.clone(),
                 target_id: baseline_case.target_id.clone(),
                 version: baseline_case.version.clone(),
+                kind: BenchmarkRegressionKind::OutcomeChanged,
                 baseline_actual: baseline_case.actual,
-                current_actual: current_case.actual,
+                current_actual: Some(current_case.actual),
             })
         })
         .collect()
@@ -1250,8 +1274,46 @@ mod tests {
         assert_eq!(regressions.len(), 1);
         assert_eq!(regressions[0].case_id, "exact");
         assert_eq!(regressions[0].baseline_actual, MatchOutcomeKind::Exact);
-        assert_eq!(regressions[0].current_actual, MatchOutcomeKind::NoMatch);
+        assert_eq!(regressions[0].kind, BenchmarkRegressionKind::OutcomeChanged);
+        assert_eq!(
+            regressions[0].current_actual,
+            Some(MatchOutcomeKind::NoMatch)
+        );
         assert_eq!(current.false_negatives, 1);
+    }
+
+    #[test]
+    fn dropping_a_previously_correct_case_is_an_explicit_regression() {
+        let matcher = make_matcher(vec![record("contoso-widget", "Contoso Widget", "1.0")]);
+        let cases = vec![case("exact", MatchOutcomeKind::Exact, query())];
+        let baseline = evaluate_matches(&matcher, &cases);
+        let current = evaluate_matches(&matcher, &[]);
+        let regressions = compare_match_reports(&baseline, &current);
+        assert_eq!(regressions.len(), 1);
+        assert_eq!(regressions[0].case_id, "exact");
+        assert_eq!(
+            regressions[0].kind,
+            BenchmarkRegressionKind::MissingCurrentCase
+        );
+        assert_eq!(regressions[0].current_actual, None);
+        let serialized = serde_json::to_value(&regressions[0]).unwrap();
+        assert!(
+            !serialized
+                .as_object()
+                .unwrap()
+                .contains_key("current_actual")
+        );
+
+        let legacy: BenchmarkRegression = serde_json::from_value(serde_json::json!({
+            "case_id": "exact",
+            "target_id": "contoso-widget",
+            "version": "1.0",
+            "baseline_actual": "exact",
+            "current_actual": "no-match"
+        }))
+        .unwrap();
+        assert_eq!(legacy.kind, BenchmarkRegressionKind::OutcomeChanged);
+        assert_eq!(legacy.current_actual, Some(MatchOutcomeKind::NoMatch));
     }
 
     #[test]
