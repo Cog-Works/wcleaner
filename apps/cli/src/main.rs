@@ -3120,7 +3120,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     "integrity manifest carries an unsafe relative path",
                 ));
             }
-            let file_path = std::path::Path::new(snapshot).join(rel.replace('/' as char, "\\"));
+            let file_path = std::path::Path::new(snapshot).join(rel.replace('/', "\\"));
             let bytes = std::fs::read(&file_path).map_err(|error| {
                 operational_trace_error(format!("snapshot file {rel} unreadable: {error}"))
             })?;
