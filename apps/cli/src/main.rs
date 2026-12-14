@@ -3526,16 +3526,45 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             let _ = std::fs::remove_file(&self.0);
         }
     }
-    let _recovery_lock = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-    {
-        Ok(_) => RecoveryLock(lock_path.clone()),
+    let try_create_lock = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+    };
+    let _recovery_lock = match try_create_lock() {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            let _ = write!(file, "{}", std::process::id());
+            RecoveryLock(lock_path.clone())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(operational_trace_error(
-                "another update recovery is already in progress; retry after it completes",
-            ));
+            // Stale-lock reclamation: the lock carries the holder pid. A live
+            // holder means a genuine concurrent recovery — refuse. A dead
+            // holder means a crashed process left the lock behind; reclaiming
+            // it is safe because that process can never write again.
+            let holder_pid = std::fs::read_to_string(&lock_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            let holder_alive = holder_pid.is_some_and(wcleaner_windows::process_is_alive);
+            if holder_alive {
+                return Err(operational_trace_error(
+                    "another update recovery is already in progress; retry after it completes",
+                ));
+            }
+            let _ = std::fs::remove_file(&lock_path);
+            match try_create_lock() {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    let _ = write!(file, "{}", std::process::id());
+                    RecoveryLock(lock_path.clone())
+                }
+                Err(error) => {
+                    return Err(operational_trace_error(format!(
+                        "recovery lock acquisition failed after stale reclaim: {error}",
+                    )));
+                }
+            }
         }
         Err(error) => {
             return Err(operational_trace_error(format!(

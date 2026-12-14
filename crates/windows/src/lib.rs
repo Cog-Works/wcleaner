@@ -1504,6 +1504,32 @@ pub fn process_identity(process_id: u32) -> Option<ProcessIdentity> {
     }
 }
 
+/// True when the pid refers to a process that has not exited. Opening the
+/// handle alone is insufficient — a dead process object persists while any
+/// handle references it — so the exit code is authoritative.
+pub fn process_is_alive(process_id: u32) -> bool {
+    if process_id == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess returns an owned handle or null. The handle is
+    // closed exactly once before this function returns.
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::OpenProcess(
+            windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            process_id,
+        );
+        if process.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = windows_sys::Win32::System::Threading::GetExitCodeProcess(process, &mut exit_code);
+        windows_sys::Win32::Foundation::CloseHandle(process);
+        const STILL_ACTIVE: u32 = 259;
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum ProcessTerminationStatus {
     Terminated,
