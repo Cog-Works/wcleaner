@@ -2278,6 +2278,54 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
                 })
         })
         .collect::<Vec<_>>();
+    let export_status = status.clone();
+    let import_status = status.clone();
+    let io_rows = vec![
+        button()
+            .px(8.)
+            .py(4.)
+            .child(text("Export settings").text_size(scaled_font(11.)))
+            .on_click(move || {
+                let settings = wcleaner_core::settings::load_settings();
+                let result =
+                    wcleaner_core::settings::serialize_settings(&settings).and_then(|document| {
+                        wcleaner_core::settings::settings_path()
+                            .map(|path| path.with_extension("export.json"))
+                            .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
+                            .and_then(|path| {
+                                std::fs::write(&path, document)
+                                    .map(|_| path.display().to_string())
+                                    .map_err(|error| error.to_string())
+                            })
+                    });
+                match result {
+                    Ok(path) => export_status.set(format!("Settings exported to {path}")),
+                    Err(error) => export_status.set(format!("Export failed: {error}")),
+                };
+            }),
+        button()
+            .px(8.)
+            .py(4.)
+            .child(text("Import settings").text_size(scaled_font(11.)))
+            .on_click(move || {
+                // Imports are validated through the exact schema as the CLI:
+                // unknown fields (including anything resembling consent) are
+                // hard errors and leave existing settings untouched.
+                let result = wcleaner_core::settings::settings_path()
+                    .map(|path| path.with_extension("export.json"))
+                    .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
+                    .and_then(|path| {
+                        std::fs::read_to_string(&path).map_err(|error| error.to_string())
+                    })
+                    .and_then(|document| wcleaner_core::settings::parse_settings(&document))
+                    .and_then(|settings| wcleaner_core::settings::save_settings(&settings));
+                match result {
+                    Ok(()) => import_status
+                        .set("Settings imported and validated; takes effect on next launch".into()),
+                    Err(error) => import_status.set(format!("Import refused: {error}")),
+                };
+            }),
+    ];
     column()
         .w_full()
         .h_full()
@@ -2296,6 +2344,8 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
         .child(row().gap(8.).children_vec(theme_rows))
         .child(text("Font scale").text_size(scaled_font(15.)))
         .child(row().gap(8.).children_vec(scale_rows))
+        .child(text("Import / export").text_size(scaled_font(15.)))
+        .child(row().gap(6.).children_vec(io_rows))
         .child(text("Start module").text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(module_rows))
         .child(
