@@ -1,0 +1,383 @@
+{
+  "generated_epoch_seconds": 1797265829,
+  "platform": {
+    "architecture": "x86_64",
+    "build_number": 20348,
+    "product_name": "Windows Server 2022 Standard",
+    "server": true
+  },
+  "schema_version": 1,
+  "semantics": {
+    "disabled_tools": "rows with available=false must be disabled in product UI rather than hidden or launched",
+    "launch_vs_completion": "a successful process launch is only process start evidence and is never proof that scan, cleanup, repair, or restoration completed",
+    "matrix_scope": "availability and configuration probe only; generating this matrix launches no tools"
+  },
+  "summary": {
+    "available": 18,
+    "launch_probes_attempted": 0,
+    "repair_completions": 0,
+    "requires_elevation": 9,
+    "state_changing": 6,
+    "tool_count": 22,
+    "unavailable": 4
+  },
+  "tools": [
+    {
+      "arguments": [],
+      "availability_detail": "not available in the reference matrix for Windows Server",
+      "available": false,
+      "changes_system_state": false,
+      "id": "system-restore",
+      "launch_result": "not_attempted",
+      "name": "System Restore",
+      "platform_result": "disabled_unavailable",
+      "program": "C:\\Windows\\System32\\rstrui.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": true,
+      "side_effect": "opens restore point management; launch does not restore anything"
+    },
+    {
+      "arguments": [
+        "/all"
+      ],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "network-information",
+      "launch_result": "not_attempted",
+      "name": "Network Information",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\ipconfig.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": false,
+      "side_effect": "read-only network inventory"
+    },
+    {
+      "arguments": [
+        "windowsdefender:"
+      ],
+      "availability_detail": "not available in the reference matrix for Windows Server",
+      "available": false,
+      "changes_system_state": false,
+      "id": "security-center",
+      "launch_result": "not_attempted",
+      "name": "Security Center",
+      "platform_result": "disabled_unavailable",
+      "program": "C:\\Windows\\explorer.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": true,
+      "side_effect": "opens Windows Security"
+    },
+    {
+      "arguments": [],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "system-properties",
+      "launch_result": "not_attempted",
+      "name": "System Properties",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\SystemPropertiesAdvanced.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": false,
+      "side_effect": "opens system properties"
+    },
+    {
+      "arguments": [],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "system-information",
+      "launch_result": "not_attempted",
+      "name": "System Information",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\msinfo32.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": false,
+      "side_effect": "read-only system inventory"
+    },
+    {
+      "arguments": [
+        "-ano"
+      ],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "netstat",
+      "launch_result": "not_attempted",
+      "name": "TCP/IP Netstat Command",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\netstat.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": false,
+      "side_effect": "read-only network socket inventory"
+    },
+    {
+      "arguments": [],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "on-screen-keyboard",
+      "launch_result": "not_attempted",
+      "name": "On-Screen Keyboard",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\osk.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": false,
+      "side_effect": "opens accessibility keyboard"
+    },
+    {
+      "arguments": [],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "disk-defragmenter",
+      "launch_result": "not_attempted",
+      "name": "Disk Defragmenter",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\dfrgui.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": true,
+      "server_unavailable": false,
+      "side_effect": "opens optimizer; launch does not optimize drives"
+    },
+    {
+      "arguments": [
+        "C:\\Windows\\System32\\services.msc"
+      ],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "services",
+      "launch_result": "not_attempted",
+      "name": "Services",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\mmc.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": true,
+      "server_unavailable": false,
+      "side_effect": "opens services console; launch does not change services"
+    },
+    {
+      "arguments": [
+        "C:\\Windows\\System32\\fsmgmt.msc"
+      ],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "shared-folders",
+      "launch_result": "not_attempted",
+      "name": "Shared Folders",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\mmc.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": true,
+      "server_unavailable": false,
+      "side_effect": "opens shared folders console"
+    },
+    {
+      "arguments": [
+        "C:\\Windows\\System32\\gpedit.msc"
+      ],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "group-policy",
+      "launch_result": "not_attempted",
+      "name": "Group Policy",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\mmc.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": true,
+      "server_unavailable": false,
+      "side_effect": "opens policy editor; launch does not change policy"
+    },
+    {
+      "arguments": [
+        "appwiz.cpl"
+      ],
+      "availability_detail": "not available in the reference matrix for Windows Server",
+      "available": false,
+      "changes_system_state": false,
+      "id": "windows-components",
+      "launch_result": "not_attempted",
+      "name": "Add/Remove Windows Components",
+      "platform_result": "disabled_unavailable",
+      "program": "C:\\Windows\\System32\\control.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": true,
+      "side_effect": "opens installed programs/features control panel"
+    },
+    {
+      "arguments": [],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": true,
+      "id": "malicious-software-removal",
+      "launch_result": "not_attempted",
+      "name": "Microsoft Windows Malicious Software Removal Tool",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\mrt.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": true,
+      "server_unavailable": false,
+      "side_effect": "scan/removal choices are made in the tool after launch"
+    },
+    {
+      "arguments": [
+        "/name",
+        "Microsoft.BackupAndRestore"
+      ],
+      "availability_detail": "not available in the reference matrix for Windows Server",
+      "available": false,
+      "changes_system_state": false,
+      "id": "backup-restore",
+      "launch_result": "not_attempted",
+      "name": "Windows Backup and Restore",
+      "platform_result": "disabled_unavailable",
+      "program": "C:\\Windows\\System32\\control.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": true,
+      "side_effect": "opens backup settings; launch does not back up or restore"
+    },
+    {
+      "arguments": [
+        "C:\\Windows\\System32\\taskschd.msc"
+      ],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "task-scheduler",
+      "launch_result": "not_attempted",
+      "name": "Task Scheduler",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\mmc.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": true,
+      "server_unavailable": false,
+      "side_effect": "opens task scheduler; launch does not change tasks"
+    },
+    {
+      "arguments": [],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": true,
+      "id": "check-disk",
+      "launch_result": "not_attempted",
+      "name": "Check Disk",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\chkdsk.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": true,
+      "server_unavailable": false,
+      "side_effect": "command-line disk checking requires explicit volume/options in the tool console"
+    },
+    {
+      "arguments": [
+        "/scannow"
+      ],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": true,
+      "id": "system-file-checker",
+      "launch_result": "not_attempted",
+      "name": "System File Checker",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\sfc.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": true,
+      "server_unavailable": false,
+      "side_effect": "starts system file verification and may repair operating-system files"
+    },
+    {
+      "arguments": [],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": true,
+      "id": "disk-cleanup",
+      "launch_result": "not_attempted",
+      "name": "Disk Cleanup",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\cleanmgr.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": false,
+      "side_effect": "cleanup choices are made in the tool after launch"
+    },
+    {
+      "arguments": [],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "resource-monitor",
+      "launch_result": "not_attempted",
+      "name": "Resource Monitor",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\resmon.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": false,
+      "side_effect": "read-only resource monitoring"
+    },
+    {
+      "arguments": [
+        "/online",
+        "/cleanup-image",
+        "/restorehealth"
+      ],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": true,
+      "id": "dism-restore-health",
+      "launch_result": "not_attempted",
+      "name": "Deployment Image Servicing and Management",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\dism.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": true,
+      "server_unavailable": false,
+      "side_effect": "starts image repair; launch is not proof of completed repair"
+    },
+    {
+      "arguments": [
+        "/flushdns"
+      ],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": true,
+      "id": "flush-dns",
+      "launch_result": "not_attempted",
+      "name": "Flush DNS cache",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\ipconfig.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": false,
+      "side_effect": "clears the local DNS resolver cache"
+    },
+    {
+      "arguments": [],
+      "availability_detail": "available",
+      "available": true,
+      "changes_system_state": false,
+      "id": "directx-diagnostic",
+      "launch_result": "not_attempted",
+      "name": "DirectX info and diagnostic",
+      "platform_result": "available_not_launched",
+      "program": "C:\\Windows\\System32\\dxdiag.exe",
+      "repair_result": "not_evaluated",
+      "requires_elevation": false,
+      "server_unavailable": false,
+      "side_effect": "read-only DirectX diagnostics"
+    }
+  ]
+}

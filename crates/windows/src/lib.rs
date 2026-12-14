@@ -6752,12 +6752,79 @@ pub fn windows_tools_status() -> Vec<WindowsToolStatus> {
         .collect()
 }
 
-fn is_windows_server() -> bool {
+pub fn windows_product_name() -> Option<String> {
     LOCAL_MACHINE
         .open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
         .and_then(|key| key.get_string("ProductName"))
+        .ok()
+}
+
+fn is_windows_server() -> bool {
+    windows_product_name()
         .map(|name| name.to_ascii_lowercase().contains("server"))
         .unwrap_or(false)
+}
+
+pub fn windows_tools_platform_matrix() -> serde_json::Value {
+    let tools = windows_tools_status();
+    let tool_count = tools.len();
+    let available = tools.iter().filter(|tool| tool.available).count();
+    let requires_elevation = tools
+        .iter()
+        .filter(|tool| tool.spec.requires_elevation)
+        .count();
+    let state_changing = tools
+        .iter()
+        .filter(|tool| tool.spec.changes_system_state)
+        .count();
+    let generated_epoch_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let tool_rows = tools
+        .into_iter()
+        .map(|status| {
+            let mut row = serde_json::to_value(&status).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(object) = row.as_object_mut() {
+                object.insert(
+                    "platform_result".into(),
+                    serde_json::json!(if status.available {
+                        "available_not_launched"
+                    } else {
+                        "disabled_unavailable"
+                    }),
+                );
+                object.insert("launch_result".into(), serde_json::json!("not_attempted"));
+                object.insert("repair_result".into(), serde_json::json!("not_evaluated"));
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "schema_version": 1,
+        "generated_epoch_seconds": generated_epoch_seconds,
+        "platform": {
+            "product_name": windows_product_name(),
+            "build_number": os_build_number(),
+            "architecture": std::env::consts::ARCH,
+            "server": is_windows_server(),
+        },
+        "summary": {
+            "tool_count": tool_count,
+            "available": available,
+            "unavailable": tool_count - available,
+            "requires_elevation": requires_elevation,
+            "state_changing": state_changing,
+            "launch_probes_attempted": 0,
+            "repair_completions": 0,
+        },
+        "semantics": {
+            "matrix_scope": "availability and configuration probe only; generating this matrix launches no tools",
+            "disabled_tools": "rows with available=false must be disabled in product UI rather than hidden or launched",
+            "launch_vs_completion": "a successful process launch is only process start evidence and is never proof that scan, cleanup, repair, or restoration completed"
+        },
+        "tools": tool_rows,
+    })
 }
 
 pub fn confirm_and_launch_windows_tool(id: &str) -> Result<WindowsToolStatus, String> {
@@ -7450,6 +7517,61 @@ mod registry_encoding_tests {
         assert_eq!(ids.len(), 22);
         assert!(tools.iter().any(|tool| tool.id == "dism-restore-health"));
         assert!(tools.iter().any(|tool| tool.id == "directx-diagnostic"));
+    }
+
+    #[test]
+    fn windows_tools_platform_matrix_records_every_tool_without_launching() {
+        let matrix = windows_tools_platform_matrix();
+        assert_eq!(
+            matrix
+                .get("schema_version")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        let tools = matrix
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .expect("matrix tools array");
+        assert_eq!(tools.len(), 22);
+        assert!(tools.iter().all(|tool| {
+            tool.get("launch_result")
+                .and_then(serde_json::Value::as_str)
+                == Some("not_attempted")
+                && tool
+                    .get("repair_result")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("not_evaluated")
+                && tool
+                    .get("platform_result")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|result| {
+                        matches!(result, "available_not_launched" | "disabled_unavailable")
+                    })
+        }));
+        let summary = matrix
+            .get("summary")
+            .and_then(serde_json::Value::as_object)
+            .expect("matrix summary");
+        let tool_count = summary
+            .get("tool_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+        let available = summary
+            .get("available")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+        let unavailable = summary
+            .get("unavailable")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+        assert_eq!(tool_count, 22);
+        assert_eq!(available + unavailable, 22);
+        assert_eq!(
+            summary
+                .get("launch_probes_attempted")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
     }
 
     #[test]

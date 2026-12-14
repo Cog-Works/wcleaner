@@ -564,6 +564,10 @@ enum SettingsCommand {
 
 #[derive(Subcommand)]
 enum ToolsCommand {
+    Matrix {
+        #[arg(long)]
+        output: PathBuf,
+    },
     List {
         #[arg(long = "match")]
         match_patterns: Vec<String>,
@@ -9208,6 +9212,37 @@ fn run() -> anyhow::Result<()> {
                 run_diagnostics_export(&output, confirm_reviewed, &database)?;
             }
         },
+        Command::Tools {
+            command: ToolsCommand::Matrix { output },
+        } => {
+            let matrix = wcleaner_windows::windows_tools_platform_matrix();
+            std::fs::write(
+                &output,
+                format!(
+                    "{}
+",
+                    serde_json::to_string_pretty(&matrix)?
+                ),
+            )
+            .with_context(|| format!("failed to write {}", output.display()))?;
+            let summary = matrix
+                .get("summary")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "exported",
+                    "output": output.display().to_string(),
+                    "tool_count": summary.get("tool_count"),
+                    "available": summary.get("available"),
+                    "unavailable": summary.get("unavailable"),
+                    "launch_probes_attempted": summary.get("launch_probes_attempted"),
+                    "repair_completions": summary.get("repair_completions"),
+                }))?
+            );
+        }
         Command::Tools {
             command: ToolsCommand::List { match_patterns },
         } => {
