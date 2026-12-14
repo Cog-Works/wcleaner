@@ -2985,11 +2985,7 @@ fn apply_staged_update(
             // manifest path is the empty relative path.
             let root_meta = std::fs::symlink_metadata(dir).ok();
             let epoch_of_root = |result: std::io::Result<std::time::SystemTime>| {
-                result
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
-                    .unwrap_or(0)
+                result.ok().map(system_time_to_ticks).unwrap_or(0)
             };
             let (root_mod, root_acc) = match &root_meta {
                 Some(m) => (epoch_of_root(m.modified()), epoch_of_root(m.accessed())),
@@ -3378,13 +3374,16 @@ fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<
     // replacement on copy-on-write or journaling edge cases.
     if let Some(parent) = path.parent() {
         use std::os::windows::fs::OpenOptionsExt as _;
-        if let Ok(dir) = std::fs::OpenOptions::new()
-            .read(true)
+        // Fail-closed: the replacement is only proven durable once the
+        // directory entry itself is flushed. Best-effort here would silently
+        // reintroduce the power-loss window this function exists to close.
+        // FlushFileBuffers requires write access on the directory handle;
+        // a read handle opens but the flush fails with access denied.
+        let dir = std::fs::OpenOptions::new()
+            .write(true)
             .custom_flags(0x02000000)
-            .open(parent)
-        {
-            let _ = dir.sync_all();
-        }
+            .open(parent)?;
+        dir.sync_all()?;
     }
     Ok(())
 }
@@ -3404,17 +3403,18 @@ fn system_time_to_ticks(time: std::time::SystemTime) -> u64 {
 }
 
 fn ticks_to_system_time(ticks: u64) -> Option<std::time::SystemTime> {
+    // No clamping: a tick value outside the representable SystemTime range is
+    // malformed metadata that must degrade visibly, never silently snap to a
+    // wrong year-2554-ish timestamp.
     let ticks = ticks as u128;
     if ticks >= FILETIME_UNIX_OFFSET_TICKS {
         let nanos = (ticks - FILETIME_UNIX_OFFSET_TICKS).checked_mul(100)?;
-        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(
-            nanos.min(u64::MAX as u128) as u64,
-        ))
+        let nanos = u64::try_from(nanos).ok()?;
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(nanos))
     } else {
         let nanos = (FILETIME_UNIX_OFFSET_TICKS - ticks).checked_mul(100)?;
-        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_nanos(
-            nanos.min(u64::MAX as u128) as u64,
-        ))
+        let nanos = u64::try_from(nanos).ok()?;
+        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_nanos(nanos))
     }
 }
 
@@ -3816,12 +3816,42 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             .unwrap_or(false);
                         let times_exact = if is_running_image {
                             // Application is impossible for the running image,
-                            // but malformed metadata must still surface: probe
-                            // the validation outcome and count degradation.
+                            // but fidelity must still be verified, not assumed:
+                            // compare live times against the manifest and count
+                            // degradation both for malformed metadata and for
+                            // valid-but-wrong timestamps that cannot be corrected
+                            // in place.
                             if let Ok(false) =
                                 apply_file_times_from_manifest(&integrity, &rel_text, &target)
                             {
                                 restore_time_malformed += 1;
+                            }
+                            let manifest_entry = integrity.iter().find(|entry| {
+                                entry.get("path").and_then(|v| v.as_str())
+                                    == Some(rel_text.as_str())
+                            });
+                            let live_ticks = std::fs::symlink_metadata(&target).ok().map(|meta| {
+                                (
+                                    meta.modified().ok().map(system_time_to_ticks).unwrap_or(0),
+                                    meta.accessed().ok().map(system_time_to_ticks).unwrap_or(0),
+                                )
+                            });
+                            if let (Some(entry), Some((live_mod, live_acc))) =
+                                (manifest_entry, live_ticks)
+                            {
+                                let want_mod = entry
+                                    .get("modified_ticks")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                let want_acc = entry
+                                    .get("accessed_ticks")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                if want_mod > 0 && live_mod != want_mod
+                                    || want_acc > 0 && live_acc != want_acc
+                                {
+                                    restore_time_malformed += 1;
+                                }
                             }
                             true
                         } else {
@@ -4384,7 +4414,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             ))
                         })?;
                     }
-                    _ => restore_acl_failures += 1,
+                    _ => restore_time_malformed += 1,
                 }
             }
             if let Some(sd_hex) = entry.get("security_descriptor").and_then(|v| v.as_str()) {
@@ -4564,6 +4594,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             "outcome": typed_outcome,
             "acl_uncaptured": acl_uncaptured,
             "acl_malformed": acl_malformed,
+            "time_malformed": time_malformed,
             "acl_warning": acl_note,
             "files_restored": restored,
             "introduced_files_removed": removed_new,
