@@ -297,25 +297,28 @@ impl ProcessInstanceTable {
 
     fn parent_instance_index(&self, instance: &ProcessInstance) -> Option<usize> {
         let parent_process_id = instance.parent_process_id?;
-        let candidates = self
+        let all_candidates = self
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, parent)| {
-                parent.process_id == parent_process_id
-                    && !process_token_privilege_differs(instance, parent)
-            })
+            .filter(|(_, parent)| parent.process_id == parent_process_id)
             .collect::<Vec<_>>();
         if let Some(parent_sequence_number) = instance.parent_sequence_number {
-            let exact = candidates
+            let exact = all_candidates
                 .iter()
                 .filter(|(_, parent)| parent.sequence_number == Some(parent_sequence_number))
                 .map(|(index, _)| *index)
                 .collect::<Vec<_>>();
             if exact.len() == 1 {
-                return exact[0].into();
+                let index = exact[0];
+                return (!process_token_privilege_differs(instance, &self.instances[index]))
+                    .then_some(index);
             }
         }
+        let candidates = all_candidates
+            .into_iter()
+            .filter(|(_, parent)| !process_token_privilege_differs(instance, parent))
+            .collect::<Vec<_>>();
         let lifetime_matches = candidates
             .iter()
             .filter(|(_, parent)| {

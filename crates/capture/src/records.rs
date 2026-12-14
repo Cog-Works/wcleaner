@@ -1261,6 +1261,81 @@ mod tests {
     }
 
     #[test]
+    fn token_incompatible_exact_parent_sequence_is_not_bypassed_by_pid_reuse() {
+        let events = |child_parent_sequence| {
+            vec![
+                tokened_process_start(
+                    1,
+                    1,
+                    0,
+                    0,
+                    r"C:\Fixture\installer.exe",
+                    "2026-12-13T20:30:20.1+00:00",
+                    (3, true),
+                ),
+                tokened_process_start(
+                    42,
+                    8,
+                    1,
+                    1,
+                    r"C:\Fixture\helper.exe",
+                    "2026-12-13T20:30:21.1+00:00",
+                    (3, true),
+                ),
+                tokened_process_start(
+                    42,
+                    9,
+                    1,
+                    1,
+                    r"C:\Fixture\helper.exe",
+                    "2026-12-13T20:30:22.1+00:00",
+                    (1, false),
+                ),
+                tokened_process_start(
+                    43,
+                    10,
+                    42,
+                    child_parent_sequence,
+                    r"C:\Fixture\app.exe",
+                    "2026-12-13T20:30:23.1+00:00",
+                    (3, true),
+                ),
+                scoped_file_event(43, "2026-12-13T20:30:24Z", r"C:\Fixture\child.txt"),
+            ]
+        };
+        let mismatched = events(9);
+        let conversion = captured_change_records_with_options(
+            &mismatched,
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 1,
+                    include_descendants: true,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert!(
+            conversion.records.is_empty(),
+            "a token-incompatible exact parent sequence must not be bypassed through a compatible reused-PID lifetime"
+        );
+
+        let control = events(8);
+        let conversion = captured_change_records_with_options(
+            &control,
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 1,
+                    include_descendants: true,
+                }),
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert_eq!(conversion.records.len(), 1);
+    }
+
+    #[test]
     fn process_exclusion_includes_unambiguous_descendant_processes() {
         let events = vec![
             detailed_process_start(
