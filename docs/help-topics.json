@@ -423,7 +423,7 @@
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": "wcleaner-diagnostics-export --output diagnostics.json"
+      "cli_command": "wcleaner-cli diagnostics export --output diagnostics.json"
     },
     {
       "topic_id": "reviewed-diagnostic-export",

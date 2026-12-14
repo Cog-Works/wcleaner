@@ -22,17 +22,24 @@ The diagnostic library recursively rewrites credential-like assignments, email a
 
 The implementation binds write approval to the exact reviewed bytes. This prevents integration code from silently changing the export after preparing the preview. It does not prove a person read the preview; CLI and desktop integrations must display it and require explicit confirmation.
 
-## Crate-local review utility
+## Product CLI review workflow
 
-A validation utility can demonstrate the intended terminal review flow without being product CLI integration:
+The product CLI can prepare a reviewed local export:
 
 ```powershell
-wcleaner-diagnostics-export --output diagnostics.json
-wcleaner-diagnostics-export --database <HISTORY_DATABASE> --output diagnostics.json
+wcleaner-cli diagnostics export --output diagnostics.json
 ```
 
-It prints the complete redacted export, then writes only after the exact typed confirmation `EXPORT`. Any other input cancels without writing. The optional `--database` is opened through the read-only storage interface and is never created, migrated, written, or checkpointed by diagnostics.
+Without `--confirm-reviewed`, the command prints the complete redacted export and does not write the output file. Read the entire preview first. If it is acceptable, repeat the command with explicit approval:
+
+```powershell
+wcleaner-cli diagnostics export --output diagnostics.json --confirm-reviewed
+```
+
+The optional `--database <HISTORY_DATABASE>` selects the same operation-history database used by the original command. It is opened through the read-only storage interface and is never created, migrated, written, or checkpointed by diagnostics.
+
+A crate-local `wcleaner-diagnostics-export` validation utility also exists for library testing. It demonstrates typed `EXPORT` confirmation, but it is not the product command users should rely on.
 
 ## Current availability
 
-No product CLI or desktop diagnostic-export command exists yet. The utility and library are local validation infrastructure only. Do not represent this as a complete support workflow until product UI/CLI review integration and independent tester acceptance are implemented.
+Reviewed diagnostic export is integrated in the product CLI. Desktop contextual/help integration and independent end-to-end usability validation remain incomplete. Redaction is conservative rather than a formal guarantee, so the complete preview must still be reviewed before sharing.

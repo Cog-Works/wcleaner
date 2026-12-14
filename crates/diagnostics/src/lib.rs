@@ -454,6 +454,12 @@ impl Redactor {
             "security-identifier",
             |_| "<security-identifier>".into(),
         );
+        text = self.replace_regex(
+            &text,
+            r#"\b[A-Za-z]:\\\\(?:[^\\/\r\n\t"{},]+\\\\)*[^\\/\r\n\t"{},]*"#,
+            "local-path",
+            |_| "<local-path>".into(),
+        );
         text = self.replace_regex(&text, r"\\\\[^\s\\]+(?:\\[^\s]+)*", "network-path", |_| {
             "<network-path>".into()
         });
@@ -620,6 +626,33 @@ mod tests {
         assert_eq!(
             prepared.export.redaction_counts.get("private-key"),
             Some(&2)
+        );
+    }
+
+    #[test]
+    fn escaped_embedded_local_paths_are_not_misclassified_as_network_paths() {
+        let mut input = input();
+        input.sections[0].entries.push(DiagnosticEntry::Error {
+            operation_id: Some("op-escaped".into()),
+            code: "io-error".into(),
+            message: concat!(
+                "operation payload={\"path\":\"c:\\\\users\\\\alice\\\\appdata\\\\local\\\\temp\\\\fail.tmp\"} ",
+                "unc=\\\\server\\share\\alice"
+            )
+            .into(),
+        });
+        let prepared = prepare_export(input).unwrap();
+        assert!(!prepared.review_text.contains("alice"));
+        assert!(!prepared.review_text.contains("c:\\\\users"));
+        assert!(prepared.review_text.contains("<local-path>"));
+        assert!(prepared.review_text.contains("unc=<network-path>"));
+        assert!(prepared.export.redaction_counts.get("local-path").is_some());
+        assert!(
+            prepared
+                .export
+                .redaction_counts
+                .get("network-path")
+                .is_some()
         );
     }
 

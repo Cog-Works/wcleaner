@@ -16,7 +16,13 @@ Add `--vault <BACKUP_VAULT>` when you need file/registry backup identifiers link
 
 Review operation ID, module, account scope, state, timestamps, item states, backup IDs, and reclaimed-byte summaries. A completed operation does not prove every optional post-action succeeded; inspect item states and the original machine-readable execution output when available.
 
-Failure details may be present in the original command output even when the history export contains only item states. Save important command output before closing the shell. Reviewed support diagnostics are being built to summarize bounded failure details without copying arbitrary target payloads, but that workflow is not yet exposed as a product command.
+Failure details may be present in the original command output even when the history export contains only item states. Save important command output before closing the shell. For a privacy-reviewed local support copy, first inspect the complete redacted preview:
+
+```powershell
+wcleaner-cli diagnostics export --database wcleaner-history.db --output diagnostics.json
+```
+
+The preview command does not write the file. After reviewing every line, repeat it with `--confirm-reviewed` to write the exact reviewed export locally. Do not share it until you are satisfied with the redaction.
 
 ## 3. Reconcile before resuming
 
@@ -44,4 +50,4 @@ Omitting `--approve` stops before execution. Do not resume multiple operations b
 
 ## Current limits
 
-The desktop history page is read-only and does not yet provide detail drill-down, item journal viewing, export actions, retention controls, or restore/purge linkage. CLI history export requires explicit database paths rather than automatically using the desktop default. Failure-detail export and independent usability validation remain incomplete.
+The desktop history page is read-only and does not yet provide detail drill-down, item journal viewing, export actions, retention controls, or restore/purge linkage. CLI history export requires explicit database paths rather than automatically using the desktop default. Independent usability validation remains incomplete.
