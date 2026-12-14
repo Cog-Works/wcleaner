@@ -4074,21 +4074,64 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         // ACL fidelity degradation must be visible: an uncaptured-descriptor
         // count above zero means the restore is byte-and-attribute exact but
         // not ACL exact, and reporting plain restored would overstate it.
+        // Two distinct degradation classes, never merged: descriptors the
+        // snapshot could not capture (uncapturable at snapshot time, a
+        // permission/ownership limitation) versus descriptors whose captured
+        // metadata is malformed at restore time (corrupt producer metadata,
+        // a correctness defect class). Only the malformed class degrades the
+        // typed outcome, and both are audited durably before the journal is
+        // deleted so the degradation survives journal cleanup.
         let acl_uncaptured = journal
             .get("rollback_acl_uncaptured")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-            + restore_acl_failures as u64;
-        let acl_note = if acl_uncaptured > 0 {
+            .unwrap_or(0);
+        let acl_malformed = restore_acl_failures as u64;
+        let acl_note = if acl_uncaptured + acl_malformed > 0 {
             serde_json::json!(format!(
-                "WARNING: {acl_uncaptured} file(s) had uncapturable security descriptors; ACL fidelity is partial"
+                "WARNING: {acl_uncaptured} uncapturable + {acl_malformed} malformed security descriptor(s); ACL fidelity is partial"
             ))
         } else {
             serde_json::json!(null)
         };
+        let base_outcome = if deferred.is_empty() {
+            "restored"
+        } else {
+            "restore_partially_deferred"
+        };
+        let typed_outcome = if acl_malformed > 0 && deferred.is_empty() {
+            "restored_with_warnings"
+        } else {
+            base_outcome
+        };
+        if acl_uncaptured + acl_malformed > 0 {
+            // Durable audit: the journal is deleted on completion, so the
+            // degradation record is appended to a recovery audit log first.
+            if let Some(parent) = std::path::Path::new(snapshot).parent() {
+                let audit = serde_json::json!({
+                    "epoch_seconds": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    "target_version": target_version,
+                    "outcome": typed_outcome,
+                    "acl_uncaptured": acl_uncaptured,
+                    "acl_malformed": acl_malformed,
+                    "files_restored": restored,
+                });
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(parent.join("recovery-audit.log"))
+                {
+                    use std::io::Write as _;
+                    let _ = writeln!(file, "{}", serde_json::to_string(&audit).unwrap_or_default());
+                }
+            }
+        }
         return Ok(serde_json::json!({
-            "outcome": if deferred.is_empty() { "restored" } else { "restore_partially_deferred" },
+            "outcome": typed_outcome,
             "acl_uncaptured": acl_uncaptured,
+            "acl_malformed": acl_malformed,
             "acl_warning": acl_note,
             "files_restored": restored,
             "introduced_files_removed": removed_new,
