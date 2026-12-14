@@ -5,10 +5,14 @@ use std::path::{Path, PathBuf};
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use wcleaner_catalog::CatalogSigningKey;
 use wcleaner_catalog_matching::{
     CatalogMatchOutcome, CatalogMatcher, InstalledProgramQuery, MatchRecommendation,
 };
-use wcleaner_catalog_pipeline::{CatalogProductionManifest, validate_manifest};
+use wcleaner_catalog_pipeline::{
+    CatalogProductionManifest, PublishedStaticCatalog, publish_static_catalog_with_compression,
+    validate_manifest,
+};
 use wcleaner_tracing::TraceArchitecture;
 
 pub const COMPARISON_CORPUS_SCHEMA_VERSION: u32 = 1;
@@ -273,6 +277,21 @@ pub struct CatalogMaintenanceStateLock {
     file: File,
 }
 
+pub struct MaintenanceWithdrawalPublishConfig<'a> {
+    pub output_root: &'a Path,
+    pub key_id: &'a str,
+    pub signing_key: &'a CatalogSigningKey,
+    pub compress_bundle: bool,
+    pub expires_after_seconds: u64,
+}
+
+#[derive(Debug)]
+pub struct MaintenanceWithdrawalPublishOutcome {
+    pub plan: CatalogMaintenancePlan,
+    pub updated_manifest: Option<CatalogProductionManifest>,
+    pub published: Option<PublishedStaticCatalog>,
+}
+
 impl Drop for CatalogMaintenanceStateLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
@@ -309,6 +328,8 @@ pub enum BenchmarkError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Pipeline(#[from] wcleaner_catalog_pipeline::PipelineError),
 }
 
 pub fn validate_comparison_corpus(corpus: &ComparisonCorpus) -> Result<(), BenchmarkError> {
@@ -1046,6 +1067,61 @@ pub fn apply_maintenance_withdrawals(
     Ok(updated)
 }
 
+/// Publish only automatic age-based withdrawals as a newly versioned signed
+/// static catalog. Withdrawal-review decisions remain manual and never reach
+/// the signed output through this function. When no automatic withdrawal is
+/// due the operation is an idempotent no-op: it returns the evaluated plan but
+/// emits no manifest or catalog objects.
+pub fn publish_automatic_maintenance_withdrawals(
+    manifest: &CatalogProductionManifest,
+    policy: &CatalogMaintenancePolicy,
+    now_epoch_seconds: u64,
+    refresh_evidence: &BTreeMap<String, CatalogRefreshEvidence>,
+    config: MaintenanceWithdrawalPublishConfig<'_>,
+) -> Result<MaintenanceWithdrawalPublishOutcome, BenchmarkError> {
+    if config.expires_after_seconds == 0 {
+        return Err(BenchmarkError::InvalidMaintenancePolicy(
+            "published withdrawal catalog expiry interval must be positive".into(),
+        ));
+    }
+    let plan = evaluate_maintenance_plan(manifest, policy, now_epoch_seconds, refresh_evidence)?;
+    if plan.action_counts.withdraw == 0 {
+        return Ok(MaintenanceWithdrawalPublishOutcome {
+            plan,
+            updated_manifest: None,
+            published: None,
+        });
+    }
+
+    let mut updated = apply_maintenance_withdrawals(manifest, &plan.decisions)?;
+    updated.index_version = updated.index_version.checked_add(1).ok_or_else(|| {
+        BenchmarkError::InvalidMaintenanceInput(
+            "withdrawal publication index version overflows".into(),
+        )
+    })?;
+    updated.generated_epoch_seconds = now_epoch_seconds;
+    updated.expires_epoch_seconds = now_epoch_seconds
+        .checked_add(config.expires_after_seconds)
+        .ok_or_else(|| {
+            BenchmarkError::InvalidMaintenanceInput(
+                "withdrawal publication expiry timestamp overflows".into(),
+            )
+        })?;
+    validate_manifest(&updated)?;
+    let published = publish_static_catalog_with_compression(
+        &updated,
+        config.output_root,
+        config.key_id,
+        config.signing_key,
+        config.compress_bundle,
+    )?;
+    Ok(MaintenanceWithdrawalPublishOutcome {
+        plan,
+        updated_manifest: Some(updated),
+        published: Some(published),
+    })
+}
+
 pub fn outcome_kind(outcome: &CatalogMatchOutcome) -> MatchOutcomeKind {
     match outcome {
         CatalogMatchOutcome::Exact { .. } => MatchOutcomeKind::Exact,
@@ -1102,7 +1178,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     use tempfile::tempdir;
-    use wcleaner_catalog::{CachedCatalog, CatalogFreshness, CatalogRecord};
+    use wcleaner_catalog::{
+        CachedCatalog, CatalogFreshness, CatalogRecord, signing_key_from_seed_hex,
+    };
     use wcleaner_catalog_pipeline::{
         CaptureDetails, CaptureVariant, CatalogProductionManifest, CatalogProductionRecord,
         CatalogRecordProvenance, CleanupStatus, EvidenceArtifact, EvidenceReference,
@@ -1294,6 +1372,118 @@ mod tests {
         let review_plan = evaluate_maintenance_plan(&manifest, &policy, 200, &failures).unwrap();
         assert_eq!(review_plan.action_counts.withdrawal_review, 1);
         assert!(updated.revoked_record_ids.contains("contoso-widget-1.0"));
+    }
+
+    #[test]
+    fn automatic_withdrawal_publishing_versions_signs_and_stays_noop_without_withdrawals() {
+        let temp = tempdir().unwrap();
+        let output = temp.path().join("published");
+        let signing_key = signing_key_from_seed_hex(&"09".repeat(32)).unwrap();
+        let config = MaintenanceWithdrawalPublishConfig {
+            output_root: &output,
+            key_id: "catalog-test",
+            signing_key: &signing_key,
+            compress_bundle: true,
+            expires_after_seconds: 400,
+        };
+        let manifest = production_manifest(100);
+        let policy = maintenance_policy();
+        let withdraw_now = 100 + 31 * 24 * 60 * 60;
+        let outcome = publish_automatic_maintenance_withdrawals(
+            &manifest,
+            &policy,
+            withdraw_now,
+            &BTreeMap::new(),
+            config,
+        )
+        .unwrap();
+        assert_eq!(outcome.plan.action_counts.withdraw, 1);
+        let updated = outcome.updated_manifest.expect("withdrawal manifest");
+        assert_eq!(updated.index_version, 2);
+        assert_eq!(updated.generated_epoch_seconds, withdraw_now);
+        assert_eq!(updated.expires_epoch_seconds, withdraw_now + 400);
+        assert!(updated.revoked_record_ids.contains("contoso-widget-1.0"));
+        let published = outcome.published.expect("signed catalog");
+        assert_eq!(published.index_version, 2);
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&published.index_path).unwrap()).unwrap();
+        assert_eq!(index["payload"]["index_version"], 2);
+        assert_eq!(
+            index["payload"]["revoked_record_ids"],
+            serde_json::json!(["contoso-widget-1.0"])
+        );
+        assert!(index["signature_hex"].as_str().unwrap().len() > 32);
+        assert!(published.bundle_path.is_file());
+
+        let no_output = temp.path().join("noop");
+        let noop = publish_automatic_maintenance_withdrawals(
+            &manifest,
+            &policy,
+            200,
+            &BTreeMap::new(),
+            MaintenanceWithdrawalPublishConfig {
+                output_root: &no_output,
+                key_id: "catalog-test",
+                signing_key: &signing_key,
+                compress_bundle: false,
+                expires_after_seconds: 400,
+            },
+        )
+        .unwrap();
+        assert_eq!(noop.plan.action_counts.withdraw, 0);
+        assert!(noop.updated_manifest.is_none());
+        assert!(noop.published.is_none());
+        assert!(!no_output.exists());
+    }
+
+    #[test]
+    fn withdrawal_review_never_autopublishes_and_zero_expiry_fails_closed() {
+        let temp = tempdir().unwrap();
+        let signing_key = signing_key_from_seed_hex(&"09".repeat(32)).unwrap();
+        let manifest = production_manifest(100);
+        let policy = maintenance_policy();
+        let mut evidence = BTreeMap::new();
+        evidence.insert(
+            "contoso-widget-1.0".to_string(),
+            CatalogRefreshEvidence {
+                consecutive_refresh_failures: 3,
+                last_success_epoch_seconds: None,
+            },
+        );
+        let output = temp.path().join("review-only");
+        let outcome = publish_automatic_maintenance_withdrawals(
+            &manifest,
+            &policy,
+            200,
+            &evidence,
+            MaintenanceWithdrawalPublishConfig {
+                output_root: &output,
+                key_id: "catalog-test",
+                signing_key: &signing_key,
+                compress_bundle: false,
+                expires_after_seconds: 400,
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.plan.action_counts.withdrawal_review, 1);
+        assert!(outcome.published.is_none());
+        assert!(!output.exists());
+
+        let error = publish_automatic_maintenance_withdrawals(
+            &manifest,
+            &policy,
+            100 + 31 * 24 * 60 * 60,
+            &BTreeMap::new(),
+            MaintenanceWithdrawalPublishConfig {
+                output_root: &output,
+                key_id: "catalog-test",
+                signing_key: &signing_key,
+                compress_bundle: false,
+                expires_after_seconds: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, BenchmarkError::InvalidMaintenancePolicy(_)));
     }
 
     #[test]

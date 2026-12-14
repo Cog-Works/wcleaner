@@ -4,16 +4,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use wcleaner_catalog::{
-    CatalogCache, TrustedKey, TrustedKeys, load_trusted_key_store, trusted_key_from_hex,
+    CatalogCache, TrustedKey, TrustedKeys, load_trusted_key_store, signing_key_from_seed_hex,
+    trusted_key_from_hex,
 };
 use wcleaner_catalog_benchmark::{
     BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, CatalogMaintenancePolicy,
     CatalogMaintenanceState, ComparisonCorpus, MAINTENANCE_STATE_SCHEMA_VERSION,
-    MatchBenchmarkReport, MatchBenchmarkRun, apply_maintenance_withdrawals, compare_match_reports,
-    evaluate_maintenance_plan, evaluate_matches, load_maintenance_state, lock_benchmark_baseline,
-    lock_maintenance_state, maintenance_failure_counts, maintenance_refresh_evidence,
-    record_refresh_result, validate_benchmark_cases, validate_benchmark_run,
-    validate_comparison_corpus, write_benchmark_baseline_atomic, write_maintenance_state_atomic,
+    MaintenanceWithdrawalPublishConfig, MatchBenchmarkReport, MatchBenchmarkRun,
+    apply_maintenance_withdrawals, compare_match_reports, evaluate_maintenance_plan,
+    evaluate_matches, load_maintenance_state, lock_benchmark_baseline, lock_maintenance_state,
+    maintenance_failure_counts, maintenance_refresh_evidence,
+    publish_automatic_maintenance_withdrawals, record_refresh_result, validate_benchmark_cases,
+    validate_benchmark_run, validate_comparison_corpus, write_benchmark_baseline_atomic,
+    write_maintenance_state_atomic,
 };
 use wcleaner_catalog_matching::CatalogMatcher;
 use wcleaner_catalog_pipeline::CatalogProductionManifest;
@@ -49,6 +52,34 @@ enum Command {
         failure_state: Option<PathBuf>,
         #[arg(long)]
         now_epoch_seconds: Option<u64>,
+    },
+    PublishWithdrawals {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        signing_key_file: PathBuf,
+        #[arg(long)]
+        key_id: String,
+        #[arg(long)]
+        compress_bundle: bool,
+        #[arg(long)]
+        plan_output: Option<PathBuf>,
+        #[arg(long)]
+        updated_manifest_output: Option<PathBuf>,
+        #[arg(long, default_value_t = 7 * 24 * 60 * 60)]
+        refresh_after_seconds: u64,
+        #[arg(long, default_value_t = 30 * 24 * 60 * 60)]
+        withdraw_after_seconds: u64,
+        #[arg(long, default_value_t = 3)]
+        max_consecutive_refresh_failures: u32,
+        #[arg(long)]
+        failure_state: Option<PathBuf>,
+        #[arg(long)]
+        now_epoch_seconds: Option<u64>,
+        #[arg(long)]
+        expires_after_seconds: u64,
     },
     RecordRefreshResult {
         #[arg(long)]
@@ -150,6 +181,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 plan.action_counts.withdrawal_review,
                 plan.action_counts.withdraw,
                 plan.action_counts.already_withdrawn
+            );
+        }
+        Command::PublishWithdrawals {
+            manifest,
+            output,
+            signing_key_file,
+            key_id,
+            compress_bundle,
+            plan_output,
+            updated_manifest_output,
+            refresh_after_seconds,
+            withdraw_after_seconds,
+            max_consecutive_refresh_failures,
+            failure_state,
+            now_epoch_seconds,
+            expires_after_seconds,
+        } => {
+            let manifest: CatalogProductionManifest =
+                serde_json::from_slice(&std::fs::read(manifest)?)?;
+            let refresh_evidence = match failure_state {
+                Some(path) => {
+                    let state: CatalogMaintenanceState =
+                        serde_json::from_slice(&std::fs::read(path)?)?;
+                    maintenance_refresh_evidence(&state)?
+                }
+                None => BTreeMap::new(),
+            };
+            let now = now_epoch_seconds.unwrap_or_else(current_epoch_seconds);
+            let policy = CatalogMaintenancePolicy {
+                refresh_after_seconds,
+                withdraw_after_seconds,
+                max_consecutive_refresh_failures,
+            };
+            let signing_seed = std::fs::read_to_string(signing_key_file)?;
+            let signing_key = signing_key_from_seed_hex(signing_seed.trim())?;
+            let outcome = publish_automatic_maintenance_withdrawals(
+                &manifest,
+                &policy,
+                now,
+                &refresh_evidence,
+                MaintenanceWithdrawalPublishConfig {
+                    output_root: &output,
+                    key_id: &key_id,
+                    signing_key: &signing_key,
+                    compress_bundle,
+                    expires_after_seconds,
+                },
+            )?;
+            if let Some(path) = plan_output {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, serde_json::to_vec_pretty(&outcome.plan)?)?;
+            }
+            if let (Some(path), Some(updated)) =
+                (updated_manifest_output, &outcome.updated_manifest)
+            {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, serde_json::to_vec_pretty(updated)?)?;
+            }
+            let published = outcome.published.as_ref();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "automatic_withdrawals": outcome.plan.action_counts.withdraw,
+                    "withdrawal_review": outcome.plan.action_counts.withdrawal_review,
+                    "published": published.is_some(),
+                    "index_version": published.map(|result| result.index_version),
+                    "bundle_sha256": published.map(|result| result.bundle_sha256.as_str()),
+                    "index_path": published.map(|result| result.index_path.display().to_string()),
+                    "bundle_path": published.map(|result| result.bundle_path.display().to_string()),
+                }))?
             );
         }
         Command::RecordRefreshResult {
