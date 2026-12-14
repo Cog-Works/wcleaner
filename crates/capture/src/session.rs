@@ -2,7 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt as _;
 
@@ -25,6 +30,7 @@ pub struct CaptureSession {
     paused: bool,
     etl_paths: Vec<PathBuf>,
     inactive_boundary_volume_map: Option<BTreeMap<String, String>>,
+    volume_observer: Option<VolumeIdentityObserver>,
 }
 
 impl CaptureSession {
@@ -44,6 +50,7 @@ impl CaptureSession {
         if let Some(parent) = config.xml_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let initial_volume_device_map = snapshot_volume_device_map();
         write_capture_session_state(
             &state_path,
             &CaptureSessionState {
@@ -56,10 +63,17 @@ impl CaptureSession {
                     .unwrap_or_default(),
                 status: CaptureSessionStatus::Active,
                 lifecycle_events: Vec::new(),
-                volume_device_map: snapshot_volume_device_map(),
+                volume_device_map: initial_volume_device_map.clone(),
             },
         )?;
 
+        let volume_observer = match VolumeIdentityObserver::start(initial_volume_device_map) {
+            Ok(observer) => observer,
+            Err(error) => {
+                let _ = cancel_capture_session_state_unlocked(&state_path);
+                return Err(error.into());
+            }
+        };
         if let Err(error) = create_trace_session(&config, &config.etl_path) {
             let _ = cancel_capture_session_state_unlocked(&state_path);
             return Err(error);
@@ -72,6 +86,7 @@ impl CaptureSession {
             paused: false,
             etl_paths,
             inactive_boundary_volume_map: None,
+            volume_observer: Some(volume_observer),
         })
     }
 
@@ -165,6 +180,11 @@ impl CaptureSession {
         } else {
             self.inactive_boundary_volume_map.clone()
         };
+        let mut volume_merge_state = self
+            .volume_observer
+            .take()
+            .map(VolumeIdentityObserver::finish)
+            .unwrap_or_default();
         let _ = run_command("logman", &["delete", &self.config.session_name]);
         self.active = false;
         self.paused = false;
@@ -196,10 +216,9 @@ impl CaptureSession {
         let completeness = capture_completeness(&session_state, &trace);
         let capture_stop_volume_map =
             boundary_volume_map.unwrap_or_else(snapshot_volume_device_map);
-        let (volume_device_map, volume_device_map_conflicts) = merge_volume_identity_snapshots(
-            &session_state.volume_device_map,
-            &capture_stop_volume_map,
-        );
+        absorb_volume_identity_snapshot(&mut volume_merge_state, &capture_stop_volume_map);
+        let volume_device_map = volume_merge_state.merged;
+        let volume_device_map_conflicts = volume_merge_state.conflicts;
         Ok(CaptureRecording {
             trace,
             completeness,
@@ -463,36 +482,114 @@ fn cancel_capture_session_state_unlocked(path: &Path) -> Result<bool, CaptureErr
     Ok(true)
 }
 
-fn merge_volume_identity_snapshots(
-    capture_start: &BTreeMap<String, String>,
-    capture_stop: &BTreeMap<String, String>,
-) -> (BTreeMap<String, String>, Vec<CaptureVolumeIdentityConflict>) {
-    let mut merged = capture_start.clone();
-    let mut conflicts = Vec::new();
-    for (device, stop_mount) in capture_stop {
-        match capture_start.get(device) {
+#[derive(Clone, Default)]
+struct VolumeIdentityMergeState {
+    merged: BTreeMap<String, String>,
+    conflicts: Vec<CaptureVolumeIdentityConflict>,
+    conflicted_devices: BTreeSet<String>,
+}
+
+fn absorb_volume_identity_snapshot(
+    state: &mut VolumeIdentityMergeState,
+    snapshot: &BTreeMap<String, String>,
+) {
+    for (device, mount) in snapshot {
+        if state.conflicted_devices.contains(device) {
+            continue;
+        }
+        match state.merged.get(device) {
             None => {
-                // A volume inserted after capture start was not in the initial
-                // journal. If it is still mounted when capture stops, the stop
-                // identity is the only honest capture-lifetime identity we have.
-                merged.insert(device.clone(), stop_mount.clone());
+                // A volume observed at any point during the capture remains a
+                // candidate after detachment. Device identity, not continued
+                // presence at stop time, is what conversion needs.
+                state.merged.insert(device.clone(), mount.clone());
             }
-            Some(start_mount) if start_mount == stop_mount => {}
-            Some(start_mount) => {
-                // One device with different start/stop namespace identities
-                // cannot be represented by one unambiguous conversion path.
-                // Remove it so device paths remain unresolved loss evidence
-                // instead of being attributed through a guessed mount.
-                merged.remove(device);
-                conflicts.push(CaptureVolumeIdentityConflict {
+            Some(existing) if existing == mount => {}
+            Some(existing) => {
+                // One device with conflicting namespace identities during the
+                // capture cannot be represented by one unambiguous conversion
+                // path. Remove it so device paths remain unresolved loss
+                // evidence instead of being attributed through a guessed mount.
+                let first_mount = existing.clone();
+                state.merged.remove(device);
+                state.conflicted_devices.insert(device.clone());
+                state.conflicts.push(CaptureVolumeIdentityConflict {
                     device: device.clone(),
-                    capture_start_mount: start_mount.clone(),
-                    capture_stop_mount: stop_mount.clone(),
+                    first_mount,
+                    conflicting_mount: mount.clone(),
                 });
             }
         }
     }
-    (merged, conflicts)
+}
+
+#[cfg(test)]
+fn merge_volume_identity_snapshots(
+    capture_start: &BTreeMap<String, String>,
+    capture_stop: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<CaptureVolumeIdentityConflict>) {
+    let mut state = VolumeIdentityMergeState::default();
+    absorb_volume_identity_snapshot(&mut state, capture_start);
+    absorb_volume_identity_snapshot(&mut state, capture_stop);
+    (state.merged, state.conflicts)
+}
+
+struct VolumeIdentityObserver {
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<VolumeIdentityMergeState>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl VolumeIdentityObserver {
+    fn start(initial: BTreeMap<String, String>) -> std::io::Result<Self> {
+        let mut initial_state = VolumeIdentityMergeState::default();
+        absorb_volume_identity_snapshot(&mut initial_state, &initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(initial_state));
+        let thread_stop = Arc::clone(&stop);
+        let thread_state = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("wcleaner-volume-identity-observer".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let snapshot = snapshot_volume_device_map();
+                    let mut guard = thread_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    absorb_volume_identity_snapshot(&mut guard, &snapshot);
+                    drop(guard);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })?;
+        Ok(Self {
+            stop,
+            state,
+            handle: Some(handle),
+        })
+    }
+
+    fn finish(mut self) -> VolumeIdentityMergeState {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            // A panicked observer still leaves its last successfully merged
+            // state behind; conversion remains conservative through conflicts.
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for VolumeIdentityObserver {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn finalize_capture_session_state(path: &Path) -> Result<(), CaptureError> {
@@ -846,10 +943,52 @@ mod tests {
             conflicts,
             vec![CaptureVolumeIdentityConflict {
                 device: r"\device\harddiskvolume9".to_string(),
-                capture_start_mount: r"c:\mounts\before".to_string(),
-                capture_stop_mount: r"c:\mounts\after".to_string(),
+                first_mount: r"c:\mounts\before".to_string(),
+                conflicting_mount: r"c:\mounts\after".to_string(),
             }]
         );
+    }
+
+    #[test]
+    fn transient_volume_identity_is_retained_after_detach_before_stop() {
+        let start = BTreeMap::from([(r"\device\harddiskvolume1".to_string(), "c:".to_string())]);
+        let transient = BTreeMap::from([
+            (r"\device\harddiskvolume1".to_string(), "c:".to_string()),
+            (
+                r"\device\harddiskvolume9".to_string(),
+                r"c:\mounts\transient".to_string(),
+            ),
+        ]);
+        let stop = BTreeMap::from([(r"\device\harddiskvolume1".to_string(), "c:".to_string())]);
+        let mut state = VolumeIdentityMergeState::default();
+        for snapshot in [&start, &transient, &stop] {
+            absorb_volume_identity_snapshot(&mut state, snapshot);
+        }
+        assert!(state.conflicts.is_empty());
+        assert_eq!(
+            state.merged.get(r"\device\harddiskvolume9"),
+            Some(&r"c:\mounts\transient".to_string())
+        );
+    }
+
+    #[test]
+    fn conflicting_transient_volume_identity_is_reported_once() {
+        let first = BTreeMap::from([(
+            r"\device\harddiskvolume9".to_string(),
+            r"c:\mounts\first".to_string(),
+        )]);
+        let second = BTreeMap::from([(
+            r"\device\harddiskvolume9".to_string(),
+            r"c:\mounts\second".to_string(),
+        )]);
+        let mut state = VolumeIdentityMergeState::default();
+        for snapshot in [&first, &second, &first, &second] {
+            absorb_volume_identity_snapshot(&mut state, snapshot);
+        }
+        assert!(!state.merged.contains_key(r"\device\harddiskvolume9"));
+        assert_eq!(state.conflicts.len(), 1);
+        assert_eq!(state.conflicts[0].first_mount, r"c:\mounts\first");
+        assert_eq!(state.conflicts[0].conflicting_mount, r"c:\mounts\second");
     }
 
     #[test]

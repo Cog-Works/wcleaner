@@ -44,6 +44,8 @@ struct Args {
     #[arg(long, hide = true)]
     late_volume_wait: bool,
     #[arg(long, hide = true)]
+    transient_volume_wait: bool,
+    #[arg(long, hide = true)]
     interrupted_recovery: bool,
     #[arg(long, hide = true)]
     interrupted_victim: bool,
@@ -109,6 +111,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .signal_root
                 .clone()
                 .ok_or("late-volume probe requires --signal-root")?,
+        )?;
+        return Ok(());
+    }
+    if args.transient_volume_wait {
+        run_transient_volume_probe(
+            &args.root,
+            &args
+                .signal_root
+                .clone()
+                .ok_or("transient-volume probe requires --signal-root")?,
         )?;
         return Ok(());
     }
@@ -453,6 +465,56 @@ fn run_late_volume_probe(
     std::fs::write(signal_root.join("capture-started"), b"ready")?;
     wait_for_probe_file(&signal_root.join("volume-mounted"))?;
     run_child_operations(root)?;
+    let recording = session.stop_and_parse()?;
+    let scope = wcleaner_capture::CaptureRecordScope {
+        file_root: Some(root.to_path_buf()),
+        registry_root: None,
+    };
+    let conversion = captured_change_records_with_options(
+        &recording.trace.events,
+        &scope,
+        &recording.record_conversion_options(),
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "artifact_root": artifact_root,
+            "completeness": recording.completeness,
+            "event_count": recording.trace.events.len(),
+            "volume_device_count": recording.volume_device_map.len(),
+            "volume_device_conflicts": recording.volume_device_map_conflicts,
+            "record_count": conversion.records.len(),
+            "unresolved_file_mutation_events": conversion.unresolved_file_mutation_events,
+            "unresolved_registry_mutation_events": conversion.unresolved_registry_mutation_events,
+            "records": conversion.records,
+        })
+    );
+    Ok(())
+}
+
+fn run_transient_volume_probe(
+    root: &std::path::Path,
+    signal_root: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(root)?;
+    std::fs::create_dir_all(signal_root)?;
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let artifact_root = std::env::temp_dir().join(format!(
+        "wc-transient-probe-{}-{unique}",
+        std::process::id()
+    ));
+    let session_name = format!("wctransient-{}-{unique}", std::process::id());
+    let config = CaptureSessionConfig::file_system(
+        session_name,
+        artifact_root.join("capture.etl"),
+        artifact_root.join("capture.xml"),
+    );
+    let session = CaptureSession::start(config)?;
+    std::fs::write(signal_root.join("capture-started"), b"ready")?;
+    wait_for_probe_file(&signal_root.join("volume-mounted"))?;
+    run_child_operations(root)?;
+    std::fs::write(signal_root.join("operations-complete"), b"ready")?;
+    wait_for_probe_file(&signal_root.join("volume-detached"))?;
     let recording = session.stop_and_parse()?;
     let scope = wcleaner_capture::CaptureRecordScope {
         file_root: Some(root.to_path_buf()),

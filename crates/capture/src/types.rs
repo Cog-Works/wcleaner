@@ -242,8 +242,10 @@ pub enum CaptureSessionRecovery {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CaptureVolumeIdentityConflict {
     pub device: String,
-    pub capture_start_mount: String,
-    pub capture_stop_mount: String,
+    #[serde(alias = "capture_start_mount")]
+    pub first_mount: String,
+    #[serde(alias = "capture_stop_mount")]
+    pub conflicting_mount: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
