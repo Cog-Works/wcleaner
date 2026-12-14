@@ -502,7 +502,7 @@ mod tests {
         let new = temp.path().join("new.tmp");
         std::fs::write(&old, b"old").unwrap();
         std::fs::write(&new, b"newer").unwrap();
-        let old_file = std::fs::File::open(&old).unwrap();
+        let old_file = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
         old_file
             .set_modified(
                 std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60),
