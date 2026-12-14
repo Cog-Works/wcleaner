@@ -3311,7 +3311,17 @@ fn apply_staged_update(
     let canonical_package = std::fs::canonicalize(staged_package).map_err(|error| {
         operational_trace_error(format!("staged package path resolution failed: {error}"))
     })?;
-    let launch_path = canonical_package.to_string_lossy().to_string();
+    let mut launch_path = canonical_package.to_string_lossy().to_string();
+    if lower.ends_with(".msi") {
+        // msiexec parses its package argument with shell-era path handling
+        // and silently fails on the \?\ verbatim prefix canonicalize
+        // produces; strip it for the msiexec invocation only. Executable
+        // installers keep the canonical path verbatim-safe because
+        // CreateProcess consumes it directly rather than re-parsing it.
+        if let Some(stripped) = launch_path.strip_prefix("\\\\?\\") {
+            launch_path = stripped.to_string();
+        }
+    }
     let mut command = if lower.ends_with(".msi") {
         let mut c = std::process::Command::new("msiexec");
         c.arg("/i").arg(&launch_path);
