@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::path::{Path, PathBuf};
 
+use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wcleaner_catalog_matching::{
@@ -252,6 +255,16 @@ pub struct CatalogMaintenanceState {
     pub records: Vec<CatalogRecordRefreshState>,
 }
 
+pub struct CatalogMaintenanceStateLock {
+    file: File,
+}
+
+impl Drop for CatalogMaintenanceStateLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BenchmarkError {
     #[error("invalid comparison corpus: {0}")]
@@ -262,6 +275,12 @@ pub enum BenchmarkError {
     InvalidMaintenancePolicy(String),
     #[error("invalid catalog maintenance input: {0}")]
     InvalidMaintenanceInput(String),
+    #[error("catalog maintenance state update is already in progress")]
+    MaintenanceStateUpdateInProgress,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 pub fn validate_comparison_corpus(corpus: &ComparisonCorpus) -> Result<(), BenchmarkError> {
@@ -627,6 +646,116 @@ pub fn validate_maintenance_state(state: &CatalogMaintenanceState) -> Result<(),
     Ok(())
 }
 
+pub fn lock_maintenance_state(
+    path: impl AsRef<Path>,
+) -> Result<CatalogMaintenanceStateLock, BenchmarkError> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(maintenance_state_lock_path(path))?;
+    file.try_lock_exclusive().map_err(|error| {
+        let contended = fs2::lock_contended_error();
+        if error.kind() == contended.kind() && error.raw_os_error() == contended.raw_os_error() {
+            BenchmarkError::MaintenanceStateUpdateInProgress
+        } else {
+            BenchmarkError::Io(error)
+        }
+    })?;
+    Ok(CatalogMaintenanceStateLock { file })
+}
+
+pub fn load_maintenance_state(
+    path: impl AsRef<Path>,
+) -> Result<Option<CatalogMaintenanceState>, BenchmarkError> {
+    let path = path.as_ref();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let state: CatalogMaintenanceState = serde_json::from_slice(&std::fs::read(path)?)?;
+    validate_maintenance_state(&state)?;
+    Ok(Some(state))
+}
+
+pub fn write_maintenance_state_atomic(
+    path: impl AsRef<Path>,
+    state: &CatalogMaintenanceState,
+) -> Result<(), BenchmarkError> {
+    validate_maintenance_state(state)?;
+    write_atomic(path.as_ref(), &serde_json::to_vec_pretty(state)?).map_err(BenchmarkError::Io)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("catalog-maintenance-state");
+    let temporary = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    std::fs::write(&temporary, bytes)?;
+    match replace_temporary_file(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let source = wide(temporary);
+    let destination = wide(path);
+    // SAFETY: both pointers reference null-terminated UTF-16 buffers that live for the call.
+    // Same-directory replacement uses the documented replace-existing and write-through flags.
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::rename(temporary, path)
+}
+
+fn maintenance_state_lock_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("catalog-maintenance-state");
+    path.with_file_name(format!("{file_name}.lock"))
+}
+
 pub fn maintenance_refresh_evidence(
     state: &CatalogMaintenanceState,
 ) -> Result<BTreeMap<String, CatalogRefreshEvidence>, BenchmarkError> {
@@ -809,6 +938,7 @@ fn summarize_match_results(results: Vec<MatchCaseResult>) -> MatchBenchmarkRepor
 mod tests {
     use std::collections::BTreeSet;
 
+    use tempfile::tempdir;
     use wcleaner_catalog::{CachedCatalog, CatalogFreshness, CatalogRecord};
     use wcleaner_catalog_pipeline::{
         CaptureDetails, CaptureVariant, CatalogProductionManifest, CatalogProductionRecord,
@@ -1240,5 +1370,40 @@ mod tests {
         record_refresh_result(&mut state, "record", false, 100).unwrap();
         assert!(record_refresh_result(&mut state, "record", false, 99).is_err());
         assert!(record_refresh_result(&mut state, "bad id", false, 100).is_err());
+    }
+
+    #[test]
+    fn maintenance_state_update_is_locked_and_atomically_replaced() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("refresh-state.json");
+        let lock = lock_maintenance_state(&path).unwrap();
+        assert!(matches!(
+            lock_maintenance_state(&path),
+            Err(BenchmarkError::MaintenanceStateUpdateInProgress)
+        ));
+
+        let mut state = CatalogMaintenanceState {
+            schema_version: MAINTENANCE_STATE_SCHEMA_VERSION,
+            records: Vec::new(),
+        };
+        record_refresh_result(&mut state, "record-a", false, 100).unwrap();
+        write_maintenance_state_atomic(&path, &state).unwrap();
+        record_refresh_result(&mut state, "record-a", false, 110).unwrap();
+        write_maintenance_state_atomic(&path, &state).unwrap();
+
+        let loaded = load_maintenance_state(&path).unwrap().unwrap();
+        let record = &loaded.records[0];
+        assert_eq!(record.consecutive_refresh_failures, 2);
+        assert_eq!(record.last_attempt_epoch_seconds, Some(110));
+        assert!(maintenance_state_lock_path(&path).exists());
+        assert!(
+            !std::fs::read_dir(directory.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-")),
+            "atomic replacement must not leave temporary state files"
+        );
+        drop(lock);
+        assert!(lock_maintenance_state(&path).is_ok());
     }
 }

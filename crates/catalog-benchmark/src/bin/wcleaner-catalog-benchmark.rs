@@ -10,9 +10,9 @@ use wcleaner_catalog_benchmark::{
     BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, CatalogMaintenancePolicy,
     CatalogMaintenanceState, ComparisonCorpus, MAINTENANCE_STATE_SCHEMA_VERSION,
     MatchBenchmarkReport, MatchBenchmarkRun, apply_maintenance_withdrawals, compare_match_reports,
-    evaluate_maintenance_plan, evaluate_matches, maintenance_failure_counts,
-    maintenance_refresh_evidence, record_refresh_result, validate_benchmark_cases,
-    validate_comparison_corpus, validate_maintenance_state,
+    evaluate_maintenance_plan, evaluate_matches, load_maintenance_state, lock_maintenance_state,
+    maintenance_failure_counts, maintenance_refresh_evidence, record_refresh_result,
+    validate_benchmark_cases, validate_comparison_corpus, write_maintenance_state_atomic,
 };
 use wcleaner_catalog_matching::CatalogMatcher;
 use wcleaner_catalog_pipeline::CatalogProductionManifest;
@@ -153,21 +153,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if success == failure {
                 return Err("exactly one of --success or --failure is required".into());
             }
-            let mut maintenance_state = if state.exists() {
-                serde_json::from_slice::<CatalogMaintenanceState>(&std::fs::read(&state)?)?
-            } else {
-                CatalogMaintenanceState {
+            let _state_lock = lock_maintenance_state(&state)?;
+            let mut maintenance_state =
+                load_maintenance_state(&state)?.unwrap_or(CatalogMaintenanceState {
                     schema_version: MAINTENANCE_STATE_SCHEMA_VERSION,
                     records: Vec::new(),
-                }
-            };
+                });
             let now = now_epoch_seconds.unwrap_or_else(current_epoch_seconds);
             record_refresh_result(&mut maintenance_state, &record_id, success, now)?;
-            validate_maintenance_state(&maintenance_state)?;
-            if let Some(parent) = state.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&state, serde_json::to_vec_pretty(&maintenance_state)?)?;
+            write_maintenance_state_atomic(&state, &maintenance_state)?;
             let failures = maintenance_failure_counts(&maintenance_state)?;
             println!(
                 "refresh state: {} consecutive failures for {}",
