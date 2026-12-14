@@ -2690,32 +2690,104 @@ pub fn create_reparse_link(
     }
 }
 
+/// Junction creation through FSCTL_SET_REPARSE_POINT directly. This is the
+/// only exact surface: PowerShell New-Item refuses nonexistent targets and
+/// cmd mklink mangles cmd-metacharacter paths through command-line parsing.
 fn create_junction_inner(link: &std::path::Path, target: &str) -> Result<(), String> {
-    let link_text = link.display().to_string();
-    if link_text.len() > 1024 || target.len() > 1024 {
-        return Err("junction input too long".to_string());
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows::core::PCWSTR;
+
+    if target.len() > 1024 {
+        return Err("junction target too long".to_string());
     }
-    for text in [link_text.as_str(), target] {
-        if text.contains('\n') || text.contains('\r') {
-            return Err("junction input rejected".to_string());
+    let wide_link: Vec<u16> = link
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // The link directory must exist empty before the reparse point is set.
+    unsafe { CreateDirectoryW(PCWSTR(wide_link.as_ptr()), None) };
+
+    // Substitute name uses the \??\ prefix; print name is the display form.
+    let substitute = format!("\\??\\{target}");
+    let sub_wide: Vec<u16> = substitute.encode_utf16().collect();
+    let print_wide: Vec<u16> = target.encode_utf16().collect();
+
+    // REPARSE_DATA_BUFFER for IO_REPARSE_TAG_MOUNT_POINT:
+    // tag u32, datalen u16, reserved u16, then substitute/print offsets+lengths
+    // relative to the path buffer start, then the UTF-16 path data.
+    let sub_bytes = (sub_wide.len() * 2) as u16;
+    let print_bytes = (print_wide.len() * 2) as u16;
+    let header = 8u16; // tag + datalen + reserved
+    let mount_header = 8u16; // 4 x u16 offset/length fields
+    let data_len = mount_header + sub_bytes + 2 + print_bytes + 2;
+    let total = (header + data_len) as usize;
+    let mut buffer = vec![0u8; total];
+    let tag = 0xA0000003u32; // IO_REPARSE_TAG_MOUNT_POINT
+    buffer[0..4].copy_from_slice(&tag.to_le_bytes());
+    buffer[4..6].copy_from_slice(&data_len.to_le_bytes());
+    // substitute name first, print name after it
+    buffer[8..10].copy_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buffer[10..12].copy_from_slice(&sub_bytes.to_le_bytes()); // SubstituteNameLength
+    buffer[12..14].copy_from_slice(&(sub_bytes + 2).to_le_bytes()); // PrintNameOffset
+    buffer[14..16].copy_from_slice(&print_bytes.to_le_bytes()); // PrintNameLength
+    let path_start = (header + mount_header) as usize;
+    for (index, unit) in sub_wide.iter().enumerate() {
+        let at = path_start + index * 2;
+        buffer[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let print_start = path_start + sub_bytes as usize + 2;
+    for (index, unit) in print_wide.iter().enumerate() {
+        let at = print_start + index * 2;
+        buffer[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide_link.as_ptr()),
+            0x40000000,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    let handle = match handle {
+        Ok(h) if h != INVALID_HANDLE_VALUE => h,
+        _ => {
+            return Err(format!(
+                "junction handle open failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-    }
-    let escaped_link = link_text.replace('\'', "''");
-    let escaped_target = target.replace('\'', "''");
-    let script = format!(
-        "New-Item -ItemType Junction -Path '{escaped_link}' -Target '{escaped_target}' -Force | Out-Null"
-    );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .map_err(|error| format!("junction creation spawn failed: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "junction creation failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ))
+    };
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            Some(buffer.as_ptr() as *const _),
+            buffer.len() as u32,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    };
+    match ok {
+        Ok(()) => Ok(()),
+        Err(error) => Err(format!("FSCTL_SET_REPARSE_POINT failed: {error}")),
     }
 }
 
