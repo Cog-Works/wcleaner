@@ -10,6 +10,7 @@ rust-version.workspace = true
 wcleaner-backup.workspace = true
 wcleaner-browser.workspace = true
 wcleaner-core.workspace = true
+wcleaner-engine.workspace = true
 wcleaner-exporters.workspace = true
 wcleaner-scanner.workspace = true
 wcleaner-storage.workspace = true

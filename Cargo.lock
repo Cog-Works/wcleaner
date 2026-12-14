@@ -4421,6 +4421,7 @@ dependencies = [
  "wcleaner-backup",
  "wcleaner-browser",
  "wcleaner-core",
+ "wcleaner-engine",
  "wcleaner-exporters",
  "wcleaner-scanner",
  "wcleaner-storage",

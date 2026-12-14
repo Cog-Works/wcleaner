@@ -413,6 +413,184 @@ fn start_desktop_inventory_load(
     }
 }
 
+/// Shared handle bundle for executing approved operations off the UI thread
+/// and refreshing inventory data afterwards. Everything inside is cheap to
+/// clone into button handlers.
+#[derive(Clone)]
+struct DesktopExec {
+    pool: BackgroundPool,
+    tasks: TaskSpawner,
+    data: Signal<DesktopData>,
+    status: Signal<String>,
+    running: Signal<bool>,
+    cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+}
+
+fn desktop_history_database() -> std::path::PathBuf {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        std::path::PathBuf::from(base)
+            .join("WCleaner")
+            .join("history.db")
+    } else {
+        std::path::PathBuf::from("wcleaner-history.db")
+    }
+}
+
+/// Queue a startup-entry state change on the background pool and refresh the
+/// inventory afterwards. Mirrors the scan pipeline: the UI thread never blocks
+/// on privileged execution, and completion only applies when it is current.
+fn spawn_startup_state_toggle(
+    exec: &DesktopExec,
+    entry: wcleaner_windows::StartupEntry,
+    enable: bool,
+) {
+    if exec.running.with_untracked(|running| *running) {
+        exec.status
+            .set("another inventory operation is already running; wait for it to finish".into());
+        return;
+    }
+    exec.running.set(true);
+    exec.status.set(format!(
+        "{} {}...",
+        if enable { "Enabling" } else { "Disabling" },
+        entry.name
+    ));
+    let generation = Arc::new(AtomicBool::new(false));
+    *exec.cancel_state.borrow_mut() = Some(generation.clone());
+    match exec
+        .pool
+        .spawn(move || execute_startup_state_toggle(&entry, enable))
+    {
+        Ok(job) => {
+            let tasks = exec.tasks.clone();
+            let exec = exec.clone();
+            let completion_generation = generation.clone();
+            tasks.spawn(async move {
+                let outcome = job.await;
+                let is_current = exec
+                    .cancel_state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &completion_generation));
+                if !is_current {
+                    return;
+                }
+                exec.cancel_state.borrow_mut().take();
+                match outcome {
+                    Ok(Ok(message)) => {
+                        exec.status.set(message);
+                    }
+                    Ok(Err(error)) => {
+                        exec.status.set(error);
+                    }
+                    Err(error) => {
+                        exec.status
+                            .set(format!("startup state change failed: {error}"));
+                    }
+                }
+                start_desktop_inventory_load(
+                    &exec.pool,
+                    &exec.tasks,
+                    exec.data.clone(),
+                    exec.status.clone(),
+                    exec.running.clone(),
+                    exec.cancel_state.clone(),
+                );
+            });
+        }
+        Err(error) => {
+            exec.cancel_state.borrow_mut().take();
+            exec.running.set(false);
+            exec.status
+                .set(format!("startup state change could not be queued: {error}"));
+        }
+    }
+}
+
+/// Execute a reversible startup-entry state change through the exact shared
+/// planning, approval, elevated-worker, and journaling pipeline the CLI uses.
+/// Runs synchronously; callers must keep it off the UI thread. The operation
+/// targets one precisely identified entry and the approval fingerprint binds
+/// the exact target identity, so a changed entry is never mutated.
+fn execute_startup_state_toggle(
+    entry: &wcleaner_windows::StartupEntry,
+    enable: bool,
+) -> Result<String, String> {
+    let registry_view = entry.registry_view.clone().ok_or_else(|| {
+        "only registry Run/RunOnce startup entries support reversible state changes".to_string()
+    })?;
+    let target = wcleaner_core::CleanupTarget::StartupEntry {
+        startup_id: entry.id.clone(),
+        name: entry.name.clone(),
+        command: entry.command.clone(),
+        source: entry.source.clone(),
+        registry_view,
+        enabled: enable,
+    };
+    let account_scope = if entry.source.to_ascii_uppercase().starts_with("HKLM\\") {
+        AccountScope::Machine
+    } else {
+        AccountScope::CurrentUser
+    };
+    let user_sid = wcleaner_windows::current_user_sid()
+        .ok_or_else(|| "current user SID unavailable".to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let plan = wcleaner_core::OperationPlan {
+        id: format!(
+            "desktop-startup-state-{}",
+            wcleaner_core::stable_hex_digest(
+                format!("{}|{now}|{user_sid}|{}", entry.id, enable).as_bytes()
+            )
+        ),
+        module: wcleaner_core::Module::Autoruns,
+        account_scope: account_scope.clone(),
+        scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+        targets: vec![target],
+        requested_by_sid: user_sid.clone(),
+        created_epoch_seconds: now,
+    };
+    let approval = wcleaner_core::Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope,
+        granted_by_sid: user_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let mut executor =
+        wcleaner_engine::ElevatedItemExecutor::connect_with_error(&plan, &approval, now)
+            .map_err(|error| error.to_string())?;
+    let mut store = wcleaner_storage::Store::open(desktop_history_database())
+        .map_err(|error| error.to_string())?;
+    let report = wcleaner_engine::execute_plan(
+        &mut store,
+        &plan,
+        &approval,
+        &mut executor,
+        &mut || false,
+        now,
+    )
+    .map_err(|error| error.to_string())?;
+    let failed = report.failed_items;
+    let completed = report.completed_items;
+    if failed > 0 {
+        return Err(format!(
+            "startup state change failed ({failed} failed item(s)); the entry was not mutated or was partially restored"
+        ));
+    }
+    Ok(format!(
+        "startup entry {} {}",
+        if enable { "enabled" } else { "disabled" },
+        if completed > 0 {
+            "and verified on this machine"
+        } else {
+            "request completed"
+        }
+    ))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -447,7 +625,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let cancel_state = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
 
-            let refresh_control = match BackgroundPool::new(2, 4) {
+            let pool_result = BackgroundPool::new(2, 4);
+            let exec_context = pool_result.as_ref().ok().map(|pool| {
+                Rc::new(DesktopExec {
+                    pool: pool.clone(),
+                    tasks: cx.tasks.clone(),
+                    data: desktop_data.clone(),
+                    status: inventory_status.clone(),
+                    running: scan_running.clone(),
+                    cancel_state: cancel_state.clone(),
+                })
+            });
+            let refresh_control = match pool_result {
                 Ok(pool) => {
                     let pool_retained = pool.clone();
 
@@ -544,6 +733,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let content_module = module.clone();
 
+            let content_exec = exec_context.clone();
+
             let view = cx.render(
                 row()
                     .w_full()
@@ -630,6 +821,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     data.services.clone(),
                                     data.scheduled_tasks.clone(),
                                     &search,
+                                    content_exec.clone(),
                                 ),
                             ),
 
@@ -1529,6 +1721,8 @@ fn autoruns_list(
     scheduled_tasks: Rc<Vec<wcleaner_windows::ScheduledTaskEntry>>,
 
     search: &str,
+
+    exec: Option<Rc<DesktopExec>>,
 ) -> View {
     let filtered = entries
         .iter()
@@ -1590,7 +1784,12 @@ fn autoruns_list(
     rows.push(text("Startup entries").text_size(15.));
 
     rows.extend(filtered.into_iter().map(|entry| {
-        row()
+        let toggleable = entry.registry_view.is_some();
+        let enabled = entry.enabled;
+        let enabled_text = text(if enabled { "Enabled" } else { "Disabled" })
+            .w(90.)
+            .text_size(13.);
+        let base = row()
             .w_full()
             .px(10.)
             .py(8.)
@@ -1600,21 +1799,31 @@ fn autoruns_list(
                 column()
                     .w_full()
                     .gap(2.)
-                    .child(text(entry.name).text_size(15.))
+                    .child(text(entry.name.clone()).text_size(15.))
                     .child(
-                        text(if let Some(publisher) = entry.publisher {
+                        text(if let Some(publisher) = entry.publisher.clone() {
                             format!("{publisher} · {}", entry.command)
                         } else {
-                            entry.command
+                            entry.command.clone()
                         })
                         .text_size(12.),
                     ),
             )
-            .child(
-                text(if entry.enabled { "Enabled" } else { "Disabled" })
-                    .w(90.)
-                    .text_size(13.),
+            .child(enabled_text);
+        if let Some(exec) = exec.clone().filter(|_| toggleable) {
+            let entry_for_click = entry.clone();
+            base.child(
+                button()
+                    .px(10.)
+                    .py(5.)
+                    .child(text(if enabled { "Disable" } else { "Enable" }).text_size(13.))
+                    .on_click(move || {
+                        spawn_startup_state_toggle(&exec, entry_for_click.clone(), !enabled);
+                    }),
             )
+        } else {
+            base
+        }
     }));
 
     rows.push(text("Services").text_size(15.));
