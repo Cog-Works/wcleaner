@@ -46,6 +46,8 @@ enum DesktopModule {
     Autoruns,
 
     TraceLogs,
+
+    Settings,
 }
 
 #[derive(Clone)]
@@ -1270,6 +1272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inventory_status = cx
                 .ui
                 .signal("Loading local inventories in the background...".to_string());
+            let settings_status = cx.ui.signal(String::new());
 
             let scan_running = cx.ui.signal(false);
 
@@ -1378,6 +1381,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_data = desktop_data.clone();
 
             let content_status = inventory_status.clone();
+            let content_settings_status = settings_status.clone();
+            let tuple_settings_status = content_settings_status.clone();
 
             let content_offset = offset.clone();
 
@@ -1402,134 +1407,146 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 content_query.get().to_lowercase(),
                                 content_data.get(),
                                 content_status.get(),
+                                tuple_settings_status.get(),
                             )
                         },
-                        move |(selected, search, data, status), _cx| match selected {
-                            DesktopModule::Programs => module_shell(
-                                "Installed programs",
-                                query.clone(),
-                                &status,
-                                inventory_list_filtered(
-                                    data.entries.clone(),
-                                    &search,
-                                    content_offset.clone(),
-                                    inventory_status.clone(),
-                                    content_exec.clone(),
-                                    content_armed.clone(),
+                        move |(selected, search, data, status, settings_status_text), _cx| {
+                            match selected {
+                                DesktopModule::Programs => module_shell(
+                                    "Installed programs",
+                                    query.clone(),
+                                    &status,
+                                    inventory_list_filtered(
+                                        data.entries.clone(),
+                                        &search,
+                                        content_offset.clone(),
+                                        inventory_status.clone(),
+                                        content_exec.clone(),
+                                        content_armed.clone(),
+                                    ),
                                 ),
-                            ),
 
-                            DesktopModule::Hunter => module_shell(
-                                "Hunter mode",
-                                query.clone(),
-                                &status,
-                                hunter_windows_list(
-                                    data.hunter_windows.clone(),
-                                    &search,
-                                    content_exec.clone(),
-                                    content_armed.clone(),
+                                DesktopModule::Hunter => module_shell(
+                                    "Hunter mode",
+                                    query.clone(),
+                                    &status,
+                                    hunter_windows_list(
+                                        data.hunter_windows.clone(),
+                                        &search,
+                                        content_exec.clone(),
+                                        content_armed.clone(),
+                                    ),
                                 ),
-                            ),
 
-                            DesktopModule::WindowsApps => module_shell(
-                                "Windows apps",
-                                query.clone(),
-                                &status,
-                                windows_apps_list(
-                                    data.windows_apps.clone(),
-                                    &search,
-                                    content_exec.clone(),
-                                    content_armed.clone(),
+                                DesktopModule::WindowsApps => module_shell(
+                                    "Windows apps",
+                                    query.clone(),
+                                    &status,
+                                    windows_apps_list(
+                                        data.windows_apps.clone(),
+                                        &search,
+                                        content_exec.clone(),
+                                        content_armed.clone(),
+                                    ),
                                 ),
-                            ),
 
-                            DesktopModule::OperationHistory => module_shell(
-                                "Operation history",
-                                query.clone(),
-                                &status,
-                                operation_history_list(data.operation_history.clone(), &search),
-                            ),
-
-                            DesktopModule::BrowserExtensions => module_shell(
-                                "Browser extensions",
-                                query.clone(),
-                                &status,
-                                browser_extensions_list(
-                                    data.browser_inventory.clone(),
-                                    &search,
-                                    content_exec.clone(),
-                                    content_armed.clone(),
+                                DesktopModule::OperationHistory => module_shell(
+                                    "Operation history",
+                                    query.clone(),
+                                    &status,
+                                    operation_history_list(data.operation_history.clone(), &search),
                                 ),
-                            ),
 
-                            DesktopModule::BrowserCleaner => module_shell(
-                                "Browser cleaner",
-                                query.clone(),
-                                &status,
-                                browser_privacy_list(
-                                    data.privacy_rows.clone(),
-                                    &search,
-                                    content_exec.clone(),
-                                    content_armed.clone(),
+                                DesktopModule::BrowserExtensions => module_shell(
+                                    "Browser extensions",
+                                    query.clone(),
+                                    &status,
+                                    browser_extensions_list(
+                                        data.browser_inventory.clone(),
+                                        &search,
+                                        content_exec.clone(),
+                                        content_armed.clone(),
+                                    ),
                                 ),
-                            ),
 
-                            DesktopModule::Backups => module_shell(
-                                "Backup Manager",
-                                query.clone(),
-                                &status,
-                                backup_list(
-                                    data.backup_rows.clone(),
-                                    &search,
-                                    content_exec.clone(),
-                                    content_armed.clone(),
+                                DesktopModule::BrowserCleaner => module_shell(
+                                    "Browser cleaner",
+                                    query.clone(),
+                                    &status,
+                                    browser_privacy_list(
+                                        data.privacy_rows.clone(),
+                                        &search,
+                                        content_exec.clone(),
+                                        content_armed.clone(),
+                                    ),
                                 ),
-                            ),
 
-                            DesktopModule::JunkFiles => module_shell(
-                                "Junk files",
-                                query.clone(),
-                                &status,
-                                junk_files_list(
-                                    data.junk_inventory.clone(),
-                                    &search,
-                                    content_exec.clone(),
-                                    content_armed.clone(),
+                                DesktopModule::Backups => module_shell(
+                                    "Backup Manager",
+                                    query.clone(),
+                                    &status,
+                                    backup_list(
+                                        data.backup_rows.clone(),
+                                        &search,
+                                        content_exec.clone(),
+                                        content_armed.clone(),
+                                    ),
                                 ),
-                            ),
 
-                            DesktopModule::Tools => module_shell(
-                                "Windows tools",
-                                query.clone(),
-                                &status,
-                                windows_tools_list(data.tools.clone(), &search),
-                            ),
-
-                            DesktopModule::Autoruns => module_shell(
-                                "Startup programs",
-                                query.clone(),
-                                &status,
-                                autoruns_list(
-                                    data.autoruns.clone(),
-                                    data.services.clone(),
-                                    data.scheduled_tasks.clone(),
-                                    &search,
-                                    content_exec.clone(),
+                                DesktopModule::JunkFiles => module_shell(
+                                    "Junk files",
+                                    query.clone(),
+                                    &status,
+                                    junk_files_list(
+                                        data.junk_inventory.clone(),
+                                        &search,
+                                        content_exec.clone(),
+                                        content_armed.clone(),
+                                    ),
                                 ),
-                            ),
 
-                            DesktopModule::TraceLogs => module_shell(
-                                "Tracing logs",
-                                query.clone(),
-                                &status,
-                                trace_logs_list(
-                                    palette,
-                                    data.trace_logs.clone(),
-                                    &search,
-                                    content_exec.clone(),
-                                    content_armed.clone(),
+                                DesktopModule::Tools => module_shell(
+                                    "Windows tools",
+                                    query.clone(),
+                                    &status,
+                                    windows_tools_list(data.tools.clone(), &search),
                                 ),
-                            ),
+
+                                DesktopModule::Autoruns => module_shell(
+                                    "Startup programs",
+                                    query.clone(),
+                                    &status,
+                                    autoruns_list(
+                                        data.autoruns.clone(),
+                                        data.services.clone(),
+                                        data.scheduled_tasks.clone(),
+                                        &search,
+                                        content_exec.clone(),
+                                    ),
+                                ),
+
+                                DesktopModule::TraceLogs => module_shell(
+                                    "Tracing logs",
+                                    query.clone(),
+                                    &status,
+                                    trace_logs_list(
+                                        palette,
+                                        data.trace_logs.clone(),
+                                        &search,
+                                        content_exec.clone(),
+                                        content_armed.clone(),
+                                    ),
+                                ),
+                                DesktopModule::Settings => module_shell(
+                                    "Settings",
+                                    query.clone(),
+                                    &status,
+                                    settings_view(
+                                        content_settings_status.clone(),
+                                        &settings_status_text,
+                                    ),
+                                ),
+                            }
                         },
                     )),
             );
@@ -2086,10 +2103,11 @@ fn module_navigation(
             "Startup programs",
         ))
         .child(nav_button(
-            selected,
+            selected.clone(),
             DesktopModule::TraceLogs,
             "Tracing logs",
         ))
+        .child(nav_button(selected, DesktopModule::Settings, "Settings"))
         .child(refresh_control)
 }
 
@@ -2102,6 +2120,85 @@ fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: &'s
         .on_click(move || {
             selected.set(module.clone());
         })
+}
+
+/// Personalization surface for the validated UI settings. Every change is
+/// validated and persisted immediately through the same schema as the CLI;
+/// theme and font scaling are captured at startup, so the view is explicit
+/// that they apply on the next launch rather than pretending a live retheme.
+fn settings_view(status: Signal<String>, status_text: &str) -> View {
+    let current = wcleaner_core::settings::load_settings();
+    let theme_rows = [
+        (wcleaner_core::settings::Theme::Light, "Light"),
+        (wcleaner_core::settings::Theme::Dark, "Dark"),
+        (
+            wcleaner_core::settings::Theme::HighContrast,
+            "High contrast",
+        ),
+    ]
+    .into_iter()
+    .map(|(theme, label)| {
+        let status = status.clone();
+        button()
+            .px(10.)
+            .py(6.)
+            .child(text(label).text_size(scaled_font(13.)))
+            .on_click(move || {
+                let mut settings = wcleaner_core::settings::load_settings();
+                settings.theme = theme;
+                match wcleaner_core::settings::save_settings(&settings) {
+                    Ok(()) => {
+                        status.set(format!("Theme set to {label}; takes effect on next launch"))
+                    }
+                    Err(error) => status.set(format!("Could not save settings: {error}")),
+                };
+            })
+    })
+    .collect::<Vec<_>>();
+    let scale_rows = [0.75_f64, 1.0, 1.25, 1.5, 2.0]
+        .into_iter()
+        .map(|factor| {
+            let status = status.clone();
+            button()
+                .px(10.)
+                .py(6.)
+                .child(text(format!("{}%", (factor * 100.0) as u32)).text_size(scaled_font(13.)))
+                .on_click(move || {
+                    let mut settings = wcleaner_core::settings::load_settings();
+                    settings.font_scale = factor;
+                    match wcleaner_core::settings::save_settings(&settings) {
+                        Ok(()) => status.set(format!(
+                            "Font scale set to {}%; takes effect on next launch",
+                            (factor * 100.0) as u32
+                        )),
+                        Err(error) => status.set(format!("Could not save settings: {error}")),
+                    };
+                })
+        })
+        .collect::<Vec<_>>();
+    column()
+        .w_full()
+        .h_full()
+        .gap(10.)
+        .p(10.)
+        .child(
+            text(format!(
+                "Theme: {:?} · font scale {}% · start module {}",
+                current.theme,
+                (current.font_scale * 100.0) as u32,
+                current.start_module
+            ))
+            .text_size(scaled_font(14.)),
+        )
+        .child(text("Theme").text_size(scaled_font(15.)))
+        .child(row().gap(8.).children_vec(theme_rows))
+        .child(text("Font scale").text_size(scaled_font(15.)))
+        .child(row().gap(8.).children_vec(scale_rows))
+        .child(
+            text("Settings are validated before saving and never carry cleanup consent; changes apply on next launch.")
+                .text_size(scaled_font(12.)),
+        )
+        .child(text(status_text.to_string()).text_size(scaled_font(12.)))
 }
 
 fn module_shell(title: &'static str, query: Signal<String>, status: &str, content: View) -> View {
