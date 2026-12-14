@@ -414,7 +414,13 @@ impl Redactor {
         let mut text = text.to_string();
         text = self.replace_regex(
             &text,
-            r"(?i)\b(password|passphrase|token|secret|api[-_ ]?key|authorization)(\s*[:=]\s*)([^\s;,&]+)",
+            r"(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|digest)\s+)?([^\s;,&]+)",
+            "credential",
+            |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
+        );
+        text = self.replace_regex(
+            &text,
+            r"(?i)\b(password|passphrase|token|secret|api[-_ ]?key)(\s*[:=]\s*)([^\s;,&]+)",
             "credential",
             |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
         );
@@ -435,7 +441,7 @@ impl Redactor {
         });
         text = self.replace_regex(
             &text,
-            r"\b[A-Za-z]:\\(?:[^\\\r\n\t]+\\)*[^\\\r\n\t]*",
+            r"\b[A-Za-z]:[\\/](?:[^\\/\r\n\t]+[\\/])*[^\\/\r\n\t]*",
             "local-path",
             |_| "<local-path>".into(),
         );
@@ -541,6 +547,26 @@ mod tests {
             Some(&1)
         );
         assert_eq!(prepared.export.redaction_counts.get("credential"), Some(&1));
+    }
+
+    #[test]
+    fn bearer_tokens_and_forward_slash_paths_do_not_leak() {
+        let mut input = input();
+        input.sections[0].entries.push(DiagnosticEntry::Text {
+            label: "forward-path".into(),
+            value: "C:/Users/alice/AppData/Local/wcleaner/log.txt".into(),
+        });
+        input.sections[0].entries.push(DiagnosticEntry::Error {
+            operation_id: Some("op-2".into()),
+            code: "network-error".into(),
+            message: "authorization: Bearer bearer-secret-xyz token=secret456".into(),
+        });
+        let prepared = prepare_export(input).unwrap();
+        assert!(!prepared.review_text.contains("C:/Users/alice"));
+        assert!(!prepared.review_text.contains("bearer-secret-xyz"));
+        assert!(!prepared.review_text.contains("secret456"));
+        assert!(prepared.review_text.contains("<local-path>"));
+        assert_eq!(prepared.export.redaction_counts.get("credential"), Some(&3));
     }
 
     #[test]

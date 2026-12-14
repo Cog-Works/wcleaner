@@ -6,10 +6,10 @@
 
 - Versioned `DiagnosticExport` JSON schema for application identity, operating-system identity, diagnostic sections, operation summaries, errors, and redaction counts.
 - Recursive redaction of JSON strings and object keys before the review text is produced. Redaction covers:
-  - credential-like assignments such as passwords, tokens, secrets, API keys, and authorization values;
+  - credential-like assignments such as passwords, tokens, secrets, API keys, and authorization values, including `Bearer`/`Basic`/`Digest` authorization tokens;
   - email addresses;
   - Windows security identifiers;
-  - local absolute paths;
+  - local absolute paths with either backslash or forward-slash separators;
   - UNC network paths;
   - configured machine names;
   - configured user names and user-profile paths.
