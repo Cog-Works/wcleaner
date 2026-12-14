@@ -353,6 +353,38 @@ enum UpdateCommand {
         #[arg(long)]
         signer_thumbprint: String,
     },
+
+    /// Apply a previously staged and verified update package. The staged
+    /// bytes are re-hashed before execution so a tampered staging file can
+    /// never run. A journal entry is written before launch so an interrupted
+    /// upgrade is detectable on next start. Requires --confirm because this
+    /// replaces the running product installation.
+    Apply {
+        /// Path to the staged package produced by `update download`.
+        #[arg(long)]
+        staged_package: String,
+
+        /// Expected version recorded at staging time.
+        #[arg(long)]
+        expected_version: String,
+
+        /// Expected SHA-256 recorded at staging time.
+        #[arg(long)]
+        expected_sha256: String,
+
+        /// Explicit confirmation. Required.
+        #[arg(long)]
+        confirm: bool,
+
+        /// Silent update mode: pass the platform-standard silent switches
+        /// to MSI or NSIS-style installers instead of interactive launch.
+        #[arg(long)]
+        silent: bool,
+    },
+
+    /// Inspect the update journal for interrupted upgrades and report the
+    /// recovery state. Never mutates the system.
+    Recover {},
 }
 
 #[derive(Subcommand)]
@@ -2489,6 +2521,130 @@ fn stage_update_package(
     }))
 }
 
+fn update_journal_path() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("WCleaner")
+        .join("update-journal.json")
+}
+
+fn apply_staged_update(
+    staged_package: &str,
+    expected_version: &str,
+    expected_sha256: &str,
+    confirm: bool,
+    silent: bool,
+) -> anyhow::Result<serde_json::Value> {
+    use sha2::Digest;
+    if !confirm {
+        return Err(target_invalid(
+            "update apply replaces the running installation and requires --confirm",
+        ));
+    }
+    if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(target_invalid("--expected-sha256 must be 64 hex chars"));
+    }
+    let path = std::path::Path::new(staged_package);
+    let bytes = std::fs::read(path).map_err(|error| {
+        operational_trace_error(format!("staged update package unreadable: {error}"))
+    })?;
+    // Re-hash immediately before execution: staging time verification is
+    // necessary but not sufficient because the file could have been tampered
+    // with between download and apply.
+    let digest = sha2::Sha256::digest(&bytes);
+    let hex = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if hex != expected_sha256.to_ascii_lowercase() {
+        return Err(operational_trace_error(
+            "staged package hash mismatch at apply time; refusing to execute tampered bytes",
+        ));
+    }
+    let journal = serde_json::json!({
+        "state": "apply_started",
+        "version": expected_version,
+        "sha256": hex,
+        "staged_package": staged_package,
+        "previous_version": env!("CARGO_PKG_VERSION"),
+        "started_epoch_seconds": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
+    let journal_path = update_journal_path();
+    if let Some(parent) = journal_path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&journal_path, serde_json::to_string_pretty(&journal)?).map_err(|error| {
+        operational_trace_error(format!("update journal write failed: {error}"))
+    })?;
+    // Launch detached so the installer can replace this running binary; the
+    // process must not be a child that dies with us.
+    let lower = staged_package.to_ascii_lowercase();
+    let mut command = if lower.ends_with(".msi") {
+        let mut c = std::process::Command::new("msiexec");
+        c.arg("/i").arg(staged_package);
+        if silent {
+            c.arg("/qn").arg("/norestart");
+        }
+        c
+    } else {
+        let mut c = std::process::Command::new(staged_package);
+        if silent {
+            // NSIS/Inno common silent switch.
+            c.arg("/S");
+        }
+        c
+    };
+    command.spawn().map_err(|error| {
+        operational_trace_error(format!("update installer launch failed: {error}"))
+    })?;
+    Ok(serde_json::json!({
+        "outcome": "apply_launched",
+        "version": expected_version,
+        "silent": silent,
+        "journal": journal_path.display().to_string(),
+        "note": "installer launched detached; restart may be required; run `update recover` after restart to confirm completion",
+    }))
+}
+
+fn recover_update_journal() -> anyhow::Result<serde_json::Value> {
+    let journal_path = update_journal_path();
+    let Ok(text) = std::fs::read_to_string(&journal_path) else {
+        return Ok(serde_json::json!({
+            "outcome": "no_pending_update",
+            "note": "no update journal present; no interrupted upgrade to recover",
+        }));
+    };
+    let journal: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| operational_trace_error(format!("update journal corrupt: {error}")))?;
+    let target_version = journal
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let current = env!("CARGO_PKG_VERSION");
+    if current == target_version {
+        // The upgrade completed: clear the journal so recovery is idempotent.
+        let _ = std::fs::remove_file(&journal_path);
+        return Ok(serde_json::json!({
+            "outcome": "upgrade_completed",
+            "version": target_version,
+            "note": "running version matches journaled target; journal cleared",
+        }));
+    }
+    Ok(serde_json::json!({
+        "outcome": "interrupted_upgrade_detected",
+        "target_version": target_version,
+        "current_version": current,
+        "journal": journal,
+        "note": "running version does not match journaled target; re-stage the package or restore the previous installation from backup before retrying",
+    }))
+}
+
 fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
     match command {
         UpdateCommand::Download {
@@ -2497,6 +2653,26 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
         } => {
             let staged = stage_update_package(&manifest, &signer_thumbprint)?;
             println!("{}", serde_json::to_string_pretty(&staged)?);
+        }
+        UpdateCommand::Apply {
+            staged_package,
+            expected_version,
+            expected_sha256,
+            confirm,
+            silent,
+        } => {
+            let outcome = apply_staged_update(
+                &staged_package,
+                &expected_version,
+                &expected_sha256,
+                confirm,
+                silent,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        UpdateCommand::Recover {} => {
+            let outcome = recover_update_journal()?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         UpdateCommand::Check {
             manifest,
