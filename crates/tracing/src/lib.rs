@@ -446,16 +446,14 @@ fn same_normalized_target_kind(left: &NormalizedTarget, right: &NormalizedTarget
 }
 
 fn validate_replay_disposition(record: &NormalizedTraceRecord) -> Result<(), TraceValidationError> {
-    let invalid = || {
-        TraceValidationError::InvalidNormalizedTrace(
-            "normalized replay disposition does not match sorted unique review reasons".into(),
-        )
-    };
     let mut sorted_reasons = record.review_reasons.clone();
     sorted_reasons.sort();
     sorted_reasons.dedup();
     if sorted_reasons != record.review_reasons {
-        return Err(invalid());
+        return Err(TraceValidationError::InvalidNormalizedTrace(format!(
+            "record {} replay review reasons are not sorted unique review evidence: actual {:?}, expected {:?}",
+            record.sequence, record.review_reasons, sorted_reasons
+        )));
     }
     let blocked = record
         .review_reasons
@@ -468,7 +466,10 @@ fn validate_replay_disposition(record: &NormalizedTraceRecord) -> Result<(), Tra
         ReplayDisposition::RequiresReview
     };
     if record.disposition != expected {
-        return Err(invalid());
+        return Err(TraceValidationError::InvalidNormalizedTrace(format!(
+            "record {} replay disposition does not match sorted unique review reasons: actual {:?}, expected {:?}, reasons {:?}",
+            record.sequence, record.disposition, expected, record.review_reasons
+        )));
     }
     Ok(())
 }

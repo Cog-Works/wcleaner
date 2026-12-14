@@ -669,6 +669,85 @@ mod tests {
     }
 
     #[test]
+    fn normalized_capture_archive_round_trip_preserves_review_contract() {
+        let hash = "a".repeat(64);
+        let capture = TraceCapture {
+            schema_version: TRACE_SCHEMA_VERSION,
+            trace_id: "trace-roundtrip-contract".into(),
+            architecture: TraceArchitecture::X64,
+            os: TraceOs {
+                product: "Windows".into(),
+                version: "10.0".into(),
+                build: 20348,
+            },
+            completeness: CaptureCompleteness::Complete,
+            path_scopes: vec![PathScopeMapping {
+                placeholder: "<PROGRAMFILES>".into(),
+                root: r"C:\Program Files".into(),
+                scope: TracePathScope::ProgramFiles,
+            }],
+            user_sid: None,
+            records: vec![
+                TraceRecord {
+                    sequence: 1,
+                    operation: TraceOperation::Create,
+                    target: TraceTarget::File {
+                        path: r"C:\Program Files\Fixture\app.exe".into(),
+                        is_dir: false,
+                    },
+                    before_state: Some(TraceBeforeState::Absent),
+                    ownership_confidence: Confidence::High,
+                    shared_resource: false,
+                    complete: true,
+                    metadata: [
+                        ("post_capture_file_sha256".to_string(), hash),
+                        (
+                            "attribution_image_path".to_string(),
+                            r"\Device\HarddiskVolume3\Fixture\installer.exe".into(),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                TraceRecord {
+                    sequence: 2,
+                    operation: TraceOperation::Modify,
+                    target: TraceTarget::File {
+                        path: r"C:\Program Files\Fixture\app.exe".into(),
+                        is_dir: false,
+                    },
+                    before_state: None,
+                    ownership_confidence: Confidence::Medium,
+                    shared_resource: false,
+                    complete: true,
+                    metadata: Default::default(),
+                },
+                TraceRecord {
+                    sequence: 3,
+                    operation: TraceOperation::Create,
+                    target: TraceTarget::RegistryValue {
+                        key_path: r"HKCU\Software\Fixture".into(),
+                        value_name: "InstallDir".into(),
+                        view: RegistryView::X64,
+                    },
+                    before_state: Some(TraceBeforeState::Absent),
+                    ownership_confidence: Confidence::Low,
+                    shared_resource: true,
+                    complete: true,
+                    metadata: Default::default(),
+                },
+            ],
+        };
+        let normalized = wcleaner_tracing::normalize_trace(&capture).unwrap();
+        wcleaner_tracing::validate_normalized_trace(&normalized, 100_000).unwrap();
+        let mut archive_log = log();
+        archive_log.normalized_trace = normalized;
+        let encoded = encode_trace_log(&archive_log).unwrap();
+        let decoded = decode_trace_log(&encoded).unwrap();
+        assert_eq!(decoded, archive_log);
+    }
+
+    #[test]
     fn normalized_nested_and_root_file_paths_are_valid_archive_data() {
         let record = |sequence, path: &str, is_dir| TraceRecord {
             sequence,
