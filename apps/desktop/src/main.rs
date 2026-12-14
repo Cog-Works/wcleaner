@@ -802,6 +802,34 @@ fn execute_firefox_extension_removal(stable_id: &str) -> Result<String, String> 
     })
 }
 
+/// Store app removal through the shared journaled engine. Rediscovery at
+/// execution time plus the identity hash binding mean a changed or vanished
+/// package is never mutated; protected, framework, system, and resource
+/// packages are refused before any mutation.
+fn execute_store_app_removal(package_full_name: &str) -> Result<String, String> {
+    let entries = wcleaner_windows::discover_store_apps()
+        .map_err(|error| format!("store app inventory unavailable: {error}"))?;
+    let matches = entries
+        .iter()
+        .filter(|entry| entry.package_full_name == package_full_name)
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err("package identity is no longer unique or present; refusing".into());
+    }
+    let entry = matches[0];
+    wcleaner_windows::validate_store_app_removable_with_inventory(entry, &entries)?;
+    let target = wcleaner_windows::store_app_cleanup_target(entry);
+    execute_single_autoruns_target(
+        wcleaner_core::Module::WindowsApps,
+        target,
+        AccountScope::CurrentUser,
+        "desktop-store-app-removal",
+        &entry.package_full_name,
+        true,
+    )
+    .map(|_| format!("store app {} removal completed", entry.name))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -991,7 +1019,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Windows apps",
                                 query.clone(),
                                 &status,
-                                windows_apps_list(data.windows_apps.clone(), &search),
+                                windows_apps_list(
+                                    data.windows_apps.clone(),
+                                    &search,
+                                    content_exec.clone(),
+                                    content_armed.clone(),
+                                ),
                             ),
 
                             DesktopModule::OperationHistory => module_shell(
@@ -2438,7 +2471,15 @@ fn hunter_windows_list(
         .children_vec(rows)
 }
 
-fn windows_apps_list(entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>, search: &str) -> View {
+fn windows_apps_list(
+    entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>,
+
+    search: &str,
+
+    exec: Option<Rc<DesktopExec>>,
+
+    armed_removal: Signal<Option<String>>,
+) -> View {
     let filtered = entries
         .iter()
         .filter(|entry| {
@@ -2454,7 +2495,11 @@ fn windows_apps_list(entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>, search: 
     let rows = filtered
         .into_iter()
         .map(|entry| {
-            row()
+            let removable = !entry.non_removable
+                && !entry.system_app
+                && !entry.framework
+                && !entry.resource_package;
+            let base = row()
                 .w_full()
                 .px(10.)
                 .py(8.)
@@ -2464,10 +2509,10 @@ fn windows_apps_list(entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>, search: 
                     column()
                         .w_full()
                         .gap(2.)
-                        .child(text(entry.name).text_size(15.))
-                        .child(text(entry.package_full_name).text_size(12.)),
+                        .child(text(entry.name.clone()).text_size(15.))
+                        .child(text(entry.package_full_name.clone()).text_size(12.)),
                 )
-                .child(text(entry.version).w(110.).text_size(12.))
+                .child(text(entry.version.clone()).w(110.).text_size(12.))
                 .child(
                     text(if entry.non_removable {
                         "Protected"
@@ -2478,7 +2523,47 @@ fn windows_apps_list(entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>, search: 
                     })
                     .w(130.)
                     .text_size(12.),
+                );
+            // Two-click destructive consent, same as the other modules.
+            if let Some(exec) = exec.clone().filter(|_| removable) {
+                let package_id = entry.package_full_name.clone();
+                let armed_now = armed_removal
+                    .with_untracked(|armed| armed.as_deref() == Some(package_id.as_str()));
+                let armed_state = armed_removal.clone();
+                let row_id = package_id.clone();
+                base.child(
+                    button()
+                        .px(10.)
+                        .py(5.)
+                        .child(
+                            text(if armed_now {
+                                "Confirm removal"
+                            } else {
+                                "Remove"
+                            })
+                            .text_size(13.),
+                        )
+                        .on_click(move || {
+                            let row_id_click = row_id.clone();
+                            let is_armed = armed_state.with_untracked(|armed| {
+                                armed.as_deref() == Some(row_id_click.as_str())
+                            });
+                            if !is_armed {
+                                armed_state.set(Some(row_id_click));
+                                return;
+                            }
+                            armed_state.set(None);
+                            let removal_id = row_id_click.clone();
+                            spawn_autoruns_operation(
+                                &exec,
+                                format!("Removing store app {removal_id}..."),
+                                move || execute_store_app_removal(&removal_id),
+                            );
+                        }),
                 )
+            } else {
+                base
+            }
         })
         .collect::<Vec<_>>();
 
