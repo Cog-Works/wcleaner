@@ -10,9 +10,10 @@ use wcleaner_catalog_benchmark::{
     BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, CatalogMaintenancePolicy,
     CatalogMaintenanceState, ComparisonCorpus, MAINTENANCE_STATE_SCHEMA_VERSION,
     MatchBenchmarkReport, MatchBenchmarkRun, apply_maintenance_withdrawals, compare_match_reports,
-    evaluate_maintenance_plan, evaluate_matches, load_maintenance_state, lock_maintenance_state,
-    maintenance_failure_counts, maintenance_refresh_evidence, record_refresh_result,
-    validate_benchmark_cases, validate_comparison_corpus, write_maintenance_state_atomic,
+    evaluate_maintenance_plan, evaluate_matches, load_maintenance_state, lock_benchmark_baseline,
+    lock_maintenance_state, maintenance_failure_counts, maintenance_refresh_evidence,
+    record_refresh_result, validate_benchmark_cases, validate_benchmark_run,
+    validate_comparison_corpus, write_benchmark_baseline_atomic, write_maintenance_state_atomic,
 };
 use wcleaner_catalog_matching::CatalogMatcher;
 use wcleaner_catalog_pipeline::CatalogProductionManifest;
@@ -60,6 +61,14 @@ enum Command {
         failure: bool,
         #[arg(long)]
         now_epoch_seconds: Option<u64>,
+    },
+    AcceptBaseline {
+        #[arg(long)]
+        report: PathBuf,
+        #[arg(long)]
+        baseline: PathBuf,
+        #[arg(long)]
+        allow_regressions: bool,
     },
     EvaluateMatches {
         #[arg(long)]
@@ -167,6 +176,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "refresh state: {} consecutive failures for {}",
                 failures.get(&record_id).copied().unwrap_or_default(),
                 record_id
+            );
+        }
+        Command::AcceptBaseline {
+            report,
+            baseline,
+            allow_regressions,
+        } => {
+            if report == baseline {
+                return Err(
+                    "baseline acceptance requires distinct report and baseline paths".into(),
+                );
+            }
+            let run: MatchBenchmarkRun = serde_json::from_slice(&std::fs::read(report)?)?;
+            validate_benchmark_run(&run)?;
+            if !run.regressions.is_empty() && !allow_regressions {
+                return Err(format!(
+                    "refusing to accept {} benchmark regressions into the baseline without --allow-regressions",
+                    run.regressions.len()
+                )
+                .into());
+            }
+            let _baseline_lock = lock_benchmark_baseline(&baseline)?;
+            write_benchmark_baseline_atomic(&baseline, &run)?;
+            println!(
+                "benchmark baseline accepted: {}/{} correct, {} regressions{}",
+                run.benchmark.correct_cases,
+                run.benchmark.total_cases,
+                run.regressions.len(),
+                if allow_regressions && !run.regressions.is_empty() {
+                    " explicitly accepted"
+                } else {
+                    ""
+                }
             );
         }
         Command::EvaluateMatches {

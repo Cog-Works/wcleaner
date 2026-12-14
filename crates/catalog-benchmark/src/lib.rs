@@ -279,18 +279,32 @@ impl Drop for CatalogMaintenanceStateLock {
     }
 }
 
+pub struct CatalogBenchmarkBaselineLock {
+    file: File,
+}
+
+impl Drop for CatalogBenchmarkBaselineLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BenchmarkError {
     #[error("invalid comparison corpus: {0}")]
     InvalidCorpus(String),
     #[error("invalid benchmark case set: {0}")]
     InvalidBenchmarkCases(String),
+    #[error("invalid benchmark run: {0}")]
+    InvalidBenchmarkRun(String),
     #[error("invalid catalog maintenance policy: {0}")]
     InvalidMaintenancePolicy(String),
     #[error("invalid catalog maintenance input: {0}")]
     InvalidMaintenanceInput(String),
     #[error("catalog maintenance state update is already in progress")]
     MaintenanceStateUpdateInProgress,
+    #[error("catalog benchmark baseline update is already in progress")]
+    BenchmarkBaselineUpdateInProgress,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -391,6 +405,97 @@ pub fn validate_benchmark_cases(case_set: &BenchmarkCaseSet) -> Result<(), Bench
             return Err(BenchmarkError::InvalidBenchmarkCases(
                 "duplicate benchmark case id".into(),
             ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_match_benchmark_report(
+    report: &MatchBenchmarkReport,
+) -> Result<(), BenchmarkError> {
+    let invalid = |detail: &str| BenchmarkError::InvalidBenchmarkRun(detail.into());
+    if report.cases.is_empty() {
+        return Err(invalid(
+            "benchmark baseline must contain at least one case; empty coverage cannot be accepted",
+        ));
+    }
+    let mut case_ids = BTreeSet::new();
+    for case in &report.cases {
+        if case.case_id.trim().is_empty()
+            || case.target_id.trim().is_empty()
+            || case.version.trim().is_empty()
+        {
+            return Err(invalid(
+                "benchmark cases require case id, target id, and version evidence",
+            ));
+        }
+        if !case_ids.insert(case.case_id.clone()) {
+            return Err(invalid("duplicate benchmark result case id"));
+        }
+        if case.correct != (case.expected == case.actual) {
+            return Err(invalid(
+                "benchmark case correctness disagrees with its outcomes",
+            ));
+        }
+        if case.false_positive
+            != (case.actual == MatchOutcomeKind::Exact && case.expected != MatchOutcomeKind::Exact)
+        {
+            return Err(invalid(
+                "benchmark case false-positive flag disagrees with its outcomes",
+            ));
+        }
+        if case.false_negative
+            != (case.expected == MatchOutcomeKind::Exact && case.actual != MatchOutcomeKind::Exact)
+        {
+            return Err(invalid(
+                "benchmark case false-negative flag disagrees with its outcomes",
+            ));
+        }
+    }
+    if summarize_match_results(report.cases.clone()) != *report {
+        return Err(invalid(
+            "benchmark totals or per-version/per-tier statistics do not match case results",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_benchmark_run(run: &MatchBenchmarkRun) -> Result<(), BenchmarkError> {
+    let invalid = |detail: &str| BenchmarkError::InvalidBenchmarkRun(detail.into());
+    if run.schema_version != BENCHMARK_RUN_SCHEMA_VERSION {
+        return Err(invalid("unsupported benchmark run schema"));
+    }
+    validate_match_benchmark_report(&run.benchmark)?;
+    let mut regression_ids = BTreeSet::new();
+    for regression in &run.regressions {
+        if regression.case_id.trim().is_empty()
+            || regression.target_id.trim().is_empty()
+            || regression.version.trim().is_empty()
+        {
+            return Err(invalid(
+                "benchmark regressions require case id, target id, and version evidence",
+            ));
+        }
+        if !regression_ids.insert(regression.case_id.clone()) {
+            return Err(invalid("duplicate benchmark regression case id"));
+        }
+        match regression.kind {
+            BenchmarkRegressionKind::MissingCurrentCase => {
+                if regression.current_actual.is_some() {
+                    return Err(invalid(
+                        "missing-current-case regressions must not invent a current outcome",
+                    ));
+                }
+            }
+            BenchmarkRegressionKind::OutcomeChanged => {
+                if regression.current_actual.is_none()
+                    || regression.current_actual == Some(regression.baseline_actual)
+                {
+                    return Err(invalid(
+                        "outcome-changed regressions require a different current outcome",
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -694,6 +799,40 @@ pub fn lock_maintenance_state(
         }
     })?;
     Ok(CatalogMaintenanceStateLock { file })
+}
+
+pub fn lock_benchmark_baseline(
+    path: impl AsRef<Path>,
+) -> Result<CatalogBenchmarkBaselineLock, BenchmarkError> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(maintenance_state_lock_path(path))?;
+    file.try_lock_exclusive().map_err(|error| {
+        let contended = fs2::lock_contended_error();
+        if error.kind() == contended.kind() && error.raw_os_error() == contended.raw_os_error() {
+            BenchmarkError::BenchmarkBaselineUpdateInProgress
+        } else {
+            BenchmarkError::Io(error)
+        }
+    })?;
+    Ok(CatalogBenchmarkBaselineLock { file })
+}
+
+pub fn write_benchmark_baseline_atomic(
+    path: impl AsRef<Path>,
+    run: &MatchBenchmarkRun,
+) -> Result<(), BenchmarkError> {
+    validate_benchmark_run(run)?;
+    write_atomic(path.as_ref(), &serde_json::to_vec_pretty(run)?).map_err(BenchmarkError::Io)
 }
 
 pub fn load_maintenance_state(
@@ -1432,6 +1571,62 @@ mod tests {
         record_refresh_result(&mut state, "record", false, 100).unwrap();
         assert!(record_refresh_result(&mut state, "record", false, 99).is_err());
         assert!(record_refresh_result(&mut state, "bad id", false, 100).is_err());
+    }
+
+    #[test]
+    fn benchmark_baseline_is_validated_locked_and_atomically_replaced() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("match-baseline.json");
+        let matcher = make_matcher(vec![record("contoso-widget", "Contoso Widget", "1.0")]);
+        let benchmark =
+            evaluate_matches(&matcher, &[case("exact", MatchOutcomeKind::Exact, query())]);
+        let run = MatchBenchmarkRun {
+            schema_version: BENCHMARK_RUN_SCHEMA_VERSION,
+            benchmark,
+            regressions: Vec::new(),
+        };
+        validate_benchmark_run(&run).unwrap();
+
+        let lock = lock_benchmark_baseline(&path).unwrap();
+        assert!(matches!(
+            lock_benchmark_baseline(&path),
+            Err(BenchmarkError::BenchmarkBaselineUpdateInProgress)
+        ));
+        write_benchmark_baseline_atomic(&path, &run).unwrap();
+        let written: MatchBenchmarkRun =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, run);
+        assert!(
+            !std::fs::read_dir(directory.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-")),
+            "atomic replacement must not leave temporary baseline files"
+        );
+        drop(lock);
+        assert!(lock_benchmark_baseline(&path).is_ok());
+
+        let mut corrupt = run.clone();
+        corrupt.benchmark.correct_cases = 0;
+        assert!(write_benchmark_baseline_atomic(&path, &corrupt).is_err());
+        let preserved: MatchBenchmarkRun =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(preserved, run);
+
+        let mut empty = run.clone();
+        empty.benchmark = evaluate_matches(&matcher, &[]);
+        assert!(validate_benchmark_run(&empty).is_err());
+
+        let mut invalid_regression = run.clone();
+        invalid_regression.regressions = vec![BenchmarkRegression {
+            case_id: "exact".into(),
+            target_id: "contoso-widget".into(),
+            version: "1.0".into(),
+            kind: BenchmarkRegressionKind::MissingCurrentCase,
+            baseline_actual: MatchOutcomeKind::Exact,
+            current_actual: Some(MatchOutcomeKind::NoMatch),
+        }];
+        assert!(validate_benchmark_run(&invalid_regression).is_err());
     }
 
     #[test]

@@ -16,6 +16,7 @@
   - per-tier misses, including long-tail behavior;
   - the matcher recommendation and explanations for every case.
 - `compare_match_reports` reports regressions when a case correct in a baseline report becomes incorrect in a current report, and reports `missing-current-case` coverage regressions when such a case is absent from the current report instead of silently dropping it from the gate.
+- `validate_benchmark_run` rejects empty/corrupt baseline evidence, duplicate cases, inconsistent correctness or false-positive/false-negative flags, aggregate statistics that do not match case rows, malformed regression records, and unsupported run schema versions. `accept-baseline` holds an advisory sibling `<baseline>.lock`, writes through a same-directory temporary file plus replacement, and refuses runs with regressions unless `--allow-regressions` is explicit. The lock serializes cooperating writers but is not a compare-and-swap revision protocol.
 - `evaluate_cleanup` compares observed residual counts with reference limits and reports pass rate, failures, and per-version cleanup statistics.
 - `evaluate_maintenance` deterministically classifies records as current, refresh-due, withdrawal-review, withdraw, or already withdrawn from capture age and consecutive refresh failures.
 - `evaluate_maintenance_plan` derives those states from validated production-manifest capture provenance plus persistent refresh evidence, emits a schema-versioned maintenance plan, and counts each action. A successful refresh moves freshness forward from the original capture to the refresh-success time; refresh evidence that predates the original capture or lies in the future fails closed.
@@ -34,7 +35,7 @@ The maintenance policy evaluator is deterministic decision logic plus a publishe
 
 ## Benchmark runner
 
-`wcleaner-catalog-benchmark` now has three operator commands:
+`wcleaner-catalog-benchmark` now has these operator commands:
 
 ```powershell
 wcleaner-catalog-benchmark validate-corpus catalog/comparison-corpus.json
@@ -50,6 +51,14 @@ wcleaner-catalog-benchmark evaluate-matches `
 ```
 
 `evaluate-matches` loads the last usable signed catalog offline, evaluates the schema-versioned benchmark case set, writes a schema-versioned run report, and compares regressions against either a prior run file or a bare `MatchBenchmarkReport` baseline. With `--fail-on-regression`, the command still writes the complete report first and then exits nonzero when any previously correct case regressed or was omitted from the current case results; without that flag it remains a non-failing operator report. `catalog/benchmark-cases.example.json` documents the input format only; it is not measured coverage.
+
+```powershell
+wcleaner-catalog-benchmark accept-baseline `
+  --report benchmark-report.json `
+  --baseline catalog-match-baseline.json
+```
+
+`accept-baseline` validates the complete schema-versioned run before replacing the managed baseline. Runs containing regressions are refused by default so a failed gate cannot silently become the new reference; after operator review, `--allow-regressions` makes that exceptional acceptance explicit in the command output. The baseline file is still a full run report, preserving benchmark rows plus regression evidence for audit.
 
 Passing trusted keys on the command line is an operator/testing convenience. `evaluate-matches` instead accepts exactly one `--trusted-key-store <PATH>` using the schema-one pinning format documented in `docs/catalog-transport.md`; combining or omitting both trust forms fails closed. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
 
@@ -77,6 +86,6 @@ Use exactly one of `--success` or `--failure` with `record-refresh-result`. A su
 ## Remaining WC-58 gaps
 
 - No real comparison benchmark report exists yet because licensed reference installers, exact version pins, reproducible VM capture/replay evidence, and reviewed cleanup observations do not exist.
-- No managed persistent baseline store or CI workflow gate exists yet. File-based baselines and explicit nonzero `--fail-on-regression` enforcement exist, but there is no real measured corpus for CI to gate on.
+- No CI workflow gate exists yet. A validated, locked, atomically replaced persistent baseline store and explicit nonzero `--fail-on-regression` enforcement now exist, but there is no real measured corpus for CI to gate on.
 - No automated refresh scheduler or signed withdrawal publishing automation exists yet; the persistent refresh-evidence store is written only by explicit operator commands, and the planner only prepares an operator-reviewed manifest handoff.
 - Long-tail coverage cannot be claimed until exact references are acquired lawfully and measured; the current corpus only ensures that long-tail misses are visible when measurement exists.
