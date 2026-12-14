@@ -140,6 +140,12 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
   was untouched. File targets were quarantined recoverably, not hard-deleted.
 - Unresolvable-scope log (`<CUSTOM>` scope): execution refused wholesale with
   exit 5 (`blocked_by_state`) rather than guessing.
+- Mode selection: `--mode custom --select 1` removed only the selected record
+  (unselected file, directory, and registry targets survived); custom without
+  `--select` exits 4. `--mode advanced` completed the remaining automatic and
+  review-flagged `Create` records. Default `complete` mode executes only
+  `Automatic` records. `Modify`/`Delete`/`Rename` records of pre-existing state
+  are never executed in any mode.
 
 Still unverified: real captured installer traces (pending the production
 capture crate) and desktop-UI surfacing of trace logs.

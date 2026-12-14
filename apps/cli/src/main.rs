@@ -697,7 +697,11 @@ struct TracedUninstallPlan {
     unresolvable_records: Vec<serde_json::Value>,
 }
 
-fn plan_traced_uninstall(log: &wcleaner_trace_library::TraceLog) -> TracedUninstallPlan {
+fn plan_traced_uninstall(
+    log: &wcleaner_trace_library::TraceLog,
+    mode: &str,
+    select: &[u64],
+) -> TracedUninstallPlan {
     use wcleaner_tracing::{NormalizedOperation, NormalizedTarget, ReplayDisposition};
     let mut plan = TracedUninstallPlan {
         deletion_targets: Vec::new(),
@@ -728,7 +732,16 @@ fn plan_traced_uninstall(log: &wcleaner_trace_library::TraceLog) -> TracedUninst
             plan.review_records.push(entry);
             continue;
         }
+        let selected = select.is_empty() || select.contains(&record.sequence);
+        let include_review_creates = mode == "advanced" || mode == "custom";
         if record.disposition != ReplayDisposition::Automatic {
+            if !(include_review_creates && selected) {
+                plan.review_records.push(base);
+                continue;
+            }
+        } else if mode == "custom" && !selected {
+            // Custom mode executes only explicitly selected records; unselected
+            // automatic records are listed as review output, never executed.
             plan.review_records.push(base);
             continue;
         }
@@ -957,6 +970,10 @@ enum TraceCommand {
         approve: bool,
         #[arg(long, default_value_os_t = default_trace_library_root())]
         library: PathBuf,
+        #[arg(long, default_value = "complete", value_parser = ["complete", "advanced", "custom"])]
+        mode: String,
+        #[arg(long, value_delimiter = ',')]
+        select: Vec<u64>,
     },
 }
 
@@ -5650,7 +5667,7 @@ fn run() -> anyhow::Result<()> {
                 .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
             let log = wcleaner_trace_library::decode_trace_log(&bytes)
                 .map_err(|error| target_invalid(format!("trace log invalid: {error}")))?;
-            let plan = plan_traced_uninstall(&log);
+            let plan = plan_traced_uninstall(&log, "complete", &[]);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -5674,6 +5691,8 @@ fn run() -> anyhow::Result<()> {
                     database,
                     approve,
                     library,
+                    mode,
+                    select,
                 },
         } => {
             if !approve {
@@ -5687,7 +5706,7 @@ fn run() -> anyhow::Result<()> {
                 .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
             let log = wcleaner_trace_library::decode_trace_log(&bytes)
                 .map_err(|error| target_invalid(format!("trace log invalid: {error}")))?;
-            let plan = plan_traced_uninstall(&log);
+            let plan = plan_traced_uninstall(&log, &mode, &select);
             if !plan.unresolvable_records.is_empty() || !plan.blocked_records.is_empty() {
                 return Err(blocked_by_state(format!(
                     "trace log {} has {} blocked and {} unresolvable record(s); execution refused rather than guessing",
@@ -5696,9 +5715,14 @@ fn run() -> anyhow::Result<()> {
                     plan.unresolvable_records.len()
                 )));
             }
+            if mode == "custom" && select.is_empty() {
+                return Err(target_invalid(
+                    "custom mode requires --select with at least one record sequence from the read-only plan output",
+                ));
+            }
             if plan.deletion_targets.is_empty() {
                 return Err(target_invalid(
-                    "trace log has no automatic Create-record deletion targets",
+                    "trace log has no deletion targets for the selected mode/records",
                 ));
             }
             let report = execute_privileged_file_targets(
@@ -5711,6 +5735,7 @@ fn run() -> anyhow::Result<()> {
             print_operation_output(&serde_json::json!({
                 "log_id": log.log_id,
                 "display_name": log.display_name,
+                "mode": mode,
                 "review_records_not_executed": plan.review_records.len(),
                 "execution": report,
                 "note": "review records require manual inspection; they were not executed",
