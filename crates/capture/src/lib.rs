@@ -27,8 +27,8 @@ pub use tracerpt::{parse_tracerpt_xml, parse_tracerpt_xml_detailed};
 pub use types::{
     CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureAttribution, CaptureBuffering,
     CaptureCompleteness, CaptureCompletenessState, CaptureEvent, CaptureInstanceCorrelation,
-    CaptureOperation, CaptureProvider, CaptureRecordScope, CaptureRecording, CaptureSessionConfig,
-    CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus, CapturedChangeRecord,
-    CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER, KERNEL_REGISTRY_PROVIDER,
-    ParsedCaptureTrace, ProcessInstanceEvidence,
+    CaptureOperation, CaptureProvider, CaptureRecordScope, CaptureRecording, CaptureResourceLimits,
+    CaptureSessionConfig, CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus,
+    CapturedChangeRecord, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER,
+    KERNEL_REGISTRY_PROVIDER, ParsedCaptureTrace, ProcessInstanceEvidence,
 };

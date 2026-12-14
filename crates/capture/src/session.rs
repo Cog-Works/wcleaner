@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,8 +8,8 @@ use crate::error::CaptureError;
 use crate::tracerpt::parse_tracerpt_xml_detailed;
 use crate::types::{
     CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureBuffering, CaptureCompleteness,
-    CaptureCompletenessState, CaptureProvider, CaptureRecording, CaptureSessionConfig,
-    CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus,
+    CaptureCompletenessState, CaptureProvider, CaptureRecording, CaptureResourceLimits,
+    CaptureSessionConfig, CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus,
 };
 
 pub struct CaptureSession {
@@ -138,9 +139,19 @@ impl CaptureSession {
                 "-y",
             ],
         )?;
-        let xml = std::fs::read_to_string(&self.config.xml_path)?;
+        let xml = read_bounded_xml(
+            &self.config.xml_path,
+            self.config.resource_limits.maximum_xml_bytes,
+        )?;
         let trace_bytes = xml.len() as u64;
         let trace = parse_tracerpt_xml_detailed(&xml)?;
+        if trace.events.len() > self.config.resource_limits.maximum_events {
+            return Err(CaptureError::ResourceLimit(format!(
+                "tracerpt XML contains {} events, exceeding the configured limit of {}",
+                trace.events.len(),
+                self.config.resource_limits.maximum_events
+            )));
+        }
         finalize_capture_session_state(&self.state_path)?;
         let session_state = read_capture_session_state(&self.state_path)?;
         let completeness = capture_completeness(&session_state, &trace);
@@ -258,6 +269,7 @@ fn capture_completeness(
 fn validate_capture_config(config: &CaptureSessionConfig) -> Result<(), CaptureError> {
     validate_session_name(&config.session_name)?;
     validate_capture_buffering(&config.buffering)?;
+    validate_capture_resource_limits(&config.resource_limits)?;
     if config.providers.is_empty() {
         return Err(CaptureError::InvalidInput(
             "at least one ETW provider is required".into(),
@@ -285,6 +297,34 @@ fn validate_capture_config(config: &CaptureSessionConfig) -> Result<(), CaptureE
         ));
     }
     Ok(())
+}
+
+fn validate_capture_resource_limits(limits: &CaptureResourceLimits) -> Result<(), CaptureError> {
+    if limits.maximum_xml_bytes == 0 || limits.maximum_events == 0 {
+        return Err(CaptureError::InvalidInput(
+            "capture XML byte and event resource limits must be greater than zero".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_bounded_xml(path: &Path, maximum_bytes: u64) -> Result<String, CaptureError> {
+    let file_size = std::fs::metadata(path)?.len();
+    if file_size > maximum_bytes {
+        return Err(CaptureError::ResourceLimit(format!(
+            "tracerpt XML is {file_size} bytes, exceeding the configured limit of {maximum_bytes} bytes"
+        )));
+    }
+    let mut xml = String::new();
+    std::fs::File::open(path)?
+        .take(maximum_bytes.saturating_add(1))
+        .read_to_string(&mut xml)?;
+    if xml.len() as u64 > maximum_bytes {
+        return Err(CaptureError::ResourceLimit(format!(
+            "tracerpt XML exceeded the configured limit of {maximum_bytes} bytes while reading"
+        )));
+    }
+    Ok(xml)
 }
 
 fn validate_capture_buffering(buffering: &CaptureBuffering) -> Result<(), CaptureError> {
@@ -403,5 +443,38 @@ mod tests {
             validate_capture_config(&config),
             Err(CaptureError::InvalidInput(message)) if message.contains("process provider")
         ));
+    }
+
+    #[test]
+    fn zero_resource_limits_fail_closed_before_capture_starts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut config = CaptureSessionConfig::file_system(
+            "wc-test",
+            temporary.path().join("capture.etl"),
+            temporary.path().join("capture.xml"),
+        );
+        config.resource_limits.maximum_xml_bytes = 0;
+        assert!(matches!(
+            validate_capture_config(&config),
+            Err(CaptureError::InvalidInput(message)) if message.contains("resource limits")
+        ));
+        config.resource_limits.maximum_xml_bytes = 1;
+        config.resource_limits.maximum_events = 0;
+        assert!(matches!(
+            validate_capture_config(&config),
+            Err(CaptureError::InvalidInput(message)) if message.contains("resource limits")
+        ));
+    }
+
+    #[test]
+    fn bounded_xml_reader_rejects_oversized_input_without_reading_it_all() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("capture.xml");
+        std::fs::write(&path, "123456789").unwrap();
+        assert!(matches!(
+            read_bounded_xml(&path, 8),
+            Err(CaptureError::ResourceLimit(message)) if message.contains("9 bytes")
+        ));
+        assert_eq!(read_bounded_xml(&path, 9).unwrap(), "123456789");
     }
 }

@@ -39,6 +39,12 @@ Capture paths are deliberately single-use. Starting with an existing state, ETL,
 
 The lost-event and lost-buffer counts are preserved alongside the state.
 
+## Resource limits
+
+`CaptureSessionConfig` carries explicit `CaptureResourceLimits`. The default bound is 128 MiB of exported tracerpt XML and 1,000,000 parsed events; callers can choose different nonzero limits, but zero is rejected before a capture starts. `stop_and_parse` checks the XML byte length before reading it, reads at most the configured byte bound, and rejects event counts above the configured event bound. A resource-limit failure is fail-closed: because finalization is not reached, the journal remains interrupted/restart-boundary-missing rather than complete.
+
+These limits bound capture XML input and in-memory event expansion during parsing. They do not retroactively cap disk already consumed by the active ETL or tracerpt's own conversion working set; callers that need tighter kernel-memory/backing-store behavior must also configure ETW buffering explicitly and choose capture duration/scope conservatively.
+
 ## Real ETW validation
 
 Validated on Windows Server 2022 x64 with `wcleaner-capture-probe`, which starts a capture, spawns a child copy of itself after ETW starts, and performs synthetic create/write/rename/delete operations in a disposable temporary directory.

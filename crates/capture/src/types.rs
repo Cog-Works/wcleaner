@@ -75,6 +75,21 @@ pub struct CaptureBuffering {
     pub maximum_buffers: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureResourceLimits {
+    pub maximum_xml_bytes: u64,
+    pub maximum_events: usize,
+}
+
+impl Default for CaptureResourceLimits {
+    fn default() -> Self {
+        Self {
+            maximum_xml_bytes: 128 * 1024 * 1024,
+            maximum_events: 1_000_000,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CaptureProvider {
@@ -100,6 +115,8 @@ pub struct CaptureSessionConfig {
     pub xml_path: PathBuf,
     pub providers: Vec<CaptureProvider>,
     pub buffering: CaptureBuffering,
+    #[serde(default)]
+    pub resource_limits: CaptureResourceLimits,
 }
 
 impl CaptureSessionConfig {
@@ -114,6 +131,7 @@ impl CaptureSessionConfig {
             xml_path: xml_path.into(),
             providers: vec![CaptureProvider::File, CaptureProvider::Process],
             buffering: CaptureBuffering::default(),
+            resource_limits: CaptureResourceLimits::default(),
         }
     }
 
