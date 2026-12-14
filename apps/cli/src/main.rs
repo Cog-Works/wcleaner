@@ -3426,11 +3426,68 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     // copy entirely. Without this, the locked running image
                     // would re-fail its copy on every recovery and the deferred
                     // entry could never clear even after a successful boot.
+                    // Never write through a link: if the target path has been
+                    // replaced by a post-snapshot symlink or junction, copying
+                    // would follow it and overwrite an outside victim. The link
+                    // is introduced state; remove the link object itself first.
+                    let target_is_reparse = std::fs::symlink_metadata(&target)
+                        .map(|meta| {
+                            use std::os::windows::fs::MetadataExt as _;
+                            meta.file_attributes() & 0x400 != 0
+                        })
+                        .unwrap_or(false);
+                    if target_is_reparse {
+                        std::fs::remove_dir(&target)
+                            .or_else(|_| std::fs::remove_file(&target))
+                            .map_err(|error| {
+                                operational_trace_error(format!(
+                                    "introduced link at {} could not be removed before restore: {error}",
+                                    target.display()
+                                ))
+                            })?;
+                    }
                     let already_exact = match (std::fs::read(&path), std::fs::read(&target)) {
                         (Ok(snapshot_bytes), Ok(target_bytes)) => snapshot_bytes == target_bytes,
                         _ => false,
                     };
                     if already_exact {
+                        // Identical bytes do not imply identical metadata:
+                        // timestamps and attributes must still round-trip.
+                        if let Ok(meta) = std::fs::metadata(&path) {
+                            let times = std::fs::FileTimes::new()
+                                .set_accessed(
+                                    meta.accessed().unwrap_or(std::time::SystemTime::now()),
+                                )
+                                .set_modified(
+                                    meta.modified().unwrap_or(std::time::SystemTime::now()),
+                                );
+                            let _ = std::fs::File::options()
+                                .write(true)
+                                .open(&target)
+                                .and_then(|file| file.set_times(times));
+                        }
+                        let rel_text = path
+                            .strip_prefix(&snapshot_root)
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default();
+                        if let Some(attrs) = integrity
+                            .iter()
+                            .find(|entry| {
+                                entry.get("path").and_then(|v| v.as_str())
+                                    == Some(rel_text.as_str())
+                            })
+                            .and_then(|entry| entry.get("attributes"))
+                            .and_then(|v| v.as_u64())
+                        {
+                            wcleaner_windows::set_file_attributes(&target, attrs as u32).map_err(
+                                |error| {
+                                    operational_trace_error(format!(
+                                        "attribute restore for {} failed: {error}",
+                                        target.display()
+                                    ))
+                                },
+                            )?;
+                        }
                         restored += 1;
                         deferred.retain(|(d, _)| d != &target.display().to_string());
                         continue;
