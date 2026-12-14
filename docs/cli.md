@@ -172,8 +172,10 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
   verification errors conservatively reported as residues rather than assumed
   gone. Verified live: clean run reported `residue_count: 0`.
 
-Still unverified: real captured installer traces (pending the production
-capture crate) and desktop-UI surfacing of trace logs.
+Real captured installer traces now have live end-to-end evidence in the
+capture-run section below. The desktop includes a read-only Tracing logs
+module; interactive desktop traced-uninstall review/execution workflows remain
+incomplete.
 
 ## Integrated vendor+trace uninstall
 
@@ -242,7 +244,9 @@ preserving all 6 records of a captured log.
 ## Capture-run install tracing (WC-50/WC-53 integration slice)
 
 `trace capture-run --log-id <id> --display-name <name> --scope-root <dir>
-[--registry-scope <hive\path>] [--product-id <id>] --installer <exe> [args...]`
+[--registry-scope <hive\path>] [--product-id <id>] [--exclude-file-root <dir>]
+[--exclude-registry-root <hive\path>] [--exclude-process-name <name>]
+--installer <exe> [args...]`
 starts a journaled ETW capture session, launches the installer, waits for it,
 stops and parses the capture, converts scoped records into a validated
 normalized trace (deduplicated, post-capture SHA-256 hashes attached,
@@ -260,7 +264,14 @@ Conversion honesty rules:
 - Rename destinations convert to created artifacts (correct for uninstall);
   the source path is kept as metadata evidence.
 - Capture completeness propagates: incomplete/cancelled captures mark every
-  record for review through the normalization pipeline.
+  record for review through the normalization pipeline. Pause gaps are explicit:
+  output reports `paused_events_excluded` and conversion notes when pause
+  boundaries removed buffered system-wide events.
+- Exclusion flags are conversion-time filters only. They omit matching file,
+  registry, process-image, or process-name records from the normalized trace,
+  but raw ETL/XML capture artifacts are system-wide and can still contain the
+  excluded events; artifact retention remains a privacy-sensitive operator
+  decision.
 
 Live evidence (Windows Server 2022 x64, elevated, synthetic Rust installer):
 a real kernel ETW capture (1,867 events) of an installer writing two files,
@@ -268,9 +279,12 @@ a directory tree, and a registry value produced a validated log with exact
 file Creates as automatic targets and write-modify records correctly marked
 `MissingBeforeState` review items. `trace execute-uninstall` then removed
 every automatic target with zero residues while leaving review-only records
-unexecuted. Known gap under coordination with the capture lane: scoped
-kernel registry extraction did not yield records in the conversion even
-though the installer wrote inside the scope — file tracing is unaffected.
-Resource-breach cancellation semantics and nested/elevated installer
+unexecuted. Follow-up capture-layer opcode/disposition fixes made scoped
+registry extraction work end to end: the created `HKCU` key and `InstallDir`
+value classified as `Create`/`Automatic`, and integrated vendor+trace uninstall
+exited 0 with install files removed, the created key removed, and a user-created
+file inside the install directory preserved as a negative control.
+Resource-breach handling in product integration, nested/elevated installer
+qualification, reboot/power-loss boundaries, and mounted/removable media
 qualification remain capture-layer validation items.
 

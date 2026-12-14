@@ -52,8 +52,8 @@ The fixture is synthetic and contains no machine inventory or private user data.
 
 ## Remaining WC-52 gaps
 
-- No monitored-setup launch workflow, zgx UI, Explorer command, or CLI integration exists yet.
+- Product CLI integration now exists: `trace capture-run` creates library logs from real captures, trace-library management commands import/export/rename/delete logs, and complete/advanced/custom traced-uninstall workflows consume imported or captured logs. The desktop has a read-only Tracing logs module.
+- No monitored-setup zgx UI or Explorer context-menu launch workflow exists yet.
 - Icon selection/change UI is not implemented; the archive/library metadata primitive is implemented.
 - The acceptance round-trip across two real VMs with different profile roots has not been performed; current evidence is a byte-identical archive round trip between separate local library roots plus portable-library tests.
-- Zip-compatible multi-file archive primitives and operator exchange commands now exist, including icon extraction/reconstruction, but they are not exposed through product UI/CLI workflows.
-- Imported logs are not yet connected to complete/advanced/custom traced uninstall workflows.
+- Zip-compatible multi-file archive primitives and product CLI export/import commands exist, but desktop import/export and icon workflows are absent.
