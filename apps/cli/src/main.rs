@@ -468,6 +468,13 @@ enum UpdateCommand {
     /// Enable, disable, or inspect the scheduled update check registered in
     /// Windows Task Scheduler. Enabling requires an https manifest URL, which
     /// is persisted in validated settings as the consent record.
+    /// Mark a successful upgrade complete. Installer contract: the final step
+    /// of a successful update invokes this verb from the NEW version. It is the
+    /// only writer of the completion marker: version equality alone never
+    /// completes an upgrade because an interrupted installer can leave the
+    /// version string matching with payload files missing.
+    Complete {},
+
     Schedule {
         /// enable, disable, or status
         #[arg(long)]
@@ -3984,6 +3991,41 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
         UpdateCommand::Recover { restore, confirm } => {
             let outcome = recover_update_journal(restore, confirm)?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        UpdateCommand::Complete {} => {
+            let journal_path = update_journal_path();
+            let Ok(text) = std::fs::read_to_string(&journal_path) else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "outcome": "no_pending_update",
+                        "note": "no update journal present; nothing to complete",
+                    }))?
+                );
+                return Ok(());
+            };
+            let journal: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+                operational_trace_error(format!("update journal corrupt: {error}"))
+            })?;
+            let target_version = journal
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if env!("CARGO_PKG_VERSION") != target_version {
+                return Err(operational_trace_error(format!(
+                    "update completion refused: running version {} does not match journaled target {target_version}",
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
+            let _ = std::fs::remove_file(&journal_path);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "outcome": "upgrade_completed",
+                    "version": target_version,
+                    "note": "installer-invoked completion; journal cleared",
+                }))?
+            );
         }
         UpdateCommand::Schedule {
             action,
