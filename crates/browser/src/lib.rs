@@ -2402,9 +2402,23 @@ mod tests {
         text
     }
 
+    #[cfg(windows)]
+    fn non_verbatim_canonical_path(path: PathBuf) -> PathBuf {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+        path
+    }
+
     fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
+        #[cfg(windows)]
+        let root = non_verbatim_canonical_path(root);
         (temp, root)
     }
 
@@ -2674,15 +2688,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn firefox_removal_refuses_junctioned_profile_root_before_mutation() {
-        let (temp, temp_root) = canonical_tempdir();
+        let (_temp, temp_root) = canonical_tempdir();
         let target_profile = temp_root.join("target-profile");
         let text = write_firefox_profile(&target_profile, None);
         let original_tree = tree_snapshot(&target_profile);
         let junction_profile = temp_root.join("junction-profile");
         let output = std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
-            .arg(temp.path().join("junction-profile"))
-            .arg(temp.path().join("target-profile"))
+            .arg(&junction_profile)
+            .arg(&target_profile)
             .output()
             .unwrap();
         assert!(
