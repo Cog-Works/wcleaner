@@ -16,7 +16,7 @@
   - configured user names and user-profile paths.
 - A review representation containing the exact redacted JSON and redaction counts.
 - A private `ReviewApproval` token derived from the reviewed bytes. `write_approved_export` rejects an approval for different content, so callers cannot silently mutate the export after preparing the review.
-- Local temporary-file export writing. The crate has no network or upload functionality.
+- Durable local export writing. The writer creates a same-directory temporary file with write-through semantics where Windows exposes them, syncs the payload before replacement, uses a write-through same-directory replacement, removes the temporary on replacement failure, and fail-closed syncs the parent directory after replacement. The crate has no network or upload functionality.
 - Read-only operation-history adaptation from existing `OperationHistoryRecord` values. The adapter summarizes operation identity/status/module/scope/timestamps and item-state counts, plus bounded item-state failure references using truncated opaque item keys. For failed, interrupted, or pending-restart items it extracts only top-level string `error`, `reason`, and `message` details from item payload JSON, normalizes control whitespace, and caps each detail at 180 characters. It intentionally does not copy target JSON, arbitrary payload JSON, raw paths, or unbounded item payload details into diagnostics.
 - `operation_history_section_from_store(path, limit)` collects those records through `wcleaner_storage::ReadOnlyStore`, adds an unfinished-operation count, propagates fail-closed storage errors, and never creates a missing database.
 - Product CLI integration through `wcleaner-cli diagnostics export`. The command prints the complete redacted review text without writing when `--confirm-reviewed` is absent, writes the exact approved export only when that explicit flag is present, consumes optional read-only history snapshots through `--database`, and does not create, migrate, write, or checkpoint the history database.
@@ -29,6 +29,8 @@ The approval token proves the same reviewed bytes were passed back to the writer
 Redaction is conservative but not a formal guarantee that every possible secret or identifier is removed. Failure detail strings can contain application-specific information that generic redaction does not recognize. Integrations should avoid collecting raw trace contents, inventory payloads, credentials, or personal files in diagnostics. Users must be able to inspect and decline the export before sharing it.
 
 Exports are local files only. There is no automatic upload, telemetry endpoint, account linkage, or hidden transmission path.
+
+Durable-write ordering reduces the chance of torn diagnostic exports after process or power interruption, but it is not proof against actual power-loss storage corruption, non-cooperating writers, or filesystems/devices that ignore flush semantics.
 
 ## Read-only history interface
 
@@ -43,6 +45,10 @@ impl ReadOnlyStore {
 ```
 
 Error semantics: `open_existing` fails closed when the database is absent, unreadable, corrupt, or has an unsupported schema; it opens SQLite read-only and performs no creation, migrations, writes, checkpointing, or schema repair. Existing structured `StorageError` variants distinguish SQLite/open failures, integrity corruption, and unsupported schema. Snapshot reads return empty vectors when no matching operations exist and do not create or mutate the database as a side effect. Diagnostics propagates these errors rather than substituting an empty or fabricated history.
+
+## Validation evidence
+
+On Windows Server 2022 x64, the product CLI regression `wcleaner-cli diagnostics export --output <disposable-path> --confirm-reviewed` exited 0, wrote parseable schema-one JSON byte-for-byte through the reviewed-export path, redacted the machine name/local path, and left no temporary file. The crate regression `approved_export_writes_exact_reviewed_bytes` also verifies exact replacement bytes over an existing export. This validates implementation ordering and normal replacement behavior, not literal power-loss storage semantics.
 
 ## Remaining WC-76 gaps
 
