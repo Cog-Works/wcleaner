@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::paths::{
-    normalize_path_identity, registry_path_identity, relative_path_identity, strip_registry_root,
+    canonicalize_path_for_identity, normalize_path_identity, registry_path_identity,
+    relative_path_identity, strip_registry_root,
 };
 use crate::processes::ProcessInstanceTable;
 use crate::time::normalized_capture_system_time;
@@ -47,7 +48,9 @@ pub fn captured_change_records_with_options(
     let file_roots = exclusions
         .file_roots
         .iter()
-        .map(|root| normalize_path_identity(&root.display().to_string()))
+        .map(|root| {
+            normalize_path_identity(&canonicalize_path_for_identity(root).display().to_string())
+        })
         .collect::<BTreeSet<_>>();
     let registry_roots = exclusions
         .registry_roots
@@ -159,10 +162,9 @@ fn captured_change_records_with_process_instances(
     scope: &CaptureRecordScope,
     process_instances: &ProcessInstanceTable,
 ) -> Vec<CapturedChangeRecord> {
-    let file_root_identity = scope
-        .file_root
-        .as_ref()
-        .map(|root| normalize_path_identity(&root.display().to_string()));
+    let file_root_identity = scope.file_root.as_ref().map(|root| {
+        normalize_path_identity(&canonicalize_path_for_identity(root).display().to_string())
+    });
     let registry_root_identity = scope.registry_root.as_deref().map(registry_path_identity);
     let mut records = Vec::new();
     let mut names_by_file_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -544,6 +546,48 @@ mod tests {
         assert_eq!(
             instance.started_system_time,
             "2026-12-13T20:30:20.100000000+00:00"
+        );
+    }
+
+    #[test]
+    fn short_scope_root_matches_long_capture_path_identity() {
+        let short_temp = std::env::temp_dir();
+        let long_temp = std::fs::canonicalize(&short_temp).unwrap();
+        let long_temp_text = long_temp.display().to_string();
+        let long_temp_text = long_temp_text
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&long_temp_text)
+            .to_string();
+        let missing_root_name = format!("wc-short-root-{}", std::process::id());
+        let capture_file = format!(
+            "{}\\{}\\capture-long-file.txt",
+            long_temp_text, missing_root_name
+        );
+        let events = vec![CaptureEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            task: "Create".into(),
+            file_name: Some(capture_file),
+            ..CaptureEvent::default()
+        }];
+        let records = captured_change_records(
+            &events,
+            &CaptureRecordScope {
+                file_root: Some(short_temp.join(&missing_root_name)),
+                registry_root: None,
+            },
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].target,
+            CapturedTarget::File {
+                normalized_path: format!(
+                    "{}\\{}\\capture-long-file.txt",
+                    long_temp_text.to_ascii_lowercase(),
+                    missing_root_name
+                ),
+                scoped_relative_path: Some("capture-long-file.txt".into()),
+            }
         );
     }
 

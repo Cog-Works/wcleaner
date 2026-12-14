@@ -1,6 +1,30 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+/// Resolve short-name (8.3) and link components in the longest existing
+/// ancestor of a local path for identity comparison. Capture events may
+/// still reference files or roots deleted after capture, so a missing suffix
+/// is appended without requiring it to exist.
+pub fn canonicalize_path_for_identity(path: &std::path::Path) -> std::path::PathBuf {
+    let mut missing = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        if let Ok(mut canonical) = std::fs::canonicalize(&cursor) {
+            for component in missing.iter().rev() {
+                canonical.push(component);
+            }
+            return canonical;
+        }
+        let Some(component) = cursor.file_name().map(|name| name.to_os_string()) else {
+            return path.to_path_buf();
+        };
+        missing.push(component);
+        if !cursor.pop() {
+            return path.to_path_buf();
+        }
+    }
+}
+
 pub fn normalize_path_identity(path: &str) -> String {
     let mut normalized = path.replace('/', "\\").to_ascii_lowercase();
     if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
