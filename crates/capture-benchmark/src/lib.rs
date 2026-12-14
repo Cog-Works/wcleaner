@@ -1928,9 +1928,13 @@ fn paths_match(expected: &str, observed: &str) -> bool {
 
 fn relative_event_path(path: &str, root_identity: &str) -> Option<String> {
     let normalized = normalize_path_identity(path);
+    if normalized == root_identity {
+        return Some(String::new());
+    }
     normalized
         .strip_prefix(root_identity)
-        .map(|relative| relative.trim_start_matches('\\').to_string())
+        .and_then(|rest| rest.strip_prefix('\\'))
+        .map(str::to_string)
 }
 
 fn volume_device_map() -> &'static BTreeMap<String, String> {
@@ -2435,6 +2439,29 @@ mod tests {
                 && observation.observed_path == "deleted.txt"
                 && observation.process_role == ProcessRole::Installer
         }));
+    }
+
+    #[test]
+    fn kernel_file_scope_requires_a_path_boundary() {
+        let event = |file_name: &str| KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            process_id: Some(42),
+            task: "CreateNewFile".into(),
+            file_name: Some(file_name.into()),
+            ..KernelFileEvent::default()
+        };
+        let events = vec![
+            event(r"\Device\HarddiskVolume3\Fixture\inside.txt"),
+            event(r"\Device\HarddiskVolume3\Fixture2\sibling.txt"),
+        ];
+        let observations = kernel_file_observations(
+            &events,
+            &BTreeMap::from([(42, ProcessRole::Installer)]),
+            Path::new(r"\Device\HarddiskVolume3\Fixture"),
+        );
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].observed_path, "inside.txt");
     }
 
     #[test]
