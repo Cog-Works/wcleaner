@@ -2250,6 +2250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &search,
                                         content_exec.clone(),
                                         content_armed.clone(),
+                                        &language,
                                     ),
                                 &language
 ),
@@ -2275,6 +2276,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &search,
                                         content_exec.clone(),
                                         content_armed.clone(),
+                                        &language,
                                     ),
                                 &language
 ),
@@ -2734,9 +2736,10 @@ fn trace_logs_list(
         .w_full()
         .h_full()
         .gap(6.)
-        .child(text(format!(
-            "{} trace logs shown; local library; results are capped at 200",
-            rows.len()
+        .child(text(wcleaner_core::resources::trf(
+            language,
+            "traces.counts-note",
+            &[&rows.len().to_string()],
         )))
         .children_vec(rows)
 }
@@ -2787,9 +2790,15 @@ fn browser_privacy_list(
                             .text_size(scaled_font(15.)),
                         )
                         .child(
-                            text(format!(
-                                "{} entries · reclaimable {} bytes · {} · {}",
-                                entry.entries, entry.reclaimable_bytes, running_note, entry.path
+                            text(wcleaner_core::resources::trf(
+                                language,
+                                "browser.entries-line",
+                                &[
+                                    &entry.entries.to_string(),
+                                    &entry.reclaimable_bytes.to_string(),
+                                    running_note,
+                                    &entry.path,
+                                ],
                             ))
                             .text_size(scaled_font(12.)),
                         ),
@@ -2857,9 +2866,10 @@ fn browser_privacy_list(
         .w_full()
         .h_full()
         .gap(6.)
-        .child(text(format!(
-            "{} privacy categories shown across discovered browser profiles; Firefox history cleanup is row-level and preserves bookmarks",
-            rows.len()
+        .child(text(wcleaner_core::resources::trf(
+            language,
+            "privacy.counts-note",
+            &[&rows.len().to_string()],
         )))
         .children_vec(rows)
 }
@@ -3350,6 +3360,8 @@ fn browser_extensions_list(
     exec: Option<Rc<DesktopExec>>,
 
     armed_removal: Signal<Option<String>>,
+
+    language: &str,
 ) -> View {
     let filtered = report
         .extensions
@@ -3468,9 +3480,10 @@ fn browser_extensions_list(
         .w_full()
         .h_full()
         .gap(6.)
-        .child(text(format!(
-            "{} extensions shown; results are capped at 200; Firefox non-managed extensions can be removed through the journaled engine",
-            rows.len()
+        .child(text(wcleaner_core::resources::trf(
+            language,
+            "extensions.counts-note",
+            &[&rows.len().to_string()],
         )))
         .children_vec(rows)
 }
@@ -3650,9 +3663,14 @@ fn junk_files_list(
                     .gap(2.)
                     .child(text(candidate.path).text_size(scaled_font(14.)))
                     .child(
-                        text(format!(
-                            "{} · logical {} bytes · reclaimable {} bytes",
-                            disposition, candidate.logical_bytes, candidate.reclaimable_bytes
+                        text(wcleaner_core::resources::trf(
+                            language,
+                            "junk.bytes-line",
+                            &[
+                                &disposition,
+                                &candidate.logical_bytes.to_string(),
+                                &candidate.reclaimable_bytes.to_string(),
+                            ],
                         ))
                         .text_size(scaled_font(12.)),
                     ),
@@ -3774,12 +3792,15 @@ fn backup_list(
                         .gap(2.)
                         .child(text(backup.source.clone()).text_size(scaled_font(15.)))
                         .child(
-                            text(format!(
-                                "{} · {} · {} · operation {}",
-                                backup.kind,
-                                backup.detail.clone(),
-                                backup.verification.clone(),
-                                backup.operation_id.clone()
+                            text(wcleaner_core::resources::trf(
+                                language,
+                                "backup.item-line",
+                                &[
+                                    backup.kind,
+                                    backup.detail,
+                                    backup.verification,
+                                    backup.operation_id,
+                                ],
                             ))
                             .text_size(scaled_font(12.)),
                         ),
@@ -3848,9 +3869,10 @@ fn backup_list(
         .w_full()
         .h_full()
         .gap(6.)
-        .child(text(format!(
-            "{} backups shown; verification is read-only",
-            rows.len()
+        .child(text(wcleaner_core::resources::trf(
+            language,
+            "backups.counts-note",
+            &[&rows.len().to_string()],
         )))
         .children_vec(rows)
 }
@@ -4169,9 +4191,16 @@ fn autoruns_list(
     rows.extend(filtered.into_iter().map(|entry| {
         let toggleable = entry.registry_view.is_some();
         let enabled = entry.enabled;
-        let enabled_text = text(if enabled { "Enabled" } else { "Disabled" })
-            .w(90.)
-            .text_size(scaled_font(13.));
+        let enabled_text = text(tr(
+            language,
+            if enabled {
+                "autoruns.enabled"
+            } else {
+                "autoruns.disabled"
+            },
+        ))
+        .w(90.)
+        .text_size(scaled_font(13.));
         let base = row()
             .w_full()
             .px(10.)
@@ -4195,27 +4224,35 @@ fn autoruns_list(
             .child(enabled_text);
         if let Some(exec) = exec.clone().filter(|_| toggleable) {
             let entry_for_click = entry.clone();
+            let in_progress = wcleaner_core::resources::trf(
+                language,
+                if enabled {
+                    "autoruns.enabling-entry"
+                } else {
+                    "autoruns.disabling-entry"
+                },
+                &[&entry_for_click.name],
+            );
             base.child(
                 button()
                     .px(10.)
                     .py(5.)
                     .child(
-                        text(if enabled { "Disable" } else { "Enable" })
-                            .text_size(scaled_font(13.)),
+                        text(tr(
+                            language,
+                            if enabled {
+                                "autoruns.disable"
+                            } else {
+                                "autoruns.enable"
+                            },
+                        ))
+                        .text_size(scaled_font(13.)),
                     )
                     .on_click(move || {
-                        spawn_autoruns_operation(
-                            &exec,
-                            format!(
-                                "{} {}...",
-                                if enabled { "Enabling" } else { "Disabling" },
-                                entry_for_click.name
-                            ),
-                            {
-                                let entry_operation = entry_for_click.clone();
-                                move || execute_startup_state_toggle(&entry_operation, !enabled)
-                            },
-                        );
+                        spawn_autoruns_operation(&exec, in_progress.clone(), {
+                            let entry_operation = entry_for_click.clone();
+                            move || execute_startup_state_toggle(&entry_operation, !enabled)
+                        });
                     }),
             )
         } else {
@@ -4245,7 +4282,7 @@ fn autoruns_list(
                             entry
                                 .publisher
                                 .clone()
-                                .unwrap_or_else(|| "publisher unknown".into()),
+                                .unwrap_or_else(|| tr(language, "autoruns.publisher-unknown")),
                             entry.start_mode,
                             entry.path_name.clone().unwrap_or_default()
                         ))
@@ -4254,7 +4291,11 @@ fn autoruns_list(
             )
             .child(
                 text(if protected {
-                    format!("{} · protected", entry.state)
+                    wcleaner_core::resources::trf(
+                        language,
+                        "autoruns.protected-suffix",
+                        &[&entry.state],
+                    )
                 } else {
                     entry.state.clone()
                 })
@@ -4268,19 +4309,19 @@ fn autoruns_list(
             Some((
                 wcleaner_windows::SERVICE_START_TYPE_MANUAL,
                 "manual",
-                "Set manual",
+                tr(language, "autoruns.set-manual"),
             ))
         } else if mode.starts_with("manual") || mode.starts_with("demand") {
             Some((
                 wcleaner_windows::SERVICE_START_TYPE_DISABLED,
                 "disabled",
-                "Set disabled",
+                tr(language, "autoruns.set-disabled"),
             ))
         } else if mode.starts_with("disab") {
             Some((
                 wcleaner_windows::SERVICE_START_TYPE_AUTOMATIC,
                 "automatic",
-                "Set automatic",
+                tr(language, "autoruns.set-automatic"),
             ))
         } else {
             None
@@ -4289,23 +4330,21 @@ fn autoruns_list(
             (exec.clone().filter(|_| !protected), next)
         {
             let entry_for_click = entry.clone();
-            let caption_owned = caption.to_string();
+            let in_progress = wcleaner_core::resources::trf(
+                language,
+                "autoruns.setting-start-type",
+                &[&entry_for_click.name, &caption],
+            );
             base.child(
                 button()
                     .px(10.)
                     .py(5.)
-                    .child(text(caption).text_size(scaled_font(13.)))
+                    .child(text(caption.clone()).text_size(scaled_font(13.)))
                     .on_click(move || {
                         let entry_operation = entry_for_click.clone();
-                        let caption_text = caption_owned.clone();
-                        spawn_autoruns_operation(
-                            &exec,
-                            format!(
-                                "Setting {} start type to {caption_text}...",
-                                entry_for_click.name
-                            ),
-                            move || execute_service_start_type(&entry_operation, value, label),
-                        );
+                        spawn_autoruns_operation(&exec, in_progress.clone(), move || {
+                            execute_service_start_type(&entry_operation, value, label)
+                        });
                     }),
             )
         } else {
@@ -4341,7 +4380,11 @@ fn autoruns_list(
             )
             .child(
                 text(if protected {
-                    format!("{} · protected", entry.state)
+                    wcleaner_core::resources::trf(
+                        language,
+                        "autoruns.protected-suffix",
+                        &[&entry.state],
+                    )
                 } else {
                     entry.state.clone()
                 })
@@ -4351,25 +4394,35 @@ fn autoruns_list(
         let disabled = entry.state.to_ascii_lowercase().contains("disabled");
         if let Some(exec) = exec.clone().filter(|_| !protected) {
             let entry_for_click = entry.clone();
+            let in_progress = wcleaner_core::resources::trf(
+                language,
+                if disabled {
+                    "autoruns.enabling-task"
+                } else {
+                    "autoruns.disabling-task"
+                },
+                &[&entry_for_click.task_name],
+            );
             base.child(
                 button()
                     .px(10.)
                     .py(5.)
                     .child(
-                        text(if disabled { "Enable" } else { "Disable" })
-                            .text_size(scaled_font(13.)),
+                        text(tr(
+                            language,
+                            if disabled {
+                                "autoruns.enable"
+                            } else {
+                                "autoruns.disable"
+                            },
+                        ))
+                        .text_size(scaled_font(13.)),
                     )
                     .on_click(move || {
                         let entry_operation = entry_for_click.clone();
-                        spawn_autoruns_operation(
-                            &exec,
-                            format!(
-                                "{} scheduled task {}...",
-                                if disabled { "Enabling" } else { "Disabling" },
-                                entry_for_click.task_name
-                            ),
-                            move || execute_scheduled_task_state(&entry_operation, disabled),
-                        );
+                        spawn_autoruns_operation(&exec, in_progress.clone(), move || {
+                            execute_scheduled_task_state(&entry_operation, disabled)
+                        });
                     }),
             )
         } else {
@@ -4378,19 +4431,18 @@ fn autoruns_list(
     }));
 
     column()
-
         .w_full()
-
         .h_full()
-
         .gap(6.)
-
-        .child(text(format!(
-
-            "{startup_count} startup entries, {service_count} services, {task_count} tasks shown; service/task results are capped at 100 each; unprotected entries can be toggled through the journaled engine"
-
+        .child(text(wcleaner_core::resources::trf(
+            language,
+            "autoruns.counts-note",
+            &[
+                &startup_count.to_string(),
+                &service_count.to_string(),
+                &task_count.to_string(),
+            ],
         )))
-
         .children_vec(rows)
 }
 
@@ -4553,6 +4605,8 @@ fn windows_apps_list(
     exec: Option<Rc<DesktopExec>>,
 
     armed_removal: Signal<Option<String>>,
+
+    language: &str,
 ) -> View {
     let filtered = entries
         .iter()
@@ -4593,11 +4647,11 @@ fn windows_apps_list(
                 )
                 .child(
                     text(if entry.non_removable {
-                        "Protected"
+                        tr(language, "storeapps.protected")
                     } else if entry.framework {
-                        "Framework"
+                        tr(language, "storeapps.framework")
                     } else {
-                        "Removable metadata"
+                        tr(language, "storeapps.removable")
                     })
                     .w(130.)
                     .text_size(scaled_font(12.)),
@@ -4609,15 +4663,17 @@ fn windows_apps_list(
                     .with_untracked(|armed| armed.as_deref() == Some(package_id.as_str()));
                 let armed_state = armed_removal.clone();
                 let row_id = package_id.clone();
+                let in_progress =
+                    wcleaner_core::resources::trf(language, "storeapps.removing", &[&row_id]);
                 base.child(
                     button()
                         .px(10.)
                         .py(5.)
                         .child(
                             text(if armed_now {
-                                "Confirm removal"
+                                tr(language, "storeapps.confirm-removal")
                             } else {
-                                "Remove"
+                                tr(language, "storeapps.remove")
                             })
                             .text_size(scaled_font(13.)),
                         )
@@ -4632,11 +4688,9 @@ fn windows_apps_list(
                             }
                             armed_state.set(None);
                             let removal_id = row_id_click.clone();
-                            spawn_autoruns_operation(
-                                &exec,
-                                format!("Removing store app {removal_id}..."),
-                                move || execute_store_app_removal(&removal_id),
-                            );
+                            spawn_autoruns_operation(&exec, in_progress.clone(), move || {
+                                execute_store_app_removal(&removal_id)
+                            });
                         }),
                 )
             } else {
@@ -4649,9 +4703,10 @@ fn windows_apps_list(
         .w_full()
         .h_full()
         .gap(6.)
-        .child(text(format!(
-            "{} apps shown; read-only inventory; results are capped at 200",
-            rows.len()
+        .child(text(wcleaner_core::resources::trf(
+            language,
+            "storeapps.counts-note",
+            &[&rows.len().to_string()],
         )))
         .children_vec(rows)
 }
@@ -4713,10 +4768,14 @@ fn operation_history_list(
                         .child(text(entry.operation_id).text_size(scaled_font(15.)))
                         .child(
                             text(format!(
-                                "{} · {} · {} items",
+                                "{} · {} · {}",
                                 entry.module,
                                 entry.account_scope,
-                                entry.items.len()
+                                wcleaner_core::resources::trf(
+                                    language,
+                                    "history.items-word",
+                                    &[&entry.items.len().to_string()],
+                                )
                             ))
                             .text_size(scaled_font(12.)),
                         )
@@ -4749,9 +4808,10 @@ fn operation_history_list(
         .w_full()
         .h_full()
         .gap(6.)
-        .child(text(format!(
-            "{} operations shown; read-only local history; results are capped at 200",
-            rows.len()
+        .child(text(wcleaner_core::resources::trf(
+            language,
+            "history.counts-note",
+            &[&rows.len().to_string()],
         )))
         .children_vec(rows)
 }
