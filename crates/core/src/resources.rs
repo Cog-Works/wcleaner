@@ -191,7 +191,6 @@ const EN: &[(&str, &str)] = &[
     ("theme.high-contrast", "High contrast"),
     ("theme.system", "System"),
     ("settings.hidden-suffix", "{} (hidden)"),
-    ("action.restore", "Restore"),
     ("action.confirm-restore", "Confirm restore"),
     (
         "traces.counts-note",
@@ -560,7 +559,6 @@ const DE: &[(&str, &str)] = &[
     ("theme.high-contrast", "Hoher Kontrast"),
     ("theme.system", "System"),
     ("settings.hidden-suffix", "{} (ausgeblendet)"),
-    ("action.restore", "Wiederherstellen"),
     ("action.confirm-restore", "Wiederherstellung bestätigen"),
     (
         "traces.counts-note",
@@ -754,6 +752,19 @@ mod tests {
     fn overlay_applies_when_present() {
         assert_eq!(tr("de", "nav.programs"), "Programme");
         assert_eq!(tr("de-AT", "nav.settings"), "Einstellungen");
+    }
+
+    #[test]
+    fn resource_tables_have_no_duplicate_keys() {
+        // A duplicated key silently shadows whichever entry the lookup hits
+        // first, so table authoring mistakes must fail the build rather than
+        // reach runtime. Checked for both overlays.
+        for (table, name) in [(EN, "EN"), (DE, "DE")] {
+            let mut seen = std::collections::HashSet::new();
+            for (key, _) in table {
+                assert!(seen.insert(key), "duplicate resource key in {name}: {key}");
+            }
+        }
     }
 
     #[test]
