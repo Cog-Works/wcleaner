@@ -792,3 +792,97 @@ fn cli_inventory_list_supports_revo_compatible_help_match_and_column_aliases() {
         );
     }
 }
+
+#[test]
+fn cli_inventory_list_revo_pager_alias_pages_without_hanging_noninteractive_stdin() {
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+    let fixture_arg = fixture.display().to_string();
+
+    let output = cli_output(&[
+        "inventory",
+        "list",
+        "/p",
+        "--page-size",
+        "2",
+        "--inventory-fixture",
+        &fixture_arg,
+    ]);
+    assert!(
+        output.status.success(),
+        "pager alias failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let prompts = stdout.matches("-- Press Enter for next page --").count();
+    let row_count = stdout
+        .lines()
+        .filter(|line| !line.starts_with("-- Press Enter"))
+        .count();
+    assert_eq!(row_count, 7, "unexpected paged rows: {stdout}");
+    assert_eq!(prompts, 3, "expected three page prompts: {stdout}");
+}
+
+#[test]
+fn cli_inventory_list_revo_pager_waits_for_input_between_pages() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+    let fixture_arg = fixture.display().to_string();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+        .args([
+            "inventory",
+            "list",
+            "/p",
+            "--page-size",
+            "2",
+            "--inventory-fixture",
+            &fixture_arg,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+
+    for expected_prompts in 1..=3 {
+        for _ in 0..2 {
+            line.clear();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "missing page row");
+            assert!(
+                !line.starts_with("-- Press Enter"),
+                "premature prompt: {line}"
+            );
+        }
+        line.clear();
+        assert!(stdout.read_line(&mut line).unwrap() > 0, "missing prompt");
+        assert!(
+            line.starts_with("-- Press Enter for next page --"),
+            "expected prompt {expected_prompts}, got {line}"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "pager exited before input at prompt {expected_prompts}"
+        );
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    line.clear();
+    assert!(
+        stdout.read_line(&mut line).unwrap() > 0,
+        "missing final row"
+    );
+    assert!(
+        !line.starts_with("-- Press Enter"),
+        "unexpected final prompt"
+    );
+    let status = child.wait().unwrap();
+    assert!(status.success(), "pager failed: {status}");
+}

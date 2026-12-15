@@ -9,7 +9,7 @@ This page compares the current WCleaner CLI with the public Revo Uninstaller Pro
 | Match program names with `*` and `?` wildcards | `inventory list` and `inventory export` accept repeated case-insensitive `--match` patterns. `*` and `?` are supported; backslash escapes wildcard characters. Matching covers stable ID, display name, version, publisher, install location, uninstall command, registry key, and product ID. For manual-compatible name-only matching, `inventory list /m <pattern>` is translated to `--match-name` and matches only display names. | Implemented. Broad `--match` remains available as a WCleaner extension; `/m` now has the manual's name-only semantics. |
 | Optionally show install location (`/i`) | Install location is present as `Install Location` in TXT, HTML, SpreadsheetML XLS, and CSV exports and in JSON inventory data. Legacy `inventory list` output includes it when `/i` or `--install-location` is supplied. | Implemented for list output; exports always use the full field set rather than manual-style column selection. |
 | Optionally show uninstall command (`/u`) | Uninstall command is present as `Uninstall Command` in tabular exports and in JSON inventory data. Legacy `inventory list` output includes it when `/u` or `--uninstall-command` is supplied. | Implemented for list output; exports always use the full field set rather than manual-style column selection. |
-| Pause on each page (`/p`) | Non-interactive paging is implemented with `--offset` and `--limit`; there is no interactive press-a-key console pager. | Machine paging implemented; interactive `/p` behavior absent. |
+| Pause on each page (`/p`) | Non-interactive paging is implemented with `--offset` and `--limit`. Legacy `inventory list` output also supports `/p`/`--interactive-page`; it emits a prompt after each page and waits for Enter before continuing. | Implemented with an interface boundary: Enter-to-continue rather than a full press-any-key console pager. |
 | Help through `/?` or `/help` | Clap-generated `--help` exists for the CLI and subcommands. Top-level `/help` and `/?` are translated to `--help`. | Implemented at top level; subcommand slash-help aliases are not implemented. |
 | Export all installed programs in TXT | `inventory export --format txt --output <path>` writes all selected rows, subject to optional filters/paging. | Implemented. |
 | Export all installed programs in HTML | `inventory export --format html --output <path>` writes all selected rows. | Implemented. |
@@ -28,7 +28,7 @@ This page compares the current WCleaner CLI with the public Revo Uninstaller Pro
 ## Remaining gaps
 
 - No licensed reference export sample exists, so the manual's phrase "all details/properties" cannot be fully field-mapped or closed.
-- No interactive `/p` pager.
+- `/p` waits for Enter rather than emulating a press-any-key/full-console-screen pager.
 - `/i` and `/u` affect legacy list output; tabular exports still use the full fixed field set rather than column selection.
 - SpreadsheetML is validated as XML, but Microsoft Excel is absent on this VM, so opening behavior in real Excel is untested.
 - Broad `--match` remains a superset of documented Revo behavior; `/m` now provides validated name-only matching.

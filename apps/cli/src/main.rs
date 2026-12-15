@@ -2663,6 +2663,17 @@ enum HunterCommand {
     },
 }
 
+fn positive_usize(value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|error| format!("expected a positive integer: {error}"))?;
+    if parsed == 0 {
+        Err("value must be at least 1".into())
+    } else {
+        Ok(parsed)
+    }
+}
+
 #[derive(Subcommand)]
 enum InventoryCommand {
     ProfileLocations,
@@ -2715,6 +2726,13 @@ enum InventoryCommand {
         /// Include uninstall commands in legacy tab-separated list output.
         #[arg(long)]
         uninstall_command: bool,
+        /// Pause after each page in legacy tab-separated output. `/p` is
+        /// translated to this option for manual compatibility.
+        #[arg(long)]
+        interactive_page: bool,
+        /// Rows per interactive page. Only used with --interactive-page.
+        #[arg(long, default_value_t = 20, value_parser = positive_usize)]
+        page_size: usize,
         #[arg(long, default_value_t = 0)]
         offset: usize,
         #[arg(long)]
@@ -8760,6 +8778,8 @@ fn compatibility_args() -> Vec<std::ffi::OsString> {
                 Some("--install-location")
             } else if arg.to_string_lossy().eq_ignore_ascii_case("/u") {
                 Some("--uninstall-command")
+            } else if arg.to_string_lossy().eq_ignore_ascii_case("/p") {
+                Some("--interactive-page")
             } else {
                 None
             };
@@ -10098,6 +10118,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     match_name_patterns,
                     install_location,
                     uninstall_command,
+                    interactive_page,
+                    page_size,
                     offset,
                     limit,
                     format,
@@ -10142,20 +10164,40 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     println!("{contents}");
                 }
                 None => {
-                    for entry in &selected {
-                        let mut fields = vec![
-                            entry.stable_id.as_str(),
-                            entry.display_name.as_str(),
-                            entry.version.as_deref().unwrap_or(""),
-                            entry.publisher.as_deref().unwrap_or(""),
-                        ];
-                        if install_location {
-                            fields.push(entry.install_location.as_deref().unwrap_or(""));
+                    let lines = selected
+                        .iter()
+                        .map(|entry| {
+                            let mut fields = vec![
+                                entry.stable_id.as_str(),
+                                entry.display_name.as_str(),
+                                entry.version.as_deref().unwrap_or(""),
+                                entry.publisher.as_deref().unwrap_or(""),
+                            ];
+                            if install_location {
+                                fields.push(entry.install_location.as_deref().unwrap_or(""));
+                            }
+                            if uninstall_command {
+                                fields.push(entry.uninstall_command.as_deref().unwrap_or(""));
+                            }
+                            fields.join("\t")
+                        })
+                        .collect::<Vec<_>>();
+                    if interactive_page {
+                        let page_size = page_size.max(1);
+                        for (page_index, page) in lines.chunks(page_size).enumerate() {
+                            for line in page {
+                                println!("{line}");
+                            }
+                            if (page_index + 1) * page_size < lines.len() {
+                                println!("-- Press Enter for next page --");
+                                let mut input = String::new();
+                                let _ = std::io::stdin().read_line(&mut input);
+                            }
                         }
-                        if uninstall_command {
-                            fields.push(entry.uninstall_command.as_deref().unwrap_or(""));
+                    } else {
+                        for line in lines {
+                            println!("{line}");
                         }
-                        println!("{}", fields.join("\t"));
                     }
                 }
             }
