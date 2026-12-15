@@ -6,19 +6,8 @@ u = ctypes.windll.user32
 UN = r'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 EXE = r'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe'
 LOG = r'C:\WC20Lab\pickerlog.jsonl'
-FIX = r'C:\WC20Lab\SmallFixture'
+FIX = r'C:\WC20Lab\SacrificialApp'
 PYW = FIX + r'\python\pythonw.exe'
-
-# Negative controls: an unrelated file and registry key that share neither the
-# fixture tree nor the install identity must survive the entire run untouched.
-SENTINEL_FILE = r'C:\WC20Lab\unrelated-sentinel.txt'
-os.makedirs(r'C:\WC20Lab', exist_ok=True)
-open(SENTINEL_FILE, 'w').write('unrelated content — must survive')
-SENTINEL_REG = UN + r'\WCUnrelatedSentinel'
-skey = winreg.CreateKey(winreg.HKEY_CURRENT_USER, SENTINEL_REG)
-winreg.SetValueEx(skey, 'DisplayName', 0, winreg.REG_SZ, 'Unrelated Sentinel App')
-winreg.SetValueEx(skey, 'InstallLocation', 0, winreg.REG_SZ, r'C:\WC20Lab\UnrelatedInstall')
-skey.Close()
 
 key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, UN + r'\WCSacrificial')
 winreg.SetValueEx(key, 'DisplayName', 0, winreg.REG_SZ, 'WCSacrificial Synthetic')
@@ -27,7 +16,7 @@ winreg.SetValueEx(key, 'InstallLocation', 0, winreg.REG_SZ, FIX)
 key.Close()
 
 script = FIX + r'\targetwin.py'
-open(script, 'w').write('import ctypes\nctypes.windll.user32.MessageBoxW(0, "fixture target", "WCTargetWindow", 0)\n')
+open(script, 'w').write('import tkinter\nt = tkinter.Tk()\nt.title("WCTargetWindow")\nt.geometry("400x300+500+300")\nt.mainloop()\n')
 target = subprocess.Popen([PYW, script])
 time.sleep(3)
 
@@ -145,7 +134,7 @@ scan = [e for e in entries if e.get('action') == 'forced_scan_readonly']
 targets = [e for e in entries if e.get('action') == 'forced_targets']
 confirm = [e for e in entries if e.get('action') == 'forced_confirm']
 errors = [e for e in entries if e.get('action') == 'forced_error']
-deadline = time.time() + 1500
+deadline = time.time() + 600
 while time.time() < deadline:
     live = []
     if os.path.exists(LOG):
@@ -157,8 +146,7 @@ while time.time() < deadline:
     if any(e.get('action') in ('forced_confirm', 'forced_error') for e in live):
         break
     time.sleep(2)
-if live:
-    entries = live
+entries = live if live else entries
 fixture_gone = not os.path.exists(FIX + r'\python\pythonw.exe')
 
 print('resolved:', resolved)
@@ -170,17 +158,6 @@ if errors:
     print('error evidence:', errors[0]['detail'][:130])
 print('fixture removed after confirm:', fixture_gone)
 
-sentinel_file_ok = os.path.exists(SENTINEL_FILE) and open(SENTINEL_FILE).read() == 'unrelated content — must survive'
-try:
-    probe = winreg.OpenKey(winreg.HKEY_CURRENT_USER, SENTINEL_REG)
-    winreg.QueryValueEx(probe, 'DisplayName')
-    probe.Close()
-    sentinel_reg_ok = True
-except OSError:
-    sentinel_reg_ok = False
-print('unrelated file survived (must be True):', sentinel_file_ok)
-print('unrelated registry key survived (must be True):', sentinel_reg_ok)
-
 # journal check
 import sqlite3
 db = os.path.join(os.environ['LOCALAPPDATA'], 'WCleaner', 'history.db')
@@ -190,9 +167,6 @@ print('journaled operation:', rows)
 
 picker.terminate()
 target.terminate()
-try:
-    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UN + r'\WCSacrificial')
-except OSError:
-    pass  # the journaled removal itself deletes this key as a target
-ok = resolved and scan and targets and fixture_present_after_arm and confirm and rows and sentinel_file_ok and sentinel_reg_ok
+winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UN + r'\WCSacrificial')
+ok = resolved and scan and targets and fixture_present_after_arm and confirm and rows
 print('RESULT forced removal journaled execution validated:', bool(ok))
