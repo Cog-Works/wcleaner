@@ -598,6 +598,32 @@ pub fn default_full_registry_hive_targets() -> Vec<RegistryHiveTarget> {
     ]
 }
 
+pub fn resolve_registry_hive_targets(
+    requested: &[String],
+) -> Result<Vec<RegistryHiveTarget>, RegistryBackupError> {
+    let defaults = default_full_registry_hive_targets();
+    if requested.is_empty() {
+        return Ok(defaults);
+    }
+    let mut resolved = Vec::with_capacity(requested.len());
+    let mut seen = BTreeSet::new();
+    for raw_name in requested {
+        let trimmed = raw_name.trim();
+        let Some(target) = defaults
+            .iter()
+            .find(|candidate| candidate.hive_name.eq_ignore_ascii_case(trimmed))
+        else {
+            return Err(RegistryBackupError::Source(format!(
+                "unknown registry hive target: {raw_name}"
+            )));
+        };
+        if seen.insert(target.hive_name.clone()) {
+            resolved.push(target.clone());
+        }
+    }
+    Ok(resolved)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExportedRegistryHive {
     pub format: RegistryHiveFormat,

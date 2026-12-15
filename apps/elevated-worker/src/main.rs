@@ -445,32 +445,23 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             operation_id,
             hives,
         } => {
-            let targets = if hives.is_empty() {
-                wcleaner_backup::registry::default_full_registry_hive_targets()
-            } else {
-                wcleaner_backup::registry::default_full_registry_hive_targets()
-                    .into_iter()
-                    .filter(|target| {
-                        hives
-                            .iter()
-                            .any(|requested| requested.eq_ignore_ascii_case(&target.hive_name))
-                    })
-                    .collect()
-            };
             let io = wcleaner_windows::WindowsRegistryHiveIo;
-            wcleaner_backup::registry::backup_registry_hives(
-                &io,
-                &targets,
-                wcleaner_backup::registry::RegistryHiveBackupKind::Full,
-                wcleaner_backup::registry::RegistryBackupContext {
-                    vault: &vault,
-                    operation_id,
-                    now_epoch_seconds: request.now_epoch_seconds,
-                    disk_space_probe: &WorkerDiskSpaceProbe,
-                },
-            )
-            .map(|manifest| serde_json::json!({"registry_hive_backup": manifest}))
-            .map_err(|error| error.to_string())
+            wcleaner_backup::registry::resolve_registry_hive_targets(hives)
+                .and_then(|targets| {
+                    wcleaner_backup::registry::backup_registry_hives(
+                        &io,
+                        &targets,
+                        wcleaner_backup::registry::RegistryHiveBackupKind::Full,
+                        wcleaner_backup::registry::RegistryBackupContext {
+                            vault: &vault,
+                            operation_id,
+                            now_epoch_seconds: request.now_epoch_seconds,
+                            disk_space_probe: &WorkerDiskSpaceProbe,
+                        },
+                    )
+                })
+                .map(|manifest| serde_json::json!({"registry_hive_backup": manifest}))
+                .map_err(|error| error.to_string())
         }
         PrivilegedOperation::RehearseRegistryHiveRecovery {
             operation_id,

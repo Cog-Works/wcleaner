@@ -9945,17 +9945,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 }
             }
             let vault = resolve_backup_vault(vault)?;
-            let targets = if hive.is_empty() {
-                wcleaner_backup::registry::default_full_registry_hive_targets()
-            } else {
-                wcleaner_backup::registry::default_full_registry_hive_targets()
-                    .into_iter()
-                    .filter(|target| {
-                        hive.iter()
-                            .any(|requested| requested.eq_ignore_ascii_case(&target.hive_name))
-                    })
-                    .collect()
-            };
+            let targets = wcleaner_backup::registry::resolve_registry_hive_targets(&hive)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
