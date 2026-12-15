@@ -397,3 +397,52 @@ fn owner_change_after_preview_prevents_registry_mutation() {
     assert!(!f.registry.removed.get());
     f.check("keep", "keep");
 }
+
+#[test]
+fn disconnect_after_removal_protects_backup_and_resumes_only_unstarted_items() {
+    let f = Fixture::new();
+    let mut store = f.store();
+    let mut receipt = None;
+    let result = f.execution(100).run(
+        &mut store,
+        false,
+        || false,
+        |i| {
+            assert!(f.store().lock_cleanup().is_err());
+            assert_eq!(i, 0);
+            let Outcome::Applied { backup_id } = f.apply(i, true)? else {
+                panic!("expected removal")
+            };
+            receipt = Some(backup_id);
+            Ok(Outcome::Interrupted)
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(wcleaner_cleanup::Error::Interrupted(_))
+    ));
+    drop(store);
+    let mut store = f.store();
+    let item = store
+        .all_operation_items("review")
+        .unwrap()
+        .into_iter()
+        .find(|i| i.state == "interrupted")
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&item.payload_json).unwrap();
+    assert_eq!(payload["backup_id"], receipt.unwrap());
+    let report = f
+        .execution(200)
+        .run(
+            &mut store,
+            true,
+            || false,
+            |i| {
+                assert_ne!(i, 0);
+                f.apply(i, true)
+            },
+        )
+        .unwrap();
+    assert_eq!((report.skipped_items, report.completed_items), (1, 3));
+    f.check("keep", "keep");
+}

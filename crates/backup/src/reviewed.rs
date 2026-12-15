@@ -13,6 +13,7 @@ pub enum Outcome {
     Applied { backup_id: String },
     Skipped { reason: String },
     Locked,
+    Interrupted,
 }
 
 fn is_lock(error: &BackupError) -> bool {

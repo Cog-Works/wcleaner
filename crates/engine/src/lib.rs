@@ -141,17 +141,17 @@ impl ElevatedItemExecutor {
                         index,
                     },
                 };
-                let response = self
-                    .session
-                    .send_request(&request)
-                    .map_err(|e| e.to_string())?;
+                let Ok(response) = self.session.send_request(&request) else {
+                    return Ok(wcleaner_backup::reviewed::Outcome::Interrupted);
+                };
                 if response["status"] != "completed" {
                     return Err(response["detail"]
                         .as_str()
                         .unwrap_or("worker refused cleanup")
                         .into());
                 }
-                serde_json::from_value(response["result"].clone()).map_err(|e| e.to_string())
+                Ok(serde_json::from_value(response["result"].clone())
+                    .unwrap_or(wcleaner_backup::reviewed::Outcome::Interrupted))
             })
             .map_err(|e| e.to_string())
     }

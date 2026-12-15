@@ -13,6 +13,10 @@ use wcleaner_storage::{
 pub enum Error {
     #[error("cleanup refused: {0}")]
     Invalid(&'static str),
+    #[error(
+        "worker outcome unknown for {0}. Inspect the vault and review the plan before resuming"
+    )]
+    Interrupted(String),
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -147,6 +151,24 @@ impl Execution<'_> {
                 execute(index)
             };
             let (checkpoint, mut payload) = match result {
+                Ok(Outcome::Interrupted) => {
+                    let payload =
+                        json!({"reason":"worker outcome unknown","backup_id":reserved_id});
+                    store.record_item_checkpoint(
+                        &plan.id,
+                        target,
+                        Item::Interrupted,
+                        &payload,
+                        self.now,
+                    )?;
+                    store.update_operation_state(
+                        &plan.id,
+                        State::Interrupted,
+                        &payload,
+                        self.now,
+                    )?;
+                    return Err(Error::Interrupted(plan.id.clone()));
+                }
                 Ok(Outcome::Applied { backup_id }) => {
                     report.completed_items += 1;
                     (Item::Completed, json!({"backup_id":backup_id}))
