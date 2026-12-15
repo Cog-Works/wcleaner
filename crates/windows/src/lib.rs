@@ -7398,8 +7398,8 @@ impl Drop for WindowsLibraryDataHandle {
 
 fn embedded_executable_manifest(program: &str) -> Result<Option<Vec<u8>>, String> {
     use windows_sys::Win32::System::LibraryLoader::{
-        FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE,
-        LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW, LoadResource, LockResource, SizeofResource,
+        FindResourceW, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        LoadLibraryExW, LoadResource, LockResource, SizeofResource,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CREATEPROCESS_MANIFEST_RESOURCE_ID, RT_MANIFEST,
@@ -7414,9 +7414,7 @@ fn embedded_executable_manifest(program: &str) -> Result<Option<Vec<u8>>, String
         LoadLibraryExW(
             program_wide.as_ptr(),
             std::ptr::null_mut(),
-            LOAD_LIBRARY_AS_DATAFILE
-                | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
-                | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+            LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
         )
     };
     if module.is_null() {

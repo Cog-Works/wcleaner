@@ -367,7 +367,7 @@ pub fn builtin_windows_tools_catalog() -> Vec<WindowsToolSpec> {
             repair_capable: false,
             reference_platforms: all.clone(),
             reference_platform_note: Some(
-                "manual table annotates the Windows 8.1 x64 cell as Pro; editions without gpedit.msc are disabled by file evidence",
+                "manual table annotates the Windows 8.1 x64 cell as (Pro); editions without gpedit.msc are disabled by file evidence",
             ),
         }),
         builtin_spec(BuiltinToolDefinition {
