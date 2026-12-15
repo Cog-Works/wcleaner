@@ -7837,12 +7837,16 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
                     "matrix Check Disk volume/mode options require check-disk to be among the probed tools",
                 ));
             }
-            if matrix_path_identity(&output)?
-                .to_string_lossy()
-                .to_uppercase()
-                == matrix_path_identity(&database)?
+            // New inventory exports can be created without resolving a share's
+            // restricted ancestors. Commit without replacement in that case.
+            let create_only = probe_tool_ids.is_empty() && !output.try_exists()?;
+            if !create_only
+                && matrix_path_identity(&output)?
                     .to_string_lossy()
                     .to_uppercase()
+                    == matrix_path_identity(&database)?
+                        .to_string_lossy()
+                        .to_uppercase()
             {
                 return Err(target_invalid(
                     "matrix output must differ from the history database",
@@ -7875,9 +7879,12 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
             );
             serde_json::to_writer_pretty(&mut export, &matrix)?;
             export.as_file().sync_all()?;
-            export
-                .persist(&output)
-                .with_context(|| format!("failed to write {}", output.display()))?;
+            if create_only {
+                export.persist_noclobber(&output)
+            } else {
+                export.persist(&output)
+            }
+            .with_context(|| format!("failed to write {}", output.display()))?;
             let summary = matrix
                 .get("summary")
                 .and_then(serde_json::Value::as_object)
