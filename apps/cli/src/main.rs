@@ -4769,10 +4769,9 @@ fn read_update_journal_payload(text: &str, key: &[u8]) -> Result<String, String>
     Ok(payload.to_string())
 }
 
-fn read_update_journal(path: &std::path::Path) -> Result<String, String> {
+fn read_update_journal(path: &std::path::Path, key: &[u8]) -> Result<String, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let key = load_journal_key()?;
-    read_update_journal_payload(&text, &key)
+    read_update_journal_payload(&text, key)
 }
 
 /// Machine provenance marker proving that the current journal key was created
@@ -4791,16 +4790,17 @@ fn update_journal_key_fingerprint(key: &[u8]) -> String {
 /// remain useful after uninstall/reinstall or namespace deletion. The digest
 /// is safe to store in readable HKLM because the key is a random 256-bit
 /// secret; knowing its digest does not help fabricate it.
-fn update_journal_machine_initialized() -> Result<bool, String> {
+///
+/// Load the journal key once and validate machine provenance against those
+/// exact bytes. Returning the same key for journal authentication closes the
+/// race where a namespace writer swaps the key after a separate provenance
+/// check but before HMAC verification.
+fn validated_update_journal_key() -> Result<Vec<u8>, String> {
     let key = load_journal_key()?;
     let expected = update_journal_key_fingerprint(&key);
-    wcleaner_windows::read_machine_wcleaner_marker("UpdateJournalKeyFingerprint")
-        .map(|value| value.as_deref() == Some(expected.as_str()))
-}
-
-fn require_update_journal_machine_initialized() -> Result<(), String> {
-    if update_journal_machine_initialized()? {
-        Ok(())
+    let actual = wcleaner_windows::read_machine_wcleaner_marker("UpdateJournalKeyFingerprint")?;
+    if actual.as_deref() == Some(expected.as_str()) {
+        Ok(key)
     } else {
         Err("update journal key has no matching machine provenance marker; refusing preplanted or stale state".into())
     }
@@ -5438,21 +5438,23 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             "note": "no update journal present; no interrupted upgrade to recover",
         }));
     }
-    require_update_journal_machine_initialized()
+    let journal_key = validated_update_journal_key()
         .map_err(|error| operational_trace_error(format!("update journal refused: {error}")))?;
-    let text = read_update_journal(&journal_path)
+    let text = read_update_journal(&journal_path, &journal_key)
         .map_err(|error| operational_trace_error(format!("update journal refused: {error}")))?;
     let journal: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| operational_trace_error(format!("update journal corrupt: {error}")))?;
     // Concurrent recovery executions must never interleave: two processes
     // copying the same snapshot and deleting the same journal race on every
-    // mutation. A kernel-owned named mutex admits exactly one recovery:
+    // mutation. Because update recovery mutates machine-wide installation
+    // state, the mutex is global across sessions rather than per-user. A
+    // kernel-owned named mutex admits exactly one recovery:
     // ownership is atomic at creation, and the kernel releases the mutex when
     // the holder process dies for any reason — there is no stale state to
     // reclaim, no pid file to race, and no window where a contender can
     // misread ownership.
     let _recovery_mutex =
-        match wcleaner_windows::RecoveryMutex::try_acquire("Local\\WCleanerUpdateRecovery") {
+        match wcleaner_windows::RecoveryMutex::try_acquire("Global\\WCleanerUpdateRecovery") {
             Ok(Some(mutex)) => mutex,
             Ok(None) => {
                 return Err(operational_trace_error(
@@ -7047,10 +7049,10 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            require_update_journal_machine_initialized().map_err(|error| {
+            let journal_key = validated_update_journal_key().map_err(|error| {
                 operational_trace_error(format!("update journal refused: {error}"))
             })?;
-            let text = read_update_journal(&journal_path).map_err(|error| {
+            let text = read_update_journal(&journal_path, &journal_key).map_err(|error| {
                 operational_trace_error(format!("update journal refused: {error}"))
             })?;
             let journal: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
