@@ -823,22 +823,30 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
     let mut executor =
         wcleaner_engine::ElevatedItemExecutor::connect_with_error(&plan, &approval, now)
             .map_err(|error| error.to_string())?;
-    if let Err(error) = executor.create_restore_point() {
-        return Err(format!(
-            "system protection unavailable ({error}); the uninstall was not started - use the CLI with --allow-restore-point-unavailable only after reviewing the risks"
-        ));
-    }
     let mut store = wcleaner_storage::Store::open(desktop_history_database())
         .map_err(|error| error.to_string())?;
-    let report = wcleaner_engine::execute_plan(
+    let execution = wcleaner_engine::execute_vendor_uninstall_with_restore_preflight(
         &mut store,
         &plan,
         &approval,
         &mut executor,
         &mut || false,
         now,
+        wcleaner_engine::VendorUninstallExecutionOptions {
+            mode: wcleaner_engine::VendorUninstallMode::Interactive,
+            restore_point_fallback: wcleaner_engine::RestorePointFallbackPolicy::RequireVerifiedNew,
+        },
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| match error {
+        wcleaner_engine::EngineError::RestorePointUnavailable(_) => format!(
+            "{error} - use the CLI with --allow-restore-point-unavailable only after reviewing the risks"
+        ),
+        wcleaner_engine::EngineError::RestorePointBoundary(_) => format!(
+            "{error} - fallback is not allowed because the privileged worker response was not trustworthy"
+        ),
+        other => other.to_string(),
+    })?;
+    let report = execution.vendor;
     if report.cancelled {
         return Err("uninstall was cancelled".into());
     }

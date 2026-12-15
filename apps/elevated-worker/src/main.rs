@@ -409,19 +409,10 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             apply_reviewed_leftover(request, *index, &vault)
         }
         PrivilegedOperation::CreateRestorePoint { operation_id } => {
-            wcleaner_windows::create_uninstall_restore_point(&format!(
+            wcleaner_windows::create_uninstall_restore_point_verified(&format!(
                 "WCleaner operation {operation_id}"
             ))
-            .map(|receipt| {
-                serde_json::json!({
-                    "restore_point": {
-                        "sequence_number": receipt.sequence_number,
-                        "begin_status": receipt.begin_status,
-                        "end_status": receipt.end_status,
-                        "verified_enumerated": false
-                    }
-                })
-            })
+            .map(|report| serde_json::json!({"restore_point": report}))
             .map_err(|error| error.to_string())
         }
         PrivilegedOperation::BackupRegistryKey {
