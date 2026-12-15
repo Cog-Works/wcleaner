@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -33,9 +33,10 @@ fn mutate_view_state(
     persist: bool,
     mutate: impl FnOnce(&mut InventoryViewState),
 ) {
-    let mut next = view_state.with_untracked(Clone::clone);
+    let current = view_state.with_untracked(Clone::clone);
+    let mut next = current.clone();
     mutate(&mut next);
-    let save_result = persist.then(|| save_inventory_view_state(&next));
+    let save_result = (persist && next != current).then(|| save_inventory_view_state(&next));
     view_state.set(next);
     if let Some(Err(error)) = save_result {
         status.set(format!("Inventory view preference was not saved: {error}"));
@@ -46,17 +47,19 @@ fn try_mutate_view_state(
     view_state: &Signal<InventoryViewState>,
     status: &Signal<String>,
     mutate: impl FnOnce(&mut InventoryViewState) -> Result<(), String>,
-) {
-    let mut next = view_state.with_untracked(Clone::clone);
+) -> bool {
+    let current = view_state.with_untracked(Clone::clone);
+    let mut next = current.clone();
     if let Err(error) = mutate(&mut next) {
         status.set(error);
-        return;
+        return false;
     }
-    let save_result = save_inventory_view_state(&next);
+    let save_result = (next != current).then(|| save_inventory_view_state(&next));
     view_state.set(next);
-    if let Err(error) = save_result {
+    if let Some(Err(error)) = save_result {
         status.set(format!("Inventory view preference was not saved: {error}"));
     }
+    true
 }
 
 fn state_button(
@@ -444,12 +447,16 @@ pub(super) fn inventory_list_filtered(
 ) -> View {
     let state = view_state.get();
     let projection = project_inventory(&state, &entries, &metadata, search, now_epoch_seconds());
+    let mut visible_id_set = BTreeSet::new();
     let visible_ids = Rc::new(
         projection
             .rows
             .iter()
             .filter_map(|row| match row {
-                InventoryListRow::Entry(row) => Some(row.entry.stable_id.clone()),
+                InventoryListRow::Entry(row) => {
+                    visible_id_set.insert(row.entry.stable_id.clone());
+                    Some(row.entry.stable_id.clone())
+                }
                 InventoryListRow::GroupHeader { .. } => None,
             })
             .collect::<Vec<_>>(),
@@ -481,11 +488,7 @@ pub(super) fn inventory_list_filtered(
             .map(|row| (row.key(), row.clone()))
             .collect::<HashMap<_, _>>(),
     );
-    let selected_count = state
-        .selected_ids
-        .iter()
-        .filter(|stable_id| visible_ids.iter().any(|visible| visible == *stable_id))
-        .count();
+    let selected_count = state.selected_ids.intersection(&visible_id_set).count();
 
     let mut mode_row = row().gap(6.).flex_wrap().items_center().child(
         text(format!(
@@ -642,14 +645,19 @@ pub(super) fn inventory_list_filtered(
                 });
             }),
     );
-    filter_row = filter_row.child(state_button(
-        "Clear selection",
-        view_state.clone(),
-        export_status.clone(),
-        |state| {
-            state.clear_selection();
-        },
-    ));
+    let clear_view_state = view_state.clone();
+    let clear_status = export_status.clone();
+    filter_row = filter_row.child(
+        button()
+            .px(8.)
+            .py(4.)
+            .child(text("Clear selection").text_size(scaled_font(12.)))
+            .on_click(move || {
+                mutate_view_state(&clear_view_state, &clear_status, false, |state| {
+                    state.clear_selection();
+                });
+            }),
+    );
 
     let mut customization_row = row().gap(6.).flex_wrap().items_center();
     customization_row =
@@ -672,10 +680,11 @@ pub(super) fn inventory_list_filtered(
                         .set("Select one or more programs before assigning a group".into());
                     return;
                 }
-                try_mutate_view_state(&assign_view_state, &assign_status, |state| {
+                if try_mutate_view_state(&assign_view_state, &assign_status, |state| {
                     state.assign_group(&selected, &group_name).map(|_| ())
-                });
-                assign_group_input.set(String::new());
+                }) {
+                    assign_group_input.set(String::new());
+                }
             }),
     );
     let ungroup_view_state = view_state.clone();
@@ -724,10 +733,11 @@ pub(super) fn inventory_list_filtered(
                     return;
                 }
                 let comment = comment_input_for_click.with_untracked(|value| value.clone());
-                try_mutate_view_state(&comment_view_state, &comment_status, |state| {
+                if try_mutate_view_state(&comment_view_state, &comment_status, |state| {
                     state.set_comment(&target, &comment).map(|_| ())
-                });
-                comment_input_for_click.set(String::new());
+                }) {
+                    comment_input_for_click.set(String::new());
+                }
             }),
     );
 
