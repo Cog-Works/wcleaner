@@ -70,7 +70,17 @@ function Measure-ModuleOverflow([string]$lang, [string[]]$modules) {
             continue
         }
         Start-Sleep -Milliseconds 1500
+        # wait for real content: inventory-driven rows only exist (and only
+        # overflow) once data loads; an empty module cannot exhibit the defect
         $r2 = Get-Root $proc.Id
+        $waited = 0
+        while ($waited -lt 20000) {
+            $probe = $r2.FindAll([System.Windows.Automation.TreeScope]::Subtree, $buttonCond)
+            if ($probe.Count -gt 20) { break }
+            Start-Sleep -Milliseconds 1500
+            $waited += 1500
+            $r2 = Get-Root $proc.Id
+        }
         $buttons = $r2.FindAll([System.Windows.Automation.TreeScope]::Subtree, $buttonCond)
         $overflow = 0
         foreach ($b in $buttons) {
@@ -81,7 +91,10 @@ function Measure-ModuleOverflow([string]$lang, [string[]]$modules) {
             # coordinates and are not evidence of anything
             $verticallyVisible = ($br.Top -lt $winRect.Bottom) -and ($br.Bottom -gt $winRect.Top)
             if (-not $verticallyVisible) { continue }
-            if ($br.Right -gt ($winRect.Right + 4)) { $overflow++ }
+            if ($br.Right -gt ($winRect.Right + 4)) {
+                $overflow++
+                Write-Host ('    overflow [' + $lang + '/' + $mod + ']: "' + $b.Current.Name + '" right=' + [int]$br.Right + ' winright=' + [int]$winRect.Right + ' size=' + [int]$br.Width + 'x' + [int]$br.Height + ' top=' + [int]$br.Top)
+            }
         }
         $result[$mod] = $overflow
     }
@@ -108,10 +121,13 @@ try {
         if ($deCount -gt $enCount) {
             $failures += "$($enModules[$i]): German increases in-viewport horizontal overflow $enCount -> $deCount"
         }
+        if ($enCount -gt 0) {
+            $failures += "$($enModules[$i]): $enCount in-viewport controls horizontally clipped in English (language-independent layout defect)"
+        }
     }
 
     if ($failures.Count -eq 0) {
-        Write-Output 'RESULT dense-layout validation passed (German no worse than English baseline)'
+        Write-Output 'RESULT dense-layout validation passed (zero in-viewport horizontal overflow in both languages)'
         exit 0
     }
     foreach ($f in $failures) { Write-Output "FAIL: $f" }

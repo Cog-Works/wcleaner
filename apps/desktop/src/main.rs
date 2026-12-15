@@ -2511,7 +2511,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ),
                             }
                         },
-                    )),
+                    )
+                    .grow()
+                    .flex_basis(0.)
+                    .overflow_hidden()),
             );
 
             if smoke {
@@ -2914,7 +2917,9 @@ fn browser_privacy_list(
                 .items_center()
                 .child(
                     column()
-                        .w_full()
+                        .grow()
+                        .flex_basis(0.)
+                        .overflow_hidden()
                         .gap(2.)
                         .child(
                             text(format!(
@@ -3572,7 +3577,9 @@ fn browser_extensions_list(
                 .items_center()
                 .child(
                     column()
-                        .w_full()
+                        .grow()
+                        .flex_basis(0.)
+                        .overflow_hidden()
                         .gap(2.)
                         .child(
                             text(
@@ -3605,6 +3612,7 @@ fn browser_extensions_list(
                         "Disabled"
                     })
                     .w(90.)
+                    .shrink_0()
                     .text_size(scaled_font(13.)),
                 );
             // Two-click destructive consent, same as Programs rows; removal is
@@ -3835,7 +3843,9 @@ fn junk_files_list(
 
             row().w_full().px(10.).py(8.).gap(12.).items_center().child(
                 column()
-                    .w_full()
+                    .grow()
+                    .flex_basis(0.)
+                    .overflow_hidden()
                     .gap(2.)
                     .child(text(candidate.path).text_size(scaled_font(14.)))
                     .child(
@@ -3964,7 +3974,9 @@ fn backup_list(
                 .items_center()
                 .child(
                     column()
-                        .w_full()
+                        .grow()
+                        .flex_basis(0.)
+                        .overflow_hidden()
                         .gap(2.)
                         .child(text(backup.source.clone()).text_size(scaled_font(15.)))
                         .child(
@@ -4202,7 +4214,9 @@ fn windows_tools_list(
                 .items_center()
                 .child(
                     column()
-                        .w_full()
+                        .grow()
+                        .flex_basis(0.)
+                        .overflow_hidden()
                         .gap(2.)
                         .child(text(tool.spec.name.clone()).text_size(scaled_font(15.)))
                         .child(
@@ -4432,6 +4446,7 @@ fn autoruns_list(
             },
         ))
         .w(90.)
+        .shrink_0()
         .text_size(scaled_font(13.));
         let base = row()
             .w_full()
@@ -4441,7 +4456,9 @@ fn autoruns_list(
             .items_center()
             .child(
                 column()
-                    .w_full()
+                    .grow()
+                    .flex_basis(0.)
+                    .overflow_hidden()
                     .gap(2.)
                     .child(text(entry.name.clone()).text_size(scaled_font(15.)))
                     .child(
@@ -4504,7 +4521,9 @@ fn autoruns_list(
             .items_center()
             .child(
                 column()
-                    .w_full()
+                    .grow()
+                    .flex_basis(0.)
+                    .overflow_hidden()
                     .gap(2.)
                     .child(text(entry.display_name.clone()).text_size(scaled_font(15.)))
                     .child(
@@ -4598,7 +4617,9 @@ fn autoruns_list(
             .items_center()
             .child(
                 column()
-                    .w_full()
+                    .grow()
+                    .flex_basis(0.)
+                    .overflow_hidden()
                     .gap(2.)
                     .child(text(entry.task_name.clone()).text_size(scaled_font(15.)))
                     .child(
@@ -4745,7 +4766,9 @@ fn hunter_windows_list(
                 .items_center()
                 .child(
                     column()
-                        .w_full()
+                        .grow()
+                        .flex_basis(0.)
+                        .overflow_hidden()
                         .gap(2.)
                         .child(text(entry.title).text_size(scaled_font(15.)))
                         .child(
@@ -4867,7 +4890,9 @@ fn windows_apps_list(
                 .items_center()
                 .child(
                     column()
-                        .w_full()
+                        .grow()
+                        .flex_basis(0.)
+                        .overflow_hidden()
                         .gap(2.)
                         .child(text(entry.name.clone()).text_size(scaled_font(15.)))
                         .child(text(entry.package_full_name.clone()).text_size(scaled_font(12.))),
@@ -5015,7 +5040,9 @@ fn operation_history_list(
                 .items_center()
                 .child(
                     column()
-                        .w_full()
+                        .grow()
+                        .flex_basis(0.)
+                        .overflow_hidden()
                         .gap(2.)
                         .child(text(entry.operation_id).text_size(scaled_font(15.)))
                         .child(
