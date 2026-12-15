@@ -148,6 +148,11 @@ fn scan(
             if token.load(Ordering::Acquire) {
                 return Err("cancelled".into());
             }
+            if matches!(target, wcleaner_core::CleanupTarget::File { .. })
+                && entry.account_scope != wcleaner_core::AccountScope::Machine
+            {
+                return Err("File removal requires machine registration".into());
+            }
             wcleaner_backup::reviewed::preview(target, &registry)
         },
     );

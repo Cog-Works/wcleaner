@@ -122,7 +122,10 @@ pub fn reviewed_owner_matches(
     match source {
         ReviewedSource::File { path, .. } => {
             let root = normalize_path(entry.install_location.as_deref().unwrap_or_default());
-            root.split('\\').count() >= 3
+            // User-writable uninstall records cannot establish ownership for
+            // elevated file removal outside the registration itself.
+            entry.account_scope == AccountScope::Machine
+                && root.split('\\').count() >= 3
                 && !path.split('\\').any(|part| matches!(part, "." | ".."))
                 && evaluate_path(path, &[]) == PathDisposition::Candidate
         }
