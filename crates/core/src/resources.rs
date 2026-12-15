@@ -137,6 +137,26 @@ const EN: &[(&str, &str)] = &[
         "status.windows-tool-queue-error",
         "Could not queue Windows tool launch: {}",
     ),
+    (
+        "status.update-rollback-boot",
+        "Update rollback is partially complete; the locked running image is scheduled for replacement at next boot.",
+    ),
+    (
+        "status.update-rollback-manual",
+        "Update rollback is partially complete; run `wcleaner-cli update recover --restore --confirm` after closing other instances.",
+    ),
+    (
+        "status.catalog-no-keys",
+        "Catalog unavailable: no trusted key store configured",
+    ),
+    (
+        "status.catalog-no-cache",
+        "Catalog unavailable: no signed offline cache; refresh the catalog first",
+    ),
+    (
+        "status.worker-offline",
+        "Execution unavailable: inventory worker offline",
+    ),
     ("junk.confirm-cleanup", "Confirm cleanup of {} file(s)"),
     ("junk.clean-count", "Clean {} eligible file(s)"),
     ("junk.cleaning", "Cleaning {} junk file(s)..."),
@@ -363,6 +383,26 @@ const DE: &[(&str, &str)] = &[
     (
         "status.windows-tool-queue-error",
         "Windows-Werkzeugstart konnte nicht eingereiht werden: {}",
+    ),
+    (
+        "status.update-rollback-boot",
+        "Die Update-Rücksetzung ist teilweise abgeschlossen; das gesperrte laufende Abbild wird beim nächsten Start ersetzt.",
+    ),
+    (
+        "status.update-rollback-manual",
+        "Die Update-Rücksetzung ist teilweise abgeschlossen; führen Sie `wcleaner-cli update recover --restore --confirm` aus, nachdem andere Instanzen geschlossen wurden.",
+    ),
+    (
+        "status.catalog-no-keys",
+        "Katalog nicht verfügbar: kein vertrauenswürdiger Schlüsselspeicher konfiguriert",
+    ),
+    (
+        "status.catalog-no-cache",
+        "Katalog nicht verfügbar: kein signierter Offline-Cache; aktualisieren Sie zuerst den Katalog",
+    ),
+    (
+        "status.worker-offline",
+        "Ausführung nicht verfügbar: Inventar-Arbeitsprozess offline",
     ),
     (
         "junk.confirm-cleanup",

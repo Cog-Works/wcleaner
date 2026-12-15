@@ -1886,13 +1886,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                 }
                 Some(wcleaner_core::update::UpdateRecoveryNotice::RestartPending { boot_scheduled, .. }) => {
-                    if *boot_scheduled {
-                        "Update rollback is partially complete; the locked running image is scheduled for replacement at next boot.".to_string()
+                    let key = if *boot_scheduled {
+                        "status.update-rollback-boot"
                     } else {
-                        "Update rollback is partially complete; run `wcleaner-cli update recover --restore --confirm` after closing other instances.".to_string()
-                    }
+                        "status.update-rollback-manual"
+                    };
+                    wcleaner_core::resources::tr(
+                        &wcleaner_core::settings::load_settings().language,
+                        key,
+                    )
                 }
-                None => "Loading local inventories in the background...".to_string(),
+                None => wcleaner_core::resources::tr(
+                    &wcleaner_core::settings::load_settings().language,
+                    "status.inventory-loading",
+                ),
             };
             let inventory_status = cx
                 .ui
@@ -3273,7 +3280,12 @@ fn match_catalog_entry(entry: &InstallEntry) -> String {
         .join("catalog-trusted-keys.json");
     let keys = match wcleaner_catalog::load_trusted_key_store(&trust_path) {
         Ok(keys) => keys,
-        Err(_) => return "Catalog unavailable: no trusted key store configured".to_string(),
+        Err(_) => {
+            return wcleaner_core::resources::tr(
+                &wcleaner_core::settings::load_settings().language,
+                "status.catalog-no-keys",
+            );
+        }
     };
     let cache_root = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -3288,8 +3300,10 @@ fn match_catalog_entry(entry: &InstallEntry) -> String {
     let cached = match cache.load_last_known_good(&keys, now) {
         Ok(cached) => cached,
         Err(_) => {
-            return "Catalog unavailable: no signed offline cache; refresh the catalog first"
-                .to_string();
+            return wcleaner_core::resources::tr(
+                &wcleaner_core::settings::load_settings().language,
+                "status.catalog-no-cache",
+            );
         }
     };
     let matcher = wcleaner_catalog_matching::CatalogMatcher::from_cached(&cached);
@@ -3715,7 +3729,11 @@ fn junk_files_list(
                         );
                     })
             } else {
-                text("Execution unavailable: inventory worker offline").text_size(scaled_font(12.))
+                text(wcleaner_core::resources::tr(
+                    &wcleaner_core::settings::load_settings().language,
+                    "status.worker-offline",
+                ))
+                .text_size(scaled_font(12.))
             }
         })
         .children_vec(rows)
