@@ -62,6 +62,12 @@ enum PickerState {
     Executing {
         label: String,
     },
+    /// Cancellation was requested mid-execution: the engine stops at the
+    /// next item boundary — never mid-mutation — and the journal records
+    /// the partial outcome honestly.
+    Cancelling {
+        label: String,
+    },
     ActionOutcome {
         text: String,
     },
@@ -222,6 +228,9 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
             }
             PickerState::Executing { label } => {
                 format!("Removing remnants of {label} — journaled; F cancels between items")
+            }
+            PickerState::Cancelling { label } => {
+                format!("Cancelling {label} after the current item — journaled partial outcome")
             }
             PickerState::ActionOutcome { text } => text,
             PickerState::Unresolved { reason } => format!("Unresolved: {reason}"),
@@ -540,7 +549,8 @@ fn perform_action(
             log_action("forced_scan_started", &loc);
             state.set(PickerState::Scanning { label: loc.clone() });
         }
-        ("forced", PickerState::Executing { .. }) => {
+        ("forced", PickerState::Cancelling { .. }) => {}
+        ("forced", PickerState::Executing { label }) => {
             // Controlled interruption: cancellation is cooperative between
             // journaled items — the engine stops before the next mutation
             // and the journal honestly records completed versus remaining.
@@ -552,6 +562,7 @@ fn perform_action(
                 "forced_execution_cancel_requested",
                 "user pressed F during execution",
             );
+            state.set(PickerState::Cancelling { label });
         }
         ("forced", PickerState::Scanning { .. }) => {
             // Cancel the in-flight scan: the scan threads observe the flag
@@ -600,14 +611,42 @@ fn perform_action(
             });
             let state_poll = state.clone();
             let outcome_poll = outcome.clone();
+            let label_progress = label.clone();
             tasks.spawn(async move {
+                let mut ticks = 0u32;
                 loop {
                     zgx::timer::sleep(Duration::from_millis(150)).await;
                     if !matches!(
                         state_poll.with_untracked(Clone::clone),
-                        PickerState::Executing { .. }
+                        PickerState::Executing { .. } | PickerState::Cancelling { .. }
                     ) {
                         return;
+                    }
+                    // Item progress from the journal: the executing thread
+                    // checkpoints every item, so the read-only operation
+                    // history honestly reports completed versus total.
+                    ticks += 1;
+                    if ticks.is_multiple_of(10) {
+                        let progress = crate::forced_removal_progress();
+                        if let Some((done, total)) = progress {
+                            log_action("forced_progress", &format!("{done}/{total}"));
+                            let progress_label =
+                                format!("{label_progress} ({done} of {total} items)");
+                            state_poll.set(
+                                if matches!(
+                                    state_poll.with_untracked(Clone::clone),
+                                    PickerState::Cancelling { .. }
+                                ) {
+                                    PickerState::Cancelling {
+                                        label: progress_label,
+                                    }
+                                } else {
+                                    PickerState::Executing {
+                                        label: progress_label,
+                                    }
+                                },
+                            );
+                        }
                     }
                     let result = outcome_poll.lock().unwrap().clone();
                     if let Some(result) = result {

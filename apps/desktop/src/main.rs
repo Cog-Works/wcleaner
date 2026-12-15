@@ -1023,6 +1023,22 @@ pub(crate) fn forced_scan_targets(
     wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report)
 }
 
+/// Read-only progress of the newest picker forced-removal operation:
+/// completed-or-failed items versus total, straight from the journal.
+pub(crate) fn forced_removal_progress() -> Option<(usize, usize)> {
+    let store = wcleaner_storage::ReadOnlyStore::open_existing(desktop_history_database()).ok()?;
+    let history = store.operation_history(4).ok()?;
+    let record = history
+        .iter()
+        .find(|record| record.operation_id.starts_with("picker-forced-removal-"))?;
+    let done = record
+        .items
+        .iter()
+        .filter(|item| item.state == "completed" || item.state == "failed")
+        .count();
+    Some((done, record.items.len()))
+}
+
 /// Confirmed execution of a previously reviewed forced-removal target set:
 /// rescans and refuses unless the target set fingerprint still matches the
 /// reviewed one exactly — remnants changed after review can never execute
