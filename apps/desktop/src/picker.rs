@@ -83,6 +83,7 @@ pub fn picker_component() -> View {
 fn picker_view(cx: &mut zgx::compose::Context) -> View {
     let runtime = cx.runtime();
     let state = runtime.signal(PickerState::Idle);
+    let language = wcleaner_core::settings::load_settings().language;
     let picker_tasks = cx.tasks();
     let scan_cancel: ScanCancel = std::rc::Rc::new(std::cell::RefCell::new(None));
 
@@ -283,13 +284,10 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 }
             }
         })
-        .child(text("WCleaner Picker").text_size(15.))
-        .child(
-            button()
-                .w(84.)
-                .h(40.)
-                .child(text("⊕ drag from here").text_size(13.)),
-        )
+        .child(text(wcleaner_core::resources::tr(&language, "picker.title")).text_size(15.))
+        .child(button().w(84.).h(40.).child(
+            text(wcleaner_core::resources::tr(&language, "picker.drag-hint")).text_size(13.),
+        ))
         .child(text_signal(status_text).text_size(11.))
         .child(
             row()
@@ -298,49 +296,55 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                     let state = state.clone();
                     let tasks = picker_tasks.clone();
                     let cancel = scan_cancel.clone();
-                    action_button("open location", move || {
-                        perform_action(&state, "open", &tasks, &cancel)
-                    })
+                    action_button(
+                        &wcleaner_core::resources::tr(&language, "picker.open-location"),
+                        move || perform_action(&state, "open", &tasks, &cancel),
+                    )
                 })
                 .child({
                     let state = state.clone();
                     let tasks = picker_tasks.clone();
                     let cancel = scan_cancel.clone();
-                    action_button("close app", move || {
-                        perform_action(&state, "close", &tasks, &cancel)
-                    })
+                    action_button(
+                        &wcleaner_core::resources::tr(&language, "picker.close-app"),
+                        move || perform_action(&state, "close", &tasks, &cancel),
+                    )
                 })
                 .child({
                     let state = state.clone();
                     let tasks = picker_tasks.clone();
                     let cancel = scan_cancel.clone();
-                    action_button("uninstall", move || {
-                        perform_action(&state, "uninstall", &tasks, &cancel)
-                    })
+                    action_button(
+                        &wcleaner_core::resources::tr(&language, "picker.uninstall"),
+                        move || perform_action(&state, "uninstall", &tasks, &cancel),
+                    )
                 })
                 .child({
                     let state = state.clone();
                     let tasks = picker_tasks.clone();
                     let cancel = scan_cancel.clone();
-                    action_button("details", move || {
-                        perform_action(&state, "details", &tasks, &cancel)
-                    })
+                    action_button(
+                        &wcleaner_core::resources::tr(&language, "picker.details"),
+                        move || perform_action(&state, "details", &tasks, &cancel),
+                    )
                 })
                 .child({
                     let state = state.clone();
                     let tasks = picker_tasks.clone();
                     let cancel = scan_cancel.clone();
-                    action_button("search", move || {
-                        perform_action(&state, "search", &tasks, &cancel)
-                    })
+                    action_button(
+                        &wcleaner_core::resources::tr(&language, "picker.search"),
+                        move || perform_action(&state, "search", &tasks, &cancel),
+                    )
                 })
                 .child({
                     let state = state.clone();
                     let tasks = picker_tasks.clone();
                     let cancel = scan_cancel.clone();
-                    action_button("forced scan", move || {
-                        perform_action(&state, "forced", &tasks, &cancel)
-                    })
+                    action_button(
+                        &wcleaner_core::resources::tr(&language, "picker.forced-scan"),
+                        move || perform_action(&state, "forced", &tasks, &cancel),
+                    )
                 }),
         )
 }
@@ -895,7 +899,7 @@ fn perform_action(
     }
 }
 
-fn action_button(label: &'static str, on_click: impl FnMut() + 'static) -> View {
+fn action_button(label: &str, on_click: impl FnMut() + 'static) -> View {
     button()
         .h(26.)
         .child(text(label).text_size(10.))

@@ -2905,20 +2905,29 @@ fn settings_view(
 ) -> View {
     let current = wcleaner_core::settings::load_settings();
     let theme_rows = [
-        (wcleaner_core::settings::Theme::Light, "Light"),
-        (wcleaner_core::settings::Theme::Dark, "Dark"),
+        (
+            wcleaner_core::settings::Theme::Light,
+            tr(language, "theme.light"),
+        ),
+        (
+            wcleaner_core::settings::Theme::Dark,
+            tr(language, "theme.dark"),
+        ),
         (
             wcleaner_core::settings::Theme::HighContrast,
-            "High contrast",
+            tr(language, "theme.high-contrast"),
         ),
-        (wcleaner_core::settings::Theme::System, "System"),
+        (
+            wcleaner_core::settings::Theme::System,
+            tr(language, "theme.system"),
+        ),
     ]
     .into_iter()
     .map(|(theme, label)| {
         let status = status.clone();
         let theme_signal = theme_signal.clone();
         let theme_set_text =
-            wcleaner_core::resources::trf(language, "settings.theme-set", &[label]);
+            wcleaner_core::resources::trf(language, "settings.theme-set", &[label.as_str()]);
         let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
         button()
             .px(10.)
@@ -2989,7 +2998,7 @@ fn settings_view(
             let hidden_now = current.hidden_modules.iter().any(|m| m == &module_id);
             let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
             let label = if hidden_now {
-                format!("{module_id} (hidden)")
+                wcleaner_core::resources::trf(language, "settings.hidden-suffix", &[&module_id])
             } else {
                 module_id.clone()
             };
@@ -3707,9 +3716,9 @@ fn backup_list(
                             .disabled(row_for_click.verification != "verified")
                             .child(
                                 text(if armed_now {
-                                    "Confirm restore"
+                                    tr(language, "action.confirm-restore")
                                 } else {
-                                    "Restore"
+                                    tr(language, "action.restore")
                                 })
                                 .text_size(scaled_font(13.)),
                             )
