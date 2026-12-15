@@ -578,15 +578,15 @@ enum UpdateCommand {
         signer_thumbprint: Option<String>,
     },
 
+    /// Reference-compatible `/update /silent` surface. Uses only signed,
+    /// pinned update settings; the explicit invocation is one-shot destructive consent.
+    #[command(hide = true)]
+    CompatibilitySilent {},
+
     /// Entry point used by the Windows scheduled task. Reads the manifest
     /// URL and signer thumbprint from validated settings and performs the
     /// check. Never prints interactive prompts; failures exit non-zero but
     /// never affect offline use.
-    /// Reference-compatible `/update /silent` surface. Currently fails closed:
-    /// unattended silent self-update is not implemented, and this command never mutates.
-    #[command(hide = true)]
-    CompatibilitySilent {},
-
     RunScheduled {},
 
     /// Producer-side: sign an update manifest with an ed25519 seed, or print
@@ -4757,6 +4757,7 @@ fn cli_error_class(code: u8) -> &'static str {
     }
 }
 
+#[derive(Debug)]
 struct UpdateManifestTrust {
     key_id: Option<String>,
     verifying_key: Option<String>,
@@ -4825,14 +4826,7 @@ fn fetch_update_manifest_text(source: &str) -> anyhow::Result<String> {
     }
 }
 
-fn select_update_package(
-    source: &str,
-    signer_thumbprint: &str,
-    trust: &UpdateManifestTrust,
-) -> anyhow::Result<(
-    wcleaner_core::update::UpdateManifest,
-    wcleaner_core::update::UpdatePackage,
-)> {
+fn validate_update_signer_thumbprint(signer_thumbprint: &str) -> anyhow::Result<()> {
     if signer_thumbprint.len() != 40
         || !signer_thumbprint
             .bytes()
@@ -4842,15 +4836,24 @@ fn select_update_package(
             "--signer-thumbprint must be a 40-character hex sha1 thumbprint",
         ));
     }
-    let parsed = resolve_update_manifest(source, trust)?;
-    let architecture = match std::env::consts::ARCH {
+    Ok(())
+}
+
+fn release_architecture() -> &'static str {
+    match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         other => other,
-    };
+    }
+}
+
+fn select_update_package_from_manifest(
+    parsed: &wcleaner_core::update::UpdateManifest,
+    signer_thumbprint: &str,
+) -> Option<wcleaner_core::update::UpdatePackage> {
+    let architecture = release_architecture();
     let signer = signer_thumbprint.to_ascii_lowercase();
-    let current = wcleaner_core::update::parse_version(env!("CARGO_PKG_VERSION"))
-        .ok_or_else(|| operational_trace_error("running version is not numeric dotted form"))?;
+    let current = wcleaner_core::update::parse_version(env!("CARGO_PKG_VERSION"))?;
     let os_build = wcleaner_windows::os_build_number().unwrap_or(0);
     let mut best: Option<(wcleaner_core::update::UpdatePackage, Vec<u64>)> = None;
     for package in &parsed.packages {
@@ -4879,18 +4882,58 @@ fn select_update_package(
             best = Some((package.clone(), version));
         }
     }
-    best.map(|(package, _)| (parsed, package)).ok_or_else(|| {
-        target_invalid("no suitable update package for this architecture, signer, and OS build")
-    })
+    best.map(|(package, _)| package)
 }
 
-fn stage_update_package(
+fn select_update_package(
     source: &str,
     signer_thumbprint: &str,
     trust: &UpdateManifestTrust,
-) -> anyhow::Result<serde_json::Value> {
-    use sha2::Digest;
+) -> anyhow::Result<(
+    wcleaner_core::update::UpdateManifest,
+    wcleaner_core::update::UpdatePackage,
+)> {
+    validate_update_signer_thumbprint(signer_thumbprint)?;
+    let parsed = resolve_update_manifest(source, trust)?;
+    let package =
+        select_update_package_from_manifest(&parsed, signer_thumbprint).ok_or_else(|| {
+            target_invalid("no suitable update package for this architecture, signer, and OS build")
+        })?;
+    Ok((parsed, package))
+}
+
+#[derive(Clone)]
+struct StagedUpdatePackage {
+    version: String,
+    size_bytes: u64,
+    sha256: String,
+    staged_path: String,
+}
+
+fn staged_update_package_json(staged: &StagedUpdatePackage) -> serde_json::Value {
+    serde_json::json!({
+        "outcome": "staged_and_verified",
+        "version": staged.version,
+        "size_bytes": staged.size_bytes,
+        "sha256": staged.sha256,
+        "staged_path": staged.staged_path,
+        "note": "bytes verified before persistence; staging itself executes nothing",
+    })
+}
+
+fn stage_update_package_details(
+    source: &str,
+    signer_thumbprint: &str,
+    trust: &UpdateManifestTrust,
+) -> anyhow::Result<StagedUpdatePackage> {
     let (_manifest, package) = select_update_package(source, signer_thumbprint, trust)?;
+    stage_selected_update_package(&package)
+}
+
+fn stage_selected_update_package(
+    package: &wcleaner_core::update::UpdatePackage,
+) -> anyhow::Result<StagedUpdatePackage> {
+    use sha2::Digest;
     let staging_root = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -4940,14 +4983,21 @@ fn stage_update_package(
     std::fs::write(&staged_path, &bytes).map_err(|error| {
         operational_trace_error(format!("update package staging write failed: {error}"))
     })?;
-    Ok(serde_json::json!({
-        "outcome": "staged_and_verified",
-        "version": package.version,
-        "size_bytes": package.size_bytes,
-        "sha256": package.sha256,
-        "staged_path": staged_path.display().to_string(),
-        "note": "bytes verified before persistence; nothing executed; application and rollback are later slices",
-    }))
+    Ok(StagedUpdatePackage {
+        version: package.version.clone(),
+        size_bytes: package.size_bytes,
+        sha256: package.sha256.clone(),
+        staged_path: staged_path.display().to_string(),
+    })
+}
+
+fn stage_update_package(
+    source: &str,
+    signer_thumbprint: &str,
+    trust: &UpdateManifestTrust,
+) -> anyhow::Result<serde_json::Value> {
+    let staged = stage_update_package_details(source, signer_thumbprint, trust)?;
+    Ok(staged_update_package_json(&staged))
 }
 
 const UPDATE_TASK_NAME: &str = "WCleanerUpdateCheck";
@@ -4983,6 +5033,99 @@ fn quote_windows_command_argument(argument: &str) -> String {
     quoted.push_str(&"\\".repeat(backslashes * 2));
     quoted.push('"');
     quoted
+}
+
+fn compatibility_silent_update_trust(
+    settings: &wcleaner_core::settings::UiSettings,
+) -> anyhow::Result<UpdateManifestTrust> {
+    if settings.update_manifest_url.is_empty()
+        || settings.update_signer_thumbprint.is_empty()
+        || settings.update_verifying_key.is_empty()
+        || settings.update_key_id.is_empty()
+    {
+        return Err(blocked_by_state(
+            "silent update requires update_manifest_url, update_signer_thumbprint, update_verifying_key, and update_key_id in validated settings",
+        ));
+    }
+    validate_update_signer_thumbprint(&settings.update_signer_thumbprint)?;
+    Ok(UpdateManifestTrust {
+        key_id: Some(settings.update_key_id.clone()),
+        verifying_key: Some(settings.update_verifying_key.clone()),
+        // `/update /silent` is unattended after invocation. Bare unsigned
+        // manifests are attacker-replaceable metadata and are never accepted
+        // on this compatibility path.
+        allow_unsigned: false,
+    })
+}
+
+fn run_compatibility_silent_update() -> anyhow::Result<serde_json::Value> {
+    let settings = wcleaner_core::settings::load_settings();
+    let trust = compatibility_silent_update_trust(&settings)?;
+    let parsed = resolve_update_manifest(&settings.update_manifest_url, &trust)?;
+    let outcome = wcleaner_core::update::evaluate_update(
+        &parsed,
+        env!("CARGO_PKG_VERSION"),
+        release_architecture(),
+        &settings.update_signer_thumbprint.to_ascii_lowercase(),
+        wcleaner_windows::os_build_number().unwrap_or(0),
+    )
+    .map_err(|error| operational_trace_error(format!("update evaluation failed: {error}")))?;
+    match outcome {
+        wcleaner_core::update::UpdateCheckOutcome::AlreadyCurrent { current_version } => {
+            Ok(serde_json::json!({
+                "outcome": "already_current",
+                "current_version": current_version,
+                "mutation": false,
+            }))
+        }
+        wcleaner_core::update::UpdateCheckOutcome::NoSuitablePackage => Ok(serde_json::json!({
+            "outcome": "no_suitable_package",
+            "mutation": false,
+            "detail": "no package matches this architecture, pinned signer, and OS build",
+        })),
+        wcleaner_core::update::UpdateCheckOutcome::UpdateAvailable {
+            version,
+            size_bytes,
+            release_notes_url,
+        } => {
+            let package = select_update_package_from_manifest(
+                &parsed,
+                &settings.update_signer_thumbprint,
+            )
+            .ok_or_else(|| {
+                operational_trace_error(
+                    "update evaluation selected a package but exact package resolution failed",
+                )
+            })?;
+            let staged = stage_selected_update_package(&package)?;
+            // The reference `/update /silent` invocation is itself the
+            // operator's explicit destructive consent. There is no hidden
+            // scheduler path here: signed manifest verification, exact size
+            // and SHA-256 staging, Authenticode signer verification, rollback
+            // snapshot creation, and journaled recovery all still execute
+            // before launch.
+            let apply = apply_staged_update(
+                &staged.staged_path,
+                &staged.version,
+                &staged.sha256,
+                true,
+                true,
+                &settings.update_signer_thumbprint,
+            )?;
+            Ok(serde_json::json!({
+                "outcome": "silent_update_launched",
+                "check": {
+                    "version": version,
+                    "size_bytes": size_bytes,
+                    "release_notes_url": release_notes_url,
+                },
+                "staging": staged_update_package_json(&staged),
+                "apply": apply,
+                "explicit_consent": "the explicit /update /silent invocation authorizes this one update; it does not enable future unattended updates",
+                "restart_recovery": "run `update recover` after restart and require installer-invoked `update complete` before treating the upgrade as successful",
+            }))
+        }
+    }
 }
 
 fn run_scheduled_update_check() -> anyhow::Result<serde_json::Value> {
@@ -7685,9 +7828,8 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         UpdateCommand::CompatibilitySilent {} => {
-            return Err(blocked_by_state(
-                "silent unattended self-update is not implemented; use explicit update check/download/apply with signed manifest, exact hash, signer verification, rollback review, and --confirm",
-            ));
+            let outcome = run_compatibility_silent_update()?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         UpdateCommand::RunScheduled {} => {
             let outcome = run_scheduled_update_check()?;
@@ -16617,5 +16759,23 @@ mod tests {
             quote_windows_command_argument(r"C:\Path With Spaces\trailing\"),
             r#""C:\Path With Spaces\trailing\\""#
         );
+    }
+
+    #[test]
+    fn compatibility_silent_update_requires_complete_signed_settings() {
+        let settings = wcleaner_core::settings::UiSettings::default();
+        let error = compatibility_silent_update_trust(&settings).unwrap_err();
+        assert!(error.to_string().contains("silent update requires"));
+
+        let configured = wcleaner_core::settings::UiSettings {
+            update_manifest_url: "https://updates.example.com/manifest.json".into(),
+            update_signer_thumbprint: "a".repeat(40),
+            update_verifying_key: "b".repeat(64),
+            update_key_id: "test-key".into(),
+            ..wcleaner_core::settings::UiSettings::default()
+        };
+        let trust = compatibility_silent_update_trust(&configured).unwrap();
+        assert!(!trust.allow_unsigned);
+        assert_eq!(trust.key_id.as_deref(), Some("test-key"));
     }
 }

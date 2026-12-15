@@ -18,7 +18,7 @@ Explicit gaps:
 - Wildcard matching covers the installed-inventory string metadata listed above, but not numeric/size fields or traced-program metadata.
 - Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package; direct writing has no Microsoft Excel dependency, but real Excel compatibility is untested.
 - Paging exists through `--offset`/`--limit`; legacy list output also supports `/p`/`--interactive-page` with an Enter-to-continue prompt. It is not a full console-screen or press-any-key emulator. Machine-readable exit codes are implemented for the categories below but do not yet cover every command-specific failure. Destructive CLI operations remain incomplete.
-- `/update /silent` is recognized as a reference compatibility form but intentionally fails closed with machine-readable `blocked_by_state` exit 5 because unattended silent self-update is not yet implemented. `/mu`, `/tu`, `/wa`, and `/be` are deliberately safer than the reference syntax: `/mu`/`/wa`/`/be` are scan/plan-only unless the explicit WCleaner `--execute` extension is supplied, and `/tu` missing `--approve` exits 3 instead of uninstalling implicitly. `/be` batch execution currently supports only extensions in distinct Firefox profiles; multiple extensions in one profile must still be removed one at a time because implementing atomic multi-record extensions.json mutation is unfinished.
+- `/update /silent` now implements the reference compatibility form through the same signed staged-update trust chain as the explicit product commands; the invocation itself is one-shot destructive consent, unsigned manifests remain refused, missing pinned settings fail closed with machine-readable `blocked_by_state` exit 5, and no-update outcomes are machine-readable without mutation. `/mu`, `/tu`, `/wa`, and `/be` are deliberately safer than the reference syntax: `/mu`/`/wa`/`/be` are scan/plan-only unless the explicit WCleaner `--execute` extension is supplied, and `/tu` missing `--approve` exits 3 instead of uninstalling implicitly. `/be` batch execution currently supports only extensions in distinct Firefox profiles; multiple extensions in one profile must still be removed one at a time because implementing atomic multi-record extensions.json mutation is unfinished.
 - The public-manual field comparison and missing-Excel evidence are in [cli-field-coverage.md](cli-field-coverage.md). Exact "all details/properties" parity remains unproven because the manual does not publish an export column schema and no licensed reference export sample exists.
 
 ## Picker launch
@@ -582,10 +582,18 @@ resource tuning, and mounted/removable media qualification remain open.
 
 `update check`, `update download`, `update apply`, `update recover`, and
 `update schedule` implement the self-update workflow with a fail-closed trust
-chain. The reference `/update /silent` compatibility form is recognized but
-currently returns exit 5 without mutation because unattended silent
-self-update is not implemented; explicit staged review and `--confirm` remain
-required:
+chain. The reference `/update /silent` compatibility form uses the same trust
+chain end to end: it requires `update_manifest_url`, signer thumbprint,
+pinned verifying key, and key id in validated settings; verifies the signed
+manifest; stages exact size/SHA-256 bytes; verifies Authenticode signer trust
+immediately before launch; writes the rollback snapshot/journal; and launches
+the installer in silent mode. The explicit `/update /silent` invocation is
+one-shot destructive consent and does not enable future unattended updates.
+A no-update result is `already_current` or `no_suitable_package` without
+mutation. Missing pinned settings or unsigned/untrusted metadata fail closed;
+offline use remains unaffected. Successful launch still requires the normal
+installer-invoked completion and restart recovery evidence before the update
+can be considered complete:
 
 - Update manifests are ed25519-signed wrappers over the exact manifest bytes.
   Bare unsigned manifests are rejected by default; unattended scheduled checks

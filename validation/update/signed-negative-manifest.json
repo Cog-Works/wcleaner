@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "manifest_json": "{\r\n  \"schema_version\": 1,\r\n  \"product\": \"wcleaner\",\r\n  \"channel\": \"validation-negative\",\r\n  \"packages\": [\r\n    {\r\n      \"version\": \"99.99.99\",\r\n      \"architecture\": \"x64\",\r\n      \"url\": \"https://raw.githubusercontent.com/suryavamsi6/wcleaner/6e9d9946bf1b0b7b7d329f731ba4648eb5a4a697/README.md\",\r\n      \"size_bytes\": 3523,\r\n      \"sha256\": \"490e7ff2c17e24a54aadc758f1c7d80c1de1a41671b2f22132a91530e9ad864b\",\r\n      \"signer_thumbprint\": \"0123456789abcdef0123456789abcdef01234567\",\r\n      \"minimum_os_build\": 0,\r\n      \"release_notes_url\": null\r\n    }\r\n  ]\r\n}",
+  "key_id": "wc-silent-negative-fixture",
+  "signature_hex": "5854508e534053f727fcdb7ee402682db3597920f5abf8426e53c44184eff37ce88ed1995623a5ba8eb4e198adda04b71c244f32ff500318b60698b17e63ae08"
+}
