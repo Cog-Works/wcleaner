@@ -2556,6 +2556,13 @@ enum UninstallCommand {
         exclusions: Vec<String>,
         #[arg(long = "cleanup-target")]
         selected_cleanup_targets: Vec<String>,
+        /// Search the local trace log library for installation logs related to this forced-removal target.
+        #[arg(long)]
+        trace_log_query: Option<String>,
+        #[arg(long, default_value_os_t = default_trace_library_root())]
+        trace_library: PathBuf,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
     ForcedClean {
         #[arg(long)]
@@ -2582,6 +2589,8 @@ enum UninstallCommand {
         approval_fingerprint: String,
         #[arg(long = "cleanup-target")]
         selected_cleanup_targets: Vec<String>,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
 }
 
@@ -7181,6 +7190,7 @@ fn exact_install_matches<'a>(
 struct ForcedScanOptions<'a> {
     bitness: Option<wcleaner_core::RegistryView>,
     path: Option<PathBuf>,
+    entries_override: Option<&'a [wcleaner_core::InstallEntry]>,
     intensity: wcleaner_core::ScanIntensity,
     max_depth: usize,
     max_entries: usize,
@@ -7204,6 +7214,7 @@ fn scan_forced_removal_target(
     let ForcedScanOptions {
         bitness,
         path,
+        entries_override,
         intensity,
         max_depth,
         max_entries,
@@ -7218,8 +7229,15 @@ fn scan_forced_removal_target(
     let mut registry_roots = Vec::new();
     let (target_kind, target_identity, account_scope, file_roots) =
         if let Some(exact_name) = exact_name {
-            let entries = wcleaner_windows::discover_desktop_installs()?;
-            let matches = exact_install_matches(&entries, exact_name, bitness);
+            let discovered_entries = if entries_override.is_none() {
+                Some(wcleaner_windows::discover_desktop_installs()?)
+            } else {
+                None
+            };
+            let entries = entries_override
+                .or(discovered_entries.as_deref())
+                .expect("entries source selected");
+            let matches = exact_install_matches(entries, exact_name, bitness);
             if matches.len() != 1 {
                 return Err(target_invalid(format!(
                     "exact install name must resolve to exactly one entry, found {}",
@@ -9029,6 +9047,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     approve_automatic_cleanup,
                     approval_fingerprint,
                     selected_cleanup_targets,
+                    inventory_fixture,
                 },
         } => {
             if !approve || !approve_automatic_cleanup {
@@ -9038,11 +9057,16 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
             let cancel_requested = cli_cancellation_token()?;
+            let fixture_entries = inventory_fixture
+                .as_ref()
+                .map(|path| load_desktop_install_entries_for_cli(Some(path)))
+                .transpose()?;
             let outcome = scan_forced_removal_target(
                 exact_name.as_deref(),
                 ForcedScanOptions {
                     bitness: bitness.map(wcleaner_core::RegistryView::from),
                     path,
+                    entries_override: fixture_entries.as_deref(),
                     intensity: scan_level.clone(),
                     max_depth,
                     max_entries,
@@ -9127,15 +9151,23 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     max_entries,
                     exclusions,
                     selected_cleanup_targets,
+                    trace_log_query,
+                    trace_library,
+                    inventory_fixture,
                 },
         } => {
             let scan_level: wcleaner_core::ScanIntensity = intensity.into();
             let cancel_requested = cli_cancellation_token()?;
+            let fixture_entries = inventory_fixture
+                .as_ref()
+                .map(|path| load_desktop_install_entries_for_cli(Some(path)))
+                .transpose()?;
             let outcome = scan_forced_removal_target(
                 exact_name.as_deref(),
                 ForcedScanOptions {
                     bitness: bitness.map(wcleaner_core::RegistryView::from),
                     path,
+                    entries_override: fixture_entries.as_deref(),
                     intensity: scan_level,
                     max_depth,
                     max_entries,
@@ -9147,6 +9179,24 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 &outcome.automatic_cleanup_targets,
                 &selected_cleanup_targets,
             )?;
+            let trace_log_lookup = if let Some(query) = trace_log_query.as_deref() {
+                if query.trim().is_empty() {
+                    return Err(target_invalid("trace log lookup query must not be empty"));
+                }
+                let library = wcleaner_trace_library::TraceLibrary::new(&trace_library);
+                let matches = library
+                    .search(query)
+                    .map_err(|error| target_invalid(format!("trace log lookup failed: {error}")))?;
+                serde_json::json!({
+                    "query": query,
+                    "library": trace_library,
+                    "match_count": matches.len(),
+                    "matches": matches,
+                    "read_only": true,
+                })
+            } else {
+                serde_json::Value::Null
+            };
             let file_report = &outcome.file_report;
             let registry_report = &outcome.registry_report;
             println!(
@@ -9156,6 +9206,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "mutation_enabled": false,
                     "target_kind": outcome.target_kind,
                     "target": outcome.target_identity,
+                    "trace_log_lookup": trace_log_lookup,
                     "file_scan": {
                         "candidates": file_report.candidates.len(),
                         "issues": file_report.issues.len(),

@@ -497,3 +497,196 @@ fn cli_rejects_unsupported_desktop_inventory_fixture_schema() {
         "unexpected stderr: {stderr}"
     );
 }
+
+fn forced_scan_record(
+    display_name: &str,
+    child: &str,
+    view: RegistryView,
+    install_location: &Path,
+) -> DesktopInstallSourceRecord {
+    DesktopInstallSourceRecord::UninstallRegistry {
+        registry_key: uninstall_key("HKCU", child),
+        registry_view: view,
+        display_name: display_name.into(),
+        version: Some("1.0.0".into()),
+        publisher: Some("WCleaner Fixture Publisher".into()),
+        install_location: Some(install_location.display().to_string()),
+        uninstall_command: Some(
+            r"C:\WCleanerDefinitelyMissing\broken-uninstaller.exe /uninstall".into(),
+        ),
+        quiet_uninstall_command: None,
+        product_id: None,
+        owner_sid: None,
+        size_bytes: None,
+        system_component: false,
+    }
+}
+
+fn forced_trace_log() -> wcleaner_trace_library::TraceLog {
+    wcleaner_trace_library::TraceLog {
+        schema_version: wcleaner_trace_library::TRACE_LOG_SCHEMA_VERSION,
+        log_id: "broken-app-fixture-1".into(),
+        display_name: "Broken App Fixture".into(),
+        product_id: Some("broken-app-fixture".into()),
+        version: Some("1.0.0".into()),
+        created_epoch_seconds: 100,
+        icon: None,
+        normalized_trace: wcleaner_tracing::NormalizedTrace {
+            schema_version: wcleaner_tracing::TRACE_SCHEMA_VERSION,
+            trace_id: "trace-broken-app-fixture-1".into(),
+            architecture: wcleaner_tracing::TraceArchitecture::X64,
+            os: wcleaner_tracing::TraceOs {
+                product: "Windows".into(),
+                version: "10.0".into(),
+                build: 20348,
+            },
+            records: vec![wcleaner_tracing::NormalizedTraceRecord {
+                sequence: 1,
+                operation: wcleaner_tracing::NormalizedOperation::Create,
+                target: wcleaner_tracing::NormalizedTarget::RegistryKey {
+                    key_path: r"HKCU\Software\BrokenAppFixture".into(),
+                    view: RegistryView::X64,
+                },
+                before_state: Some(wcleaner_tracing::TraceBeforeState::Absent),
+                ownership_confidence: wcleaner_core::Confidence::High,
+                shared_resource: false,
+                metadata: Default::default(),
+                disposition: wcleaner_tracing::ReplayDisposition::Automatic,
+                review_reasons: Vec::new(),
+            }],
+            replay: wcleaner_tracing::ReplaySummary {
+                automatic: 1,
+                requires_review: 0,
+                blocked: 0,
+                can_auto_apply: true,
+            },
+        },
+    }
+}
+
+#[test]
+fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("BrokenAppFixture");
+    let similar = temp.path().join("BrokenAppFixtureSimilar");
+    std::fs::create_dir_all(app.join("logs")).unwrap();
+    std::fs::create_dir_all(&similar).unwrap();
+    std::fs::write(app.join("orphan.dat"), "partially removed payload").unwrap();
+    std::fs::write(app.join("logs").join("old.log"), "log").unwrap();
+    std::fs::write(similar.join("negative-control.txt"), "must survive").unwrap();
+
+    let single = DesktopInstallDiscoveryFixture::new(vec![forced_scan_record(
+        "Broken App Fixture",
+        "BrokenAppFixture",
+        RegistryView::X64,
+        &app,
+    )]);
+    let fixture = write_fixture(&temp, &single);
+    let fixture_before = std::fs::read(&fixture).unwrap();
+    let scan = cli_json(&[
+        "uninstall",
+        "forced-scan",
+        "--exact-name",
+        "Broken App Fixture",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+        "--intensity",
+        "advanced",
+    ]);
+    assert_eq!(scan["scan_only"].as_bool(), Some(true));
+    assert_eq!(scan["mutation_enabled"].as_bool(), Some(false));
+    assert_eq!(scan["target_kind"].as_str(), Some("registered-install"));
+    assert!(scan["file_scan"]["candidates"].as_u64().unwrap() >= 3);
+    assert!(
+        scan["automatic_cleanup"]["candidate_count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        !scan.to_string().contains("BrokenAppFixtureSimilar"),
+        "similarly named negative-control directory was pulled into the scan: {scan}"
+    );
+    assert_eq!(std::fs::read(&fixture).unwrap(), fixture_before);
+
+    let ambiguous_document = DesktopInstallDiscoveryFixture::new(vec![
+        forced_scan_record(
+            "Broken App Fixture",
+            "BrokenAppFixture",
+            RegistryView::X64,
+            &app,
+        ),
+        forced_scan_record(
+            "Broken App Fixture",
+            "BrokenAppFixture32",
+            RegistryView::X86,
+            &app,
+        ),
+    ]);
+    let ambiguous_fixture = temp.path().join("ambiguous-discovery.json");
+    std::fs::write(
+        &ambiguous_fixture,
+        serde_json::to_vec_pretty(&ambiguous_document).unwrap(),
+    )
+    .unwrap();
+    let ambiguous = cli_output(&[
+        "uninstall",
+        "forced-scan",
+        "--exact-name",
+        "Broken App Fixture",
+        "--inventory-fixture",
+        &ambiguous_fixture.display().to_string(),
+    ]);
+    assert!(!ambiguous.status.success());
+    let stderr: serde_json::Value = serde_json::from_slice(&ambiguous.stderr).unwrap();
+    assert_eq!(stderr["error"]["exit_code"].as_u64(), Some(4));
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("exactly one entry, found 2")),
+        "unexpected ambiguity error: {stderr}"
+    );
+
+    let x86 = cli_json(&[
+        "uninstall",
+        "forced-scan",
+        "--exact-name",
+        "Broken App Fixture",
+        "--bitness",
+        "x86",
+        "--inventory-fixture",
+        &ambiguous_fixture.display().to_string(),
+    ]);
+    assert_eq!(x86["scan_only"].as_bool(), Some(true));
+    assert_eq!(x86["target_kind"].as_str(), Some("registered-install"));
+    assert!(x86["file_scan"]["candidates"].as_u64().unwrap() >= 3);
+
+    let library_root = temp.path().join("trace-library");
+    let library = wcleaner_trace_library::TraceLibrary::new(&library_root);
+    library.install_log(&forced_trace_log()).unwrap();
+    let lookup = cli_json(&[
+        "uninstall",
+        "forced-scan",
+        "--exact-name",
+        "Broken App Fixture",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+        "--trace-log-query",
+        "Broken App",
+        "--trace-library",
+        &library_root.display().to_string(),
+    ]);
+    assert_eq!(
+        lookup["trace_log_lookup"]["read_only"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(lookup["trace_log_lookup"]["match_count"].as_u64(), Some(1));
+    assert_eq!(
+        lookup["trace_log_lookup"]["matches"][0]["log_id"].as_str(),
+        Some("broken-app-fixture-1")
+    );
+    assert_eq!(
+        lookup["trace_log_lookup"]["matches"][0]["display_name"].as_str(),
+        Some("Broken App Fixture")
+    );
+}
