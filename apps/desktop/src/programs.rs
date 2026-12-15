@@ -3,6 +3,7 @@ use std::{
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
+use wcleaner_core::resources::tr;
 
 use wcleaner_core::{
     InstallEntry,
@@ -311,6 +312,7 @@ fn details_panel(
     exec: Option<Rc<DesktopExec>>,
     armed_uninstall: Signal<Option<String>>,
     status: Signal<String>,
+    language: &str,
 ) -> View {
     let entry = inventory_row.entry.clone();
     let mut panel = column()
@@ -383,7 +385,7 @@ fn details_panel(
         button()
             .px(10.)
             .py(5.)
-            .child(text("Catalog").text_size(scaled_font(13.)))
+            .child(text(tr(language, "programs.catalog")).text_size(scaled_font(13.)))
             .on_click(move || {
                 catalog_status.set(match_catalog_entry(&entry_for_catalog));
             }),
@@ -396,7 +398,7 @@ fn details_panel(
             button()
                 .px(8.)
                 .py(5.)
-                .child(text("Leftovers").text_size(scaled_font(13.)))
+                .child(text(tr(language, "programs.leftovers")).text_size(scaled_font(13.)))
                 .on_click(move || review_exec.open_review(review_entry.clone(), &review_armed)),
         );
         actions = actions.child(uninstall_action(&inventory_row, exec, armed_uninstall));
@@ -459,6 +461,7 @@ pub(super) fn inventory_list_filtered(
     comment_input: Signal<String>,
     exec: Option<Rc<DesktopExec>>,
     armed_uninstall: Signal<Option<String>>,
+    language: &str,
 ) -> View {
     let state = view_state.get();
     let projection = project_inventory(&state, &entries, &metadata, search, now_epoch_seconds());
@@ -548,8 +551,8 @@ pub(super) fn inventory_list_filtered(
     ));
     mode_row = mode_row.child(state_button(
         match state.sort_direction {
-            InventorySortDirection::Ascending => "Ascending",
-            InventorySortDirection::Descending => "Descending",
+            InventorySortDirection::Ascending => tr(language, "programs.sort-ascending"),
+            InventorySortDirection::Descending => tr(language, "programs.sort-descending"),
         },
         view_state.clone(),
         export_status.clone(),
@@ -567,7 +570,7 @@ pub(super) fn inventory_list_filtered(
         button()
             .px(10.)
             .py(5.)
-            .child(text("Export HTML").text_size(scaled_font(13.)))
+            .child(text(tr(language, "programs.export-html")).text_size(scaled_font(13.)))
             .on_click(move || {
                 let rows = wcleaner_exporters::inventory_rows(&export_entries_for_click);
                 let contents = wcleaner_exporters::export_inventory(
@@ -652,7 +655,7 @@ pub(super) fn inventory_list_filtered(
         button()
             .px(8.)
             .py(4.)
-            .child(text("Select visible").text_size(scaled_font(12.)))
+            .child(text(tr(language, "programs.select-visible")).text_size(scaled_font(12.)))
             .on_click(move || {
                 let ids = select_visible_ids.clone();
                 mutate_view_state(&select_view_state, &select_status, false, |state| {
@@ -666,7 +669,7 @@ pub(super) fn inventory_list_filtered(
         button()
             .px(8.)
             .py(4.)
-            .child(text("Clear selection").text_size(scaled_font(12.)))
+            .child(text(tr(language, "programs.clear-selection")).text_size(scaled_font(12.)))
             .on_click(move || {
                 mutate_view_state(&clear_view_state, &clear_status, false, |state| {
                     state.clear_selection();
@@ -684,7 +687,7 @@ pub(super) fn inventory_list_filtered(
         button()
             .px(8.)
             .py(4.)
-            .child(text("Assign selected").text_size(scaled_font(12.)))
+            .child(text(tr(language, "programs.assign-selected")).text_size(scaled_font(12.)))
             .on_click(move || {
                 let group_name =
                     assign_group_input.with_untracked(|value| value.trim().to_string());
@@ -708,7 +711,7 @@ pub(super) fn inventory_list_filtered(
         button()
             .px(8.)
             .py(4.)
-            .child(text("Ungroup selected").text_size(scaled_font(12.)))
+            .child(text(tr(language, "programs.ungroup-selected")).text_size(scaled_font(12.)))
             .on_click(move || {
                 let selected = ungroup_view_state
                     .with_untracked(|state| state.selected_ids.iter().cloned().collect::<Vec<_>>());
@@ -727,7 +730,7 @@ pub(super) fn inventory_list_filtered(
         button()
             .px(8.)
             .py(4.)
-            .child(text("Set comment").text_size(scaled_font(12.)))
+            .child(text(tr(language, "programs.set-comment")).text_size(scaled_font(12.)))
             .on_click(move || {
                 let selected = comment_view_state
                     .with_untracked(|state| state.selected_ids.iter().cloned().collect::<Vec<_>>());
@@ -759,7 +762,7 @@ pub(super) fn inventory_list_filtered(
     let mut column_row = row()
         .gap(5.)
         .flex_wrap()
-        .child(text("Columns").text_size(scaled_font(12.)));
+        .child(text(tr(language, "programs.columns")).text_size(scaled_font(12.)));
     for column in InventoryColumn::ALL {
         let visible = state.visible_columns.contains(&column);
         column_row = column_row.child(
@@ -803,6 +806,7 @@ pub(super) fn inventory_list_filtered(
             exec.clone(),
             armed_uninstall.clone(),
             export_status.clone(),
+            language,
         ));
     }
 

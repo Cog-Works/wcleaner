@@ -1997,6 +1997,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_inventory_comment_input.clone(),
                                         content_exec.clone(),
                                         content_armed.clone(),
+
+                                        &language,
                                     ),
                                 &language
 ),
