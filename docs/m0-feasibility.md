@@ -59,6 +59,26 @@ and multi-monitor behavior still require a resettable Windows client VM;
 the harnesses measure UIA control geometry and screen-reader speech output,
 not rendered pixels.
 
+Follow-up evidence `2026-12-16.2`: pixel-level capture now makes the
+presentation defect machine-checkable rather than observational
+(`validation/accessibility/pixel_paint_test.ps1`):
+
+- PrintWindow captures of the client area are 95.7% pure black with zero
+  pixels matching the shell palette in both the default and the raster
+  renderer (`ZGX_RENDERER=raster`).
+- Screen-region capture at the window rectangle shows the pixels of
+  unrelated windows behind it crisp and undisturbed: the window is
+  transparent to its background in the most literal sense.
+- Window chrome (non-client title bar) does render, so the failure is
+  specific to client-area composition/presentation, not window creation.
+
+Because both the GPU and the software raster paths fail identically, the
+defect sits in presentation/composition on this VM's display stack, below
+the renderer choice; no application or zgx-renderer selection can fix it
+here. Painted-pixel evidence therefore genuinely requires a different
+Windows display environment, exactly as earlier feasibility entries
+assumed — now with machine-verifiable proof rather than inference.
+
 ## Implications
 
 - Do not close WC-02 or claim zgx rendering feasibility until a 10k-row virtual inventory and checked tree render visibly with keyboard and screen-reader evidence.
