@@ -4512,12 +4512,12 @@ fn update_journal_key_path() -> std::path::PathBuf {
         .join("update-journal.key")
 }
 
-/// Load the journal authentication key, creating it on first use. The key
-/// lives inside the ACL-restricted machine directory, so only SYSTEM and
-/// administrators can read it — which is exactly the trust boundary the ACL
-/// enforcement already establishes. Anything an unprivileged local writer
-/// plants then fails HMAC verification instead of steering rollback deletion.
-fn load_or_create_journal_key() -> Result<Vec<u8>, String> {
+/// Load the journal authentication key without ever creating it. Recovery
+/// and completion only ever consume journal state; a missing key in those
+/// paths means the state is foreign or tampered, not that trust material
+/// should be casually minted — creation would let a deleted key "launder" a
+/// forged journal into a freshly trusted one.
+fn load_journal_key() -> Result<Vec<u8>, String> {
     let key_path = update_journal_key_path();
     if let Ok(raw) = std::fs::read_to_string(&key_path) {
         if let Some(key) = hex_decode(raw.trim())
@@ -4527,7 +4527,19 @@ fn load_or_create_journal_key() -> Result<Vec<u8>, String> {
         }
         return Err("update journal key file is corrupt; refusing to trust journal state".into());
     }
+    Err("update journal key is absent; journal state cannot be authenticated".into())
+}
+
+/// Create a fresh journal authentication key with provenance reset. This is
+/// the ONLY key-creation path, and it belongs to apply alone: any preexisting
+/// key is discarded because an unprivileged local writer could have preplanted
+/// both directory and key before first hardening, and a key of unknown
+/// provenance authenticates nothing. Regenerating at apply is always safe —
+/// apply starts a new update and writes its journal afterwards, so no
+/// legitimate consumer ever depends on the previous key.
+fn create_journal_key_with_provenance_reset() -> Result<Vec<u8>, String> {
     let key = wcleaner_windows::random_bytes(32)?;
+    let key_path = update_journal_key_path();
     std::fs::write(&key_path, hex_encode(&key)).map_err(|error| error.to_string())?;
     Ok(key)
 }
@@ -4543,7 +4555,7 @@ fn update_journal_envelope_with_key(json: &str, key: &[u8]) -> String {
 }
 
 fn update_journal_envelope(json: &str) -> std::io::Result<String> {
-    let key = load_or_create_journal_key()
+    let key = load_journal_key()
         .map_err(|error| std::io::Error::other(format!("journal key unavailable: {error}")))?;
     Ok(update_journal_envelope_with_key(json, &key))
 }
@@ -4584,7 +4596,7 @@ fn read_update_journal_payload(text: &str, key: &[u8]) -> Result<String, String>
 
 fn read_update_journal(path: &std::path::Path) -> Result<String, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let key = load_or_create_journal_key()?;
+    let key = load_journal_key()?;
     read_update_journal_payload(&text, &key)
 }
 
@@ -5013,9 +5025,14 @@ fn apply_staged_update(
             ))
         })?;
     }
-    write_update_journal(&journal_path, &serde_json::to_string_pretty(&journal)?).map_err(
-        |error| operational_trace_error(format!("update journal write failed: {error}")),
-    )?;
+    let apply_key = create_journal_key_with_provenance_reset().map_err(|error| {
+        operational_trace_error(format!("update journal key creation failed: {error}"))
+    })?;
+    let apply_envelope =
+        update_journal_envelope_with_key(&serde_json::to_string_pretty(&journal)?, &apply_key);
+    atomic_write_file(&journal_path, &apply_envelope).map_err(|error| {
+        operational_trace_error(format!("update journal write failed: {error}"))
+    })?;
     // Launch detached so the installer can replace this running binary; the
     // process must not be a child that dies with us.
     let lower = staged_package.to_ascii_lowercase();
