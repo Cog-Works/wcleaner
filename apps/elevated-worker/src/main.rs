@@ -280,12 +280,7 @@ fn validate_forced_msi_installation_context(
 fn run_vendor_invocation(
     invocation: &wcleaner_windows::VendorUninstallInvocation,
 ) -> Result<serde_json::Value, String> {
-    let program = if invocation.windows_installer {
-        wcleaner_windows::windows_installer_executable_path()
-    } else {
-        invocation.program.clone()
-    };
-    let mut child = std::process::Command::new(&program)
+    let mut child = std::process::Command::new(&invocation.program)
         .args(&invocation.arguments)
         .spawn()
         .map_err(|error| format!("failed to start vendor uninstaller: {error}"))?;
@@ -3041,33 +3036,77 @@ mod tests {
 
     #[test]
     fn windows_installer_exit_codes_carry_recovery_meaning() {
-        let mut invocation = powershell_invocation("exit 1618");
-        invocation.windows_installer = true;
-        let busy = run_vendor_invocation(&invocation).unwrap();
-        assert_eq!(
-            busy.get("outcome").and_then(serde_json::Value::as_str),
-            Some("failed")
-        );
-        assert_eq!(
-            busy.get("windows_installer_error")
-                .and_then(serde_json::Value::as_str),
-            Some("another windows installer operation is busy")
-        );
-        assert!(
-            busy.get("windows_installer_recovery")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|hint| hint.contains("wait for the active installer"))
-        );
-
-        let mut invocation = powershell_invocation("exit 1605");
-        invocation.windows_installer = true;
-        let missing = run_vendor_invocation(&invocation).unwrap();
-        assert_eq!(
-            missing
-                .get("windows_installer_error")
-                .and_then(serde_json::Value::as_str),
-            Some("windows installer product is not currently installed in the resolved context")
-        );
+        for (exit_code, outcome, success, installer_error, recovery_evidence) in [
+            (
+                1618,
+                "failed",
+                false,
+                "another windows installer operation is busy",
+                "wait for the active installer",
+            ),
+            (
+                1602,
+                "cancelled",
+                false,
+                "windows installer operation cancelled by the user",
+                "no removal success is implied",
+            ),
+            (
+                1603,
+                "failed",
+                false,
+                "windows installer fatal error during maintenance",
+                "vendor/MSI log",
+            ),
+            (
+                3010,
+                "reboot_required",
+                true,
+                "windows installer requires a restart",
+                "restart before continuing cleanup",
+            ),
+            (
+                1605,
+                "failed",
+                false,
+                "windows installer product is not currently installed in the resolved context",
+                "hiding the listing is not removal",
+            ),
+        ] {
+            let mut invocation = powershell_invocation(&format!("exit {exit_code}"));
+            invocation.windows_installer = true;
+            let started = std::time::Instant::now();
+            let result = run_vendor_invocation(&invocation).unwrap();
+            assert_eq!(
+                result.get("outcome").and_then(serde_json::Value::as_str),
+                Some(outcome),
+                "unexpected outcome for exit {exit_code}: {result}"
+            );
+            assert_eq!(
+                result.get("success").and_then(serde_json::Value::as_bool),
+                Some(success),
+                "unexpected success evidence for exit {exit_code}: {result}"
+            );
+            assert_eq!(
+                result
+                    .get("windows_installer_error")
+                    .and_then(serde_json::Value::as_str),
+                Some(installer_error),
+                "unexpected installer error evidence for exit {exit_code}: {result}"
+            );
+            assert!(
+                result
+                    .get("windows_installer_recovery")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|hint| hint.contains(recovery_evidence)),
+                "missing installer recovery evidence for exit {exit_code}: {result}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "exited installer fixture took too long for exit {exit_code}: {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]

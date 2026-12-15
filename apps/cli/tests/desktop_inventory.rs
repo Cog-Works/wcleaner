@@ -1314,7 +1314,7 @@ fn cli_msi_maintenance_marks_multiple_contexts_ambiguous() {
 }
 
 #[test]
-fn cli_forced_msi_vendor_plan_uses_product_removal_not_registered_repair() {
+fn cli_msi_vendor_plans_canonicalize_installer_and_forced_product_removal() {
     let temp = tempfile::tempdir().unwrap();
     let product = "{66666666-6666-4666-8666-666666666666}";
     let install_location = temp.path().join("forced-plan-install");
@@ -1382,6 +1382,54 @@ fn cli_forced_msi_vendor_plan_uses_product_removal_not_registered_repair() {
     );
     assert_eq!(invocation["windows_installer"].as_bool(), Some(true));
     assert_eq!(invocation["quiet_command"].as_bool(), Some(true));
+
+    let standard_document = DesktopInstallDiscoveryFixture::new(machine_msi_fixture_records(
+        product,
+        "WCleaner Forced MSI Plan Fixture",
+        "1.0.0",
+        &install_location,
+        &cached_package,
+    ));
+    let fixture = write_fixture(&temp, &standard_document);
+    let entries = cli_json(&[
+        "inventory",
+        "list",
+        "--format",
+        "json",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    let stable_id = entries.as_array().unwrap()[0]["stable_id"]
+        .as_str()
+        .unwrap();
+    let standard_plan = cli_json(&[
+        "uninstall",
+        "plan-vendor-batch",
+        "--stable-id",
+        stable_id,
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    let standard_invocation = &standard_plan["items"][0]["invocation"];
+    let standard_program = standard_invocation["program"].as_str().unwrap();
+    assert!(
+        standard_program
+            .to_ascii_lowercase()
+            .ends_with(r"system32\msiexec.exe")
+            || standard_program
+                .to_ascii_lowercase()
+                .ends_with(r"sysnative\msiexec.exe"),
+        "standard MSI plan does not use the fixed system installer binary: {standard_plan}"
+    );
+    assert_eq!(
+        standard_invocation["windows_installer"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        standard_invocation["arguments"],
+        serde_json::json!([format!("/x{product}")]),
+        "standard MSI planning must preserve the reviewed uninstall arguments: {standard_plan}"
+    );
 }
 
 #[test]

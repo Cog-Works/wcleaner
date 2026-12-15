@@ -6057,10 +6057,15 @@ fn resolve_vendor_uninstall_invocation_with_mode(
             ));
         }
     }
+    let program = if parsed.windows_installer {
+        windows_installer_executable_path()
+    } else {
+        parsed.program
+    };
     Ok(VendorUninstallInvocation {
         stable_id: entry.stable_id.clone(),
         display_name: entry.display_name.clone(),
-        program: parsed.program,
+        program,
         arguments: parsed.arguments,
         windows_installer: parsed.windows_installer,
         msi_product_code: None,
