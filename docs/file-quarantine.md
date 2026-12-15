@@ -8,7 +8,7 @@ The vault currently supports recoverable file and directory quarantine for appro
 
 - Backup IDs are restricted to lowercase alphanumeric, hyphen, and underscore characters before vault paths are formed; traversal and malformed IDs are rejected before vault access.
 
-- Sources are copied into a staging area, hashed with SHA-256, verified, committed with a format-versioned manifest, and only then removed from the source location.
+- Sources are copied into a collision-resistant staging directory, hashed with SHA-256, verified, committed with a format-versioned manifest, and only then removed from the source location. Stale or unpredictable pre-existing staging content is never recursively deleted to make room; a retry allocates a fresh sibling and preserves the interrupted/partial evidence for explicit review. Incomplete or corrupt copy-backup roots likewise fail closed rather than being implicitly deleted.
 - Verification failure or copy failure blocks source deletion.
 - Restores verify every backup hash before writing and refuse to replace an existing destination.
 - Root links and links inside directory trees are rejected rather than followed. Any reparse point (symlink, junction, mount point) counts as a link, both before copying and in the Recycle Bin fallback.

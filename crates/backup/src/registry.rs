@@ -172,11 +172,7 @@ pub fn backup_registry_key(
         &manifest_json,
         context.disk_space_probe,
     )?;
-    let staging = context.vault.join(format!(".registry-staging-{backup_id}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    fs::create_dir_all(&staging)?;
+    let staging = crate::create_unique_staging_dir(context.vault, "registry-staging", &backup_id)?;
     fs::write(staging.join("snapshot.json"), &snapshot_json)?;
     fs::write(staging.join("manifest.json"), manifest_json)?;
     verify_registry_backup_at(&staging)?;
@@ -260,11 +256,7 @@ pub fn backup_registry_values(
         &manifest_json,
         context.disk_space_probe,
     )?;
-    let staging = context.vault.join(format!(".registry-staging-{backup_id}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    fs::create_dir_all(&staging)?;
+    let staging = crate::create_unique_staging_dir(context.vault, "registry-staging", &backup_id)?;
     fs::write(staging.join("snapshot.json"), &snapshot_json)?;
     fs::write(staging.join("manifest.json"), manifest_json)?;
     verify_registry_backup_at(&staging)?;
@@ -923,12 +915,8 @@ pub fn backup_registry_hives(
         }
     }
 
-    let staging = context
-        .vault
-        .join(format!(".registry-hive-staging-{backup_id}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
+    let staging =
+        crate::create_unique_staging_dir(context.vault, "registry-hive-staging", &backup_id)?;
     let mut staging_guard = StagingCleanupGuard {
         path: &staging,
         active: true,

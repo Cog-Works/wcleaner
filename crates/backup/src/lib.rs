@@ -481,6 +481,35 @@ fn ensure_source_matches_backup(
     Ok(())
 }
 
+/// Create a collision-resistant staging directory without deleting any
+/// pre-existing entry. Interrupted backups may leave partial staging evidence;
+/// retry must allocate a fresh sibling rather than recursively deleting data
+/// merely because it has a predictable name inside the vault.
+pub(crate) fn create_unique_staging_dir(
+    vault: &Path,
+    prefix: &str,
+    backup_id: &str,
+) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(vault)?;
+    for attempt in 0..100u32 {
+        let discriminator = if attempt == 0 {
+            String::new()
+        } else {
+            format!("-{}-{attempt}", std::process::id())
+        };
+        let candidate = vault.join(format!(".{prefix}-{backup_id}{discriminator}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "unable to allocate a unique backup staging directory",
+    ))
+}
+
 fn backup_path(
     source: &Path,
     vault: &Path,
@@ -510,11 +539,7 @@ fn backup_path(
         .ensure_free_space(vault, required_bytes)
         .map_err(BackupError::InsufficientSpace)?;
 
-    let staging = vault.join(format!(".staging-{backup_id}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    fs::create_dir_all(&staging)?;
+    let staging = create_unique_staging_dir(vault, "staging", &backup_id)?;
     let staged = stage_backup(StageRequest {
         source,
         source_meta: &source_meta,
@@ -933,19 +958,18 @@ pub fn backup_file_copy(
     if manifest_path.exists() {
         return load_file_copy_backup(vault, &backup_id).map(|(existing, _)| existing);
     }
-    let staging = vault.join(format!(".copy-staging-{backup_id}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
+    if root.exists() {
+        return Err(BackupError::InvalidVaultPath(format!(
+            "incomplete or corrupt file-copy backup root already exists at {}; inspect or purge it explicitly rather than deleting it implicitly",
+            root.display()
+        )));
     }
-    fs::create_dir_all(&staging)?;
+    let staging = create_unique_staging_dir(vault, "copy-staging", &backup_id)?;
     fs::write(staging.join(&file_name), &bytes)?;
     fs::write(
         staging.join("copy-manifest.json"),
         serde_json::to_string_pretty(&record).map_err(|_| BackupError::InvalidManifest)?,
     )?;
-    if root.exists() {
-        fs::remove_dir_all(&root)?;
-    }
     if let Some(parent) = root.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1751,6 +1775,79 @@ mod tests {
         CleanupTarget::File {
             path: path.display().to_string(),
         }
+    }
+
+    #[test]
+    fn stale_file_backup_staging_is_preserved_and_retry_uses_fresh_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_dir = temp.path().join("source");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::write(source_dir.join("data.txt"), b"payload").unwrap();
+        let first_vault = temp.path().join("vault-one");
+        let second_vault = temp.path().join("vault-two");
+        let probe = AllowSpaceProbe;
+        let target = CleanupTarget::Directory {
+            path: source_dir.display().to_string(),
+        };
+        let first = backup_path(
+            &source_dir,
+            &first_vault,
+            "op-staging",
+            &target,
+            100,
+            &probe,
+            None,
+        )
+        .unwrap();
+        let stale = second_vault.join(format!(".staging-{}", first.backup_id));
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("operator-evidence.txt"), b"do not delete").unwrap();
+
+        let second = backup_path(
+            &source_dir,
+            &second_vault,
+            "op-staging",
+            &target,
+            200,
+            &probe,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(second.backup_id, first.backup_id);
+        assert_eq!(
+            std::fs::read(stale.join("operator-evidence.txt")).unwrap(),
+            b"do not delete"
+        );
+        assert!(
+            second_vault
+                .join("backups")
+                .join(&first.backup_id)
+                .join("manifest.json")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn incomplete_file_copy_root_is_not_implicitly_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let first_vault = temp.path().join("vault-one");
+        let second_vault = temp.path().join("vault-two");
+        let source = temp.path().join("extensions.json");
+        std::fs::write(&source, b"{\"addons\":[]}").unwrap();
+        let target = target(&source);
+        let record = backup_file_copy(&source, &first_vault, "op-copy", &target, 100).unwrap();
+        let corrupt_root = second_vault.join("file-copies").join(&record.backup_id);
+        std::fs::create_dir_all(&corrupt_root).unwrap();
+        std::fs::write(corrupt_root.join("operator-evidence.txt"), b"do not delete").unwrap();
+
+        let error = backup_file_copy(&source, &second_vault, "op-copy", &target, 200).unwrap_err();
+
+        assert!(matches!(error, BackupError::InvalidVaultPath(_)));
+        assert_eq!(
+            std::fs::read(corrupt_root.join("operator-evidence.txt")).unwrap(),
+            b"do not delete"
+        );
     }
 
     #[test]
