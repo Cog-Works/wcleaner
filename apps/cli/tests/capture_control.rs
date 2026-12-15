@@ -115,7 +115,7 @@ fn capture_control_refuses_missing_or_wrong_state_before_writing() {
 }
 
 #[test]
-fn post_install_capture_window_is_bounded_and_requires_an_explicit_scope_root() {
+fn post_install_capture_window_is_bounded_and_broad_capture_is_accepted() {
     let broad = cli_output(&[
         "trace",
         "capture-run",
@@ -132,12 +132,12 @@ fn post_install_capture_window_is_bounded_and_requires_an_explicit_scope_root() 
     ]);
     assert!(!broad.status.success());
     let broad_stderr: serde_json::Value = serde_json::from_slice(&broad.stderr).unwrap();
-    assert_eq!(broad_stderr["error"]["exit_code"].as_u64(), Some(4));
+    assert_eq!(broad_stderr["error"]["exit_code"].as_u64(), Some(1));
     assert!(
-        broad_stderr["error"]["message"]
+        !broad_stderr["error"]["message"]
             .as_str()
             .is_some_and(|message| message.contains("requires an explicit --scope-root")),
-        "unexpected broad-scope error: {broad_stderr}"
+        "broad post-install capture is still rejected for missing scope root: {broad_stderr}"
     );
 
     let unbounded = cli_output(&[

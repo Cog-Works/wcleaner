@@ -416,12 +416,14 @@ Conversion honesty rules:
   observed process tree remain unresolved capture-coverage gaps.
 - `--post-install-capture-seconds` keeps capture active for a bounded
   wall-clock window after installer exit so the operator can launch the
-  installed application once. It requires an explicit `--scope-root` and is
-  rejected with broad capture because first-launch process inclusion needs an
-  install-location boundary. During that window, conversion additionally
-  includes processes whose executable image is inside the scope root; it does
-  not open the trace to unrelated system images merely because they write in
-  the same directory. The window is at most 3600 seconds.
+  installed application once. With an explicit `--scope-root`, conversion
+  additionally includes processes whose executable image is inside that root.
+  With `--broad-capture`, conversion uses a narrower inference boundary: a
+  post-install process is included only when its exact executable image was
+  created or modified by the installer process tree and the process started
+  after the observed installer exit. It does not open the trace to unrelated
+  system images merely because they write in or run from the same directory.
+  The window is at most 3600 seconds.
 - `--artifact-root` chooses the capture artifact directory. While a capture is
   running, `trace pause-capture --artifact-root <dir>` and
   `trace resume-capture --artifact-root <dir>` write exactly one durable

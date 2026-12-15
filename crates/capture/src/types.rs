@@ -459,7 +459,7 @@ pub struct CaptureRecordConversionOptions {
     /// captures a first post-install application launch without weakening the
     /// default installer-process-tree boundary.
     #[serde(default)]
-    pub include_processes_with_images_under_scope_root: bool,
+    pub include_post_install_processes: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

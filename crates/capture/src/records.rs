@@ -48,7 +48,7 @@ pub fn captured_change_records_with_exclusions(
             exclusions: exclusions.clone(),
             process_scope: None,
             volume_device_map: None,
-            include_processes_with_images_under_scope_root: false,
+            include_post_install_processes: false,
         },
     )
     .records
@@ -129,7 +129,7 @@ pub fn captured_change_records_with_options(
     };
     let (resolution, root_instance_index, observed_root_instances) =
         process_instances.root_instance_resolution(process_scope.root_process_id);
-    let scoped_file_root_identity = if options.include_processes_with_images_under_scope_root {
+    let scoped_file_root_identity = if options.include_post_install_processes {
         scope.file_root.as_ref().map(|root| {
             normalize_path_identity_with_volume_map(
                 &canonicalize_path_for_identity(root).display().to_string(),
@@ -141,24 +141,66 @@ pub fn captured_change_records_with_options(
     };
     let before_process_scope = records.len();
     let records = match root_instance_index {
-        Some(root_instance_index) => records
-            .into_iter()
-            .filter(|record| {
-                process_instances.is_in_process_scope(
-                    &record.attribution,
-                    root_instance_index,
-                    process_scope.include_descendants,
-                ) || scoped_file_root_identity
-                    .as_deref()
-                    .is_some_and(|file_root_identity| {
-                        process_instances.attributed_image_is_within_root(
+        Some(root_instance_index) => {
+            // First-launch inference for broad captures: an installer often
+            // exits before the installed application starts, so that first
+            // application is not in the installer process tree. Without an
+            // explicit install-location root, the conservative boundary is
+            // exact executable identity written by the installer tree itself.
+            // Merely being under a broadly written directory is not enough;
+            // unrelated system activity must stay excluded.
+            let installer_written_image_identities = if options.include_post_install_processes {
+                records
+                    .iter()
+                    .filter(|record| {
+                        matches!(
+                            record.operation,
+                            CaptureOperation::Create | CaptureOperation::Modify
+                        ) && process_instances.is_in_process_scope(
                             &record.attribution,
-                            file_root_identity,
-                            &volume_map,
+                            root_instance_index,
+                            process_scope.include_descendants,
                         )
                     })
-            })
-            .collect(),
+                    .filter_map(|record| match &record.target {
+                        CapturedTarget::File {
+                            normalized_path, ..
+                        } if normalized_path.ends_with(".exe") => Some(
+                            canonical_file_identity_with_volume_map(normalized_path, &volume_map),
+                        ),
+                        _ => None,
+                    })
+                    .collect::<BTreeSet<_>>()
+            } else {
+                BTreeSet::new()
+            };
+            records
+                .into_iter()
+                .filter(|record| {
+                    process_instances.is_in_process_scope(
+                        &record.attribution,
+                        root_instance_index,
+                        process_scope.include_descendants,
+                    ) || scoped_file_root_identity
+                        .as_deref()
+                        .is_some_and(|file_root_identity| {
+                            process_instances.attributed_image_is_within_root(
+                                &record.attribution,
+                                file_root_identity,
+                                &volume_map,
+                            )
+                        })
+                        || (process_instances.attribution_started_after_instance_end(
+                            &record.attribution,
+                            root_instance_index,
+                        ) && process_instances
+                            .attributed_image_identity(&record.attribution, &volume_map)
+                            .is_some_and(|image_identity| {
+                                installer_written_image_identities.contains(&image_identity)
+                            }))
+                })
+                .collect()
+        }
         None => Vec::new(),
     };
     CaptureRecordConversion {
@@ -2028,7 +2070,7 @@ mod tests {
                     root_process_id: 42,
                     include_descendants: true,
                 }),
-                include_processes_with_images_under_scope_root: true,
+                include_post_install_processes: true,
                 ..CaptureRecordConversionOptions::default()
             },
         );
@@ -2036,6 +2078,110 @@ mod tests {
             scoped_file_paths(&conversion),
             vec![r"c:\apps\installed.txt", r"c:\apps\first-run.txt"]
         );
+        assert_eq!(conversion.process_scope_excluded_records, 1);
+    }
+
+    #[test]
+    fn broad_post_install_scope_includes_only_exact_installer_written_image_identity() {
+        let events = vec![
+            detailed_process_start(
+                42,
+                9,
+                7,
+                1,
+                r"C:\Fixture\installer.exe",
+                "2026-12-13T20:30:20.1+00:00",
+            ),
+            detailed_process_start(
+                50,
+                20,
+                7,
+                1,
+                r"C:\Apps\app.exe",
+                "2026-12-13T20:30:21.1+00:00",
+            ),
+            detailed_process_start(
+                51,
+                21,
+                7,
+                1,
+                r"C:\Apps\unrelated.exe",
+                "2026-12-13T20:30:22.1+00:00",
+            ),
+            detailed_process_stop(42, 9, "2026-12-13T20:30:20.9+00:00"),
+            scoped_file_event(42, "2026-12-13T20:30:20.5Z", r"C:\Apps\app.exe"),
+            scoped_file_event(
+                50,
+                "2026-12-13T20:30:24Z",
+                r"C:\Users\Fixture\first-run.txt",
+            ),
+            scoped_file_event(
+                51,
+                "2026-12-13T20:30:25Z",
+                r"C:\Users\Fixture\unrelated.txt",
+            ),
+        ];
+        let conversion = captured_change_records_with_options(
+            &events,
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: true,
+                }),
+                include_post_install_processes: true,
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert_eq!(
+            scoped_file_paths(&conversion),
+            vec![r"c:\apps\app.exe", r"c:\users\fixture\first-run.txt"]
+        );
+        assert_eq!(
+            conversion.process_scope_excluded_records, 1,
+            "an unwritten executable in the same directory must not be attributed by proximity"
+        );
+    }
+
+    #[test]
+    fn broad_post_install_scope_does_not_infer_images_from_same_directory_writes() {
+        let events = vec![
+            detailed_process_start(
+                42,
+                9,
+                7,
+                1,
+                r"C:\Fixture\installer.exe",
+                "2026-12-13T20:30:20.1+00:00",
+            ),
+            detailed_process_start(
+                50,
+                20,
+                7,
+                1,
+                r"C:\Apps\app.exe",
+                "2026-12-13T20:30:21.1+00:00",
+            ),
+            scoped_file_event(42, "2026-12-13T20:30:23Z", r"C:\Apps\readme.txt"),
+            scoped_file_event(
+                50,
+                "2026-12-13T20:30:24Z",
+                r"C:\Users\Fixture\first-run.txt",
+            ),
+        ];
+        let conversion = captured_change_records_with_options(
+            &events,
+            &CaptureRecordScope::default(),
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: true,
+                }),
+                include_post_install_processes: true,
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert_eq!(scoped_file_paths(&conversion), vec![r"c:\apps\readme.txt"]);
         assert_eq!(conversion.process_scope_excluded_records, 1);
     }
 
@@ -2071,12 +2217,24 @@ mod tests {
                     root_process_id: 42,
                     include_descendants: true,
                 }),
-                include_processes_with_images_under_scope_root: false,
+                include_post_install_processes: false,
                 ..CaptureRecordConversionOptions::default()
             },
         );
         assert!(scoped_file_paths(&conversion).is_empty());
         assert_eq!(conversion.process_scope_excluded_records, 1);
+    }
+
+    fn detailed_process_stop(process_id: u32, sequence_number: u64, time: &str) -> CaptureEvent {
+        CaptureEvent {
+            provider: KERNEL_PROCESS_PROVIDER.into(),
+            event_id: 2,
+            system_time: Some(time.into()),
+            subject_process_id: Some(process_id),
+            process_sequence_number: Some(sequence_number),
+            process_exit_time: Some(time.into()),
+            ..CaptureEvent::default()
+        }
     }
 
     fn detailed_process_start(

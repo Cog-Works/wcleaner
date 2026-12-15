@@ -249,13 +249,7 @@ impl ProcessInstanceTable {
         file_root_identity: &str,
         volume_map: &BTreeMap<String, String>,
     ) -> bool {
-        let Some(index) = self.attributed_instance_index(attribution) else {
-            return false;
-        };
-        self.instances[index]
-            .image_path
-            .as_deref()
-            .map(|image| canonical_file_identity_with_volume_map(image, volume_map))
+        self.attributed_image_identity(attribution, volume_map)
             .is_some_and(|image_identity| {
                 relative_path_identity_with_volume_map(
                     &image_identity,
@@ -264,6 +258,35 @@ impl ProcessInstanceTable {
                 )
                 .is_some()
             })
+    }
+
+    pub(crate) fn attributed_image_identity(
+        &self,
+        attribution: &CaptureAttribution,
+        volume_map: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        let index = self.attributed_instance_index(attribution)?;
+        self.instances[index]
+            .image_path
+            .as_deref()
+            .map(|image| canonical_file_identity_with_volume_map(image, volume_map))
+    }
+
+    pub(crate) fn attribution_started_after_instance_end(
+        &self,
+        attribution: &CaptureAttribution,
+        ended_instance_index: usize,
+    ) -> bool {
+        let Some(index) = self.attributed_instance_index(attribution) else {
+            return false;
+        };
+        let Some(ended) = self.instances[ended_instance_index]
+            .ended_system_time
+            .as_deref()
+        else {
+            return false;
+        };
+        self.instances[index].started_system_time.as_str() >= ended
     }
 
     pub(crate) fn is_in_process_scope(

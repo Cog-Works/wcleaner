@@ -8000,11 +8000,6 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             "--scope-root is required unless --broad-capture is enabled",
         ));
     }
-    if broad_capture && post_install_capture_seconds > 0 {
-        return Err(target_invalid(
-            "--post-install-capture-seconds requires an explicit --scope-root because first-launch process inclusion needs an install-location boundary",
-        ));
-    }
     if registry_scope.len() > 1 {
         return Err(target_invalid(
             "multiple --registry-scope roots are not yet converted atomically; use --broad-capture for installer-wide monitoring or one explicit root",

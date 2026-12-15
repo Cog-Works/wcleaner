@@ -334,8 +334,7 @@ pub fn capture_monitored_installer(
         &CaptureRecordConversionOptions {
             exclusions: request.exclusions.clone(),
             process_scope,
-            include_processes_with_images_under_scope_root: request.post_install_capture_seconds
-                > 0,
+            include_post_install_processes: request.post_install_capture_seconds > 0,
             ..recording.record_conversion_options()
         },
     );
