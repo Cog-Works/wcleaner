@@ -2491,6 +2491,24 @@ enum UninstallCommand {
         )]
         allow_restore_point_unavailable: bool,
     },
+    ResumeVendorBatch {
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        approve: bool,
+        #[arg(
+            long,
+            help = "Also retry failed items; cancellation outcomes (1602/1223) are never retried"
+        )]
+        retry_failed: bool,
+        #[arg(
+            long,
+            help = "Continue without verified new restore-point protection after reviewing the risk"
+        )]
+        allow_restore_point_unavailable: bool,
+    },
     PlanVendorBatch {
         #[arg(long, required = true)]
         stable_id: Vec<String>,
@@ -8691,6 +8709,122 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "selected_target_identities": selected_target_identities,
                     "automatic_targets_executed": cleanup_executed,
                 }
+            }))?;
+        }
+        Command::Uninstall {
+            command:
+                UninstallCommand::ResumeVendorBatch {
+                    operation_id,
+                    database,
+                    approve,
+                    retry_failed,
+                    allow_restore_point_unavailable,
+                },
+        } => {
+            if !approve {
+                return Err(approval_required(
+                    "vendor batch resume requires --approve after reviewing the operation state",
+                ));
+            }
+            let _ = allow_restore_point_unavailable;
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            // The approval must bind to the stored plan exactly — a resume
+            // approval that does not match the original fingerprint is
+            // rejected by the engine, so the fingerprint is reconstructed
+            // from durable state rather than trusted from the command line.
+            let plan = store
+                .operation_plan(&operation_id)?
+                .ok_or_else(|| target_invalid(format!("unknown operation id: {operation_id}")))?;
+            let approval = wcleaner_core::Approval {
+                operation_id: operation_id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope: plan.account_scope.clone(),
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 300,
+            };
+            if retry_failed {
+                // Retry is a deliberate scope expansion, not silent resume
+                // behavior: failed items are reset to pending so the engine's
+                // pending-only resume picks them up, and the operation itself
+                // transitions back to a resumable state. The conservative
+                // failed-means-unknown guard exists for implicit resume; an
+                // explicit --retry-failed approval IS the manual review that
+                // guard demands, and re-execution resolves the unknown outcome
+                // with a fresh one. Cancellation outcomes (vendor exit
+                // 1602/1223) are excluded — rerunning those just re-prompts
+                // the same user refusal.
+                store.update_operation_state(
+                    &operation_id,
+                    wcleaner_storage::OperationState::Interrupted,
+                    &serde_json::json!({"reason": "explicit retry-failed resume approved"}),
+                    now,
+                )?;
+                let failed_ids = failed_install_stable_ids(&store, &operation_id)?;
+                for item in store.all_operation_items(&operation_id)? {
+                    if item.state != "failed" {
+                        continue;
+                    }
+                    let stable = serde_json::from_str::<serde_json::Value>(&item.target_json)
+                        .ok()
+                        .and_then(|target| {
+                            target
+                                .get("InstallEntry")?
+                                .get("stable_id")?
+                                .as_str()
+                                .map(str::to_string)
+                        });
+                    let retryable = stable.as_ref().is_some_and(|sid| failed_ids.contains(sid));
+                    let target: wcleaner_core::CleanupTarget =
+                        serde_json::from_str(&item.target_json).map_err(|error| {
+                            anyhow::anyhow!("stored resume target is not parseable: {error}")
+                        })?;
+                    if retryable {
+                        store.record_item_checkpoint(
+                            &operation_id,
+                            &target,
+                            wcleaner_storage::OperationItemState::Pending,
+                            &serde_json::json!({"reason": "explicit retry-failed resume"}),
+                            now,
+                        )?;
+                    } else {
+                        // Cancellation outcomes transition to skipped rather
+                        // than staying failed: the user refused inside the
+                        // vendor uninstaller, which is a decision, not an
+                        // unknown outcome — and the engine correctly refuses
+                        // resume while any failed item remains.
+                        store.record_item_checkpoint(
+                            &operation_id,
+                            &target,
+                            wcleaner_storage::OperationItemState::Skipped,
+                            &serde_json::json!({"reason": "user-cancelled vendor uninstall is not retried"}),
+                            now,
+                        )?;
+                    }
+                }
+            }
+            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
+            let cancellation = cli_cancellation_token()?;
+            let report = wcleaner_engine::resume_vendor_uninstall_operation(
+                &mut store,
+                &operation_id,
+                &approval,
+                &mut executor,
+                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                now,
+            )
+            .map_err(restore_point_execution_error)?;
+            print_operation_output(&serde_json::json!({
+                "operation_id": report.operation_id,
+                "resumed": true,
+                "completed_items": report.completed_items,
+                "failed_items": report.failed_items,
+                "cancelled": report.cancelled,
+                "pending_restart": report.pending_restart,
             }))?;
         }
         Command::Uninstall {
