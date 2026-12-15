@@ -10,6 +10,7 @@ Registry backup uses typed snapshots rather than text exports. The vault records
 
 - Snapshots preserve strings, expandable strings, multi-strings, DWORD/QWORD values, binary values, unknown value types, nested keys, and registry-view identity.
 - Backup verification fails on missing, corrupt, altered, wrong-view, or wrong-key snapshots.
+- Serialized snapshot plus manifest bytes are preflighted through the configured disk-space probe before a staging directory is created. A low-space denial prevents registry mutation; it does not eliminate the race where another consumer uses the remaining space after preflight.
 - Restoration rejects backups from another machine fingerprint before writing.
 - The Windows adapter enumerates within explicit depth and entry bounds.
 - The restore path uses a Kernel Transaction Manager transaction: existing keys are deleted deepest-first inside the transaction, snapshot keys/values are recreated, and the transaction commits only after all writes succeed. Dropping before commit rolls back the transacted writes.

@@ -7,21 +7,26 @@ The execution engine is the shared planning/checkpoint/recovery layer for CLI an
 ## Current rules
 
 - An operation starts only after the typed approval validates against the exact plan fingerprint, account scope, requesting user, operation ID, and expiry.
-- The approved plan and all planned target rows are committed before execution starts.
+- The approved plan and all planned target rows are committed before execution starts. Repeating initial execution with the same stable operation ID fails closed instead of starting a duplicate batch; recovery must use the journaled plan.
 - Each target transitions pending → in-progress → completed/failed through journaled SQLite checkpoints.
 - Cancellation is checked before the next target; a cancelled operation is never reported as successful.
 - Failed targets require review and are not automatically resumed.
 - Startup reconciliation marks durable in-progress items interrupted once and marks a running operation interrupted. Executors connected later must be idempotent and must revalidate target identity before retrying because storage cannot prove whether a process crashed immediately before or immediately after an external mutation.
+- Execution and approved resume hold the same OS cleanup lock as startup reconciliation, so a live batch cannot be reconciled and concurrently resumed underneath its executor.
+- Restart resume treats committed `reboot_required` item evidence as a pending restart even when a crash prevented the operation-level pending-restart transition. Cleanup does not continue until boot-time evidence shows that Windows restarted.
+- Registry key/value backups preflight the serialized snapshot plus manifest bytes through the configured disk-space probe before creating staging files. A denial returns before registry mutation.
 - `wcleaner-cli recover reconcile --database PATH` performs the startup reconciliation pass and prints the recovered operations as JSON.
 
 ## Remaining safety gates
 
-The engine does not yet run vendor uninstallers, delete files, alter registry data, or change startup entries. Real executors must first enforce exact approved-target revalidation, backup verification, low-disk preflight, cancellation propagation, account scoping, and the typed elevated-worker boundary.
+Destructive executors are typed and backup-first, but real power-loss, reboot, low-volume, registry transaction, ACL, and locked-file behavior still requires resettable Windows VM evidence. The synthetic crash matrix does not prove SQLite or NTFS behavior under actual power loss.
 
 
 The engine includes an `ElevatedItemExecutor` that maps exact targets to typed worker operations while retaining per-item checkpoints outside the worker.
 
-The engine now supports approved restart resume: interrupted or pending-restart operations reload their stored plan, require a fresh valid approval, skip completed item checkpoints, retry interrupted/pending items once, and journal cancellation/failure separately. A unit test proves completed items are not executed twice after restart. Executors must remain idempotent; file quarantine already returns the existing verified backup when the source disappeared after a crash.
+The engine now supports approved restart resume: interrupted or pending-restart operations reload their stored plan, require a fresh valid approval, skip completed/skipped terminal checkpoints, preserve failed terminal checkpoints for review instead of redispatching them, retry interrupted/pending items, and journal cancellation/failure separately. Executors must remain idempotent; file quarantine already returns the existing verified backup when the source disappeared after a crash.
+
+Hermetic end-to-end journal-recovery tests drive `execute_plan`, vendor-uninstall execution, `reconcile_startup`, and approved resume against disposable files, typed synthetic vendor targets, and a real SQLite journal. They inject SQLite commit failures and executor crashes around initial execution, failure-checkpoint, cancellation, reconciliation, pending-restart, and approved resume transitions, then verify that restart recovery does not duplicate external mutations or completed checkpoints. The matrix covers both sides of the failed-item checkpoint: a rollback before that checkpoint is retried once, while the window after it preserves the terminal failure without dispatching the item again. A committed cancellation remains terminal, while a rollback before the cancellation checkpoint does not replay the completed item during later approved recovery. A committed vendor `reboot_required` checkpoint also survives a crash before the operation-level pending-restart transition: same-boot resume is refused without dispatching later vendor items, and simulated post-reboot recovery runs only the unstarted item. This is synthetic fault-injection evidence, not real power-loss or reboot proof.
 
 
 `recover plan --operation-id <id>` is the read-only review companion to resume. It uses `ReadOnlyStore` without creating/migrating/writing the database and prints the exact journaled plan, current item states, and recomputed plan fingerprint before the operator passes `--approve`. `--database` now defaults to the same `%LOCALAPPDATA%\WCleaner\history.db` path as other recovery commands. Synthetic SQLite evidence on Windows Server 2022 x64: an interrupted one-file plan printed one target with a 64-character fingerprint and `read_only: true`; an unknown operation exited 4 as structured `target_invalid`.

@@ -3,7 +3,7 @@ use super::{
     BackupError, DiskSpaceProbe, SecurityMetadataIo, backup_path, is_reparse_point,
     reject_alternate_streams,
 };
-use crate::registry::{RegistryBackupIo, backup_registry_key};
+use crate::registry::{RegistryBackupContext, RegistryBackupIo, backup_registry_key};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 use wcleaner_core::{CleanupTarget, ReviewedSource, approval_fingerprint};
@@ -243,11 +243,14 @@ impl Recovery<'_> {
         }
         let manifest = backup_registry_key(
             self.registry,
-            self.vault,
-            self.operation_id,
             view,
             path,
-            self.now,
+            RegistryBackupContext {
+                vault: self.vault,
+                operation_id: self.operation_id,
+                now_epoch_seconds: self.now,
+                disk_space_probe: self.space,
+            },
         )
         .map_err(|e| e.to_string())?;
         if preview(&plain, self.registry).as_ref().ok() != Some(source) {
