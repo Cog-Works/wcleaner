@@ -186,6 +186,8 @@ Pause/resume validation on Windows Server 2022 x64 used a synchronized child pro
 - all four before/after records retained the same `unique-process-instance` attribution (process id 7856, sequence 77627) across the segment boundary, proving process lifetime evidence survived merged input parsing;
 - the two surviving created files received post-capture hashes.
 
+Product monitored-installer pause/resume validation on Windows Server 2022 x64 used `trace capture-run --artifact-root` with a timed batch installer. `trace pause-capture` and `trace resume-capture` write one durable control request only after validating the exact active/paused session state; pending requests cannot overwrite each other, and the capture owner consumes them while waiting for the installer so its in-memory ETL segment list remains exact. Live evidence: pause/resume commands both exited 0, kernel capture finalized complete with zero lost events/buffers across 1,455 events, 428 paused-interval events were conservatively excluded, the installer-created `before.txt` and `after-resume.txt` records were present, and the synchronized `during.txt` write was absent from the normalized trace even though the file existed afterward. Regression coverage proves missing/wrong state fails before writing and duplicate pending requests fail closed.
+
 ## Current limits
 
 - The crate does not consolidate repeated write events; consumers receive event-level records with stable event indexes and must consolidate according to their workflow. The only exception is duplicate redirector delete-disposition facets of one logical delete, identified by shared path/object/thread/task evidence within a one-millisecond guard window; distinct delete objects or later operations remain separate records.

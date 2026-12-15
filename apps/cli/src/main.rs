@@ -2120,6 +2120,16 @@ enum TraceCommand {
         #[arg(long)]
         after: PathBuf,
     },
+    /// Request a running monitored capture in this artifact root to pause at the kernel boundary.
+    PauseCapture {
+        #[arg(long)]
+        artifact_root: PathBuf,
+    },
+    /// Request a paused monitored capture in this artifact root to resume into a new ETL segment.
+    ResumeCapture {
+        #[arg(long)]
+        artifact_root: PathBuf,
+    },
     /// Convenience monitored-installer capture: broad process-tree capture,
     /// portable scope filtering, and a generated collision-resistant log id.
     MonitorInstaller {
@@ -2130,6 +2140,9 @@ enum TraceCommand {
         /// Override the display name. Defaults to the installer file name.
         #[arg(long)]
         display_name: Option<String>,
+        /// Use an explicit artifact root so pause-capture/resume-capture can target this run.
+        #[arg(long)]
+        artifact_root: Option<PathBuf>,
         #[arg(long)]
         product_id: Option<String>,
         /// File roots excluded from converted records (exact or descendant).
@@ -2158,6 +2171,9 @@ enum TraceCommand {
         log_id: String,
         #[arg(long)]
         display_name: String,
+        /// Use an explicit artifact root so pause-capture/resume-capture can target this run.
+        #[arg(long)]
+        artifact_root: Option<PathBuf>,
         #[arg(long)]
         scope_root: Option<PathBuf>,
         #[arg(long)]
@@ -7632,6 +7648,7 @@ fn execute_vendor_uninstall_batch(
 struct TraceCaptureRunOptions {
     log_id: String,
     display_name: String,
+    artifact_root_override: Option<PathBuf>,
     scope_root: Option<PathBuf>,
     registry_scope: Vec<String>,
     broad_capture: bool,
@@ -7644,6 +7661,61 @@ struct TraceCaptureRunOptions {
     scope_to_installer: bool,
     use_elevated_worker: bool,
     installer: Vec<String>,
+}
+
+fn write_capture_control_request(
+    artifact_root: &std::path::Path,
+    action: &str,
+) -> anyhow::Result<()> {
+    let artifact_root = std::fs::canonicalize(artifact_root).map_err(|error| {
+        target_invalid(format!("capture artifact root cannot be resolved: {error}"))
+    })?;
+    if !artifact_root.is_dir() {
+        return Err(target_invalid("capture artifact root is not a directory"));
+    }
+    let state_path =
+        wcleaner_capture::capture_session_state_path(&artifact_root.join("capture.etl"));
+    let state_bytes = std::fs::read(&state_path).map_err(|error| {
+        target_invalid(format!(
+            "capture session state is unavailable; the capture may not have started or may already be finalized: {error}"
+        ))
+    })?;
+    let state: wcleaner_capture::CaptureSessionState = serde_json::from_slice(&state_bytes)
+        .map_err(|error| target_invalid(format!("capture session state is malformed: {error}")))?;
+    if state.schema_version != wcleaner_capture::CAPTURE_SESSION_STATE_SCHEMA_VERSION {
+        return Err(target_invalid(format!(
+            "capture session state schema {} is unsupported",
+            state.schema_version
+        )));
+    }
+    let expected = match action {
+        "pause" => wcleaner_capture::CaptureSessionStatus::Active,
+        "resume" => wcleaner_capture::CaptureSessionStatus::Paused,
+        _ => return Err(target_invalid("unsupported capture control action")),
+    };
+    if state.status != expected {
+        return Err(blocked_by_state(format!(
+            "cannot {action} capture while session state is {:?}",
+            state.status
+        )));
+    }
+    let control_path = artifact_root.join(wcleaner_capture::CAPTURE_CONTROL_FILE_NAME);
+    if control_path.exists() {
+        return Err(blocked_by_state(
+            "a capture control request is already pending; wait for the capture owner to consume it",
+        ));
+    }
+    atomic_write_file(&control_path, action).map_err(|error| {
+        operational_trace_error(format!("capture control request write failed: {error}"))
+    })?;
+    print_operation_output(&serde_json::json!({
+        "capture_control": action,
+        "artifact_root": artifact_root,
+        "session_name": state.session_name,
+        "asynchronous": true,
+        "note": "the capture owner polls this durable request while the installer runs; pause/resume is applied by that owner so ETL segment accounting remains exact",
+    }))?;
+    Ok(())
 }
 
 fn canonical_path_for_monitoring(path: &std::path::Path, label: &str) -> anyhow::Result<PathBuf> {
@@ -7770,6 +7842,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
     let TraceCaptureRunOptions {
         log_id,
         display_name,
+        artifact_root_override,
         scope_root,
         registry_scope,
         broad_capture,
@@ -7847,8 +7920,9 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
-    let artifact_root =
-        std::env::temp_dir().join(format!("wc-capture-{}-{unique}", std::process::id()));
+    let artifact_root = artifact_root_override.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("wc-capture-{}-{unique}", std::process::id()))
+    });
     std::fs::create_dir_all(&artifact_root).with_context(|| {
         format!(
             "failed to create capture artifact root {}",
@@ -12307,11 +12381,22 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&diff)?);
         }
         Command::Trace {
+            command: TraceCommand::PauseCapture { artifact_root },
+        } => {
+            write_capture_control_request(&artifact_root, "pause")?;
+        }
+        Command::Trace {
+            command: TraceCommand::ResumeCapture { artifact_root },
+        } => {
+            write_capture_control_request(&artifact_root, "resume")?;
+        }
+        Command::Trace {
             command:
                 TraceCommand::MonitorInstaller {
                     log_id,
                     display_name,
                     product_id,
+                    artifact_root,
                     exclude_file_root,
                     exclude_registry_root,
                     exclude_process_name,
@@ -12339,6 +12424,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             run_trace_capture(TraceCaptureRunOptions {
                 log_id,
                 display_name,
+                artifact_root_override: artifact_root,
                 scope_root: None,
                 registry_scope: Vec::new(),
                 broad_capture: true,
@@ -12358,6 +12444,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 TraceCommand::CaptureRun {
                     log_id,
                     display_name,
+                    artifact_root,
                     scope_root,
                     registry_scope,
                     broad_capture,
@@ -12375,6 +12462,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             run_trace_capture(TraceCaptureRunOptions {
                 log_id,
                 display_name,
+                artifact_root_override: artifact_root,
                 scope_root,
                 registry_scope,
                 broad_capture,

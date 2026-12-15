@@ -213,6 +213,30 @@ fn write_monitored_capture_bundle(
 /// ready for product-side validation/normalization. This function performs no
 /// product approval or trace-library work and treats all captured data as
 /// untrusted evidence.
+pub const CAPTURE_CONTROL_FILE_NAME: &str = "capture-control.request";
+
+fn process_capture_control_request(
+    artifact_root: &std::path::Path,
+    session: &mut CaptureSession,
+) -> Result<bool, CaptureError> {
+    let path = artifact_root.join(CAPTURE_CONTROL_FILE_NAME);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let request = std::fs::read_to_string(&path)?;
+    // Consume exactly one request before acting on it. A failing pause/resume
+    // must fail the capture honestly rather than being retried into repeated
+    // lifecycle mutations.
+    let _ = std::fs::remove_file(&path);
+    match request.trim() {
+        "pause" => session.pause().map(|_| true),
+        "resume" => session.resume().map(|_| true),
+        _ => Err(CaptureError::InvalidInput(
+            "capture control request is malformed; expected exactly pause or resume".into(),
+        )),
+    }
+}
+
 pub fn capture_monitored_installer(
     request: &MonitoredInstallerCaptureRequest,
 ) -> Result<MonitoredInstallerCaptureBundle, CaptureError> {
@@ -232,7 +256,7 @@ pub fn capture_monitored_installer(
         }
     }
     let pinned_artifact_root = PinnedArtifactDirectory::open(&request.artifact_root)?;
-    let session = CaptureSession::start(config)?;
+    let mut session = CaptureSession::start(config)?;
     let child = std::process::Command::new(&request.program)
         .args(&request.arguments)
         .spawn();
@@ -249,7 +273,15 @@ pub fn capture_monitored_installer(
     let mut child = child.map_err(|error| {
         CaptureError::InvalidInput(format!("monitored installer failed to launch: {error}"))
     })?;
-    let installer_exit_code = child.wait().ok().and_then(|status| status.code());
+    let installer_exit_code = loop {
+        process_capture_control_request(&request.artifact_root, &mut session)?;
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => break None,
+        }
+    };
+    process_capture_control_request(&request.artifact_root, &mut session)?;
     let recording = session.stop_and_parse()?;
 
     let registry_root = if request.broad_capture {
