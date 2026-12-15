@@ -18,7 +18,7 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build and x64-host smoke | Pass (compile/link plus WOW64 runtime smoke) | Rust 1.100.1 on Windows Server 2022 x64: x86 `cargo check` and `cargo build` pass for CLI/worker. `scripts/check_x86_wow64_smoke.ps1` verifies both outputs are I386 PE binaries, launches `wcleaner-cli.exe --help` successfully with exit 0, runs a read-only fixture-backed inventory-list workflow that emits the expected JSON entry, and confirms `wcleaner-elevated-worker.exe` reaches its argument validator with the expected usage error. `cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc` also passes under WOW64: 129 tests passed and one opt-in synthetic-process termination test remained ignored. Together these prove loader/entrypoint execution, core/domain behavior, Windows-adapter behavior, and basic CLI fixture processing under WOW64 on an x64 host; it is still not launch evidence on an actual 32-bit Windows OS. |
 | x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with two small upstream zgx patches; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
-| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop even passed the checked-tree harness when run on the current Server 2022 host. That is not Windows 7 runtime evidence: actual Win7 launch/API/graphics evidence is absent, and zgx's default D3D12 path cannot be assumed there because D3D12 is not a Windows 7 graphics platform. |
+| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop even passed the checked-tree harness when run on the current Server 2022 host. Import analysis then showed that CLI/worker loader compatibility is much easier than desktop compatibility: static CRT plus delay-loading the measured WinRT/COM imports removed those startup imports for CLI/worker in the prototype, while desktop still statically imports Win8/Win10 DPI, WinRT, DirectComposition, and DXGI 1.3 APIs. That is not Windows 7 runtime evidence: actual Win7 launch/API/graphics evidence is absent, and zgx's default D3D12-centric path cannot be assumed there. |
 | Legacy Windows 7/8/8.1 and Server matrix | Not yet measured | Requires resettable VM lab. No launch, runtime API, graphics, signing, or OS-SKU evidence exists yet. |
 
 
@@ -232,6 +232,45 @@ was not changed.
   host (not Windows 7), it passed the committed checked-tree keyboard/UIA/
   painted-pixel harness: 9/9 transitions, 1120x720, 96.96% fixture
   background, and 0.540% dark ink.
+- PE import analysis showed that the custom Win7 standard library is doing
+  real compatibility work: the normal current-target CLI statically imports
+  Windows-8-or-newer `GetSystemTimePreciseAsFileTime`, while the Win7-target
+  CLI does not. However the dynamically linked CRT probe still imports
+  `VCRUNTIME140.dll` and multiple `api-ms-win-crt-*` DLLs, which are not a
+  vanilla Windows 7 inbox runtime. Rebuilding the hello probe with
+  `-C target-feature=+crt-static` removed all UCRT/VCRUNTIME imports; its
+  remaining imports were only `KERNEL32.dll` and `ntdll.dll`.
+- The Win7-target CLI/worker import tables had three directly measured
+  startup-relevant imports before linker adaptation:
+  `RoGetActivationFactory` and `RoOriginateErrorW` from WinRT API sets
+  (minimum Windows 8) plus `CoIncrementMTAUsage` through a `combase.dll`
+  import shape whose availability on a target Win7 image must be verified.
+  These come from
+  the statically linked store-app inventory/windows-crate surface. Because
+  the Windows loader resolves ordinary imports before the entry point,
+  unused code paths do not make these imports safe on Windows 7.
+- A linker-only prototype then rebuilt CLI/worker with
+  `-C target-feature=+crt-static`, `delayimp.lib`, and `/DELAYLOAD` for
+  `combase.dll`, `api-ms-win-core-winrt-l1-1-0.dll`, and
+  `api-ms-win-core-winrt-error-l1-1-0.dll`. The final link passed in 42.01 s
+  after adding the required `delayimp.lib` (incremental after the first
+  missing-helper link failure, not a clean-build timing). In the resulting ordinary import
+  tables there were no UCRT, WinRT API-set, or `combase.dll` entries. On the
+  current host the CLI still exited 0 for `--help`, the worker reached its
+  usage-error path with exit 1, and `windows-apps list` exited 0 with a
+  29,579-byte JSON inventory, proving that the delayed WinRT path still
+  works when the host supports it. This is loader evidence only, not proof
+  of Windows 7 behavior or proof that every delayed COM path can work there.
+- Desktop is materially harder than CLI/worker. The Win7-target desktop
+  ordinary import table still contains `GetDpiForWindow` and
+  `GetSystemMetricsForDpi` (minimum Windows 10 version 1607),
+  `GetPointerType` and `DCompositionCreateDevice` (minimum Windows 8),
+  `CreateDXGIFactory2` (minimum Windows 8.1), `RoInitialize`,
+  `RoGetActivationFactory`, `RoOriginateErrorW`, and `CoIncrementMTAUsage`.
+  `user32.dll` cannot simply be delay-loaded as a whole because the desktop
+  also needs ordinary user32 imports at startup. Desktop therefore requires
+  zgx/winit/wgpu compatibility adaptation or feature isolation in addition
+  to the renderer problem.
 
 Interpretation for WC-03: Win7 is no longer correct to describe as "no
 compile evidence possible". Compile and link are technically feasible with a
@@ -245,6 +284,12 @@ problem because the default zgx GPU path is D3D12-centric and D3D12 is not a
 Windows 7 graphics platform; the experimental D3D11 path or another adapter
 would need real Win7 evidence. Compile-time success also does not prove that
 all statically imported or dynamically resolved APIs exist on Windows 7.
+The measured import split is nevertheless important: CLI/worker now have a
+small linker-level startup-compatibility prototype, while desktop legacy
+support requires real upstream/UI adapter work even before graphics runtime
+validation. Static CRT also shifts CRT security servicing from the operating
+system/redistributable into the application packaging and patch process, so
+it is a deliberate release decision rather than a free compatibility flag.
 
 ## Implications
 
