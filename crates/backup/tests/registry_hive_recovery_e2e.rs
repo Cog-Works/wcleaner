@@ -77,6 +77,10 @@ impl RegistryBackupIo for SyntheticRegistryStore {
         Some(self.account.clone())
     }
 
+    fn key_exists(&self, view: &RegistryView, key_path: &str) -> Result<bool, String> {
+        Ok(self.keys.contains_key(&Self::key_id(view, key_path)))
+    }
+
     fn snapshot_key(
         &self,
         view: &RegistryView,

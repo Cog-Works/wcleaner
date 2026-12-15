@@ -784,6 +784,37 @@ enum BackupCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
+    /// Read-only operation rollback plan. Repeat --backup-id or --item-key to
+    /// review a subset; omit both to review all incomplete recoverable backups.
+    RollbackPlan {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        backup_id: Vec<String>,
+        #[arg(long)]
+        item_key: Vec<String>,
+    },
+    /// Restore selected recoverable file/registry leftover backups for one operation.
+    /// Omit both --backup-id and --item-key to restore the remaining incomplete backup set. Vendor
+    /// uninstaller or package changes are reported but never rolled back.
+    Rollback {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        backup_id: Vec<String>,
+        #[arg(long)]
+        item_key: Vec<String>,
+        #[arg(long)]
+        confirm: bool,
+    },
     VerifyFile {
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -848,6 +879,16 @@ enum BackupCommand {
         database: PathBuf,
     },
     PurgeFile {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
+    PurgeCopy {
         #[arg(long)]
         vault: Option<PathBuf>,
         #[arg(long)]
@@ -1496,52 +1537,19 @@ fn select_automatic_cleanup_targets(
     Ok(selected)
 }
 
-fn collect_backup_id_strings(
-    value: &serde_json::Value,
-    ids: &mut std::collections::HashSet<String>,
-) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, child) in map {
-                if key.contains("backup_id")
-                    && let Some(id) = child.as_str()
-                {
-                    ids.insert(id.to_string());
-                }
-                collect_backup_id_strings(child, ids);
-            }
-        }
-        serde_json::Value::Array(children) => {
-            for child in children {
-                collect_backup_id_strings(child, ids);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn active_recovery_backup_ids(
     database: &std::path::Path,
-) -> Result<std::collections::HashSet<String>, anyhow::Error> {
-    let mut ids = std::collections::HashSet::new();
+) -> Result<std::collections::BTreeSet<String>, anyhow::Error> {
     if !database.exists() {
-        return Ok(ids);
+        return Ok(std::collections::BTreeSet::new());
     }
     let store = wcleaner_storage::ReadOnlyStore::open_existing(database)
         .map_err(|error| anyhow::anyhow!("active operation database unavailable: {error}"))?;
-    for (operation_id, _) in store.unfinished_operations()? {
-        if let Some(record) = store.operation_history_record(&operation_id)? {
-            for item in record.items {
-                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&item.payload_json) {
-                    collect_backup_id_strings(&payload, &mut ids);
-                }
-            }
-        }
-        if let Some(plan) = store.operation_plan(&operation_id)? {
-            collect_backup_id_strings(&serde_json::to_value(plan)?, &mut ids);
-        }
-    }
-    Ok(ids)
+    Ok(
+        wcleaner_backup::manager::active_recovery_backup_ids(&store)?
+            .into_iter()
+            .collect(),
+    )
 }
 
 fn infer_junk_account_scope(roots: &[PathBuf]) -> wcleaner_core::AccountScope {
@@ -4512,6 +4520,68 @@ fn target_invalid(message: impl Into<String>) -> anyhow::Error {
 
 fn blocked_by_state(message: impl Into<String>) -> anyhow::Error {
     cli_exit_error(EXIT_BLOCKED_BY_STATE, message)
+}
+
+fn resolve_operation_rollback_selection(
+    database: &std::path::Path,
+    vault: &std::path::Path,
+    operation_id: &str,
+    backup_ids: &[String],
+    item_keys: &[String],
+) -> Result<Option<Vec<String>>, anyhow::Error> {
+    if backup_ids.is_empty() && item_keys.is_empty() {
+        return Ok(None);
+    }
+    let store = wcleaner_storage::ReadOnlyStore::open_existing(database)
+        .map_err(|error| target_invalid(error.to_string()))?;
+    let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+    let preview = wcleaner_backup::manager::inspect_operation_rollback(
+        &store,
+        vault,
+        operation_id,
+        None,
+        &registry_io,
+    )
+    .map_err(backup_manager_cli_error)?;
+    let mut selected = std::collections::BTreeSet::new();
+    for backup_id in backup_ids {
+        if !preview
+            .backups
+            .iter()
+            .any(|backup| &backup.backup_id == backup_id)
+        {
+            return Err(target_invalid(format!(
+                "rollback backup selection is unknown for operation {operation_id}: {backup_id}"
+            )));
+        }
+        selected.insert(backup_id.clone());
+    }
+    for item_key in item_keys {
+        let matches = preview
+            .backups
+            .iter()
+            .filter(|backup| backup.item_key.as_deref() == Some(item_key.as_str()))
+            .map(|backup| backup.backup_id.clone())
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(target_invalid(format!(
+                "rollback item selection is unknown or ambiguous for operation {operation_id}: {item_key}"
+            )));
+        }
+        selected.extend(matches);
+    }
+    Ok(Some(selected.into_iter().collect()))
+}
+
+fn backup_manager_cli_error(error: wcleaner_backup::manager::BackupManagerError) -> anyhow::Error {
+    let message = error.to_string();
+    match error {
+        wcleaner_backup::manager::BackupManagerError::MissingOperation(_)
+        | wcleaner_backup::manager::BackupManagerError::UnknownBackupSelection { .. } => {
+            target_invalid(message)
+        }
+        other => anyhow::Error::new(other),
+    }
 }
 
 fn restore_point_execution_error(error: wcleaner_engine::EngineError) -> anyhow::Error {
@@ -12060,8 +12130,17 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
         Command::Backup {
             command: BackupCommand::StorageInfo { vault },
         } => {
+            let vault_source = if vault.is_some() {
+                "cli_argument"
+            } else if std::env::var_os("WCLEANER_BACKUP_VAULT").is_some() {
+                "environment_override"
+            } else {
+                "fixed_programdata_default"
+            };
             let vault = resolve_backup_vault(vault)?;
             let files = wcleaner_backup::list_file_backups(&vault)?;
+            let (file_copies, corrupt_file_copies) =
+                wcleaner_backup::list_file_copy_backups(&vault)?;
             let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
             let hives = wcleaner_backup::registry::list_registry_hive_backups(&vault)?;
             let mut vault_bytes = 0u64;
@@ -12081,12 +12160,24 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "read_only": true,
                     "file_backup_count": files.backups.len(),
                     "corrupt_file_backup_count": files.corrupt_backup_ids.len(),
+                    "file_copy_backup_count": file_copies.len(),
+                    "corrupt_file_copy_backup_count": corrupt_file_copies.len(),
                     "registry_backup_count": registry.backups.len(),
                     "corrupt_registry_backup_count": registry.corrupt_backup_ids.len(),
                     "registry_hive_backup_count": hives.backups.len(),
                     "corrupt_registry_hive_backup_count": hives.corrupt_backup_ids.len(),
                     "vault_file_bytes": vault_bytes,
                     "configuration_environment_variable": "WCLEANER_BACKUP_VAULT",
+                    "vault_source": vault_source,
+                    "storage_settings": {
+                        "file_backups": "verified_vault_backup_is_the_default_for_recoverable_cleanup",
+                        "recycle_bin_fallback": "best_effort_only_when_vault_cannot_preserve_metadata",
+                        "automatic_retention_enabled": false,
+                        "automatic_retention_days": null,
+                        "manual_retention_command": "backup purge-older-than --days <days> --confirm",
+                        "active_recovery_sets_survive_expiry": true,
+                        "editable_storage_settings_ui": false,
+                    },
                 }))?
             );
         }
@@ -12112,6 +12203,15 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let files = wcleaner_backup::list_file_backups(&vault)?;
             let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
             let hives = wcleaner_backup::registry::list_registry_hive_backups(&vault)?;
+            let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+            let rollback = wcleaner_backup::manager::inspect_operation_rollback(
+                &store,
+                &vault,
+                &operation_id,
+                None,
+                &registry_io,
+            )
+            .map_err(backup_manager_cli_error)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -12119,6 +12219,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "file_backups": files.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
                     "registry_backups": registry.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
                     "registry_hive_backups": hives.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
+                    "rollback": rollback,
                     "vendor_changes_reversible": false,
                     "read_only": true,
                 }))?
@@ -12154,14 +12255,103 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "active_recovery_backup_ids": active_backup_ids,
                     "recovery_guidance": [
                         "Use `recover plan --operation-id <id>` for read-only recovery review.",
+                        "Use `backup rollback-plan --operation-id <id>` for read-only leftover rollback review after cleanup finishes or before deciding against resume.",
                         "Use `recover resume --operation-id <id> --approve` only after reviewing the plan and machine state.",
                         "Use `backup verify-hives --backup-id <id>` before offline WinRE hive recovery; see docs/registry-backup.md.",
-                        "Backups referenced by unfinished operations are protected from manual and age-based purge.",
+                        "Backups referenced by unfinished operations or unresolved rollback recovery are protected from manual and age-based purge.",
                         "Restoring leftover backups does not reinstall or undo a vendor uninstaller."
                     ],
                     "read_only": true,
                 }))?
             );
+        }
+        Command::Backup {
+            command:
+                BackupCommand::RollbackPlan {
+                    vault,
+                    database,
+                    operation_id,
+                    backup_id,
+                    item_key,
+                },
+        } => {
+            let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
+                .map_err(|error| target_invalid(error.to_string()))?;
+            let vault = resolve_backup_vault(vault)?;
+            let resolved_selection = resolve_operation_rollback_selection(
+                &database,
+                &vault,
+                &operation_id,
+                &backup_id,
+                &item_key,
+            )?;
+            let selection = resolved_selection.as_deref();
+            let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+            let preview = wcleaner_backup::manager::inspect_operation_rollback(
+                &store,
+                &vault,
+                &operation_id,
+                selection,
+                &registry_io,
+            )
+            .map_err(backup_manager_cli_error)?;
+            println!("{}", serde_json::to_string_pretty(&preview)?);
+        }
+        Command::Backup {
+            command:
+                BackupCommand::Rollback {
+                    vault,
+                    database,
+                    operation_id,
+                    backup_id,
+                    item_key,
+                    confirm,
+                },
+        } => {
+            if !confirm {
+                return Err(approval_required(
+                    "operation rollback requires --confirm after reviewing `backup rollback-plan`",
+                ));
+            }
+            if !database.is_file() {
+                return Err(target_invalid(format!(
+                    "operation history database is missing: {}",
+                    database.display()
+                )));
+            }
+            let vault = resolve_backup_vault(vault)?;
+            let resolved_selection = resolve_operation_rollback_selection(
+                &database,
+                &vault,
+                &operation_id,
+                &backup_id,
+                &item_key,
+            )?;
+            let selection = resolved_selection.as_deref();
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let mut registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+            let report = wcleaner_backup::manager::execute_operation_rollback(
+                &mut store,
+                &vault,
+                &operation_id,
+                selection,
+                Some(&wcleaner_windows::WindowsSecurityMetadataIo),
+                &mut registry_io,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs(),
+            )
+            .map_err(backup_manager_cli_error)?;
+            let error_count = report.errors.len();
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if error_count > 0 {
+                return Err(cli_exit_error(
+                    EXIT_OPERATIONAL_FAILURE,
+                    format!(
+                        "operation rollback stopped after {error_count} backup error(s); remaining backups were not overwritten"
+                    ),
+                ));
+            }
         }
         Command::Backup {
             command: BackupCommand::VerifyFile { vault, backup_id },
@@ -12288,74 +12478,14 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            let cutoff = now.saturating_sub(days.saturating_mul(86_400));
             let active_backup_ids = active_recovery_backup_ids(&database)?;
-            let files = wcleaner_backup::list_file_backups(&vault)?;
-            let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
-            let hives = wcleaner_backup::registry::list_registry_hive_backups(&vault)?;
-            let mut protected_files = Vec::new();
-            let mut protected_registry = Vec::new();
-            let mut protected_hives = Vec::new();
-            let mut purged_files = Vec::new();
-            for backup in files
-                .backups
-                .iter()
-                .filter(|backup| backup.created_epoch_seconds < cutoff)
-            {
-                if active_backup_ids.contains(&backup.backup_id) {
-                    protected_files.push(backup.backup_id.clone());
-                } else if wcleaner_backup::purge_file_backup(&vault, &backup.backup_id)? {
-                    purged_files.push(backup.backup_id.clone());
-                }
-            }
-            let mut purged_registry = Vec::new();
-            for backup in registry
-                .backups
-                .iter()
-                .filter(|backup| backup.created_epoch_seconds < cutoff)
-            {
-                if active_backup_ids.contains(&backup.backup_id) {
-                    protected_registry.push(backup.backup_id.clone());
-                } else if wcleaner_backup::registry::purge_registry_backup(
-                    &vault,
-                    &backup.backup_id,
-                )? {
-                    purged_registry.push(backup.backup_id.clone());
-                }
-            }
-            let mut purged_hives = Vec::new();
-            for backup in hives
-                .backups
-                .iter()
-                .filter(|backup| backup.created_epoch_seconds < cutoff)
-            {
-                if active_backup_ids.contains(&backup.backup_id) {
-                    protected_hives.push(backup.backup_id.clone());
-                } else if wcleaner_backup::registry::purge_registry_hive_backup(
-                    &vault,
-                    &backup.backup_id,
-                )? {
-                    purged_hives.push(backup.backup_id.clone());
-                }
-            }
-            protected_files.sort();
-            protected_registry.sort();
-            protected_hives.sort();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "cutoff_epoch_seconds": cutoff,
-                    "purged_files": purged_files,
-                    "purged_registry": purged_registry,
-                    "purged_registry_hives": purged_hives,
-                    "active_file_backup_ids_retained": protected_files,
-                    "active_registry_backup_ids_retained": protected_registry,
-                    "active_registry_hive_backup_ids_retained": protected_hives,
-                    "corrupt_file_backup_ids_retained": files.corrupt_backup_ids,
-                    "corrupt_registry_backup_ids_retained": registry.corrupt_backup_ids,
-                    "corrupt_registry_hive_backup_ids_retained": hives.corrupt_backup_ids,
-                }))?
-            );
+            let report = wcleaner_backup::manager::purge_backups_older_than(
+                &vault,
+                days,
+                now,
+                &active_backup_ids,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Backup {
             command:
@@ -12371,11 +12501,34 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
-                    "backup is referenced by an unfinished operation; purge refused",
+                    "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
                 ));
             }
             let vault = resolve_backup_vault(vault)?;
             let purged = wcleaner_backup::purge_file_backup(&vault, &backup_id)?;
+            println!("{}", serde_json::to_string_pretty(&purged)?);
+        }
+        Command::Backup {
+            command:
+                BackupCommand::PurgeCopy {
+                    vault,
+                    backup_id,
+                    confirm,
+                    database,
+                },
+        } => {
+            if !confirm {
+                return Err(approval_required(
+                    "purging a copy-only backup requires --confirm",
+                ));
+            }
+            if active_recovery_backup_ids(&database)?.contains(&backup_id) {
+                return Err(blocked_by_state(
+                    "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
+                ));
+            }
+            let vault = resolve_backup_vault(vault)?;
+            let purged = wcleaner_backup::purge_file_copy_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&purged)?);
         }
         Command::Backup {
@@ -12392,7 +12545,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
-                    "backup is referenced by an unfinished operation; purge refused",
+                    "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
                 ));
             }
             let vault = resolve_backup_vault(vault)?;
@@ -12413,7 +12566,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
-                    "backup is referenced by an unfinished operation; purge refused",
+                    "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
                 ));
             }
             let vault = resolve_backup_vault(vault)?;

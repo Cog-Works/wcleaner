@@ -83,6 +83,7 @@ pub trait RegistryBackupIo {
     fn account_identity(&self) -> Option<String> {
         None
     }
+    fn key_exists(&self, view: &RegistryView, key_path: &str) -> Result<bool, String>;
     fn snapshot_key(
         &self,
         view: &RegistryView,
@@ -364,6 +365,18 @@ pub fn verify_registry_backup(
         return Err(RegistryBackupError::CorruptBackup);
     }
     Ok(manifest)
+}
+
+pub fn read_registry_backup(
+    vault: &Path,
+    backup_id: &str,
+) -> Result<(RegistryBackupManifest, RegistryKeySnapshot), RegistryBackupError> {
+    validate_backup_id(backup_id).map_err(|_| RegistryBackupError::InvalidBackupId)?;
+    let (manifest, snapshot) = verify_registry_backup_at(&registry_backup_root(vault, backup_id))?;
+    if manifest.backup_id != backup_id {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    Ok((manifest, snapshot))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -1127,6 +1140,10 @@ mod tests {
     impl RegistryBackupIo for MemoryRegistry {
         fn machine_fingerprint(&self) -> String {
             self.fingerprint.clone()
+        }
+
+        fn key_exists(&self, _view: &RegistryView, _key_path: &str) -> Result<bool, String> {
+            Ok(true)
         }
 
         fn snapshot_key(

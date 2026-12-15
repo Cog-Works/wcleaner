@@ -3978,6 +3978,14 @@ impl wcleaner_backup::registry::RegistryBackupIo for WindowsRegistryBackupIo {
         Some(windows_account_identity())
     }
 
+    fn key_exists(&self, view: &RegistryView, key_path: &str) -> Result<bool, String> {
+        match open_registry_path_raw(view, key_path, false) {
+            Ok(_) => Ok(true),
+            Err(error) if registry_error_is_not_found(&error) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn snapshot_key(
         &self,
         view: &RegistryView,

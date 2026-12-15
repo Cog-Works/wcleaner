@@ -45,6 +45,13 @@ impl RegistryBackupIo for Registry {
     fn machine_fingerprint(&self) -> String {
         "disposable".into()
     }
+    fn account_identity(&self) -> Option<String> {
+        Some("fixture-user".into())
+    }
+    fn key_exists(&self, _: &RegistryView, path: &str) -> Result<bool, String> {
+        assert_eq!(path, KEY);
+        Ok(!self.removed.get())
+    }
     fn snapshot_key(&self, view: &RegistryView, path: &str) -> Result<RegistryKeySnapshot, String> {
         assert_eq!(path, KEY);
         assert!(!self.removed.get());
@@ -498,4 +505,86 @@ fn low_disk_before_registry_backup_stops_before_registry_mutation() {
         let name = entry.unwrap().file_name();
         assert!(!name.to_string_lossy().starts_with(".registry-staging"));
     }
+}
+
+#[test]
+fn backup_manager_restores_subset_then_remainder_after_engine_restart() {
+    let mut f = Fixture::new();
+    let mut store = f.store();
+    let report = f
+        .execution(100)
+        .run(&mut store, false, || false, |i| f.apply(i, true))
+        .unwrap();
+    assert_eq!(report.completed_items, 4);
+    assert!(f.registry.removed.get());
+    for name in ["a", "b", "c"] {
+        assert!(!f.dir.path().join("app").join(name).exists());
+    }
+    f.check("keep", "keep");
+    drop(store);
+
+    let vault = f.dir.path().join("vault");
+    let database = f.dir.path().join("journal.db");
+    let readonly = wcleaner_storage::ReadOnlyStore::open_existing(&database).unwrap();
+    let plan = wcleaner_backup::manager::inspect_operation_rollback(
+        &readonly,
+        &vault,
+        "review",
+        None,
+        &f.registry,
+    )
+    .unwrap();
+    assert_eq!(plan.backups.len(), 4);
+    assert_eq!(plan.pending_backup_ids.len(), 4);
+    assert!(plan.vendor_changes.is_empty());
+    assert!(plan.vendor_reinstall_limit.contains("does not reinstall"));
+    let file_backup_id = plan
+        .backups
+        .iter()
+        .find(|backup| {
+            backup.kind == wcleaner_backup::manager::RollbackBackupKind::File
+                && (backup.source.ends_with("\\a") || backup.source.ends_with("/a"))
+        })
+        .unwrap()
+        .backup_id
+        .clone();
+    drop(readonly);
+
+    {
+        let mut store = f.store();
+        let restored = wcleaner_backup::manager::execute_operation_rollback(
+            &mut store,
+            &vault,
+            "review",
+            Some(std::slice::from_ref(&file_backup_id)),
+            None,
+            &mut f.registry,
+            300,
+        )
+        .unwrap();
+        assert_eq!(restored.restored_backup_ids, vec![file_backup_id]);
+        assert!(!restored.rollback_complete);
+    }
+    f.check("a", "a");
+    assert!(!f.dir.path().join("app").join("b").exists());
+    assert!(f.registry.removed.get());
+
+    let mut store = f.store();
+    let restored = wcleaner_backup::manager::execute_operation_rollback(
+        &mut store,
+        &vault,
+        "review",
+        None,
+        None,
+        &mut f.registry,
+        400,
+    )
+    .unwrap();
+    assert_eq!(restored.restored_backup_ids.len(), 3);
+    assert!(restored.rollback_complete);
+    assert!(restored.errors.is_empty());
+    for name in ["a", "b", "c", "keep"] {
+        f.check(name, name);
+    }
+    assert!(!f.registry.removed.get());
 }

@@ -87,6 +87,21 @@ const EN: &[(&str, &str)] = &[
     ),
     ("action.clean", "Clean"),
     ("action.restore", "Restore"),
+    ("action.restore-item", "Restore item"),
+    ("action.confirm-item-restore", "Confirm item restore"),
+    ("action.restore-operation", "Restore operation"),
+    (
+        "action.confirm-operation-restore",
+        "Confirm operation restore",
+    ),
+    (
+        "backup.restoring-operation",
+        "Restoring remaining backups for operation {}...",
+    ),
+    (
+        "backups.rollback-note",
+        "Item restore is selective; operation restore processes the incomplete remainder. Changed current files or registry values are reported as conflicts and are not overwritten. Vendor uninstall/package changes require separate reinstall.",
+    ),
     ("action.uninstall", "Uninstall"),
     ("autoruns.startup-entries", "Startup entries"),
     ("autoruns.services", "Services"),
@@ -437,6 +452,24 @@ const DE: &[(&str, &str)] = &[
     ),
     ("action.clean", "Bereinigen"),
     ("action.restore", "Wiederherstellen"),
+    ("action.restore-item", "Element wiederherstellen"),
+    (
+        "action.confirm-item-restore",
+        "Elementwiederherstellung bestätigen",
+    ),
+    ("action.restore-operation", "Vorgang wiederherstellen"),
+    (
+        "action.confirm-operation-restore",
+        "Vorgangswiederherstellung bestätigen",
+    ),
+    (
+        "backup.restoring-operation",
+        "Verbleibende Sicherungen für Vorgang {} werden wiederhergestellt...",
+    ),
+    (
+        "backups.rollback-note",
+        "Die Elementwiederherstellung ist selektiv; die Vorgangswiederherstellung verarbeitet den unvollständigen Rest. Geänderte aktuelle Dateien oder Registrierungswerte werden als Konflikte gemeldet und nicht überschrieben. Deinstallations-/Paketänderungen des Herstellers erfordern eine separate Neuinstallation.",
+    ),
     ("action.uninstall", "Deinstallieren"),
     ("autoruns.startup-entries", "Autostart-Einträge"),
     ("autoruns.services", "Dienste"),

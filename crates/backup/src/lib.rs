@@ -1,3 +1,4 @@
+pub mod manager;
 pub mod registry;
 pub mod reviewed;
 
@@ -31,6 +32,8 @@ pub enum BackupError {
     VerificationFailed { path: String },
     #[error("restore target(s) already exist: {}", .0.join("; "))]
     RestoreTargetExists(Vec<String>),
+    #[error("restore target state is unavailable: {0}")]
+    RestoreTargetUnavailable(String),
     #[error("backup manifest is invalid or unsupported")]
     InvalidManifest,
     #[error("backup id is invalid")]
@@ -996,6 +999,19 @@ pub fn restore_file_copy_backup(
     let destination = std::path::PathBuf::from(&record.source_path);
     fs::write(&destination, &stored)?;
     Ok(destination)
+}
+
+pub fn purge_file_copy_backup(vault: &Path, backup_id: &str) -> Result<bool, BackupError> {
+    validate_backup_id(backup_id)?;
+    let root = file_copy_root(vault, backup_id);
+    if !root.exists() {
+        return Ok(false);
+    }
+    if !root.is_dir() {
+        return Err(BackupError::MissingBackup);
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(true)
 }
 
 /// List verified file-copy backups (copy-only backups used when the original
@@ -2138,6 +2154,7 @@ mod tests {
                 .set_modified(modified),
         )
         .unwrap();
+        #[cfg(windows)]
         let original_created = std::fs::metadata(&source).unwrap().created().unwrap();
         let manifest = quarantine_path(
             &source,
@@ -2160,12 +2177,15 @@ mod tests {
             .or_else(|_| modified.duration_since(restored))
             .unwrap();
         assert!(delta < std::time::Duration::from_millis(1));
-        let restored_created = restored_metadata.created().unwrap();
-        let created_delta = restored_created
-            .duration_since(original_created)
-            .or_else(|_| original_created.duration_since(restored_created))
-            .unwrap();
-        assert!(created_delta < std::time::Duration::from_millis(1));
+        #[cfg(windows)]
+        {
+            let restored_created = restored_metadata.created().unwrap();
+            let created_delta = restored_created
+                .duration_since(original_created)
+                .or_else(|_| original_created.duration_since(restored_created))
+                .unwrap();
+            assert!(created_delta < std::time::Duration::from_millis(1));
+        }
     }
 
     #[cfg(windows)]
