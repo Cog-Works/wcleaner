@@ -2684,6 +2684,8 @@ enum UninstallCommand {
         forced_msi: bool,
         #[arg(long)]
         prefer_quiet: bool,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
     Plan {
         #[arg(long)]
@@ -8890,8 +8892,6 @@ fn vendor_item_outcome(item: &wcleaner_storage::OperationItemRecord) -> serde_js
         || error.contains("exit code 1223");
     let outcome = if vendor_cancelled || item.state == "skipped" {
         "cancelled"
-    } else if item.state == "failed" {
-        "failed"
     } else {
         vendor_payload_value(&payload, "outcome")
             .and_then(serde_json::Value::as_str)
@@ -11427,9 +11427,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     stable_id,
                     forced_msi,
                     prefer_quiet,
+                    inventory_fixture,
                 },
         } => {
-            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let entries = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?;
             let selected =
                 resolve_vendor_batch_entries(&entries, &stable_id, forced_msi, prefer_quiet)?;
             let items = selected
@@ -11989,7 +11990,12 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     None => "no registered uninstall command".to_string(),
                 }
             };
-            let (msi_installations, inspection_error) = match entry.product_id.as_deref() {
+            let (
+                msi_installations,
+                msi_context_enumeration_complete,
+                msi_context_enumeration_issues,
+                inspection_error,
+            ) = match entry.product_id.as_deref() {
                 Some(product_id) => {
                     let inspection = if let Some(document) = fixture_document.as_ref() {
                         wcleaner_windows::inspect_msi_product_installations_from_fixture(
@@ -11999,16 +12005,36 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         wcleaner_windows::inspect_msi_product_installations(product_id)
                     };
                     match inspection {
-                        Ok(installations) => (installations, None),
-                        Err(error) => (Vec::new(), Some(error.to_string())),
+                        Ok(inspection) => (
+                            inspection.installations,
+                            inspection.enumeration_complete,
+                            inspection.enumeration_issues,
+                            None,
+                        ),
+                        Err(error) => (Vec::new(), false, Vec::new(), Some(error.to_string())),
                     }
                 }
                 None => (
+                    Vec::new(),
+                    false,
                     Vec::new(),
                     Some("no MSI product code is registered".to_string()),
                 ),
             };
             let registration_count = msi_installations.len();
+            let exact_context_resolution =
+                inspection_error.is_none() && msi_context_enumeration_complete;
+            let current_user_sid = fixture_document
+                .as_ref()
+                .and_then(|document| document.execution_user_sid.clone())
+                .or_else(wcleaner_windows::current_user_sid);
+            let foreign_user_context = registration_count == 1
+                && msi_installations.first().is_some_and(|installation| {
+                    !wcleaner_windows::msi_installation_matches_execution_user(
+                        installation,
+                        current_user_sid.as_deref(),
+                    )
+                });
             let missing_cached_packages = msi_installations
                 .iter()
                 .filter(|installation| installation.local_package_exists == Some(false))
@@ -12020,16 +12046,22 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let repair_supported = metadata.no_repair != Some(true)
                 && entry.kind == wcleaner_core::InstallKind::Msi
                 && entry.product_id.is_some()
-                && registration_count == 1;
+                && exact_context_resolution
+                && registration_count == 1
+                && !foreign_user_context;
             let repair_reason = if metadata.no_repair == Some(true)
                 || entry.kind != wcleaner_core::InstallKind::Msi
                 || entry.product_id.is_none()
             {
                 repair_base_reason
+            } else if !exact_context_resolution {
+                "Windows Installer context resolution is incomplete; exact machine/user repair availability cannot be trusted"
             } else if registration_count == 0 {
                 "MSI product code is not enumerated in an install context; repair cannot be trusted as available"
             } else if registration_count > 1 {
                 "multiple install contexts carry this product; product-code repair is ambiguous without exact context resolution"
+            } else if foreign_user_context {
+                "the only enumerated install context belongs to a different user; exact context-specific repair execution is required"
             } else if missing_cached_packages > 0 {
                 "MSI product-code repair path is available, but cached installer evidence is missing; original vendor media may be required"
             } else if unknown_cached_packages > 0 {
@@ -12039,13 +12071,30 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             };
             let forced_msi_supported = entry.kind == wcleaner_core::InstallKind::Msi
                 && entry.product_id.is_some()
-                && registration_count == 1;
+                && exact_context_resolution
+                && registration_count == 1
+                && !foreign_user_context;
             let forced_msi_reason = if forced_msi_supported && missing_cached_packages > 0 {
                 "typed non-interactive recovery path is available after explicit approval, but missing cached-installer evidence means removal may require original vendor media or fail with package evidence"
             } else if forced_msi_supported && unknown_cached_packages > 0 {
                 "typed non-interactive recovery path is available after explicit approval, but cached installer evidence is unavailable or unreadable"
             } else if forced_msi_supported {
                 "typed non-interactive recovery path is available after explicit approval"
+            } else if entry.kind == wcleaner_core::InstallKind::Msi
+                && entry.product_id.is_some()
+                && inspection_error.is_some()
+            {
+                "MSI product context inspection failed; exact context-specific execution is required before removal"
+            } else if entry.kind == wcleaner_core::InstallKind::Msi
+                && entry.product_id.is_some()
+                && !msi_context_enumeration_complete
+            {
+                "Windows Installer context enumeration is incomplete; exact machine/user context resolution is required before removal"
+            } else if entry.kind == wcleaner_core::InstallKind::Msi
+                && entry.product_id.is_some()
+                && foreign_user_context
+            {
+                "the only enumerated install context belongs to a different user; exact context-specific execution is required before removal"
             } else if entry.kind == wcleaner_core::InstallKind::Msi
                 && entry.product_id.is_some()
                 && registration_count > 1
@@ -12062,7 +12111,15 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "refresh inventory and resolve a valid machine/user MSI product context before maintenance".to_string(),
                 );
             }
-            if registration_count == 0 && entry.kind == wcleaner_core::InstallKind::Msi {
+            if !msi_context_enumeration_complete && inspection_error.is_none() {
+                recovery_options.push(
+                    "Windows Installer context enumeration is incomplete; retry with sufficient privilege for cross-user evidence or service the exact owning user context instead of guessing".to_string(),
+                );
+            }
+            if exact_context_resolution
+                && registration_count == 0
+                && entry.kind == wcleaner_core::InstallKind::Msi
+            {
                 recovery_options.push(
                     "the product is not enumerated in an install context; forced msiexec removal is likely to fail with product-not-installed evidence rather than success".to_string(),
                 );
@@ -12070,6 +12127,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             if registration_count > 1 {
                 recovery_options.push(
                     "multiple install contexts carry this product; resolve the exact machine/owning-user context instead of guessing".to_string(),
+                );
+            }
+            if exact_context_resolution && foreign_user_context {
+                recovery_options.push(
+                    "the product resolves to a different user's install context; use a vendor-supported path in that user's context instead of guessing".to_string(),
                 );
             }
             if missing_cached_packages > 0 {
@@ -12087,6 +12149,15 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "use the supported vendor change/repair path first; use forced scan/removal only after explicit review and backup".to_string(),
                 );
             }
+            let forced_msi_invocation = if forced_msi_supported {
+                wcleaner_windows::resolve_forced_msi_uninstall_invocation(
+                    &entries,
+                    &entry.stable_id,
+                )
+                .ok()
+            } else {
+                None
+            };
             print_operation_output(&serde_json::json!({
                 "stable_id": stable_id,
                 "display_name": entry.display_name,
@@ -12098,7 +12169,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "evidence_source": if fixture_evidence { "discovery_fixture" } else { "live_windows_installer" },
                 "msi_installations": msi_installations,
                 "msi_registration_count": registration_count,
+                "msi_context_enumeration_complete": msi_context_enumeration_complete,
+                "msi_context_enumeration_issues": msi_context_enumeration_issues,
+                "exact_context_resolution": exact_context_resolution,
                 "multiple_install_contexts": registration_count > 1,
+                "foreign_user_context": foreign_user_context,
                 "missing_cached_packages": missing_cached_packages,
                 "unknown_cached_packages": unknown_cached_packages,
                 "inspection_error": inspection_error,
@@ -12121,6 +12196,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "forced_msi_removal": {
                         "supported": forced_msi_supported,
                         "reason": forced_msi_reason,
+                        "invocation": forced_msi_invocation,
                         "non_interactive": true,
                         "norestart": true,
                         "shared_component_handling": "deferred to Windows Installer; WCleaner does not directly delete MSI component files in this path",

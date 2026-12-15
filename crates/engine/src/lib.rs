@@ -387,7 +387,7 @@ fn observed_vendor_uninstall_failure(result: &serde_json::Value) -> Option<serde
         let recognized_success = matches!(
             outcome_value,
             Some("completed" | "success" | "reboot_required")
-        ) || (success == Some(true) && outcome_value.is_none());
+        );
         if !recognized_success {
             return Some(unknown_vendor_uninstall_failure(
                 exit_code,

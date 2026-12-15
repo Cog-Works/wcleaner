@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use wcleaner_core::RegistryView;
 use wcleaner_windows::{
-    DesktopInstallDiscoveryFixture, DesktopInstallSourceRecord, MsiInstallContext,
+    DesktopInstallDiscoveryFixture, DesktopInstallSourceRecord, MsiEnumerationIssue,
+    MsiEnumerationUserScope, MsiInstallContext,
 };
 
 const MACHINE_PRODUCT: &str = "{11111111-1111-4111-8111-111111111111}";
@@ -307,6 +308,41 @@ fn machine_msi_fixture_records(
             owner_sid: None,
             display_name: display_name.into(),
             version: Some(version.into()),
+            publisher: Some("WCleaner Fixture Publisher".into()),
+            install_location: Some(install_location.display().to_string()),
+            local_package: Some(local_package.display().to_string()),
+        },
+    ]
+}
+
+fn user_msi_fixture_records(
+    product_id: &str,
+    display_name: &str,
+    install_location: &Path,
+    local_package: &Path,
+    owner_sid: &str,
+) -> Vec<DesktopInstallSourceRecord> {
+    vec![
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key: uninstall_key("HKCU", product_id),
+            registry_view: RegistryView::X64,
+            display_name: display_name.into(),
+            version: Some("1.0.0".into()),
+            publisher: Some("WCleaner Fixture Publisher".into()),
+            install_location: Some(install_location.display().to_string()),
+            uninstall_command: Some(format!("msiexec.exe /x{product_id}")),
+            quiet_uninstall_command: None,
+            product_id: Some(product_id.into()),
+            owner_sid: Some(owner_sid.into()),
+            size_bytes: Some(1024 * 1024),
+            system_component: false,
+        },
+        DesktopInstallSourceRecord::MsiProduct {
+            product_id: product_id.into(),
+            context: MsiInstallContext::UserUnmanaged,
+            owner_sid: Some(owner_sid.into()),
+            display_name: display_name.into(),
+            version: Some("1.0.0".into()),
             publisher: Some("WCleaner Fixture Publisher".into()),
             install_location: Some(install_location.display().to_string()),
             local_package: Some(local_package.display().to_string()),
@@ -935,6 +971,245 @@ fn cli_msi_maintenance_separates_side_by_side_product_versions() {
 }
 
 #[test]
+fn cli_msi_maintenance_marks_foreign_user_context_unsupported() {
+    let temp = tempfile::tempdir().unwrap();
+    let product = "{DDDDDDDD-DDDD-4DDD-8DDD-DDDDDDDDDDDD}";
+    let display_name = "WCleaner Foreign User MSI Fixture";
+    let install_location = temp.path().join("foreign-user-install");
+    std::fs::create_dir_all(&install_location).unwrap();
+    let cached_package = temp.path().join("foreign-user-cache.msi");
+    std::fs::write(&cached_package, "synthetic cached installer evidence").unwrap();
+    let mut document = DesktopInstallDiscoveryFixture::new(user_msi_fixture_records(
+        product,
+        display_name,
+        &install_location,
+        &cached_package,
+        USER_A_SID,
+    ));
+    document.execution_user_sid = Some(USER_B_SID.into());
+    let fixture = write_fixture(&temp, &document);
+    let entries = cli_json(&[
+        "inventory",
+        "list",
+        "--format",
+        "json",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    let stable_id = entries.as_array().unwrap()[0]["stable_id"]
+        .as_str()
+        .unwrap();
+
+    let operation = cli_json(&[
+        "inventory",
+        "maintenance",
+        "--stable-id",
+        stable_id,
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+
+    assert_eq!(operation["msi_registration_count"].as_u64(), Some(1));
+    assert_eq!(operation["foreign_user_context"].as_bool(), Some(true));
+    assert_eq!(
+        operation["actions"]["repair"]["supported"].as_bool(),
+        Some(false)
+    );
+    assert!(
+        operation["actions"]["repair"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("different user")),
+        "foreign-user repair reason is unclear: {operation}"
+    );
+    assert_eq!(
+        operation["actions"]["forced_msi_removal"]["supported"].as_bool(),
+        Some(false)
+    );
+    assert!(
+        operation["actions"]["forced_msi_removal"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("different user")),
+        "foreign-user forced-removal reason is unclear: {operation}"
+    );
+    assert!(
+        operation["recovery_options"]
+            .as_array()
+            .is_some_and(|options| options.iter().any(|option| {
+                option
+                    .as_str()
+                    .is_some_and(|text| text.contains("different user's install context"))
+            })),
+        "foreign-user recovery guidance is missing: {operation}"
+    );
+}
+
+#[test]
+fn cli_msi_maintenance_marks_matching_user_context_supported() {
+    let temp = tempfile::tempdir().unwrap();
+    let product = "{EEEEEEEE-EEEE-4EEE-8EEE-EEEEEEEEEEEE}";
+    let display_name = "WCleaner Matching User MSI Fixture";
+    let install_location = temp.path().join("matching-user-install");
+    std::fs::create_dir_all(&install_location).unwrap();
+    let cached_package = temp.path().join("matching-user-cache.msi");
+    std::fs::write(&cached_package, "synthetic cached installer evidence").unwrap();
+    let mut document = DesktopInstallDiscoveryFixture::new(user_msi_fixture_records(
+        product,
+        display_name,
+        &install_location,
+        &cached_package,
+        USER_A_SID,
+    ));
+    document.execution_user_sid = Some(USER_A_SID.into());
+    let fixture = write_fixture(&temp, &document);
+    let entries = cli_json(&[
+        "inventory",
+        "list",
+        "--format",
+        "json",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    let stable_id = entries.as_array().unwrap()[0]["stable_id"]
+        .as_str()
+        .unwrap();
+
+    let operation = cli_json(&[
+        "inventory",
+        "maintenance",
+        "--stable-id",
+        stable_id,
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+
+    assert_eq!(operation["msi_registration_count"].as_u64(), Some(1));
+    assert_eq!(
+        operation["msi_context_enumeration_complete"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(operation["exact_context_resolution"].as_bool(), Some(true));
+    assert_eq!(operation["foreign_user_context"].as_bool(), Some(false));
+    assert_eq!(
+        operation["actions"]["repair"]["supported"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        operation["actions"]["forced_msi_removal"]["supported"].as_bool(),
+        Some(true)
+    );
+    let invocation = &operation["actions"]["forced_msi_removal"]["invocation"];
+    let program = invocation["program"].as_str().unwrap();
+    assert!(
+        program
+            .to_ascii_lowercase()
+            .ends_with(r"system32\msiexec.exe")
+            || program
+                .to_ascii_lowercase()
+                .ends_with(r"sysnative\msiexec.exe"),
+        "forced MSI plan does not use the fixed system installer binary: {operation}"
+    );
+    assert_eq!(
+        invocation["msi_product_code"].as_str(),
+        Some(product),
+        "forced MSI plan did not canonicalize the fixture product code: {operation}"
+    );
+    assert_eq!(
+        invocation["arguments"],
+        serde_json::json!([format!("/x{product}"), "/qn", "/norestart"]),
+        "forced MSI plan must be non-interactive and restart-suppressed: {operation}"
+    );
+}
+
+#[test]
+fn cli_msi_maintenance_incomplete_context_enumeration_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let product = "{FFFFFFFF-FFFF-4FFF-8FFF-FFFFFFFFFFFF}";
+    let install_location = temp.path().join("incomplete-context-install");
+    std::fs::create_dir_all(&install_location).unwrap();
+    let cached_package = temp.path().join("incomplete-context-cache.msi");
+    std::fs::write(&cached_package, "synthetic cached installer evidence").unwrap();
+    let mut document = DesktopInstallDiscoveryFixture::new(machine_msi_fixture_records(
+        product,
+        "WCleaner Incomplete Context MSI Fixture",
+        "1.0.0",
+        &install_location,
+        &cached_package,
+    ));
+    document.msi_enumeration_issues.push(MsiEnumerationIssue {
+        context: MsiInstallContext::UserUnmanaged,
+        user_scope: MsiEnumerationUserScope::AllUsers,
+        status: 5,
+    });
+    let fixture = write_fixture(&temp, &document);
+    let entries = cli_json(&[
+        "inventory",
+        "list",
+        "--format",
+        "json",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    let stable_id = entries.as_array().unwrap()[0]["stable_id"]
+        .as_str()
+        .unwrap();
+
+    let operation = cli_json(&[
+        "inventory",
+        "maintenance",
+        "--stable-id",
+        stable_id,
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+
+    assert_eq!(operation["msi_registration_count"].as_u64(), Some(1));
+    assert_eq!(
+        operation["msi_context_enumeration_complete"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(operation["exact_context_resolution"].as_bool(), Some(false));
+    assert_eq!(
+        operation["msi_context_enumeration_issues"][0]["status"].as_u64(),
+        Some(5)
+    );
+    assert_eq!(
+        operation["actions"]["repair"]["supported"].as_bool(),
+        Some(false)
+    );
+    assert!(
+        operation["actions"]["repair"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("context resolution is incomplete")),
+        "incomplete-enumeration repair reason is unclear: {operation}"
+    );
+    assert_eq!(
+        operation["actions"]["forced_msi_removal"]["supported"].as_bool(),
+        Some(false)
+    );
+    assert!(
+        operation["actions"]["forced_msi_removal"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("context enumeration is incomplete")),
+        "incomplete-enumeration forced-removal reason is unclear: {operation}"
+    );
+    assert!(
+        operation["actions"]["forced_msi_removal"]["invocation"].is_null(),
+        "unsupported forced removal exposed an executable invocation: {operation}"
+    );
+    assert!(
+        operation["recovery_options"]
+            .as_array()
+            .is_some_and(|options| options.iter().any(|option| {
+                option.as_str().is_some_and(|text| {
+                    text.contains("context enumeration is incomplete")
+                        && text.contains("instead of guessing")
+                })
+            })),
+        "incomplete-enumeration recovery guidance is missing: {operation}"
+    );
+}
+
+#[test]
 fn cli_msi_maintenance_marks_multiple_contexts_ambiguous() {
     let temp = tempfile::tempdir().unwrap();
     let product = "{CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC}";
@@ -1021,6 +1296,77 @@ fn cli_msi_maintenance_marks_multiple_contexts_ambiguous() {
             })),
         "multi-context recovery guidance is missing: {operation}"
     );
+}
+
+#[test]
+fn cli_forced_msi_vendor_plan_uses_product_removal_not_registered_repair() {
+    let temp = tempfile::tempdir().unwrap();
+    let product = "{66666666-6666-4666-8666-666666666666}";
+    let install_location = temp.path().join("forced-plan-install");
+    std::fs::create_dir_all(&install_location).unwrap();
+    let cached_package = temp.path().join("forced-plan-cache.msi");
+    std::fs::write(&cached_package, "synthetic cached installer evidence").unwrap();
+    let mut records = machine_msi_fixture_records(
+        product,
+        "WCleaner Forced MSI Plan Fixture",
+        "1.0.0",
+        &install_location,
+        &cached_package,
+    );
+    for record in &mut records {
+        if let DesktopInstallSourceRecord::UninstallRegistry {
+            uninstall_command, ..
+        } = record
+        {
+            *uninstall_command = Some(format!("msiexec.exe /i{product}"));
+        }
+    }
+    let document = DesktopInstallDiscoveryFixture::new(records);
+    let fixture = write_fixture(&temp, &document);
+    let entries = cli_json(&[
+        "inventory",
+        "list",
+        "--format",
+        "json",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    let stable_id = entries.as_array().unwrap()[0]["stable_id"]
+        .as_str()
+        .unwrap();
+
+    let plan = cli_json(&[
+        "uninstall",
+        "plan-vendor-batch",
+        "--stable-id",
+        stable_id,
+        "--forced-msi",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+
+    assert_eq!(plan["scan_only"].as_bool(), Some(true));
+    assert_eq!(plan["mutation_enabled"].as_bool(), Some(false));
+    assert_eq!(plan["forced_msi"].as_bool(), Some(true));
+    let invocation = &plan["items"][0]["invocation"];
+    let program = invocation["program"].as_str().unwrap();
+    assert!(
+        program
+            .to_ascii_lowercase()
+            .ends_with(r"system32\msiexec.exe")
+            || program
+                .to_ascii_lowercase()
+                .ends_with(r"sysnative\msiexec.exe"),
+        "forced MSI plan does not use the fixed system installer binary: {plan}"
+    );
+    assert_eq!(invocation["msi_product_code"].as_str(), Some(product));
+    assert_eq!(
+        invocation["arguments"],
+        serde_json::json!([format!("/x{product}"), "/qn", "/norestart"]),
+        "forced MSI planning reused repair/modify input or omitted safety flags: {plan}"
+    );
+    assert_eq!(invocation["windows_installer"].as_bool(), Some(true));
+    assert_eq!(invocation["quiet_command"].as_bool(), Some(true));
 }
 
 #[test]

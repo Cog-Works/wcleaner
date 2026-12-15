@@ -213,17 +213,42 @@ fn windows_installer_exit_detail(exit_code: Option<i32>) -> Option<(&'static str
     }
 }
 
+fn msi_enumeration_issue_summary(issue: &wcleaner_windows::MsiEnumerationIssue) -> String {
+    let context = match issue.context {
+        wcleaner_windows::MsiInstallContext::Machine => "machine",
+        wcleaner_windows::MsiInstallContext::UserManaged => "user-managed",
+        wcleaner_windows::MsiInstallContext::UserUnmanaged => "user-unmanaged",
+    };
+    let user_scope = match issue.user_scope {
+        wcleaner_windows::MsiEnumerationUserScope::Machine => "machine",
+        wcleaner_windows::MsiEnumerationUserScope::AllUsers => "all-users",
+        wcleaner_windows::MsiEnumerationUserScope::CurrentUser => "current-user",
+    };
+    format!("{context}/{user_scope} Windows status {}", issue.status)
+}
+
 fn validate_forced_msi_installation_context(
     invocation: &wcleaner_windows::VendorUninstallInvocation,
 ) -> Result<(), String> {
     let product_code = invocation.msi_product_code.as_deref().ok_or_else(|| {
         "forced MSI invocation is missing canonical product-code evidence".to_string()
     })?;
-    let installations = wcleaner_windows::inspect_msi_product_installations(product_code)
+    let inspection = wcleaner_windows::inspect_msi_product_installations(product_code)
         .map_err(|error| error.to_string())?;
-    match installations.as_slice() {
+    if !inspection.enumeration_complete {
+        let detail = inspection
+            .enumeration_issues
+            .iter()
+            .map(msi_enumeration_issue_summary)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "forced MSI removal refused: Windows Installer context enumeration for product code {product_code} is incomplete ({detail}); exact context-specific execution is required instead of guessing machine/user context; retry with sufficient privilege for cross-user evidence or service the exact owning user context"
+        ));
+    }
+    match inspection.installations.as_slice() {
         [] => Err(format!(
-            "forced MSI removal refused: product code {product_code} is not enumerated in an install context; hiding or removing the listing is not uninstallation"
+            "forced MSI removal refused: product code {product_code} is not enumerated in any install context; hiding or removing the listing is not uninstallation; use original vendor media or a reviewed forced-scan recovery path instead"
         )),
         [installation] => match installation.context {
             wcleaner_windows::MsiInstallContext::Machine => Ok(()),
@@ -233,18 +258,21 @@ fn validate_forced_msi_installation_context(
                     "forced MSI removal refused: current user SID is unavailable for context validation"
                         .to_string()
                 })?;
-                if installation.owner_sid.as_deref() == Some(current_user_sid.as_str()) {
+                if wcleaner_windows::msi_installation_matches_execution_user(
+                    installation,
+                    Some(current_user_sid.as_str()),
+                ) {
                     Ok(())
                 } else {
                     Err(format!(
-                        "forced MSI removal refused: product code {product_code} resolves to a different user's install context; exact context-specific execution is required"
+                        "forced MSI removal refused: product code {product_code} resolves to a different user's install context; use a vendor-supported path in that user's context instead of guessing"
                     ))
                 }
             }
         },
         _ => Err(format!(
-            "forced MSI removal refused: product code {product_code} resolves to {} install contexts; exact context-specific execution is required",
-            installations.len()
+            "forced MSI removal refused: product code {product_code} resolves to {} install contexts; resolve the exact machine/owning-user context instead of guessing",
+            inspection.installations.len()
         )),
     }
 }
@@ -252,7 +280,12 @@ fn validate_forced_msi_installation_context(
 fn run_vendor_invocation(
     invocation: &wcleaner_windows::VendorUninstallInvocation,
 ) -> Result<serde_json::Value, String> {
-    let mut child = std::process::Command::new(&invocation.program)
+    let program = if invocation.windows_installer {
+        wcleaner_windows::windows_installer_executable_path()
+    } else {
+        invocation.program.clone()
+    };
+    let mut child = std::process::Command::new(&program)
         .args(&invocation.arguments)
         .spawn()
         .map_err(|error| format!("failed to start vendor uninstaller: {error}"))?;
@@ -2092,14 +2125,12 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     .map_err(|error| error.to_string())
                 });
             resolution.and_then(|invocations| {
-                if forced_msi {
-                    for invocation in &invocations {
-                        validate_forced_msi_installation_context(invocation)?;
-                    }
-                }
                 let mut results = Vec::new();
                 let mut stopped_after_failure = false;
                 for invocation in invocations {
+                    if forced_msi {
+                        validate_forced_msi_installation_context(&invocation)?;
+                    }
                     let result = run_vendor_invocation(&invocation)?;
                     let failed = result
                         .get("success")

@@ -248,60 +248,80 @@ fn forced_msi_restart_required_stops_at_pending_restart_with_evidence() {
 
 #[test]
 fn forced_msi_unknown_outcome_fails_closed_before_cleanup() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut store = Store::open(temp.path().join("history.db")).unwrap();
-    let plan = plan("op-forced-msi-unknown-outcome-fixture");
-    let mut executor = ScriptedForcedMsiExecutor {
-        response: serde_json::json!({
-            "status": "completed",
-            "result": {
-                "vendor_uninstallers": [{
-                    "stable_id": "synthetic-msi-entry",
-                    "exit_code": 0,
-                    "success": true,
-                    "outcome": "inconclusive",
-                    "windows_installer": true,
-                }],
-                "stopped_after_failure": false,
-            }
-        }),
-        calls: Vec::new(),
-    };
+    let unrecognized_outcome = serde_json::json!({
+        "status": "completed",
+        "result": {
+            "vendor_uninstallers": [{
+                "stable_id": "synthetic-msi-entry",
+                "exit_code": 0,
+                "success": true,
+                "outcome": "inconclusive",
+                "windows_installer": true,
+            }],
+            "stopped_after_failure": false,
+        }
+    });
+    let missing_outcome = serde_json::json!({
+        "status": "completed",
+        "result": {
+            "vendor_uninstallers": [{
+                "stable_id": "synthetic-msi-entry",
+                "exit_code": 0,
+                "success": true,
+                "windows_installer": true,
+            }],
+            "stopped_after_failure": false,
+        }
+    });
 
-    let report = execute_forced_msi_uninstall_stage(
-        &mut store,
-        &plan,
-        &approval(&plan),
-        &mut executor,
-        &mut || false,
-        10,
-    )
-    .unwrap();
+    for (case, response) in [
+        ("unrecognized", unrecognized_outcome),
+        ("missing", missing_outcome),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(temp.path().join("history.db")).unwrap();
+        let operation_id = format!("op-forced-msi-{case}-outcome-fixture");
+        let plan = plan(&operation_id);
+        let mut executor = ScriptedForcedMsiExecutor {
+            response,
+            calls: Vec::new(),
+        };
 
-    assert_eq!(report.completed_items, 0);
-    assert_eq!(report.failed_items, 1);
-    assert!(!report.pending_restart);
-    let items = store.all_operation_items(&plan.id).unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].state, "failed");
-    let payload: serde_json::Value = serde_json::from_str(&items[0].payload_json).unwrap();
-    assert!(
-        payload["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("outcome is unknown")),
-        "unknown outcome was not explicit: {payload}"
-    );
-    assert_eq!(
-        payload["observed_failure"]["outcome"].as_str(),
-        Some("unknown")
-    );
-    assert!(
-        payload["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("manual review")),
-        "unknown outcome did not require manual review: {payload}"
-    );
-    assert!(payload["observed_failure"]["windows_installer_recovery"].is_null());
+        let report = execute_forced_msi_uninstall_stage(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            10,
+        )
+        .unwrap();
+
+        assert_eq!(report.completed_items, 0, "{case} outcome completed");
+        assert_eq!(report.failed_items, 1, "{case} outcome did not fail");
+        assert!(!report.pending_restart);
+        let items = store.all_operation_items(&plan.id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "failed");
+        let payload: serde_json::Value = serde_json::from_str(&items[0].payload_json).unwrap();
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("outcome is unknown")),
+            "{case} outcome was not explicit: {payload}"
+        );
+        assert_eq!(
+            payload["observed_failure"]["outcome"].as_str(),
+            Some("unknown")
+        );
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("manual review")),
+            "{case} outcome did not require manual review: {payload}"
+        );
+        assert!(payload["observed_failure"]["windows_installer_recovery"].is_null());
+    }
 }
 
 #[test]

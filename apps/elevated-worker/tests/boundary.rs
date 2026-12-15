@@ -9,6 +9,10 @@ use wcleaner_core::{
     AccountScope, Approval, CleanupTarget, Module, OperationPlan, PrivilegedOperation,
     PrivilegedRequest, RegistryView, ScanIntensity::Safe,
 };
+use wcleaner_windows::{
+    DesktopInstallDiscoveryFixture, DesktopInstallSourceRecord, MsiEnumerationIssue,
+    MsiEnumerationUserScope, MsiInstallContext,
+};
 
 fn valid_request(path: &std::path::Path) -> PrivilegedRequest {
     let plan = OperationPlan {
@@ -678,6 +682,116 @@ fn worker_rejects_startup_addition_outside_run_keys_before_mutation() {
     assert!(output.contains("limited to HKLM/HKCU Run"), "{output}");
 }
 
+fn forced_msi_uninstall_key(root: &str, product_id: &str) -> String {
+    format!(r"{root}\Software\Microsoft\Windows\CurrentVersion\Uninstall\{product_id}")
+}
+
+fn forced_msi_registry_record(
+    root: &str,
+    product_id: &str,
+    owner_sid: Option<&str>,
+) -> DesktopInstallSourceRecord {
+    DesktopInstallSourceRecord::UninstallRegistry {
+        registry_key: forced_msi_uninstall_key(root, product_id),
+        registry_view: RegistryView::X64,
+        display_name: "WCleaner Worker MSI Fixture".into(),
+        version: Some("1.0.0".into()),
+        publisher: Some("WCleaner Fixture Publisher".into()),
+        install_location: None,
+        uninstall_command: Some(format!("msiexec.exe /i{product_id}")),
+        quiet_uninstall_command: None,
+        product_id: Some(product_id.into()),
+        owner_sid: owner_sid.map(str::to_string),
+        size_bytes: Some(1024),
+        system_component: false,
+    }
+}
+
+fn forced_msi_product_record(
+    product_id: &str,
+    context: MsiInstallContext,
+    owner_sid: Option<&str>,
+) -> DesktopInstallSourceRecord {
+    DesktopInstallSourceRecord::MsiProduct {
+        product_id: product_id.into(),
+        context,
+        owner_sid: owner_sid.map(str::to_string),
+        display_name: "WCleaner Worker MSI Fixture".into(),
+        version: Some("1.0.0".into()),
+        publisher: Some("WCleaner Fixture Publisher".into()),
+        install_location: None,
+        local_package: None,
+    }
+}
+
+fn foreign_fixture_user_sid() -> String {
+    let primary = "S-1-5-21-1000000001-1000000002-1000000003-1001";
+    let alternate = "S-1-5-21-1000000001-1000000002-1000000003-1002";
+    if ipc::current_user_sid().eq_ignore_ascii_case(primary) {
+        alternate.into()
+    } else {
+        primary.into()
+    }
+}
+
+fn forced_msi_fixture_output(
+    document: &DesktopInstallDiscoveryFixture,
+    entry_scope: AccountScope,
+    operation_id: &str,
+    vault: &std::path::Path,
+) -> String {
+    let fixture_path = vault
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(format!("{operation_id}-inventory.json"));
+    std::fs::write(&fixture_path, serde_json::to_vec_pretty(document).unwrap()).unwrap();
+    let entries =
+        wcleaner_windows::install_entries_from_desktop_install_discovery_fixture(document).unwrap();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.account_scope == entry_scope)
+        .unwrap_or_else(|| panic!("fixture entry missing for scope {entry_scope:?}: {entries:?}"));
+    let user_sid = ipc::current_user_sid();
+    let now = ipc::now_epoch_seconds();
+    let plan = OperationPlan {
+        id: operation_id.into(),
+        module: Module::DesktopUninstall,
+        account_scope: entry.account_scope.clone(),
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::InstallEntry {
+            stable_id: entry.stable_id.clone(),
+            expected_identity_sha256: wcleaner_core::install_entry_identity_hash(entry),
+        }],
+        requested_by_sid: user_sid.clone(),
+        created_epoch_seconds: now,
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: now + 300,
+        },
+        operation: PrivilegedOperation::RunForcedMsiUninstaller {
+            operation_id: plan.id.clone(),
+            stable_id: entry.stable_id.clone(),
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: now,
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    ipc::worker_output(
+        &input,
+        vault,
+        &[(
+            wcleaner_windows::TEST_DESKTOP_INSTALL_FIXTURE_ENV,
+            fixture_path.as_os_str(),
+        )],
+    )
+}
+
 #[test]
 fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
     let temp = tempfile::tempdir().unwrap();
@@ -715,6 +829,149 @@ fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
     assert!(
         output.contains("changed or disappeared") || output.contains("missing or ambiguous"),
         "missing forced-MSI identity must fail before execution: {output}"
+    );
+}
+
+#[test]
+fn worker_rejects_forced_msi_removal_for_unregistered_fixture_product_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let product = "{77777777-7777-4777-8777-777777777777}";
+    let document = DesktopInstallDiscoveryFixture::new(vec![forced_msi_registry_record(
+        "HKLM", product, None,
+    )]);
+
+    let output = forced_msi_fixture_output(
+        &document,
+        AccountScope::Machine,
+        "op-forced-msi-unregistered",
+        &temp.path().join("vault"),
+    );
+
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("is not enumerated in any install context"),
+        "unregistered fixture product did not fail before execution: {output}"
+    );
+    assert!(
+        output.contains("hiding or removing the listing is not uninstallation"),
+        "unregistered fixture product recovery boundary is unclear: {output}"
+    );
+    assert!(
+        !output.contains(r#""status":"completed""#),
+        "unregistered fixture product was represented as a successful removal: {output}"
+    );
+}
+
+#[test]
+fn worker_rejects_forced_msi_removal_for_multiple_fixture_contexts_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let product = "{88888888-8888-4888-8888-888888888888}";
+    let foreign_sid = foreign_fixture_user_sid();
+    let document = DesktopInstallDiscoveryFixture::new(vec![
+        forced_msi_registry_record("HKLM", product, None),
+        forced_msi_product_record(product, MsiInstallContext::Machine, None),
+        forced_msi_product_record(
+            product,
+            MsiInstallContext::UserUnmanaged,
+            Some(foreign_sid.as_str()),
+        ),
+    ]);
+
+    let output = forced_msi_fixture_output(
+        &document,
+        AccountScope::Machine,
+        "op-forced-msi-multiple-contexts",
+        &temp.path().join("vault"),
+    );
+
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("resolves to 2 install contexts"),
+        "multiple fixture contexts did not fail before execution: {output}"
+    );
+    assert!(
+        output.contains("resolve the exact machine/owning-user context instead of guessing"),
+        "multiple-context recovery boundary is unclear: {output}"
+    );
+    assert!(
+        !output.contains(r#""status":"completed""#),
+        "ambiguous multi-context product was represented as a successful removal: {output}"
+    );
+}
+
+#[test]
+fn worker_rejects_forced_msi_removal_for_foreign_fixture_user_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let product = "{99999999-9999-4999-8999-999999999999}";
+    let foreign_sid = foreign_fixture_user_sid();
+    let document = DesktopInstallDiscoveryFixture::new(vec![
+        forced_msi_registry_record("HKCU", product, Some(foreign_sid.as_str())),
+        forced_msi_product_record(
+            product,
+            MsiInstallContext::UserUnmanaged,
+            Some(foreign_sid.as_str()),
+        ),
+    ]);
+
+    let output = forced_msi_fixture_output(
+        &document,
+        AccountScope::CurrentUser,
+        "op-forced-msi-foreign-user",
+        &temp.path().join("vault"),
+    );
+
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("different user's install context"),
+        "foreign-user fixture context did not fail before execution: {output}"
+    );
+    assert!(
+        output.contains("use a vendor-supported path in that user's context"),
+        "foreign-user recovery boundary is unclear: {output}"
+    );
+    assert!(
+        !output.contains(r#""status":"completed""#),
+        "foreign-user product was represented as a successful removal: {output}"
+    );
+}
+
+#[test]
+fn worker_rejects_forced_msi_removal_for_incomplete_fixture_enumeration_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let product = "{AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA}";
+    let mut document = DesktopInstallDiscoveryFixture::new(vec![
+        forced_msi_registry_record("HKLM", product, None),
+        forced_msi_product_record(product, MsiInstallContext::Machine, None),
+    ]);
+    document.msi_enumeration_issues.push(MsiEnumerationIssue {
+        context: MsiInstallContext::UserUnmanaged,
+        user_scope: MsiEnumerationUserScope::AllUsers,
+        status: 5,
+    });
+
+    let output = forced_msi_fixture_output(
+        &document,
+        AccountScope::Machine,
+        "op-forced-msi-incomplete-enumeration",
+        &temp.path().join("vault"),
+    );
+
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("context enumeration is incomplete"),
+        "incomplete fixture enumeration did not fail before execution: {output}"
+    );
+    assert!(
+        output.contains("Windows status 5"),
+        "incomplete-enumeration evidence omitted the failing status: {output}"
+    );
+    assert!(
+        output.contains("instead of guessing machine/user context"),
+        "incomplete-enumeration recovery boundary is unclear: {output}"
+    );
+    assert!(
+        !output.contains(r#""status":"completed""#),
+        "incompletely enumerated product was represented as a successful removal: {output}"
     );
 }
 
