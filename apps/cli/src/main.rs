@@ -582,6 +582,11 @@ enum UpdateCommand {
     /// URL and signer thumbprint from validated settings and performs the
     /// check. Never prints interactive prompts; failures exit non-zero but
     /// never affect offline use.
+    /// Reference-compatible `/update /silent` surface. Currently fails closed:
+    /// unattended silent self-update is not implemented, and this command never mutates.
+    #[command(hide = true)]
+    CompatibilitySilent {},
+
     RunScheduled {},
 
     /// Producer-side: sign an update manifest with an ed25519 seed, or print
@@ -7544,6 +7549,11 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                 manage_update_schedule(&action, manifest.as_deref(), signer_thumbprint.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
+        UpdateCommand::CompatibilitySilent {} => {
+            return Err(blocked_by_state(
+                "silent unattended self-update is not implemented; use explicit update check/download/apply with signed manifest, exact hash, signer verification, rollback review, and --confirm",
+            ));
+        }
         UpdateCommand::RunScheduled {} => {
             let outcome = run_scheduled_update_check()?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -9706,6 +9716,27 @@ fn revo_browser_extension_compatibility_args(
     Some(translated)
 }
 
+fn invalid_revo_update_args(program: std::ffi::OsString) -> Vec<std::ffi::OsString> {
+    vec![program, "revo-update-syntax-error".into()]
+}
+
+fn revo_update_compatibility_args(args: &[std::ffi::OsString]) -> Option<Vec<std::ffi::OsString>> {
+    if !args
+        .get(1)
+        .is_some_and(|arg| arg.to_string_lossy().eq_ignore_ascii_case("/update"))
+    {
+        return None;
+    }
+    if args.len() == 3 && args[2].to_string_lossy().eq_ignore_ascii_case("/silent") {
+        return Some(vec![
+            args[0].clone(),
+            "update".into(),
+            "compatibility-silent".into(),
+        ]);
+    }
+    Some(invalid_revo_update_args(args[0].clone()))
+}
+
 fn compatibility_args() -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(translated) = revo_export_compatibility_args(&args) {
@@ -9718,6 +9749,9 @@ fn compatibility_args() -> Vec<std::ffi::OsString> {
         return translated;
     }
     if let Some(translated) = revo_browser_extension_compatibility_args(&args) {
+        return translated;
+    }
+    if let Some(translated) = revo_update_compatibility_args(&args) {
         return translated;
     }
     if args
