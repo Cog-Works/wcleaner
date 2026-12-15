@@ -34,6 +34,27 @@ validates behavior without depending on visual output.
   plus nav controls as `'<name>', 'button'` speech sequences while the
   user tabs across them.
 
+- `uia_german_layout_test.ps1` — dense-layout validation: zero in-viewport
+  horizontal overflow, left-edge clipping, or collapsed controls in both
+  English and German across all 11 modules. Waits for real inventory content
+  before measuring (empty modules cannot exhibit the defect), compares
+  against each run's own window bounds, and names exact offending controls.
+- `uia_settings_roundtrip_test.ps1` — settings round-trip through the UI:
+  Settings -> Deutsch -> English invoked through the accessibility tree,
+  verified in settings.json each way. Nothing is harness-written.
+- `uia_diagnostics_test.ps1` — operator-reviewed diagnostics export: review
+  text appears after prepare, zero export files exist before confirm
+  (the privacy boundary), exactly one redacted export after confirm.
+- `net_zero_test.ps1` — zero network evidence: no TCP connections or UDP
+  endpoints for the desktop process after startup or during sustained
+  operation. UDP captured while the process is alive.
+- `pixel_paint_test.ps1` — painted-pixel capture: screen-region capture at
+  the window rectangle must show the shell palette. Exits 2 with the
+  documented boundary on this VM: the client area never presents (window
+  rectangle shows pixels of windows behind it) in either the default or
+  the raster renderer — a display-stack limitation below renderer choice,
+  not application logic.
+
 ## NVDA prerequisite
 
 `uia_screenreader_test.ps1` expects NVDA 2024.4 portable at
