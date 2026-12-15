@@ -659,6 +659,106 @@ fn forced_trace_log() -> wcleaner_trace_library::TraceLog {
 }
 
 #[test]
+fn cli_trace_plan_resolves_exact_log_name_and_rejects_ambiguity() {
+    let temp = tempfile::tempdir().unwrap();
+    let library_root = temp.path().join("trace-library");
+    let library = wcleaner_trace_library::TraceLibrary::new(&library_root);
+    library.install_log(&forced_trace_log()).unwrap();
+    let library_arg = library_root.display().to_string();
+
+    let output = cli_output(&[
+        "trace",
+        "plan-uninstall",
+        "--log-name",
+        "broken app fixture",
+        "--library",
+        &library_arg,
+    ]);
+    assert!(
+        output.status.success(),
+        "log-name plan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["log_id"].as_str(), Some("broken-app-fixture-1"));
+    assert_eq!(stdout["read_only"].as_bool(), Some(true));
+
+    let by_id = cli_output(&[
+        "trace",
+        "plan-uninstall",
+        "--log-id",
+        "broken-app-fixture-1",
+        "--library",
+        &library_arg,
+    ]);
+    assert!(
+        by_id.status.success(),
+        "log-id plan regressed: {}",
+        String::from_utf8_lossy(&by_id.stderr)
+    );
+
+    let mut duplicate = forced_trace_log();
+    duplicate.log_id = "broken-app-fixture-duplicate".into();
+    duplicate.normalized_trace.trace_id = "trace-broken-app-fixture-duplicate".into();
+    library.install_log(&duplicate).unwrap();
+    let ambiguous = cli_output(&[
+        "trace",
+        "plan-uninstall",
+        "--log-name",
+        "Broken App Fixture",
+        "--library",
+        &library_arg,
+    ]);
+    assert_eq!(ambiguous.status.code(), Some(4));
+    let stderr: serde_json::Value = serde_json::from_slice(&ambiguous.stderr).unwrap();
+    assert_eq!(stderr["error"]["class"].as_str(), Some("target_invalid"));
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("exactly one log")),
+        "unexpected ambiguity error: {stderr}"
+    );
+}
+
+#[test]
+fn cli_revo_traced_uninstall_and_hunter_aliases_translate_without_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let empty_library = temp.path().join("empty-trace-library");
+    let empty_library_arg = empty_library.display().to_string();
+    let missing_name = cli_output(&[
+        "/tu",
+        "WCleaner Definitely Missing Trace Name",
+        "--approve",
+        "--library",
+        &empty_library_arg,
+    ]);
+    assert_eq!(missing_name.status.code(), Some(4));
+    let stderr: serde_json::Value = serde_json::from_slice(&missing_name.stderr).unwrap();
+    assert_eq!(stderr["error"]["class"].as_str(), Some("target_invalid"));
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("trace log name")),
+        "unexpected /tu resolution error: {stderr}"
+    );
+
+    let missing_desktop = temp.path().join("missing-wcleaner-desktop.exe");
+    let hunter = cli_output(&[
+        "/hunter",
+        "--desktop-path",
+        &missing_desktop.display().to_string(),
+    ]);
+    assert_eq!(hunter.status.code(), Some(5));
+    let stderr: serde_json::Value = serde_json::from_slice(&hunter.stderr).unwrap();
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("desktop executable is missing")),
+        "unexpected /hunter translation error: {stderr}"
+    );
+}
+
+#[test]
 fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only() {
     let temp = tempfile::tempdir().unwrap();
     let app = temp.path().join("BrokenAppFixture");

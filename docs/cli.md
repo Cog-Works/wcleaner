@@ -4,6 +4,7 @@ Implemented:
 
 - Installed-program inventory listing accepts repeated case-insensitive `--match` wildcard patterns using `*` and `?` against stable IDs, display names, versions, publishers, install locations, uninstall commands, registry keys, and product IDs. `inventory list` also accepts Revo-compatible `/m` as a name-only wildcard alias, `/i` and `/u` aliases that include install-location and uninstall-command columns in legacy tab-separated output, and `/p` as an interactive pager alias; top-level `/help` and `/?` alias `--help`.
 - Inventory export supports JSON, TXT, HTML, and SpreadsheetML `.xls` output. Top-level `/export <path> /all|/traced /txt|/html|/xls` compatibility syntax is translated to the corresponding inventory or trace-log export command.
+- `/hunter` is translated to the unelevated picker launch. `/tu <exact trace-log name>` is translated to traced-uninstall execution by exact display-name resolution; ambiguous or absent names fail closed, and WCleaner still requires explicit `--approve` consent before mutation.
 - TXT sanitizes embedded control characters; HTML XML-escapes untrusted values; spreadsheet cells prefix formula-leading `=`, `+`, `-`, and `@` values before XML encoding.
 - Export rows include name, version, publisher, install location, uninstall command, registry key, product ID, account scope, kind, size, hidden state, and system-component state.
 - Exporters live in `wcleaner-exporters` so the GUI can reuse the same escaping and field coverage.
@@ -14,6 +15,7 @@ Explicit gaps:
 - Wildcard matching covers the installed-inventory string metadata listed above, but not numeric/size fields or traced-program metadata.
 - Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package; direct writing has no Microsoft Excel dependency, but real Excel compatibility is untested.
 - Paging exists through `--offset`/`--limit`; legacy list output also supports `/p`/`--interactive-page` with an Enter-to-continue prompt. It is not a full console-screen or press-any-key emulator. Machine-readable exit codes are implemented for the categories below but do not yet cover every command-specific failure. Destructive CLI operations remain incomplete.
+- Revo `/mu` regular uninstall, `/wa` Windows-app removal, `/be` browser-extension removal, and `/update /silent` compatibility forms remain unimplemented. `/tu` is deliberately safer than the reference syntax: a missing `--approve` exits 3 instead of uninstalling implicitly.
 - The public-manual field comparison and missing-Excel evidence are in [cli-field-coverage.md](cli-field-coverage.md). Exact "all details/properties" parity remains unproven because the manual does not publish an export column schema and no licensed reference export sample exists.
 
 ## Picker launch
@@ -129,9 +131,12 @@ Still unverified: actual Explorer shell UX (right-click rendering, icon resoluti
 (verified live in all three formats; `--export` without `--output` exits 4). `trace plan-uninstall
 --log-id <id>` is read-only: it decodes and revalidates the versioned log and
 shows exactly which records would become deletion targets. `trace
-execute-uninstall --log-id <id> --database <path> --approve` executes only the
+execute-uninstall --log-id <id> --approve` executes only the
 automatic deletion targets through the shared journaled engine (backup before
-mutation, quarantined recovery data).
+mutation, quarantined recovery data). Both plan and execution also accept
+`--log-name <exact display name>`; exact-name resolution is case-insensitive
+but must identify exactly one log. `--database` uses the standard history
+default unless explicitly overridden.
 
 Safety semantics:
 

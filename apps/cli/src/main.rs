@@ -2284,15 +2284,29 @@ enum TraceCommand {
         output: Option<PathBuf>,
     },
     PlanUninstall {
+        #[arg(
+            long,
+            required_unless_present = "log_name",
+            conflicts_with = "log_name"
+        )]
+        log_id: Option<String>,
+        /// Exact trace-log display name. Ambiguity or absence fails closed.
         #[arg(long)]
-        log_id: String,
+        log_name: Option<String>,
         #[arg(long, default_value_os_t = default_trace_library_root())]
         library: PathBuf,
     },
     ExecuteUninstall {
+        #[arg(
+            long,
+            required_unless_present = "log_name",
+            conflicts_with = "log_name"
+        )]
+        log_id: Option<String>,
+        /// Exact trace-log display name. Ambiguity or absence fails closed.
         #[arg(long)]
-        log_id: String,
-        #[arg(long)]
+        log_name: Option<String>,
+        #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
         #[arg(long)]
         approve: bool,
@@ -9017,6 +9031,25 @@ fn compatibility_args() -> Vec<std::ffi::OsString> {
     if let Some(translated) = revo_export_compatibility_args(&args) {
         return translated;
     }
+    if args
+        .get(1)
+        .is_some_and(|arg| arg.to_string_lossy().eq_ignore_ascii_case("/hunter"))
+    {
+        args[1] = "picker".into();
+        return args;
+    }
+    if args
+        .get(1)
+        .is_some_and(|arg| arg.to_string_lossy().eq_ignore_ascii_case("/tu"))
+    {
+        let mut translated = vec![args[0].clone(), "trace".into(), "execute-uninstall".into()];
+        if let Some(name) = args.get(2) {
+            translated.push("--log-name".into());
+            translated.push(name.clone());
+        }
+        translated.extend(args.iter().skip(3).cloned());
+        return translated;
+    }
     if args.get(1).is_some_and(|arg| {
         let text = arg.to_string_lossy();
         text.eq_ignore_ascii_case("/help") || text == "/?"
@@ -9044,6 +9077,32 @@ fn compatibility_args() -> Vec<std::ffi::OsString> {
         }
     }
     args
+}
+
+fn resolve_trace_log_id(
+    library: &wcleaner_trace_library::TraceLibrary,
+    log_id: Option<&str>,
+    log_name: Option<&str>,
+) -> anyhow::Result<String> {
+    let Some(log_name) = log_name else {
+        return log_id
+            .map(str::to_string)
+            .ok_or_else(|| target_invalid("either --log-id or --log-name is required"));
+    };
+    let summaries = library
+        .list()
+        .map_err(|error| target_invalid(format!("trace library unavailable: {error}")))?;
+    let matches = summaries
+        .iter()
+        .filter(|summary| summary.display_name.eq_ignore_ascii_case(log_name))
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err(target_invalid(format!(
+            "exact trace log name must resolve to exactly one log, found {}",
+            matches.len()
+        )));
+    }
+    Ok(matches[0].log_id.clone())
 }
 
 #[inline(never)]
@@ -13375,9 +13434,15 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Command::Trace {
-            command: TraceCommand::PlanUninstall { log_id, library },
+            command:
+                TraceCommand::PlanUninstall {
+                    log_id,
+                    log_name,
+                    library,
+                },
         } => {
             let library = wcleaner_trace_library::TraceLibrary::new(&library);
+            let log_id = resolve_trace_log_id(&library, log_id.as_deref(), log_name.as_deref())?;
             let bytes = library
                 .export_archive(&log_id)
                 .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
@@ -13420,6 +13485,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command:
                 TraceCommand::ExecuteUninstall {
                     log_id,
+                    log_name,
                     database,
                     approve,
                     library,
@@ -13433,6 +13499,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 ));
             }
             let library = wcleaner_trace_library::TraceLibrary::new(&library);
+            let log_id = resolve_trace_log_id(&library, log_id.as_deref(), log_name.as_deref())?;
             let bytes = library
                 .export_archive(&log_id)
                 .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
