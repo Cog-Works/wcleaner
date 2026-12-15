@@ -795,6 +795,13 @@ fn forced_msi_fixture_output(
 #[test]
 fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
     let temp = tempfile::tempdir().unwrap();
+    let fixture_product = "{76767676-7676-4767-8767-767676767676}";
+    let document = DesktopInstallDiscoveryFixture::new(vec![
+        forced_msi_registry_record("HKLM", fixture_product, None),
+        forced_msi_product_record(fixture_product, MsiInstallContext::Machine, None),
+    ]);
+    let fixture_path = temp.path().join("missing-product-inventory.json");
+    std::fs::write(&fixture_path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
     let plan = OperationPlan {
         id: "op-forced-msi-missing".into(),
         module: Module::DesktopUninstall,
@@ -824,7 +831,14 @@ fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
-    let output = worker_output(&input, &temp.path().join("vault"));
+    let output = ipc::worker_output(
+        &input,
+        &temp.path().join("vault"),
+        &[(
+            wcleaner_windows::TEST_DESKTOP_INSTALL_FIXTURE_ENV,
+            fixture_path.as_os_str(),
+        )],
+    );
     assert!(output.contains(r#""status":"failed""#), "{output}");
     assert!(
         output.contains("changed or disappeared") || output.contains("missing or ambiguous"),
