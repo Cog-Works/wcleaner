@@ -187,11 +187,15 @@ enum WindowsAppsCommand {
     PlanReset {
         #[arg(long, required = true)]
         package_full_name: Vec<String>,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
     PlanRemove {
         #[arg(long, required = true)]
         package_full_name: Vec<String>,
-        #[arg(long, hide = true)]
+        #[arg(long)]
+        all_users: bool,
+        #[arg(long, hide = true, value_name = "PATH")]
         inventory_fixture: Option<PathBuf>,
     },
     Reset {
@@ -201,6 +205,8 @@ enum WindowsAppsCommand {
         approve: bool,
         #[arg(long)]
         confirm_data_loss: bool,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
@@ -210,7 +216,13 @@ enum WindowsAppsCommand {
         #[arg(long)]
         approve: bool,
         #[arg(long)]
+        all_users: bool,
+        #[arg(long)]
+        confirm_all_users: bool,
+        #[arg(long)]
         scan_leftovers: bool,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
@@ -744,7 +756,7 @@ fn resolve_exact_store_apps(
             .collect::<Vec<_>>();
         if matches.len() != 1 {
             return Err(target_invalid(format!(
-                "package identity must resolve to exactly one current-user package, found {}: {package}",
+                "package identity must resolve to exactly one package in the approved account scope, found {}: {package}",
                 matches.len()
             )));
         }
@@ -761,8 +773,15 @@ fn resolve_removable_store_apps(
     package_full_names: &[String],
 ) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
     let selected = resolve_exact_store_apps(entries, package_full_names)?;
-    wcleaner_windows::order_store_app_removal_batch(entries, &selected)
-        .map_err(|error| target_invalid(format!("invalid package removal batch: {error}")))
+    let ordered = wcleaner_windows::order_store_app_removal_batch(entries, &selected)
+        .map_err(|error| target_invalid(format!("invalid package removal batch: {error}")))?;
+    let approved_batch = ordered
+        .iter()
+        .map(|entry| entry.package_full_name.clone())
+        .collect::<Vec<_>>();
+    wcleaner_windows::validate_store_app_removal_batch_closure(entries, &approved_batch)
+        .map_err(|error| target_invalid(format!("invalid package removal batch: {error}")))?;
+    Ok(ordered)
 }
 
 fn resolve_resettable_store_apps(
@@ -775,6 +794,378 @@ fn resolve_resettable_store_apps(
             .map_err(|error| target_invalid(format!("{}: {error}", entry.package_full_name)))?;
     }
     Ok(selected)
+}
+
+fn dedupe_store_app_entries_by_identity(
+    entries: Vec<wcleaner_windows::StoreAppEntry>,
+) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
+    let mut by_package =
+        std::collections::BTreeMap::<String, wcleaner_windows::StoreAppEntry>::new();
+    for entry in entries {
+        let key = entry.package_full_name.to_ascii_lowercase();
+        if let Some(existing) = by_package.get(&key) {
+            if wcleaner_windows::store_app_identity_sha256(existing)
+                != wcleaner_windows::store_app_identity_sha256(&entry)
+            {
+                return Err(target_invalid(format!(
+                    "package identity evidence differs across accounts for {}",
+                    entry.package_full_name
+                )));
+            }
+        } else {
+            by_package.insert(key, entry);
+        }
+    }
+    Ok(by_package.into_values().collect())
+}
+
+fn scoped_store_app_entries_for_removal(
+    inventory: &wcleaner_windows::StoreAppInventory,
+    all_users: bool,
+) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
+    if !all_users {
+        return wcleaner_windows::current_user_store_app_entries(inventory)
+            .map_err(blocked_by_state);
+    }
+    let mut entries = Vec::new();
+    let mut incomplete = Vec::new();
+    for account in &inventory.accounts {
+        if account.query.state == wcleaner_windows::StoreAppQueryState::Ok {
+            entries.extend(account.registrations.iter().cloned());
+        } else {
+            incomplete.push(serde_json::json!({
+                "user_security_id": account.user_security_id,
+                "state": account.query.state,
+                "detail": account.query.detail,
+            }));
+        }
+    }
+    if !incomplete.is_empty() {
+        return Err(blocked_by_state(format!(
+            "all-user package registration inventory is incomplete; scope-aware removal requires complete identity evidence: {}",
+            serde_json::to_string(&incomplete).unwrap_or_default()
+        )));
+    }
+    if inventory.accounts.is_empty() {
+        return Err(blocked_by_state(
+            "all-user package registration inventory contains no accounts",
+        ));
+    }
+    dedupe_store_app_entries_by_identity(entries)
+}
+
+fn store_app_registration_evidence(
+    inventory: &wcleaner_windows::StoreAppInventory,
+    entry: &wcleaner_windows::StoreAppEntry,
+) -> serde_json::Value {
+    let mut registered_user_sids = Vec::new();
+    let mut current_user_registration = false;
+    for account in &inventory.accounts {
+        if account.query.state != wcleaner_windows::StoreAppQueryState::Ok {
+            continue;
+        }
+        if account.registrations.iter().any(|package| {
+            package
+                .package_full_name
+                .eq_ignore_ascii_case(&entry.package_full_name)
+        }) {
+            registered_user_sids.push(account.user_security_id.clone());
+            current_user_registration |= account.current_user;
+        }
+    }
+    registered_user_sids.sort();
+    registered_user_sids.dedup();
+    serde_json::json!({
+        "registered_user_sids": registered_user_sids,
+        "registered_account_count": registered_user_sids.len(),
+        "current_user_registration": current_user_registration,
+        "other_user_registration_count": registered_user_sids.len().saturating_sub(usize::from(current_user_registration)),
+    })
+}
+
+fn store_app_provisioning_evidence(
+    inventory: &wcleaner_windows::StoreAppInventory,
+    entry: &wcleaner_windows::StoreAppEntry,
+) -> serde_json::Value {
+    let query_ok = inventory.provisioned.query.state == wcleaner_windows::StoreAppQueryState::Ok;
+    let exact_package_provisioned = query_ok.then(|| {
+        inventory.provisioned.packages.iter().any(|package| {
+            package
+                .package_full_name
+                .eq_ignore_ascii_case(&entry.package_full_name)
+        })
+    });
+    let package_family_provisioned_full_names = query_ok.then(|| {
+        let mut names = inventory
+            .provisioned
+            .packages
+            .iter()
+            .filter(|package| {
+                package
+                    .package_family_name
+                    .eq_ignore_ascii_case(&entry.package_family_name)
+            })
+            .map(|package| package.package_full_name.clone())
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        names
+    });
+    let package_family_provisioned = package_family_provisioned_full_names
+        .as_ref()
+        .map(|names| !names.is_empty());
+    serde_json::json!({
+        "query_state": inventory.provisioned.query.state,
+        "query_detail": inventory.provisioned.query.detail,
+        "exact_package_provisioned": exact_package_provisioned,
+        "package_family_provisioned": package_family_provisioned,
+        "package_family_provisioned_full_names": package_family_provisioned_full_names,
+        "deprovision_requested": false,
+        "wcleaner_never_deprovisions": true,
+    })
+}
+
+fn load_store_app_inventory_and_operation_simulator(
+    inventory_fixture: Option<&PathBuf>,
+    query: &wcleaner_windows::StoreAppInventoryQuery,
+) -> anyhow::Result<(
+    wcleaner_windows::StoreAppInventory,
+    Option<wcleaner_windows::StoreAppOperationSimulator>,
+)> {
+    if let Some(path) = inventory_fixture {
+        let simulator =
+            wcleaner_windows::StoreAppOperationSimulator::load(path).map_err(target_invalid)?;
+        let inventory = simulator.inventory_snapshot().clone();
+        return Ok((inventory, Some(simulator)));
+    }
+    let inventory = wcleaner_windows::discover_store_app_inventory(query)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    Ok((inventory, None))
+}
+
+struct SimulatedStoreAppExecutor {
+    simulator: wcleaner_windows::StoreAppOperationSimulator,
+    operation_id: String,
+    removal_scope: wcleaner_windows::StoreAppRemovalScope,
+    approved_batch_package_full_names: Vec<String>,
+}
+
+impl wcleaner_engine::ItemExecutor for SimulatedStoreAppExecutor {
+    fn execute(
+        &mut self,
+        target: &wcleaner_core::CleanupTarget,
+    ) -> Result<serde_json::Value, String> {
+        let (operation, result) =
+            match target {
+                wcleaner_core::CleanupTarget::StoreAppPackage {
+                    package_full_name,
+                    expected_identity_sha256,
+                } => (
+                    wcleaner_core::PrivilegedOperation::RemoveStoreAppPackage {
+                        operation_id: self.operation_id.clone(),
+                        package_full_name: package_full_name.clone(),
+                        expected_identity_sha256: expected_identity_sha256.clone(),
+                        all_users: self.removal_scope.is_all_users(),
+                    },
+                    wcleaner_windows::remove_store_app_package_with_backend(
+                        &mut self.simulator,
+                        package_full_name,
+                        expected_identity_sha256,
+                        self.removal_scope,
+                        &self.approved_batch_package_full_names,
+                    ),
+                ),
+                wcleaner_core::CleanupTarget::StoreAppPackageReset {
+                    package_full_name,
+                    expected_identity_sha256,
+                } => (
+                    wcleaner_core::PrivilegedOperation::ResetStoreAppPackage {
+                        operation_id: self.operation_id.clone(),
+                        package_full_name: package_full_name.clone(),
+                        expected_identity_sha256: expected_identity_sha256.clone(),
+                    },
+                    wcleaner_windows::reset_store_app_package_with_backend(
+                        &mut self.simulator,
+                        package_full_name,
+                        expected_identity_sha256,
+                    ),
+                ),
+                _ => return Err(
+                    "simulated store app executor supports only store app reset/removal targets"
+                        .into(),
+                ),
+            };
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(store_app_error) =
+                    wcleaner_windows::parse_store_app_operation_error(&error)
+                {
+                    return Err(serde_json::json!({
+                        "kind": "store_app_worker_failure",
+                        "message": format!(
+                            "elevated worker failed approved item: {}",
+                            store_app_error
+                                .get("message")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("store app operation failed")
+                        ),
+                        "store_app_error": store_app_error,
+                        "simulated_fixture_execution": true,
+                    })
+                    .to_string());
+                }
+                return Err(error);
+            }
+        };
+        let mut result = result;
+        if let Some(object) = result.as_object_mut() {
+            object.insert(
+                "simulated_fixture_execution".into(),
+                serde_json::json!(true),
+            );
+        }
+        Ok(serde_json::json!({
+            "status": "completed",
+            "operation": operation,
+            "result": result,
+            "simulated_fixture_execution": true,
+        }))
+    }
+}
+
+enum StoreAppOperationExecutor {
+    Elevated(wcleaner_engine::ElevatedItemExecutor),
+    Simulated(SimulatedStoreAppExecutor),
+}
+
+impl wcleaner_engine::ItemExecutor for StoreAppOperationExecutor {
+    fn execute(
+        &mut self,
+        target: &wcleaner_core::CleanupTarget,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Self::Elevated(executor) => executor.execute(target),
+            Self::Simulated(executor) => executor.execute(target),
+        }
+    }
+}
+
+fn connect_store_app_operation_executor(
+    simulator: Option<wcleaner_windows::StoreAppOperationSimulator>,
+    plan: &wcleaner_core::OperationPlan,
+    approval: &wcleaner_core::Approval,
+    now: u64,
+    removal_scope: wcleaner_windows::StoreAppRemovalScope,
+) -> anyhow::Result<StoreAppOperationExecutor> {
+    if let Some(simulator) = simulator {
+        return Ok(StoreAppOperationExecutor::Simulated(
+            SimulatedStoreAppExecutor {
+                simulator,
+                operation_id: plan.id.clone(),
+                removal_scope,
+                approved_batch_package_full_names: plan
+                    .targets
+                    .iter()
+                    .filter_map(|target| match target {
+                        wcleaner_core::CleanupTarget::StoreAppPackage {
+                            package_full_name, ..
+                        } => Some(package_full_name.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            },
+        ));
+    }
+    connect_elevated_executor(plan, approval, now).map(StoreAppOperationExecutor::Elevated)
+}
+
+fn operation_output_items(
+    store: &wcleaner_storage::Store,
+    operation_id: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    Ok(store
+        .all_operation_items(operation_id)?
+        .into_iter()
+        .map(|item| {
+            serde_json::json!({
+                "item_key": item.item_key,
+                "state": item.state,
+                "target": serde_json::from_str::<serde_json::Value>(&item.target_json)
+                    .unwrap_or_else(|_| serde_json::json!(item.target_json)),
+                "payload": serde_json::from_str::<serde_json::Value>(&item.payload_json)
+                    .unwrap_or_else(|_| serde_json::json!(item.payload_json)),
+                "updated_epoch_seconds": item.updated_epoch_seconds,
+            })
+        })
+        .collect())
+}
+
+fn leftover_scan_journal_evidence(leftover_scan: &serde_json::Value) -> Option<serde_json::Value> {
+    let candidates = leftover_scan.get("candidates")?.as_array()?;
+    let issues = leftover_scan
+        .get("issues")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some(serde_json::json!({
+        "requested": leftover_scan.get("requested").cloned().unwrap_or(serde_json::Value::Null),
+        "read_only": leftover_scan.get("read_only").cloned().unwrap_or(serde_json::Value::Null),
+        "candidate_count": candidates.len(),
+        "issue_count": issues.len(),
+        "truncated": leftover_scan.get("truncated").cloned().unwrap_or(serde_json::Value::Null),
+        "cancelled": leftover_scan.get("cancelled").cloned().unwrap_or(serde_json::Value::Null),
+        "candidates": candidates.iter().take(100).cloned().collect::<Vec<_>>(),
+        "issues": issues.iter().take(100).cloned().collect::<Vec<_>>(),
+        "bounded": true,
+        "bounded_entries_per_collection": 100,
+    }))
+}
+
+fn journal_store_app_leftover_scan(
+    database: &std::path::Path,
+    operation_id: &str,
+    leftover_scan: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let Some(evidence) = leftover_scan_journal_evidence(leftover_scan) else {
+        return Ok(serde_json::json!({
+            "attempted": false,
+            "journaled": false,
+            "reason": "read-only leftover scan did not run",
+        }));
+    };
+    let mut store = wcleaner_storage::Store::open(database)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    store.record_operation_evidence(operation_id, "store_app_leftover_scan", &evidence, now)?;
+    Ok(serde_json::json!({
+        "attempted": true,
+        "journaled": true,
+        "transition": "evidence:store_app_leftover_scan",
+        "bounded": true,
+    }))
+}
+
+fn execute_store_app_plan(
+    plan: &wcleaner_core::OperationPlan,
+    approval: &wcleaner_core::Approval,
+    database: &std::path::Path,
+    executor: &mut StoreAppOperationExecutor,
+    now: u64,
+) -> anyhow::Result<(wcleaner_engine::ExecutionReport, Vec<serde_json::Value>)> {
+    let mut store = wcleaner_storage::Store::open(database)?;
+    let cancellation = cli_cancellation_token()?;
+    let report = wcleaner_engine::execute_plan(
+        &mut store,
+        plan,
+        approval,
+        executor,
+        &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+        now,
+    )?;
+    let items = operation_output_items(&store, &plan.id)?;
+    Ok((report, items))
 }
 
 fn cleanup_target_identity(target: &wcleaner_core::CleanupTarget) -> String {
@@ -3068,6 +3459,13 @@ struct HistoryExportItem {
 }
 
 #[derive(serde::Serialize)]
+struct HistoryExportEvidence {
+    transition: String,
+    payload: serde_json::Value,
+    created_epoch_seconds: u64,
+}
+
+#[derive(serde::Serialize)]
 struct HistoryExportOperation {
     operation_id: String,
     module: String,
@@ -3083,6 +3481,8 @@ struct HistoryExportOperation {
     unfinished_items: usize,
     item_state_counts: std::collections::BTreeMap<String, usize>,
     items: Vec<HistoryExportItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    journal_evidence: Vec<HistoryExportEvidence>,
 }
 
 fn export_history(
@@ -3115,6 +3515,7 @@ fn export_history(
                 failed_items,
                 unfinished_items,
                 item_state_counts,
+                journal_evidence: Vec::new(),
                 items: operation
                     .items
                     .iter()
@@ -3130,6 +3531,31 @@ fn export_history(
             }
         })
         .collect()
+}
+
+fn attach_journal_evidence(
+    store: &wcleaner_storage::ReadOnlyStore,
+    operations: &mut [HistoryExportOperation],
+    include_details: bool,
+) -> Result<(), anyhow::Error> {
+    if !include_details {
+        return Ok(());
+    }
+    for operation in operations {
+        operation.journal_evidence = store
+            .operation_journal_entries(&operation.operation_id)?
+            .into_iter()
+            .filter(|entry| entry.transition.starts_with("evidence:"))
+            .map(|entry| {
+                Ok(HistoryExportEvidence {
+                    payload: serde_json::from_str(&entry.payload_json)?,
+                    transition: entry.transition,
+                    created_epoch_seconds: entry.created_epoch_seconds,
+                })
+            })
+            .collect::<Result<Vec<_>, anyhow::Error>>()?;
+    }
+    Ok(())
 }
 
 fn attach_backup_links(
@@ -9163,17 +9589,45 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&comparison)?);
         }
         Command::WindowsApps {
-            command: WindowsAppsCommand::PlanReset { package_full_name },
+            command:
+                WindowsAppsCommand::PlanReset {
+                    package_full_name,
+                    inventory_fixture,
+                },
         } => {
-            let entries = load_store_app_entries_for_cli(None)?;
+            let query = wcleaner_windows::StoreAppInventoryQuery {
+                user_sids: Vec::new(),
+                all_users: false,
+                include_provisioned: true,
+            };
+            let inventory = load_store_app_inventory_for_cli(inventory_fixture.as_ref(), &query)?;
+            let entries = wcleaner_windows::current_user_store_app_entries(&inventory)
+                .map_err(blocked_by_state)?;
             let selected = resolve_resettable_store_apps(&entries, &package_full_name)?;
-            let reset_available = wcleaner_windows::reset_appx_package_available();
+            let simulator = inventory_fixture
+                .as_ref()
+                .map(|path| {
+                    wcleaner_windows::StoreAppOperationSimulator::load_optional(path)
+                        .map_err(target_invalid)
+                })
+                .transpose()?
+                .flatten();
+            let reset_available = simulator
+                .as_ref()
+                .map(wcleaner_windows::StoreAppOperationSimulator::reset_is_available)
+                .unwrap_or_else(wcleaner_windows::reset_appx_package_available);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "scan_only": true,
                     "mutation_enabled": false,
                     "reset_available": reset_available,
+                    "account_scope": "current_user",
+                    "confirmation": {
+                        "approve_required": true,
+                        "confirm_data_loss_required": true,
+                        "all_user_reset_supported": false,
+                    },
                     "batch_size": selected.len(),
                     "packages": selected.iter().map(|entry| serde_json::json!({
                         "name": entry.name,
@@ -9183,7 +9637,9 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         "identity_sha256": wcleaner_windows::store_app_identity_sha256(entry),
                         "data_loss_warning": "reset deletes the app's local data for the current user but keeps the package installed",
                         "current_user_registration": true,
+                        "registration": store_app_registration_evidence(&inventory, entry),
                         "provisioning_unchanged": true,
+                        "provisioning": store_app_provisioning_evidence(&inventory, entry),
                     })).collect::<Vec<_>>(),
                 }))?
             );
@@ -9197,10 +9653,25 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command:
                 WindowsAppsCommand::PlanRemove {
                     package_full_name,
+                    all_users,
                     inventory_fixture,
                 },
         } => {
-            let entries = load_store_app_entries_for_cli(inventory_fixture.as_ref())?;
+            let query = wcleaner_windows::StoreAppInventoryQuery {
+                user_sids: Vec::new(),
+                all_users,
+                include_provisioned: true,
+            };
+            let inventory = load_store_app_inventory_for_cli(inventory_fixture.as_ref(), &query)?;
+            if all_users
+                && !wcleaner_windows::store_app_all_user_removal_supported(&inventory.support)
+            {
+                return Err(blocked_by_state(format!(
+                    "all-user package removal requires Windows 10 version 1809 (build 17763) or later; {}",
+                    inventory.support.detail
+                )));
+            }
+            let entries = scoped_store_app_entries_for_removal(&inventory, all_users)?;
             let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
             println!(
                 "{}",
@@ -9208,6 +9679,15 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "scan_only": true,
                     "mutation_enabled": false,
                     "batch_size": selected.len(),
+                    "account_scope": if all_users { "all_users" } else { "current_user" },
+                    "all_user_removal_supported": all_users.then(|| {
+                        wcleaner_windows::store_app_all_user_removal_supported(&inventory.support)
+                    }),
+                    "confirmation": {
+                        "approve_required": true,
+                        "confirm_all_users_required": all_users,
+                        "deprovision_confirmation_offered": false,
+                    },
                     "packages": selected.iter().map(|entry| serde_json::json!({
                         "name": entry.name,
                         "package_full_name": entry.package_full_name,
@@ -9215,8 +9695,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         "version": entry.version,
                         "install_location": entry.install_location,
                         "identity_sha256": wcleaner_windows::store_app_identity_sha256(entry),
-                        "current_user_registration": true,
+                        "current_user_registration": store_app_registration_evidence(&inventory, entry)["current_user_registration"],
+                        "registration": store_app_registration_evidence(&inventory, entry),
                         "provisioning_unchanged": true,
+                        "provisioning": store_app_provisioning_evidence(&inventory, entry),
                     })).collect::<Vec<_>>(),
                 }))?
             );
@@ -9227,6 +9709,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     package_full_name,
                     approve,
                     confirm_data_loss,
+                    inventory_fixture,
                     database,
                 },
         } => {
@@ -9240,13 +9723,26 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "Windows app reset deletes current-user app data and requires --confirm-data-loss",
                 ));
             }
-            if !wcleaner_windows::reset_appx_package_available() {
+            let query = wcleaner_windows::StoreAppInventoryQuery {
+                user_sids: Vec::new(),
+                all_users: false,
+                include_provisioned: true,
+            };
+            let (inventory, simulator) = load_store_app_inventory_and_operation_simulator(
+                inventory_fixture.as_ref(),
+                &query,
+            )?;
+            let reset_available = simulator
+                .as_ref()
+                .map(wcleaner_windows::StoreAppOperationSimulator::reset_is_available)
+                .unwrap_or_else(wcleaner_windows::reset_appx_package_available);
+            if !reset_available {
                 return Err(blocked_by_state(
                     "Reset-AppxPackage is unavailable on this Windows installation",
                 ));
             }
-            let entries =
-                wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
+            let entries = wcleaner_windows::current_user_store_app_entries(&inventory)
+                .map_err(blocked_by_state)?;
             let selected = resolve_resettable_store_apps(&entries, &package_full_name)?;
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
@@ -9257,7 +9753,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 id: format!(
                     "cli-windows-app-reset-{}",
                     wcleaner_core::stable_hex_digest(
-                        format!("{}|{now}|{user_sid}", package_full_name.join(";")).as_bytes()
+                        format!(
+                            "{}|{now}|{user_sid}|current_user",
+                            package_full_name.join(";")
+                        )
+                        .as_bytes()
                     )
                 ),
                 module: wcleaner_core::Module::WindowsApps,
@@ -9282,50 +9782,98 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 granted_by_sid: user_sid,
                 expires_epoch_seconds: now + 300,
             };
-            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
-            let mut store = wcleaner_storage::Store::open(&database)?;
-            let cancellation = cli_cancellation_token()?;
-            let report = wcleaner_engine::execute_plan(
-                &mut store,
+            let fixture_backed_simulation = simulator.is_some();
+            let mut executor = connect_store_app_operation_executor(
+                simulator,
                 &plan,
                 &approval,
-                &mut executor,
-                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
+                wcleaner_windows::StoreAppRemovalScope::CurrentUser,
             )?;
-            print_operation_output(&report)?;
+            let (report, items) =
+                execute_store_app_plan(&plan, &approval, &database, &mut executor, now)?;
+            print_operation_output(&serde_json::json!({
+                "reset": report,
+                "account_scope": "current_user",
+                "fixture_backed_simulation": fixture_backed_simulation,
+                "items": items,
+            }))?;
         }
         Command::WindowsApps {
             command:
                 WindowsAppsCommand::Remove {
                     package_full_name,
                     approve,
+                    all_users,
+                    confirm_all_users,
                     scan_leftovers,
+                    inventory_fixture,
                     database,
                 },
         } => {
+            if confirm_all_users && !all_users {
+                return Err(target_invalid(
+                    "--confirm-all-users is valid only together with --all-users",
+                ));
+            }
             if !approve {
                 return Err(approval_required(
                     "Windows app removal requires --approve after reviewing the exact package identities",
                 ));
             }
-            let entries =
-                wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
+            if all_users && !confirm_all_users {
+                return Err(approval_required(
+                    "all-user Windows app removal affects package registrations for other users and requires --confirm-all-users; it never deprovisions packages",
+                ));
+            }
+            let query = wcleaner_windows::StoreAppInventoryQuery {
+                user_sids: Vec::new(),
+                all_users,
+                include_provisioned: true,
+            };
+            let (inventory, simulator) = load_store_app_inventory_and_operation_simulator(
+                inventory_fixture.as_ref(),
+                &query,
+            )?;
+            if all_users
+                && !wcleaner_windows::store_app_all_user_removal_supported(&inventory.support)
+            {
+                return Err(blocked_by_state(format!(
+                    "all-user package removal requires Windows 10 version 1809 (build 17763) or later; {}",
+                    inventory.support.detail
+                )));
+            }
+            let entries = scoped_store_app_entries_for_removal(&inventory, all_users)?;
             let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
+            let account_scope = if all_users {
+                wcleaner_core::AccountScope::AllUsers
+            } else {
+                wcleaner_core::AccountScope::CurrentUser
+            };
+            let removal_scope = if all_users {
+                wcleaner_windows::StoreAppRemovalScope::AllUsers
+            } else {
+                wcleaner_windows::StoreAppRemovalScope::CurrentUser
+            };
             let plan = wcleaner_core::OperationPlan {
                 id: format!(
                     "cli-windows-app-remove-{}",
                     wcleaner_core::stable_hex_digest(
-                        format!("{}|{now}|{user_sid}", package_full_name.join(";")).as_bytes()
+                        format!(
+                            "{}|{now}|{user_sid}|{}",
+                            package_full_name.join(";"),
+                            removal_scope.as_str()
+                        )
+                        .as_bytes()
                     )
                 ),
                 module: wcleaner_core::Module::WindowsApps,
-                account_scope: wcleaner_core::AccountScope::CurrentUser,
+                account_scope,
                 scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
                 targets: selected
                     .iter()
@@ -9341,17 +9889,16 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 granted_by_sid: user_sid,
                 expires_epoch_seconds: now + 300,
             };
-            let mut executor = connect_elevated_executor(&plan, &approval, now)?;
-            let mut store = wcleaner_storage::Store::open(&database)?;
-            let cancellation = cli_cancellation_token()?;
-            let report = wcleaner_engine::execute_plan(
-                &mut store,
+            let fixture_backed_simulation = simulator.is_some();
+            let mut executor = connect_store_app_operation_executor(
+                simulator,
                 &plan,
                 &approval,
-                &mut executor,
-                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
+                removal_scope,
             )?;
+            let (report, items) =
+                execute_store_app_plan(&plan, &approval, &database, &mut executor, now)?;
             let leftover_scan = if scan_leftovers
                 && report.completed_items == selected.len()
                 && !report.cancelled
@@ -9397,13 +9944,26 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     }
                 })
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "removal": report,
-                    "leftover_scan": leftover_scan,
-                }))?
-            );
+            let leftover_scan_journal = match journal_store_app_leftover_scan(
+                &database,
+                &report.operation_id,
+                &leftover_scan,
+            ) {
+                Ok(status) => status,
+                Err(error) => serde_json::json!({
+                    "attempted": true,
+                    "journaled": false,
+                    "error": error.to_string(),
+                }),
+            };
+            print_operation_output(&serde_json::json!({
+                "removal": report,
+                "account_scope": removal_scope.as_str(),
+                "fixture_backed_simulation": fixture_backed_simulation,
+                "items": items,
+                "leftover_scan": leftover_scan,
+                "leftover_scan_journal": leftover_scan_journal,
+            }))?;
         }
         Command::Autoruns {
             command: AutorunsCommand::List { match_patterns },
@@ -11144,6 +11704,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let mut output = export_history(&history, include_targets);
             let vault = resolve_backup_vault(vault)?;
             attach_backup_links(&mut output, &vault)?;
+            attach_journal_evidence(&store, &mut output, include_targets)?;
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
         Command::History {
@@ -11165,6 +11726,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let mut output = export_history(&[record], include_targets);
             let vault = resolve_backup_vault(vault)?;
             attach_backup_links(&mut output, &vault)?;
+            attach_journal_evidence(&store, &mut output, include_targets)?;
             println!("{}", serde_json::to_string_pretty(&output[0])?);
         }
         Command::History {
@@ -11184,6 +11746,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let mut export = export_history(&history, include_targets);
             let vault = resolve_backup_vault(vault)?;
             attach_backup_links(&mut export, &vault)?;
+            attach_journal_evidence(&store, &mut export, include_targets)?;
             match format {
                 ExportFormat::Json => {
                     std::fs::write(&output, serde_json::to_string_pretty(&export)?)?;
@@ -12077,6 +12640,7 @@ mod tests {
             unfinished_items: 0,
             item_state_counts: std::collections::BTreeMap::new(),
             items: Vec::new(),
+            journal_evidence: Vec::new(),
         }];
         attach_backup_links(&mut export, &vault).unwrap();
         assert_eq!(export[0].file_backup_ids, vec![manifest.backup_id]);
@@ -12225,6 +12789,7 @@ mod tests {
             registry_backup_ids: vec![],
             item_state_counts: std::collections::BTreeMap::new(),
             items: vec![],
+            journal_evidence: Vec::new(),
         }];
         let xls = history_table_export(&operations, false);
         assert!(xls.contains("&#39;=cmd-op"));

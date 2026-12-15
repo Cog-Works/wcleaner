@@ -5,7 +5,8 @@ pub mod traced;
 use serde::Serialize;
 use thiserror::Error;
 use wcleaner_core::{
-    Approval, ApprovalError, CleanupTarget, OperationPlan, PrivilegedOperation, PrivilegedRequest,
+    AccountScope, Approval, ApprovalError, CleanupTarget, OperationPlan, PrivilegedOperation,
+    PrivilegedRequest,
 };
 use wcleaner_storage::{OperationItemState, OperationState, StorageError, Store};
 
@@ -439,6 +440,7 @@ fn execute_vendor_uninstall_stage_with_mode(
 fn privileged_delete_operation_for_target(
     operation_id: &str,
     target: &CleanupTarget,
+    store_app_all_users: bool,
 ) -> Result<PrivilegedOperation, String> {
     match target {
         CleanupTarget::File { path } | CleanupTarget::Directory { path } => {
@@ -644,6 +646,7 @@ fn privileged_delete_operation_for_target(
             operation_id: operation_id.into(),
             package_full_name: package_full_name.clone(),
             expected_identity_sha256: expected_identity_sha256.clone(),
+            all_users: store_app_all_users,
         }),
         CleanupTarget::StoreAppPackageReset {
             package_full_name,
@@ -686,7 +689,11 @@ fn privileged_delete_operation_for_target(
 
 impl ItemExecutor for ElevatedItemExecutor {
     fn execute(&mut self, target: &CleanupTarget) -> Result<serde_json::Value, String> {
-        let operation = privileged_delete_operation_for_target(&self.plan.id, target)?;
+        let operation = privileged_delete_operation_for_target(
+            &self.plan.id,
+            target,
+            matches!(self.plan.account_scope, AccountScope::AllUsers),
+        )?;
         let request = PrivilegedRequest {
             plan: self.plan.clone(),
             approval: self.approval.clone(),
@@ -701,9 +708,35 @@ impl ItemExecutor for ElevatedItemExecutor {
         if response.get("status").and_then(serde_json::Value::as_str) == Some("completed") {
             Ok(response)
         } else {
+            let worker_error = response
+                .get("error")
+                .or_else(|| response.get("detail"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown elevated worker failure");
+            if let Some(store_app_error) =
+                wcleaner_windows::parse_store_app_operation_error(worker_error)
+            {
+                return Err(serde_json::json!({
+                    "kind": "store_app_worker_failure",
+                    "message": format!("elevated worker failed approved item: {}", store_app_error.get("message").and_then(serde_json::Value::as_str).unwrap_or("store app operation failed")),
+                    "store_app_error": store_app_error,
+                })
+                .to_string());
+            }
             Err(format!("elevated worker failed approved item: {response}"))
         }
     }
+}
+
+fn executor_error_value(target: &CleanupTarget, error: &str) -> serde_json::Value {
+    if matches!(
+        target,
+        CleanupTarget::StoreAppPackage { .. } | CleanupTarget::StoreAppPackageReset { .. }
+    ) && let Some(structured) = wcleaner_windows::parse_store_app_operation_error(error)
+    {
+        return structured;
+    }
+    serde_json::Value::String(error.to_string())
 }
 
 pub trait ItemExecutor {
@@ -766,7 +799,7 @@ pub fn execute_plan(
                     &plan.id,
                     target,
                     OperationItemState::Failed,
-                    &serde_json::json!({"error": error}),
+                    &serde_json::json!({"error": executor_error_value(target, &error)}),
                     now_epoch_seconds + 2,
                 )?;
                 store.update_operation_state(
@@ -1107,7 +1140,7 @@ pub fn resume_interrupted_operation(
                     operation_id,
                     target,
                     OperationItemState::Failed,
-                    &serde_json::json!({"error": error, "resumed": true}),
+                    &serde_json::json!({"error": executor_error_value(target, &error), "resumed": true}),
                     now_epoch_seconds + 2,
                 )?;
                 store.update_operation_state(
@@ -2024,7 +2057,7 @@ mod tests {
             path: r"C:\Fixture\file.txt".into(),
         };
         assert!(matches!(
-            privileged_delete_operation_for_target("op", &file),
+            privileged_delete_operation_for_target("op", &file, false),
             Ok(PrivilegedOperation::QuarantineFile { .. })
         ));
         let startup_removal = CleanupTarget::StartupEntryRemoval {
@@ -2036,7 +2069,7 @@ mod tests {
             expected_enabled: true,
         };
         assert!(matches!(
-            privileged_delete_operation_for_target("op", &startup_removal),
+            privileged_delete_operation_for_target("op", &startup_removal, false),
             Ok(PrivilegedOperation::RemoveStartupEntry { .. })
         ));
         let startup_folder_removal = CleanupTarget::StartupFolderEntryRemoval {
@@ -2047,7 +2080,7 @@ mod tests {
             expected_enabled: true,
         };
         assert!(matches!(
-            privileged_delete_operation_for_target("op", &startup_folder_removal),
+            privileged_delete_operation_for_target("op", &startup_folder_removal, false),
             Ok(PrivilegedOperation::RemoveStartupFolderEntry { .. })
         ));
         let browser_cleanup = CleanupTarget::BrowserProfileCategoryCleanup {
@@ -2058,7 +2091,7 @@ mod tests {
             expected_paths: vec![r"C:\Users\Fixture\Edge\Cache\item".into()],
         };
         assert!(matches!(
-            privileged_delete_operation_for_target("op", &browser_cleanup),
+            privileged_delete_operation_for_target("op", &browser_cleanup, false),
             Ok(PrivilegedOperation::CleanBrowserProfileCategory { .. })
         ));
         let secure_erasure = CleanupTarget::SecureErasure {
@@ -2068,7 +2101,7 @@ mod tests {
             expected_fingerprint: "fingerprint".into(),
         };
         assert!(matches!(
-            privileged_delete_operation_for_target("op", &secure_erasure),
+            privileged_delete_operation_for_target("op", &secure_erasure, false),
             Ok(PrivilegedOperation::SecurelyDeletePath { .. })
         ));
         let store_app = CleanupTarget::StoreAppPackage {
@@ -2076,7 +2109,7 @@ mod tests {
             expected_identity_sha256: "identity".into(),
         };
         assert!(matches!(
-            privileged_delete_operation_for_target("op", &store_app),
+            privileged_delete_operation_for_target("op", &store_app, false),
             Ok(PrivilegedOperation::RemoveStoreAppPackage { .. })
         ));
         let process_close = CleanupTarget::ProcessTermination {
@@ -2085,13 +2118,13 @@ mod tests {
             creation_filetime: 99,
         };
         assert!(matches!(
-            privileged_delete_operation_for_target("op", &process_close),
+            privileged_delete_operation_for_target("op", &process_close, false),
             Ok(PrivilegedOperation::TerminateProcess { .. })
         ));
         let install = CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),
             expected_identity_sha256: "test-identity".into(),
         };
-        assert!(privileged_delete_operation_for_target("op", &install).is_err());
+        assert!(privileged_delete_operation_for_target("op", &install, false).is_err());
     }
 }

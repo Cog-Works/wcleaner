@@ -73,6 +73,33 @@ pub struct OperationItemRecord {
     pub updated_epoch_seconds: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OperationJournalEntryRecord {
+    pub transition: String,
+    pub payload_json: String,
+    pub created_epoch_seconds: u64,
+}
+
+fn query_operation_journal_entries(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Vec<OperationJournalEntryRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT transition, payload_json, created_epoch_seconds
+         FROM journal_entries
+         WHERE operation_id = ?1
+         ORDER BY created_epoch_seconds, rowid",
+    )?;
+    let rows = stmt.query_map(params![operation_id], |row| {
+        Ok(OperationJournalEntryRecord {
+            transition: row.get(0)?,
+            payload_json: row.get(1)?,
+            created_epoch_seconds: row.get::<_, i64>(2)?.max(0) as u64,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 impl OperationState {
     fn as_str(&self) -> &'static str {
         match self {
@@ -154,18 +181,25 @@ impl ReadOnlyStore {
         // Validate required relations before callers depend on snapshots. Opening
         // an empty versioned SQLite file must fail rather than fabricate history.
         conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('operations', 'operation_items')",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('operations', 'operation_items', 'journal_entries')",
             [],
             |row| row.get::<_, i64>(0),
         )
         .and_then(|count| {
-            if count == 2 {
+            if count == 3 {
                 Ok(())
             } else {
                 Err(rusqlite::Error::InvalidQuery)
             }
         })?;
         Ok(Self { conn })
+    }
+
+    pub fn operation_journal_entries(
+        &self,
+        operation_id: &str,
+    ) -> Result<Vec<OperationJournalEntryRecord>, StorageError> {
+        query_operation_journal_entries(&self.conn, operation_id)
     }
 
     pub fn operation_history(
@@ -449,6 +483,45 @@ impl Store {
         plan_json
             .map(|json| serde_json::from_str(&json).map_err(StorageError::Json))
             .transpose()
+    }
+
+    pub fn operation_journal_entries(
+        &self,
+        operation_id: &str,
+    ) -> Result<Vec<OperationJournalEntryRecord>, StorageError> {
+        query_operation_journal_entries(&self.conn, operation_id)
+    }
+
+    pub fn record_operation_evidence(
+        &mut self,
+        operation_id: &str,
+        evidence_kind: &str,
+        payload: &serde_json::Value,
+        now_epoch_seconds: u64,
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM operations WHERE id = ?1",
+                params![operation_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        tx.execute(
+            "INSERT INTO journal_entries (operation_id, transition, payload_json, created_epoch_seconds)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                operation_id,
+                format!("evidence:{evidence_kind}"),
+                serde_json::to_string(payload)?,
+                i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn update_operation_state(

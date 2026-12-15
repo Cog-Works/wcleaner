@@ -43,44 +43,52 @@ Use the exact `package_full_name` from inventory. Similar package names are not 
 
 ```powershell
 wcleaner-cli windows-apps plan-remove --package-full-name <EXACT_PACKAGE_FULL_NAME>
+wcleaner-cli windows-apps plan-remove --all-users --package-full-name <EXACT_PACKAGE_FULL_NAME>
 ```
 
-Repeat `--package-full-name` for an intentional batch. The plan is read-only. It binds exact current-user package identity hashes and states that provisioning is unchanged. Duplicate, missing, ambiguous, framework, resource, system, Windows-marked non-removable, or unknown-protection-evidence packages fail before elevation.
+Repeat `--package-full-name` for an intentional batch. The plan is read-only. It binds exact package identity hashes and shows account-registration and provisioned-package evidence. Duplicate, missing, ambiguous, framework, resource, system, Windows-marked non-removable, unknown-protection-evidence, or unsafe dependency-cascade batches fail before elevation.
 
-Execute only the reviewed package set:
+Current-user removal is the default and uses native `PackageManager.RemovePackageAsync`:
 
 ```powershell
 wcleaner-cli windows-apps remove --package-full-name <EXACT_PACKAGE_FULL_NAME> --approve --database wcleaner-history.db
 ```
 
-Add `--scan-leftovers` only when you want a read-only post-removal scan recorded. It does not automatically delete leftovers.
+All-user removal uses `RemovePackageWithOptionsAsync` with `RemoveForAllUsers`. It requires Windows 10 version 1809 (build 17763) or later, elevation, and both `--all-users` and the separate `--confirm-all-users` confirmation:
 
-Removal is current-user only. It does not remove provisioned copies for future accounts or registrations belonging to other users.
+```powershell
+wcleaner-cli windows-apps remove --all-users --confirm-all-users --package-full-name <EXACT_PACKAGE_FULL_NAME> --approve --database wcleaner-history.db
+```
+
+Exact all-account inventory must be complete before approval; if an unelevated query is denied, use an elevated same-user shell for review or cancel. WCleaner never deprovisions packages. If provisioned-state verification is available, results compare it before and after removal; if it is unavailable, the result warns instead of silently claiming verification. The typed worker rejects any mismatch between current-user/all-user operation scope and the approved plan scope, and refuses elevation as a different user rather than silently changing accountability.
+
+Add `--scan-leftovers` only when you want a bounded read-only post-removal scan of the exact recorded install locations. It does not automatically delete leftovers. Operation output includes the scan, and a bounded summary is journaled with the operation.
 
 ## 5. Understand reset separately
 
-Reset is not removal. It deletes current-user app data while leaving the package and provisioning installed.
+Reset is not removal. It is current-user only and deletes current-user app data while leaving the package and provisioning installed.
 
 ```powershell
 wcleaner-cli windows-apps plan-reset --package-full-name <EXACT_PACKAGE_FULL_NAME>
 wcleaner-cli windows-apps reset --package-full-name <EXACT_PACKAGE_FULL_NAME> --approve --confirm-data-loss --database wcleaner-history.db
 ```
 
-`--confirm-data-loss` is required because application settings, accounts, caches, saved state, or locally stored app data may be lost. Reset approval cannot be reused as removal approval.
+`--confirm-data-loss` is required because application settings, accounts, caches, saved state, or locally stored app data may be lost. Reset approval uses a distinct target type and cannot be reused as removal approval. There is no inbox `PackageManager` reset API, so execution uses the supported fixed-path, non-interactive `Reset-AppxPackage` cmdlet and records process evidence honestly rather than claiming asynchronous deployment progress.
 
 ## 6. Interruption and failure
 
-Batch operations are journaled per package and check cancellation between packages. A batch that stops partway is not a failed batch as a single unit: inspect per-package outcomes before retrying.
+Batch operations are journaled per package and check cancellation between packages. A batch that stops partway is not a failed batch as a single unit: inspect per-package outcomes before retrying. Removal output includes asynchronous operation state, captured progress events, HRESULT/extended error codes, deployment error text, and activity id when Windows provides them.
 
 ```powershell
-wcleaner-cli history export --database wcleaner-history.db --output history.json
+wcleaner-cli history details --database wcleaner-history.db --operation-id <OPERATION_ID> --include-targets
+wcleaner-cli history export --database wcleaner-history.db --output history.json --include-targets
 wcleaner-cli recover reconcile --database wcleaner-history.db
 ```
 
-Do not retry a package merely because removal or reset output is ambiguous. First determine whether the exact package identity remains registered for the current user.
+Do not retry a package merely because removal or reset output is ambiguous. First determine whether the exact package identity remains registered for the intended account scope.
 
 ## Current limits
 
-- Real two-account native queries, unsupported OS/edition behavior, provisioned-inventory coverage, elevation/access-denied behavior, reboot interaction, and destructive removal/reset negative controls still require resettable Windows VM validation.
+- Real native removal progress/error shapes, reset behavior, two-account queries, provisioned-state preservation, unsupported OS/edition behavior, elevation/access-denied behavior, reboot interaction, in-use packages, and destructive negative controls still require resettable Windows VM validation.
 - The desktop page is read-only current-user inventory; it is not an all-user/provisioned package action UI.
-- Reset deployment failures, progress reporting, leftovers, and current/all-user matrix evidence are incomplete.
+- Fixture-driven mutation tests prove the CLI/engine/journal workflow and fail-closed validation with synthetic state; they are not evidence of real Windows deployment behavior.

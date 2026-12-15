@@ -9,7 +9,7 @@ WCleaner stores operational state locally in SQLite. Startup is offline-first an
 
 - `operations`: stable operation identity, owning module, account scope, current state, canonical typed plan, and timestamps.
 - `operation_items`: one durable row per approved plan target, including pending/in-progress/completed state, original typed target, latest transition payload, and timestamps.
-- `journal_entries`: append-only operation and item transitions used for interruption recovery.
+- `journal_entries`: append-only operation and item transitions used for interruption recovery, plus explicitly bounded `evidence:<kind>` records for post-operation evidence such as the read-only Windows-app leftover scan summary.
 - `settings`: account-scoped settings. Sensitive consent, approval, or signing material must not be stored as ordinary settings.
 
 Backup payloads belong in a separate protected vault rather than the SQLite database. Exports and diagnostics must omit or redact sensitive values by default.
@@ -28,4 +28,4 @@ The storage test suite covers first-run creation, migration repeatability, inter
 
 ## Read-only snapshots
 
-`ReadOnlyStore::open_existing(path)` is the diagnostics/reporting interface. It requires an existing file, opens SQLite with `SQLITE_OPEN_READ_ONLY`, verifies `quick_check` and exact schema version 3, validates required operation tables, and exposes only `operation_history(limit)` and `unfinished_operations()` snapshot reads. It does not create missing databases, run migrations, write, checkpoint, or recover operations. Tests cover missing-database non-creation, snapshot contents, and future-schema rejection without migration.
+`ReadOnlyStore::open_existing(path)` is the diagnostics/reporting interface. It requires an existing file, opens SQLite with `SQLITE_OPEN_READ_ONLY`, verifies `quick_check` and exact schema version 3, validates required operation tables, and exposes only `operation_history(limit)`, `operation_history_record(operation_id)`, `operation_journal_entries(operation_id)`, and `unfinished_operations()` snapshot reads. It does not create missing databases, run migrations, write, checkpoint, or recover operations. Tests cover missing-database non-creation, snapshot contents, and future-schema rejection without migration.

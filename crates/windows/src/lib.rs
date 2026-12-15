@@ -24,7 +24,9 @@ use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 
 mod store_app_inventory;
+mod store_app_operations;
 pub use store_app_inventory::*;
+pub use store_app_operations::*;
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
@@ -6673,62 +6675,6 @@ pub fn order_store_app_removal_batch(
     Ok(ordered)
 }
 
-pub fn remove_store_app_package(
-    package_full_name: &str,
-    expected_identity_sha256: &str,
-) -> Result<serde_json::Value, String> {
-    let before = discover_store_apps()?;
-    let Some(current) = before
-        .iter()
-        .find(|entry| entry.package_full_name == package_full_name)
-    else {
-        return Ok(serde_json::json!({
-            "package_full_name": package_full_name,
-            "status": "already_absent"
-        }));
-    };
-    let actual_identity = store_app_identity_sha256(current);
-    if actual_identity != expected_identity_sha256 {
-        return Err(
-            "store app package identity changed since approval; removal was not started".into(),
-        );
-    }
-    validate_store_app_removable(current)?;
-
-    let output = std::process::Command::new(
-        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-    )
-    .args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "$package = $env:WCLEANER_STORE_APP_PACKAGE; if ([string]::IsNullOrWhiteSpace($package)) { Write-Error 'missing approved package identity'; exit 2 }; try { Remove-AppxPackage -Package $package -ErrorAction Stop } catch { Write-Error $_; exit 1 }",
-    ])
-    .env("WCLEANER_STORE_APP_PACKAGE", package_full_name)
-    .output()
-    .map_err(|error| format!("failed to start PowerShell package removal: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "PowerShell package removal failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    let after = discover_store_apps()?;
-    if after
-        .iter()
-        .any(|entry| entry.package_full_name == package_full_name)
-    {
-        return Err("package still exists after removal command completed".into());
-    }
-    Ok(serde_json::json!({
-        "package_full_name": package_full_name,
-        "status": "removed",
-        "identity_verified_before_removal": true,
-        "stdout": String::from_utf8_lossy(&output.stdout).trim(),
-    }))
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ServiceEntry {
     pub name: String,
@@ -7087,80 +7033,6 @@ pub fn enumerate_scheduled_tasks() -> Result<Vec<ScheduledTaskEntry>, String> {
         "scheduled task inventory",
     )?;
     Ok(parse_scheduled_task_entries_json(value))
-}
-
-pub fn reset_appx_package_available() -> bool {
-    std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "if (Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }",
-        ])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
-pub fn reset_store_app_package(
-    package_full_name: &str,
-    expected_identity_sha256: &str,
-) -> Result<serde_json::Value, String> {
-    let before = discover_store_apps()?;
-    let Some(current) = before
-        .iter()
-        .find(|entry| entry.package_full_name == package_full_name)
-    else {
-        return Err("store app package is absent; reset cannot verify an installed target".into());
-    };
-    let actual_identity = store_app_identity_sha256(current);
-    if actual_identity != expected_identity_sha256 {
-        return Err(
-            "store app package identity changed since approval; reset was not started".into(),
-        );
-    }
-    validate_store_app_removable(current)?;
-
-    let output = std::process::Command::new(
-        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-    )
-    .args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "$package = $env:WCLEANER_STORE_APP_PACKAGE; if ([string]::IsNullOrWhiteSpace($package)) { Write-Error 'missing approved package identity'; exit 2 }; try { Reset-AppxPackage -Package $package -ErrorAction Stop } catch { Write-Error $_; exit 1 }",
-    ])
-    .env("WCLEANER_STORE_APP_PACKAGE", package_full_name)
-    .output()
-    .map_err(|error| format!("failed to start PowerShell package reset: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "PowerShell package reset failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    let after = discover_store_apps()?;
-    let Some(remaining) = after
-        .iter()
-        .find(|entry| entry.package_full_name == package_full_name)
-    else {
-        return Err(
-            "package is absent after reset command; reset unexpectedly behaved like removal".into(),
-        );
-    };
-    if store_app_identity_sha256(remaining) != expected_identity_sha256 {
-        return Err("package identity changed during reset; manual review required".into());
-    }
-    Ok(serde_json::json!({
-        "package_full_name": package_full_name,
-        "status": "reset",
-        "identity_verified_before_reset": true,
-        "package_remains_installed": true,
-        "provisioning_unchanged": true,
-        "data_loss": "current-user app data was reset",
-        "stdout": String::from_utf8_lossy(&output.stdout).trim(),
-    }))
 }
 
 pub(crate) fn parse_store_apps_json(bytes: &[u8]) -> Result<Vec<StoreAppEntry>, String> {

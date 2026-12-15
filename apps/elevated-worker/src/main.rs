@@ -1362,22 +1362,62 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
         PrivilegedOperation::RemoveStoreAppPackage {
             package_full_name,
             expected_identity_sha256,
+            all_users,
             ..
         } => {
-            let current_sid = wcleaner_windows::current_user_sid()
-                .ok_or_else(|| "elevated worker user SID unavailable".to_string());
-            current_sid.and_then(|current_sid| {
-                if current_sid != request.executing_user_sid {
-                    return Err(
-                        "store app removal requires the elevated helper to run as the same user; approval-context elevation is not supported"
-                            .to_string(),
-                    );
-                }
-                wcleaner_windows::remove_store_app_package(
-                    package_full_name,
-                    expected_identity_sha256,
-                )
-            })
+            let approved_batch = request
+                .plan
+                .targets
+                .iter()
+                .filter_map(|target| match target {
+                    CleanupTarget::StoreAppPackage {
+                        package_full_name,
+                        ..
+                    } => Some(package_full_name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if *all_users {
+                let current_sid = wcleaner_windows::current_user_sid()
+                    .ok_or_else(|| "elevated worker user SID unavailable".to_string());
+                current_sid.and_then(|current_sid| {
+                    if current_sid != request.executing_user_sid {
+                        return Err(
+                            "all-user store app removal requires the elevated helper to run as the same user; approval-context elevation is not supported"
+                                .to_string(),
+                        );
+                    }
+                    if wcleaner_windows::current_process_is_elevated() != Some(true) {
+                        return Err(
+                            "all-user store app removal requires an elevated helper process"
+                                .to_string(),
+                        );
+                    }
+                    wcleaner_windows::remove_store_app_package(
+                        package_full_name,
+                        expected_identity_sha256,
+                        wcleaner_windows::StoreAppRemovalScope::AllUsers,
+                        &approved_batch,
+                    )
+                })
+            } else {
+                let current_sid = wcleaner_windows::current_user_sid()
+                    .ok_or_else(|| "elevated worker user SID unavailable".to_string());
+                current_sid.and_then(|current_sid| {
+                    if current_sid != request.executing_user_sid {
+                        return Err(
+                            "current-user store app removal requires the elevated helper to run as the same user; approval-context elevation is not supported"
+                                .to_string(),
+                        );
+                    }
+                    wcleaner_windows::remove_store_app_package(
+                        package_full_name,
+                        expected_identity_sha256,
+                        wcleaner_windows::StoreAppRemovalScope::CurrentUser,
+                        &approved_batch,
+                    )
+                })
+            }
         }
         PrivilegedOperation::RenameInstallListing {
             operation_id,
