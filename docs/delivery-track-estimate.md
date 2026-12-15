@@ -1,6 +1,6 @@
 # WC-07 delivery-track estimate
 
-Evidence date: 2026-12-15
+Evidence date: 2026-12-16
 Planning baseline: `PLAN.md`, `docs/parity-matrix.tsv`, `docs/m0-feasibility.md`, `docs/install-capture-benchmark.md`, `docs/catalog-benchmark.md`, and current GitHub issue state.
 
 This is a remaining-work estimate, not a release commitment. Ranges assume the safety rules in `AGENTS.md` remain hard requirements: recovery before destructive enablement, resettable disposable fixtures for destructive validation, no inventory/trace upload by default, and no parity claim for unverified rows.
@@ -8,7 +8,7 @@ This is a remaining-work estimate, not a release commitment. Ranges assume the s
 ## Evidence baseline
 
 - Parity matrix: 80 rows across 24 modules; 79 are `manual-derived-unverified` and 1 is `manual-conflict-recorded`. None may be treated as reference-verified parity evidence yet.
-- zgx accessibility/rendering: structural accessibility and 10k-row scheduling evidence exists, but visible presentation is blocked on the current GPU-less Server VM; Narrator, keyboard-only review, high-DPI, and real client rendering remain unresolved.
+- zgx accessibility/rendering: visible 10k-row inventory rendering and checked-tree keyboard/UIA evidence now pass at 96 DPI through the default GPU presentation path on the CPU/Dx12 Basic Render Driver; NVDA and keyboard-focus evidence also exist at 96 DPI. Narrator itself, controlled OS-level 100/125/150/200% DPI, mixed-monitor behavior, broader keyboard-only workflow review, real client-hardware rendering, and raster fallback remain unresolved.
 - Legacy/platform evidence: x86 CLI/worker compile and link for `i686-pc-windows-msvc`; x86 desktop is blocked by upstream zgx pointer-width errors; Win7 tier-3 targets have no pinned-toolchain prebuilt std; no Windows 7/8/8.1/Server launch matrix exists.
 - Fixture/lab evidence: deterministic synthetic fixtures exist, but a formally resettable multi-OS VM lab with snapshots, multiple users, reboots, and power-loss injection does not.
 - Capture prototype: ETW plus snapshot reconciliation is chosen as the measurement direction, with evidence for process-tree attribution, first-launch/path inference, noise filtering, pause timestamps, volume-aware normalization, and overhead measurements. Real nested installers, registry mutation recall, reboot/power loss, high-load dropped events, production cancellation, and WC-51 normalization remain incomplete.
@@ -38,14 +38,14 @@ A smaller team can implement the same scope, but calendar time increases because
 | Installation capture and traced uninstall | 12–20 engineer-weeks | WC-06 prototype; production capture session; resettable multi-VM replay lab | real nested installers, registry mutation recall, dropped-event/resource policy, reboot/power loss, cancellation, unrelated-write isolation, second-VM replay | Windows integration engineer |
 | Trace library/catalog production and freshness | 10–18 engineer-weeks plus continuing operations | traced uninstall; clean-room licensed corpus; reviewer capacity | 25 initial captures then agreed 56-target corpus, provenance/reviewer/hash/cleanup records, independent replay, refresh/withdrawal service levels | catalog engineer/reviewer |
 | Browser, Windows app, privacy, junk, autorun, and utility modules | 8–14 engineer-weeks | M1 recovery/journal; per-module fixture matrices | per-browser/profile before-after evidence, managed-policy cases, multi-user scope, locked targets, negative controls, cancellation and denied-access behavior | Windows integration engineer |
-| Desktop personalization, accessibility, and localization | 6–12 engineer-weeks | upstream zgx repair or fallback; real Windows client VMs | visible rendering evidence, keyboard-only review, Narrator at 100–200% DPI, high-DPI layouts, localized static/dynamic status breadth, reduced-motion/contrast review | desktop/accessibility engineer |
+| Desktop personalization, accessibility, and localization | 5–10 engineer-weeks | controlled Windows client VMs; upstream x86 zgx repair or fallback | Narrator at 100–200% DPI, high-DPI/mixed-monitor layouts, keyboard-only review/destructive-workflow breadth, localized static/dynamic status breadth, reduced-motion/contrast review, second-display-stack rendering validation | desktop/accessibility engineer |
 | CLI, help, diagnostics, and supportability | 3–6 engineer-weeks | stable command surface; operation history | full command matrix, ambiguity/denied-elevation/reboot fixtures, documented exit-code comparison, desktop contextual help, human diagnostic review | senior Windows/Rust engineer |
 | Installer, update, rollback, signing, and distribution | 5–9 engineer-weeks | signing material; real installer/update fixtures; rollback design | signed install/upgrade/remove matrix, Authenticode/signature negatives, interrupted-upgrade rollback, settings preservation, offline behavior, self-removal | release/security reviewer |
 | Cross-version safety/performance qualification and parity audit | 8–16 engineer-weeks | all feature tracks; resettable OS matrix; licensed reference environment | per-platform metrics, protected-loss zero, rollback completeness, accessibility metrics, legacy-cell decisions, known-difference publication | QA/fixture engineer |
 
 ## Calendar estimate and dependencies
 
-With the staffing assumptions above and substantial parallelization, a realistic remaining calendar range is **9–15 months** before a parity release candidate. A constrained one- or two-person effort should expect **18–30+ months**, because the resettable validation matrix, independent catalog review, accessibility validation, and clean-room captures are time-consuming even when implementation is fast.
+With the staffing assumptions above and substantial parallelization, a realistic remaining calendar range is **9–15 months** before a parity release candidate. A constrained one- or two-person effort should expect **18–30+ months**, because the resettable validation matrix, independent catalog review, accessibility validation, and clean-room captures are time-consuming even when implementation is fast. The WC-02 rendering evidence narrows the desktop track but does not materially shorten the calendar critical path, which is still dominated by resettable destructive validation, catalog production, and cross-platform qualification.
 
 Critical path:
 
@@ -60,7 +60,7 @@ Catalog production should start as soon as traced removal can produce validated 
 ## Cost drivers and explicit risks
 
 - **Resettable VM infrastructure** is currently the largest validation blocker. Persistent developer-machine evidence is not sufficient for destructive, reboot, registry-mutation, or multi-user acceptance rows.
-- **zgx rendering/accessibility** remains unresolved. Upstream x86 pointer-width errors are proven; visible rendering and Narrator evidence are still missing even on x64.
+- **zgx rendering/accessibility** is partially de-risked but not resolved. Visible x64 rendering, 10k-row performance, checked-tree keyboard interaction, NVDA, localization, and dense-layout evidence now exist at 96 DPI on one Server VM. Upstream x86 pointer-width errors, raster presentation failure, Narrator, controlled high-DPI/mixed-monitor behavior, broader keyboard-only workflow evidence, and real client-hardware rendering remain open.
 - **Legacy Windows support** may be economically impossible under the pinned Rust toolchain. Win7 tier-3 targets require custom std investigation; unsupported cells must be explicitly waived rather than silently dropped.
 - **Reference comparison** requires licensed Revo installation and controlled identical snapshots. Manual-derived rows are not parity evidence.
 - **Catalog breadth** has a long-tail operations cost. Signing/matching infrastructure does not equal coverage; each record needs clean-room capture provenance, review, replay, cleanup measurement, refresh, and withdrawal handling.
@@ -72,8 +72,8 @@ Catalog production should start as soon as traced removal can produce validated 
 
 These gaps must remain explicit in every release decision:
 
-- No visible zgx render validation on a supported client/display environment.
-- No Narrator/screen-reader evidence at 100–200% DPI.
+- No second Windows client/hardware display-stack rendering validation; current visible evidence is one Server VM through the CPU/Dx12 Basic Render Driver.
+- No Narrator-specific evidence at 100–200% DPI. NVDA speech evidence exists only at 96 DPI and is a partial substitute, not acceptance-equivalent Narrator evidence.
 - No keyboard-only end-to-end evidence for leftover review, picker actions, destructive confirmations, or recovery workflows.
 - No high-DPI layout/mixed-monitor evidence.
 - No x86 desktop build because pinned upstream `zgx-desktop` is not pointer-width clean.
