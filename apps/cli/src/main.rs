@@ -2893,7 +2893,10 @@ fn execute_privileged_file_targets(
         plan_fingerprint: plan.fingerprint(),
         account_scope,
         granted_by_sid: user_sid,
-        expires_epoch_seconds: now + 300,
+        expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+            now,
+            plan.targets.len(),
+        ),
     };
     let mut executor = connect_elevated_executor(&plan, &approval, now)?;
     let mut store = wcleaner_storage::Store::open(database)?;
@@ -7688,7 +7691,10 @@ fn execute_vendor_uninstall_batch(
         plan_fingerprint: plan.fingerprint(),
         account_scope: plan.account_scope.clone(),
         granted_by_sid: user_sid,
-        expires_epoch_seconds: now + 300,
+        expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+            now,
+            plan.targets.len(),
+        ),
     };
     let mut executor = connect_elevated_executor(&plan, &approval, now)?;
     let mut store = wcleaner_storage::Store::open(database)?;
@@ -7878,7 +7884,10 @@ fn execute_worker_monitored_capture(
         plan_fingerprint: plan.fingerprint(),
         account_scope: plan.account_scope.clone(),
         granted_by_sid: user_sid,
-        expires_epoch_seconds: now + 300,
+        expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+            now,
+            plan.targets.len(),
+        ),
     };
     let operation = wcleaner_core::PrivilegedOperation::RunMonitoredInstallerCapture {
         operation_id: plan.id.clone(),
@@ -9121,7 +9130,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     plan_fingerprint: cleanup_plan.fingerprint(),
                     account_scope: cleanup_plan.account_scope.clone(),
                     granted_by_sid: user_sid,
-                    expires_epoch_seconds: cleanup_now + 900,
+                    expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+                        cleanup_now,
+                        cleanup_plan.targets.len(),
+                    )
+                    .max(cleanup_now + 900),
                 };
                 let mut cleanup_executor =
                     connect_elevated_executor(&cleanup_plan, &cleanup_approval, cleanup_now)?;
@@ -9223,7 +9236,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 plan_fingerprint: plan.fingerprint(),
                 account_scope: plan.account_scope.clone(),
                 granted_by_sid: user_sid,
-                expires_epoch_seconds: now + 300,
+                expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+                    now,
+                    plan.targets.len(),
+                ),
             };
             if retry_failed {
                 // Retry is a deliberate scope expansion, not silent resume
@@ -9422,7 +9438,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 plan_fingerprint: plan.fingerprint(),
                 account_scope: plan.account_scope.clone(),
                 granted_by_sid: user_sid,
-                expires_epoch_seconds: now + 300,
+                expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+                    now,
+                    plan.targets.len(),
+                ),
             };
             let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let mut store = wcleaner_storage::Store::open(&database)?;
@@ -9680,7 +9699,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 plan_fingerprint: plan.fingerprint(),
                 account_scope: plan.account_scope.clone(),
                 granted_by_sid: user_sid,
-                expires_epoch_seconds: now + 900,
+                expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+                    now,
+                    plan.targets.len(),
+                )
+                .max(now + 900),
             };
             let catalog_match = catalog_match_evidence_for_entry(entry);
             println!(
@@ -10716,7 +10739,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 plan_fingerprint: plan.fingerprint(),
                 account_scope: plan.account_scope.clone(),
                 granted_by_sid: plan.requested_by_sid.clone(),
-                expires_epoch_seconds: now + 300,
+                expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+                    now,
+                    plan.targets.len(),
+                ),
             };
             let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
@@ -11809,7 +11835,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 plan_fingerprint: plan.fingerprint(),
                 account_scope: plan.account_scope.clone(),
                 granted_by_sid: user_sid,
-                expires_epoch_seconds: now + 300,
+                expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+                    now,
+                    plan.targets.len(),
+                ),
             };
             let fixture_backed_simulation = simulator.is_some();
             let mut executor = connect_store_app_operation_executor(
@@ -11913,7 +11942,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 plan_fingerprint: plan.fingerprint(),
                 account_scope: plan.account_scope.clone(),
                 granted_by_sid: user_sid,
-                expires_epoch_seconds: now + 300,
+                expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+                    now,
+                    plan.targets.len(),
+                ),
             };
             let fixture_backed_simulation = simulator.is_some();
             let mut executor = connect_store_app_operation_executor(
@@ -12738,7 +12770,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 plan_fingerprint: plan.fingerprint(),
                 account_scope: plan.account_scope.clone(),
                 granted_by_sid: user_sid,
-                expires_epoch_seconds: now + 300,
+                expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+                    now,
+                    plan.targets.len(),
+                ),
             };
             let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let mut store = wcleaner_storage::Store::open(&database)?;
@@ -13967,7 +14002,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 plan_fingerprint: plan.fingerprint(),
                 account_scope,
                 granted_by_sid: user_sid,
-                expires_epoch_seconds: now + 300,
+                expires_epoch_seconds: wcleaner_core::approval_expiration_epoch_seconds(
+                    now,
+                    plan.targets.len(),
+                ),
             };
             let (cancel_path, progress_path) =
                 wcleaner_windows::free_space_wipe_state_paths(&plan.id);

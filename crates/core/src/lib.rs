@@ -484,6 +484,23 @@ pub enum ApprovalError {
     ChangedPlan,
 }
 
+/// Bounded approval lifetime for typed multi-target execution.
+///
+/// The worker deliberately revalidates expiry before every privileged item
+/// against its own clock. A fixed five-minute approval therefore makes large
+/// approved target sets impossible to complete even though every item remains
+/// inside the exact approved plan. Scale the window with the approved target
+/// count, but keep a hard upper bound instead of letting huge scans create an
+/// effectively permanent credential.
+pub fn approval_expiration_epoch_seconds(now_epoch_seconds: u64, target_count: usize) -> u64 {
+    const BASE_SECONDS: u64 = 300;
+    const PER_TARGET_SECONDS: u64 = 5;
+    const MAX_WINDOW_SECONDS: u64 = 6 * 60 * 60;
+    let target_count = u64::try_from(target_count).unwrap_or(u64::MAX);
+    let window = BASE_SECONDS.saturating_add(target_count.saturating_mul(PER_TARGET_SECONDS));
+    now_epoch_seconds.saturating_add(window.min(MAX_WINDOW_SECONDS))
+}
+
 impl Approval {
     pub fn validate(
         &self,
@@ -1850,6 +1867,21 @@ mod tests {
             requested_by_sid: "S-1-5-user".into(),
             created_epoch_seconds: 10,
         }
+    }
+
+    #[test]
+    fn approval_expiration_scales_with_targets_but_stays_bounded() {
+        assert_eq!(approval_expiration_epoch_seconds(1_000, 0), 1_300);
+        assert_eq!(approval_expiration_epoch_seconds(1_000, 1), 1_305);
+        assert_eq!(approval_expiration_epoch_seconds(1_000, 317), 2_885);
+        assert_eq!(
+            approval_expiration_epoch_seconds(1_000, 1_000_000),
+            1_000 + 6 * 60 * 60
+        );
+        assert_eq!(
+            approval_expiration_epoch_seconds(u64::MAX, usize::MAX),
+            u64::MAX
+        );
     }
 
     #[test]
