@@ -1551,8 +1551,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Application::new()
             .window(WindowOptions {
                 title: "WCleaner Picker".into(),
-                width: 260.,
-                height: 180.,
+                width: 300.,
+                height: 330.,
                 decorations: true,
                 level: zgx_desktop::WindowLevel::AlwaysOnTop,
                 ..Default::default()

@@ -2187,6 +2187,47 @@ fn hunter_process_path(process_id: u32) -> Option<String> {
     process_identity(process_id).map(|identity| identity.executable_path)
 }
 
+/// Whether `process_id` is still running the executable image at
+/// `expected_path` — the stale-identity guard for picker actions: a process
+/// that exited and whose id was recycled by another program never matches,
+/// because the executable path is compared rather than the bare id.
+pub fn process_image_matches(process_id: u32, expected_path: &str) -> bool {
+    let Some(identity) = process_identity(process_id) else {
+        return false;
+    };
+    let expected = expected_path.replace('/', "\\").to_ascii_lowercase();
+    identity
+        .executable_path
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        == expected
+}
+
+/// Terminate `process_id` after the caller's own confirmation step. Returns
+/// whether the termination call itself was accepted; the process may still
+/// take a moment to exit.
+pub fn terminate_process_by_id(process_id: u32) -> bool {
+    if process_id == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess returns an owned handle or null. When non-null the
+    // handle is closed exactly once before returning. TerminateProcess acts
+    // only on the process the handle names.
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::OpenProcess(
+            windows_sys::Win32::System::Threading::PROCESS_TERMINATE,
+            0,
+            process_id,
+        );
+        if process.is_null() {
+            return false;
+        }
+        let result = windows_sys::Win32::System::Threading::TerminateProcess(process, 1);
+        windows_sys::Win32::Foundation::CloseHandle(process);
+        result != 0
+    }
+}
+
 fn normalized_location(path: &str) -> String {
     path.replace('/', "\\")
         .trim_end_matches('\\')
