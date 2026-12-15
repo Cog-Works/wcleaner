@@ -7371,6 +7371,62 @@ fn failed_install_stable_ids(
         .collect())
 }
 
+fn json_first_value<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map.get(key).or_else(|| {
+            map.values()
+                .find_map(|nested| json_first_value(nested, key))
+        }),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|nested| json_first_value(nested, key)),
+        _ => None,
+    }
+}
+
+fn vendor_item_outcome(item: &wcleaner_storage::OperationItemRecord) -> serde_json::Value {
+    let target = serde_json::from_str::<serde_json::Value>(&item.target_json).unwrap_or_default();
+    let stable_id = target
+        .get("InstallEntry")
+        .and_then(|install| install.get("stable_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let payload = serde_json::from_str::<serde_json::Value>(&item.payload_json).unwrap_or_default();
+    let error = payload
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let vendor_cancelled = error.contains("exit code 1602") || error.contains("exit code 1223");
+    let outcome = if vendor_cancelled || item.state == "skipped" {
+        "cancelled"
+    } else if item.state == "failed" {
+        "failed"
+    } else {
+        json_first_value(&payload, "outcome")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(item.state.as_str())
+    };
+    serde_json::json!({
+        "item_key": item.item_key,
+        "stable_id": stable_id,
+        "state": item.state,
+        "outcome": outcome,
+        "exit_code": json_first_value(&payload, "exit_code").cloned().unwrap_or(serde_json::Value::Null),
+        "error": if error.is_empty() { serde_json::Value::Null } else { serde_json::json!(error) },
+    })
+}
+
+fn vendor_operation_item_outcomes(
+    store: &wcleaner_storage::Store,
+    operation_id: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    Ok(store
+        .all_operation_items(operation_id)?
+        .iter()
+        .map(vendor_item_outcome)
+        .collect())
+}
+
 #[derive(Clone, Copy)]
 struct VendorBatchOptions {
     forced_msi: bool,
@@ -7497,12 +7553,14 @@ fn execute_vendor_uninstall_batch(
             });
         }
     }
+    let item_outcomes = vendor_operation_item_outcomes(&store, &plan.id)?;
     Ok(serde_json::json!({
         "restore_point": restore_point,
         "forced_msi": forced_msi,
         "prefer_quiet": prefer_quiet,
         "stable_ids": stable_id,
         "vendor": report,
+        "items": item_outcomes,
         "interactive_fallback": fallback_output,
     }))
 }
@@ -8835,6 +8893,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 now,
             )
             .map_err(restore_point_execution_error)?;
+            let item_outcomes = vendor_operation_item_outcomes(&store, &operation_id)?;
             print_operation_output(&serde_json::json!({
                 "operation_id": report.operation_id,
                 "resumed": true,
@@ -8842,6 +8901,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "failed_items": report.failed_items,
                 "cancelled": report.cancelled,
                 "pending_restart": report.pending_restart,
+                "items": item_outcomes,
             }))?;
         }
         Command::Uninstall {
@@ -13834,6 +13894,56 @@ mod tests {
         attach_backup_links(&mut export, &vault).unwrap();
         assert_eq!(export[0].file_backup_ids, vec![manifest.backup_id]);
         assert_eq!(export[0].reclaimed_bytes, 5);
+    }
+
+    #[test]
+    fn vendor_item_outcomes_distinguish_reboot_failure_and_cancellation() {
+        let target_json =
+            r#"{"InstallEntry":{"stable_id":"fixture","expected_identity_sha256":"hash"}}"#;
+        let record =
+            |state: &str, payload: serde_json::Value| wcleaner_storage::OperationItemRecord {
+                item_key: format!("{state}-item"),
+                state: state.into(),
+                target_json: target_json.into(),
+                payload_json: payload.to_string(),
+                updated_epoch_seconds: 1,
+            };
+        let reboot = vendor_item_outcome(&record(
+            "completed",
+            serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"reboot_required","exit_code":3010}]}}),
+        ));
+        assert_eq!(
+            reboot.get("outcome").and_then(serde_json::Value::as_str),
+            Some("reboot_required")
+        );
+        assert_eq!(
+            reboot.get("exit_code").and_then(serde_json::Value::as_i64),
+            Some(3010)
+        );
+        let cancelled = vendor_item_outcome(&record(
+            "failed",
+            serde_json::json!({"error":"vendor uninstall failed: vendor uninstaller failed with exit code 1602 after 0 completed item(s)"}),
+        ));
+        assert_eq!(
+            cancelled.get("outcome").and_then(serde_json::Value::as_str),
+            Some("cancelled")
+        );
+        let failed = vendor_item_outcome(&record(
+            "failed",
+            serde_json::json!({"error":"vendor uninstall failed: vendor uninstaller failed with exit code 1605 after 0 completed item(s)"}),
+        ));
+        assert_eq!(
+            failed.get("outcome").and_then(serde_json::Value::as_str),
+            Some("failed")
+        );
+        let skipped = vendor_item_outcome(&record(
+            "skipped",
+            serde_json::json!({"reason":"user-cancelled vendor uninstall is not retried"}),
+        ));
+        assert_eq!(
+            skipped.get("outcome").and_then(serde_json::Value::as_str),
+            Some("cancelled")
+        );
     }
 
     #[test]

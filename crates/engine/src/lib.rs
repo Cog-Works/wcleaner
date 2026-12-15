@@ -1500,9 +1500,9 @@ pub fn resume_vendor_uninstall_operation(
             ));
         }
     };
-    let completed_keys = operation_items
+    let terminal_keys = operation_items
         .into_iter()
-        .filter(|item| item.state == "completed")
+        .filter(|item| item.state == "completed" || item.state == "skipped")
         .map(|item| item.item_key)
         .collect::<std::collections::BTreeSet<_>>();
     store.update_operation_state(
@@ -1520,7 +1520,7 @@ pub fn resume_vendor_uninstall_operation(
     };
     for target in &plan.targets {
         let item_key = wcleaner_storage::operation_item_key(target)?;
-        if completed_keys.contains(&item_key) {
+        if terminal_keys.contains(&item_key) {
             continue;
         }
         if should_cancel() {
@@ -2270,6 +2270,77 @@ mod tests {
         assert_eq!(
             store.operation_state(&plan.id).unwrap().as_deref(),
             Some("completed")
+        );
+    }
+
+    #[test]
+    fn vendor_batch_resume_never_reruns_skipped_cancellation_items() {
+        let mut store = Store::in_memory().unwrap();
+        let mut plan = vendor_plan("cli-vendor-uninstall-cancel-skip-fixture");
+        plan.targets.push(CleanupTarget::InstallEntry {
+            stable_id: "cancelled-fixture".into(),
+            expected_identity_sha256: "cancelled-identity".into(),
+        });
+        plan.targets.push(CleanupTarget::InstallEntry {
+            stable_id: "unfinished-fixture".into(),
+            expected_identity_sha256: "unfinished-identity".into(),
+        });
+        store
+            .record_operation(&plan, OperationState::Running, 1)
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &plan.targets[0],
+                OperationItemState::Completed,
+                &serde_json::json!({"forced_msi": false, "prefer_quiet": false}),
+                2,
+            )
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &plan.targets[1],
+                OperationItemState::Skipped,
+                &serde_json::json!({"reason": "user-cancelled vendor uninstall is not retried"}),
+                3,
+            )
+            .unwrap();
+        store
+            .update_operation_state(
+                &plan.id,
+                OperationState::Interrupted,
+                &serde_json::json!({"reason": "test interruption"}),
+                4,
+            )
+            .unwrap();
+        let mut executor = RecordingVendorExecutor {
+            calls: 0,
+            stable_ids: Vec::new(),
+            fail: false,
+            fail_on: None,
+            reboot_required: false,
+        };
+        let resumed = resume_vendor_uninstall_operation(
+            &mut store,
+            &plan.id,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            5,
+        )
+        .unwrap();
+        assert_eq!(resumed.completed_items, 1);
+        assert_eq!(executor.calls, 1);
+        assert_eq!(executor.stable_ids, vec!["unfinished-fixture".to_string()]);
+        let items = store.all_operation_items(&plan.id).unwrap();
+        let skipped_key = wcleaner_storage::operation_item_key(&plan.targets[1]).unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .find(|item| item.item_key == skipped_key)
+                .map(|item| item.state.as_str()),
+            Some("skipped")
         );
     }
 
