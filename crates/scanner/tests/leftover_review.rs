@@ -171,3 +171,32 @@ fn review_deselect_and_cancel_preserve_owned_excluded_and_unrelated_files() {
         assert_eq!(fs::read(path).unwrap(), b"intact");
     }
 }
+
+#[test]
+fn publisher_substring_in_shared_startup_value_cannot_authorize_another_product() {
+    let mut shared = root(r"HKCU\Shared", RegistryView::X64, true);
+    shared.match_terms = vec!["Other".into()];
+    shared.evidence = vec![OwnershipEvidence {
+        kind: EvidenceKind::SharedOwnership,
+        detail: "shared startup key".into(),
+        confidence: Confidence::Medium,
+    }];
+    for intensity in [ScanIntensity::Moderate, ScanIntensity::Advanced] {
+        let mut review = Review::new(ReviewOptions {
+            scope: AccountScope::CurrentUser,
+            intensity,
+            exclusions: vec![],
+        });
+        review.scan(
+            vec![],
+            vec![shared.clone()],
+            &FixtureRegistry,
+            Arc::default(),
+        );
+        assert_eq!(review.items(Tree::Registry)[0].name, "Unrelated");
+        review.select(Tree::Registry, None, true);
+        review.select(Tree::Registry, Some(0), true);
+        review.approve("startup".into(), "fixture-user".into(), 100);
+        assert!(review.approved(101).is_none());
+    }
+}

@@ -11,8 +11,8 @@ use std::{
     },
 };
 use wcleaner_core::{
-    AccountScope, Approval, CandidateAssessment, CandidateDisposition, CleanupTarget, Module,
-    OperationPlan, RegistryView, ScanIntensity,
+    AccountScope, Approval, CandidateAssessment, CandidateDisposition, CandidateReason,
+    CleanupTarget, Confidence, EvidenceKind, Module, OperationPlan, RegistryView, ScanIntensity,
 };
 
 #[derive(Clone, Debug)]
@@ -166,7 +166,28 @@ impl Review {
             self.notices
                 .push(format!("{}: {}", issue.key_path, issue.detail));
         }
-        for candidate in registry.candidates {
+        for mut candidate in registry.candidates {
+            // Shared startup roots match publisher and display-name substrings too.
+            // Lowering the scan threshold cannot turn these into proof of ownership.
+            if candidate.shared_parent
+                && candidate.assessment.disposition == CandidateDisposition::Candidate
+                && !candidate.assessment.reasons.iter().any(|reason| {
+                    matches!(
+                        reason,
+                        CandidateReason::Evidence {
+                            kind: EvidenceKind::ProductId,
+                            confidence: Confidence::High,
+                            ..
+                        }
+                    )
+                })
+            {
+                candidate.assessment.disposition = CandidateDisposition::ManualReview;
+                candidate
+                    .assessment
+                    .reasons
+                    .push(CandidateReason::SharedDependency);
+            }
             let path = candidate.key_path;
             let view = candidate.view;
             let identity = (view == RegistryView::X64, path.clone());
