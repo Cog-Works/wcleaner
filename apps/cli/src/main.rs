@@ -4537,11 +4537,38 @@ fn load_journal_key() -> Result<Vec<u8>, String> {
 /// provenance authenticates nothing. Regenerating at apply is always safe —
 /// apply starts a new update and writes its journal afterwards, so no
 /// legitimate consumer ever depends on the previous key.
-fn create_journal_key_with_provenance_reset() -> Result<Vec<u8>, String> {
+fn create_journal_key_with_provenance_reset_at(
+    key_path: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+
+    if let Ok(metadata) = std::fs::symlink_metadata(key_path) {
+        if metadata.is_dir() {
+            return Err("update journal key path is a directory".into());
+        }
+        // Remove the preexisting name rather than overwriting through it. A
+        // preplanted symlink or hardlink must never cause the fresh secret to
+        // be written into attacker-readable storage outside the protected
+        // journal directory.
+        std::fs::remove_file(key_path).map_err(|error| {
+            format!("preexisting update journal key could not be removed: {error}")
+        })?;
+    }
     let key = wcleaner_windows::random_bytes(32)?;
-    let key_path = update_journal_key_path();
-    std::fs::write(&key_path, hex_encode(&key)).map_err(|error| error.to_string())?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(key_path)
+        .map_err(|error| format!("update journal key creation failed: {error}"))?;
+    file.write_all(hex_encode(&key).as_bytes())
+        .map_err(|error| format!("update journal key write failed: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("update journal key synchronization failed: {error}"))?;
     Ok(key)
+}
+
+fn create_journal_key_with_provenance_reset() -> Result<Vec<u8>, String> {
+    create_journal_key_with_provenance_reset_at(&update_journal_key_path())
 }
 
 /// Write the update journal authenticated with HMAC-SHA256 keyed by the
@@ -14206,6 +14233,28 @@ mod tests {
             read_update_journal_payload(&envelope, &wrong_key)
                 .unwrap_err()
                 .contains("forged or tampered")
+        );
+    }
+
+    #[test]
+    fn journal_key_reset_does_not_write_through_a_hardlink_preplant() {
+        let temp = tempfile::tempdir().unwrap();
+        let attacker_copy = temp.path().join("attacker-copy.key");
+        let original = "0".repeat(64);
+        std::fs::write(&attacker_copy, &original).unwrap();
+        let key_path = temp.path().join("update-journal.key");
+        std::fs::hard_link(&attacker_copy, &key_path).unwrap();
+
+        let key = create_journal_key_with_provenance_reset_at(&key_path).unwrap();
+        assert_eq!(key.len(), 32);
+        assert_eq!(
+            std::fs::read_to_string(&key_path).unwrap(),
+            hex_encode(&key)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&attacker_copy).unwrap(),
+            original,
+            "fresh key material must not leak through the preplanted hardlink"
         );
     }
 
