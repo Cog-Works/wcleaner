@@ -2234,6 +2234,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &search,
                                         content_exec.clone(),
                                         content_armed.clone(),
+                                        &language,
                                     ),
                                 &language
 ),
@@ -2606,6 +2607,11 @@ fn trace_logs_list(
                             .with_untracked(|armed| armed.as_deref() == Some(log_id.as_str()));
                         let armed_state = armed_uninstall.clone();
                         let log_id_click = log_id.clone();
+                        let running_text = wcleaner_core::resources::trf(
+                            language,
+                            "trace.uninstall-running",
+                            &[&log_id_click],
+                        );
                         button()
                             .px(10.)
                             .py(5.)
@@ -2628,11 +2634,9 @@ fn trace_logs_list(
                                 }
                                 armed_state.set(None);
                                 let operation_id = log_id_click.clone();
-                                spawn_autoruns_operation(
-                                    &exec,
-                                    format!("Running traced uninstall for {}...", log_id_click),
-                                    move || execute_traced_uninstall_log(operation_id),
-                                );
+                                spawn_autoruns_operation(&exec, running_text.clone(), move || {
+                                    execute_traced_uninstall_log(operation_id)
+                                });
                             })
                     } else {
                         button().px(10.).py(5.).disabled(true).child(
@@ -2886,6 +2890,9 @@ fn settings_view(
     .map(|(theme, label)| {
         let status = status.clone();
         let theme_signal = theme_signal.clone();
+        let theme_set_text =
+            wcleaner_core::resources::trf(language, "settings.theme-set", &[label]);
+        let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
         button()
             .px(10.)
             .py(6.)
@@ -2896,9 +2903,11 @@ fn settings_view(
                 match wcleaner_core::settings::save_settings(&settings) {
                     Ok(()) => {
                         theme_signal.set(theme);
-                        status.set(format!("Theme set to {label}; applied live"))
+                        status.set(theme_set_text.clone())
                     }
-                    Err(error) => status.set(format!("Could not save settings: {error}")),
+                    Err(error) => {
+                        status.set(save_error_template.replacen("{}", &error.to_string(), 1))
+                    }
                 };
             })
     })
@@ -2951,6 +2960,7 @@ fn settings_view(
             let module_id = module_id.to_string();
             let status = status.clone();
             let hidden_now = current.hidden_modules.iter().any(|m| m == &module_id);
+            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
             let label = if hidden_now {
                 format!("{module_id} (hidden)")
             } else {
@@ -2973,7 +2983,9 @@ fn settings_view(
                         Ok(()) => status.set(format!(
                             "Visibility for {module_id} updated; takes effect on next launch"
                         )),
-                        Err(error) => status.set(format!("Visibility rejected: {error}")),
+                        Err(error) => {
+                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
+                        }
                     };
                 })
         })
@@ -2985,45 +2997,64 @@ fn settings_view(
             .px(8.)
             .py(4.)
             .child(text(tr(language, "settings.export")).text_size(scaled_font(11.)))
-            .on_click(move || {
-                let settings = wcleaner_core::settings::load_settings();
-                let result =
-                    wcleaner_core::settings::serialize_settings(&settings).and_then(|document| {
-                        wcleaner_core::settings::settings_path()
-                            .map(|path| path.with_extension("export.json"))
-                            .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
-                            .and_then(|path| {
-                                std::fs::write(&path, document)
-                                    .map(|_| path.display().to_string())
-                                    .map_err(|error| error.to_string())
-                            })
-                    });
-                match result {
-                    Ok(path) => export_status.set(format!("Settings exported to {path}")),
-                    Err(error) => export_status.set(format!("Export failed: {error}")),
-                };
+            .on_click({
+                let exported_template = wcleaner_core::resources::tr(language, "settings.exported");
+                let export_error_template =
+                    wcleaner_core::resources::tr(language, "settings.export-error");
+                move || {
+                    let settings = wcleaner_core::settings::load_settings();
+                    let result = wcleaner_core::settings::serialize_settings(&settings).and_then(
+                        |document| {
+                            wcleaner_core::settings::settings_path()
+                                .map(|path| path.with_extension("export.json"))
+                                .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
+                                .and_then(|path| {
+                                    std::fs::write(&path, document)
+                                        .map(|_| path.display().to_string())
+                                        .map_err(|error| error.to_string())
+                                })
+                        },
+                    );
+                    match result {
+                        Ok(path) => export_status.set(exported_template.replacen("{}", &path, 1)),
+                        Err(error) => export_status.set(export_error_template.replacen(
+                            "{}",
+                            &error.to_string(),
+                            1,
+                        )),
+                    };
+                }
             }),
         button()
             .px(8.)
             .py(4.)
             .child(text(tr(language, "settings.import")).text_size(scaled_font(11.)))
-            .on_click(move || {
-                // Imports are validated through the exact schema as the CLI:
-                // unknown fields (including anything resembling consent) are
-                // hard errors and leave existing settings untouched.
-                let result = wcleaner_core::settings::settings_path()
-                    .map(|path| path.with_extension("export.json"))
-                    .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
-                    .and_then(|path| {
-                        std::fs::read_to_string(&path).map_err(|error| error.to_string())
-                    })
-                    .and_then(|document| wcleaner_core::settings::parse_settings(&document))
-                    .and_then(|settings| wcleaner_core::settings::save_settings(&settings));
-                match result {
-                    Ok(()) => import_status
-                        .set("Settings imported and validated; takes effect on next launch".into()),
-                    Err(error) => import_status.set(format!("Import refused: {error}")),
-                };
+            .on_click({
+                let import_refused_template =
+                    wcleaner_core::resources::tr(language, "settings.import-refused");
+                move || {
+                    // Imports are validated through the exact schema as the CLI:
+                    // unknown fields (including anything resembling consent) are
+                    // hard errors and leave existing settings untouched.
+                    let result = wcleaner_core::settings::settings_path()
+                        .map(|path| path.with_extension("export.json"))
+                        .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
+                        .and_then(|path| {
+                            std::fs::read_to_string(&path).map_err(|error| error.to_string())
+                        })
+                        .and_then(|document| wcleaner_core::settings::parse_settings(&document))
+                        .and_then(|settings| wcleaner_core::settings::save_settings(&settings));
+                    match result {
+                        Ok(()) => import_status.set(
+                            "Settings imported and validated; takes effect on next launch".into(),
+                        ),
+                        Err(error) => import_status.set(import_refused_template.replacen(
+                            "{}",
+                            &error.to_string(),
+                            1,
+                        )),
+                    };
+                }
             }),
     ];
     let language_rows = [("en", "English"), ("de", "Deutsch")]
@@ -3472,6 +3503,7 @@ fn junk_files_list(
     search: &str,
     exec: Option<Rc<DesktopExec>>,
     armed_clean: Signal<Option<String>>,
+    language: &str,
 ) -> View {
     let filtered = inventory
         .rows
@@ -3530,16 +3562,27 @@ fn junk_files_list(
                 let armed_state = armed_clean.clone();
                 let targets = inventory.automatic_targets.clone();
                 let seed_click = seed.clone();
+                let cleaning_text = wcleaner_core::resources::trf(
+                    language,
+                    "junk.cleaning",
+                    &[&target_count.to_string()],
+                );
+                let confirm_text = wcleaner_core::resources::trf(
+                    language,
+                    "junk.confirm-cleanup",
+                    &[&target_count.to_string()],
+                );
+                let clean_text = wcleaner_core::resources::trf(
+                    language,
+                    "junk.clean-count",
+                    &[&target_count.to_string()],
+                );
                 button()
                     .px(10.)
                     .py(5.)
                     .disabled(target_count == 0)
                     .child(
-                        text(if armed_now {
-                            format!("Confirm cleanup of {target_count} file(s)")
-                        } else {
-                            format!("Clean {target_count} eligible file(s)")
-                        })
+                        text(if armed_now { confirm_text } else { clean_text })
                         .text_size(scaled_font(13.)),
                     )
                     .on_click(move || {
@@ -3555,7 +3598,7 @@ fn junk_files_list(
                         let operation_seed = seed_click.clone();
                         spawn_autoruns_operation(
                             &exec,
-                            format!("Cleaning {target_count} junk file(s)..."),
+                            cleaning_text.clone(),
                             move || execute_junk_cleanup(operation_targets, operation_seed),
                         );
                     })
@@ -3626,6 +3669,11 @@ fn backup_list(
                             .with_untracked(|armed| armed.as_deref() == Some(backup_id.as_str()));
                         let armed_state = armed_restore.clone();
                         let row_for_click = backup.clone();
+                        let restoring_text = wcleaner_core::resources::trf(
+                            language,
+                            "history.restoring",
+                            &[&backup.backup_id],
+                        );
                         button()
                             .px(10.)
                             .py(5.)
@@ -3651,7 +3699,7 @@ fn backup_list(
                                 let operation_row = row_for_click.clone();
                                 spawn_autoruns_operation(
                                     &exec,
-                                    format!("Restoring backup {}...", operation_row.backup_id),
+                                    restoring_text.clone(),
                                     move || execute_backup_restore(operation_row),
                                 );
                             })

@@ -97,6 +97,29 @@ const EN: &[(&str, &str)] = &[
         "settings.note",
         "Settings are validated before saving and never carry cleanup consent. Theme applies live; font scale, language, start module, and visibility apply on next launch.",
     ),
+    ("status.save-error", "Could not save settings: {}"),
+    ("settings.theme-set", "Theme set to {}; applied live"),
+    ("settings.exported", "Settings exported to {}"),
+    ("settings.export-error", "Export failed: {}"),
+    ("settings.import-refused", "Import refused: {}"),
+    ("settings.visibility-rejected", "Visibility rejected: {}"),
+    ("status.inventory-failed", "Inventory loading failed: {}"),
+    (
+        "status.inventory-queue-error",
+        "Inventory could not be queued: {}",
+    ),
+    (
+        "status.inventory-worker-error",
+        "Inventory worker startup failed: {}",
+    ),
+    ("junk.confirm-cleanup", "Confirm cleanup of {} file(s)"),
+    ("junk.clean-count", "Clean {} eligible file(s)"),
+    ("junk.cleaning", "Cleaning {} junk file(s)..."),
+    ("history.restoring", "Restoring backup {}..."),
+    (
+        "trace.uninstall-running",
+        "Running traced uninstall for {}...",
+    ),
 ];
 
 /// German overlay demonstrating the multi-language mechanism; partial by
@@ -198,6 +221,44 @@ const DE: &[(&str, &str)] = &[
         "settings.note",
         "Einstellungen werden vor dem Speichern geprüft und enthalten niemals eine Bereinigungszustimmung. Das Design gilt sofort; Schriftgrad, Sprache, Startmodul und Sichtbarkeit gelten ab dem nächsten Start.",
     ),
+    (
+        "status.save-error",
+        "Einstellungen konnten nicht gespeichert werden: {}",
+    ),
+    (
+        "settings.theme-set",
+        "Design auf {} gesetzt; sofort angewendet",
+    ),
+    ("settings.exported", "Einstellungen exportiert nach {}"),
+    ("settings.export-error", "Export fehlgeschlagen: {}"),
+    ("settings.import-refused", "Import abgelehnt: {}"),
+    ("settings.visibility-rejected", "Sichtbarkeit abgelehnt: {}"),
+    (
+        "status.inventory-failed",
+        "Laden des Inventars fehlgeschlagen: {}",
+    ),
+    (
+        "status.inventory-queue-error",
+        "Inventar konnte nicht eingereiht werden: {}",
+    ),
+    (
+        "status.inventory-worker-error",
+        "Start des Inventar-Arbeitsprozesses fehlgeschlagen: {}",
+    ),
+    (
+        "junk.confirm-cleanup",
+        "Bereinigung von {} Datei(en) bestätigen",
+    ),
+    ("junk.clean-count", "{} berechtigte Datei(en) bereinigen"),
+    ("junk.cleaning", "{} Junk-Datei(en) werden bereinigt..."),
+    (
+        "history.restoring",
+        "Sicherung {} wird wiederhergestellt...",
+    ),
+    (
+        "trace.uninstall-running",
+        "Protokollierte Deinstallation für {} läuft...",
+    ),
 ];
 
 /// Look up `key` for `language`, falling back to English for unknown
@@ -214,6 +275,16 @@ pub fn tr(language: &str, key: &str) -> String {
         .or_else(|| EN.iter().find(|(candidate, _)| *candidate == key))
         .map(|(_, value)| (*value).to_string())
         .unwrap_or_else(|| key.to_string())
+}
+
+/// Positional formatting over [`tr`]: each `{}` marker in the translated
+/// template is replaced by the next argument in order.
+pub fn trf(language: &str, key: &str, args: &[&str]) -> String {
+    let mut out = tr(language, key);
+    for arg in args {
+        out = out.replacen("{}", arg, 1);
+    }
+    out
 }
 
 #[cfg(test)]
