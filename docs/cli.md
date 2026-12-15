@@ -16,6 +16,10 @@ Explicit gaps:
 - Paging exists through `--offset`/`--limit`; legacy list output also supports `/p`/`--interactive-page` with an Enter-to-continue prompt. It is not a full console-screen or press-any-key emulator. Machine-readable exit codes are implemented for the categories below but do not yet cover every command-specific failure. Destructive CLI operations remain incomplete.
 - The public-manual field comparison and missing-Excel evidence are in [cli-field-coverage.md](cli-field-coverage.md). Exact "all details/properties" parity remains unproven because the manual does not publish an export column schema and no licensed reference export sample exists.
 
+## Picker launch
+
+`wcleaner-cli picker` launches `wcleaner-desktop.exe --picker` from the same installation directory and returns machine-readable JSON with the desktop path and child process id. Because the picker UI must remain unelevated, the command refuses to inherit an elevated CLI token: a High Mandatory Level probe on Windows Server 2022 x64 exited 5 before execution with machine-readable `blocked_by_state` stderr. A missing desktop executable also exits 5 before elevation/execution and regression coverage proves no partial output. Positive medium-integrity interactive launch remains a manual desktop-validation boundary on this elevated GPU-less VM; the command performs no mutation and does not use the elevated worker.
+
 ## Standard uninstall planning
 
 

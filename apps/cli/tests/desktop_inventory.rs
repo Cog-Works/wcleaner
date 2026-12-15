@@ -800,6 +800,23 @@ fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only
 }
 
 #[test]
+fn cli_picker_launch_reports_missing_desktop_before_elevation_or_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing-wcleaner-desktop.exe");
+    let output = cli_output(&["picker", "--desktop-path", &missing.display().to_string()]);
+    assert!(!output.status.success());
+    let stderr: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stderr["error"]["exit_code"].as_u64(), Some(5));
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("desktop executable is missing")),
+        "unexpected picker launch error: {stderr}"
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn cli_inventory_list_supports_revo_compatible_help_match_and_column_aliases() {
     let temp = tempfile::tempdir().unwrap();
     let setup = fixture_setup(&temp);

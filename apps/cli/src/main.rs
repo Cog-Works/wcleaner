@@ -115,6 +115,12 @@ enum Command {
         #[command(subcommand)]
         command: WipeCommand,
     },
+    /// Launch the floating application picker in the unelevated desktop process.
+    Picker {
+        /// Test/support override for the desktop executable path.
+        #[arg(long, hide = true, value_name = "PATH")]
+        desktop_path: Option<PathBuf>,
+    },
     SecureDelete {
         #[arg(long)]
         path: PathBuf,
@@ -6846,6 +6852,56 @@ fn run_diagnostics_export(
     Ok(())
 }
 
+fn run_picker_launch(desktop_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let desktop_path = if let Some(path) = desktop_path {
+        path
+    } else {
+        let executable = std::env::current_exe().map_err(|error| {
+            operational_trace_error(format!("current executable unavailable: {error}"))
+        })?;
+        executable
+            .parent()
+            .ok_or_else(|| blocked_by_state("current executable has no installation directory"))?
+            .join("wcleaner-desktop.exe")
+    };
+    if !desktop_path.is_file() {
+        return Err(blocked_by_state(format!(
+            "desktop executable is missing at {}; reinstall WCleaner before launching the picker",
+            desktop_path.display()
+        )));
+    }
+    match wcleaner_windows::current_process_is_elevated() {
+        Some(true) => {
+            return Err(blocked_by_state(
+                "picker launch from an elevated CLI is refused because the desktop UI must remain unelevated; run the command from a standard unelevated shell",
+            ));
+        }
+        Some(false) => {}
+        None => {
+            return Err(operational_trace_error(
+                "could not determine process elevation before launching the picker",
+            ));
+        }
+    }
+    let child = std::process::Command::new(&desktop_path)
+        .arg("--picker")
+        .spawn()
+        .map_err(|error| {
+            operational_trace_error(format!(
+                "failed to launch desktop picker {}: {error}",
+                desktop_path.display()
+            ))
+        })?;
+    print_operation_output(&serde_json::json!({
+        "status": "picker_launched",
+        "desktop_path": desktop_path.display().to_string(),
+        "process_id": child.id(),
+        "ui_elevation": "caller-verified-unelevated",
+        "note": "picker runs as a separate unelevated desktop process; close it with Escape",
+    }))?;
+    Ok(())
+}
+
 fn cleanup_completed_rollback_snapshot(
     journal: &serde_json::Value,
     program_data: &std::path::Path,
@@ -12628,6 +12684,9 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "removed": true,
                 "execution": report,
             }))?;
+        }
+        Command::Picker { desktop_path } => {
+            run_picker_launch(desktop_path)?;
         }
         Command::Settings { command } => {
             run_settings_command(command)?;
