@@ -12022,9 +12022,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 ),
             };
             let registration_count = msi_installations.len();
-            let exact_context_resolution = inspection_error.is_none()
-                && msi_context_enumeration_complete
-                && registration_count == 1;
+            let context_enumeration_trustworthy =
+                inspection_error.is_none() && msi_context_enumeration_complete;
+            let exact_context_resolution =
+                context_enumeration_trustworthy && registration_count == 1;
             let current_user_sid = fixture_document
                 .as_ref()
                 .and_then(|document| document.execution_user_sid.clone())
@@ -12055,7 +12056,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 || entry.product_id.is_none()
             {
                 repair_base_reason
-            } else if !exact_context_resolution {
+            } else if !context_enumeration_trustworthy {
                 "Windows Installer context resolution is incomplete; exact machine/user repair availability cannot be trusted"
             } else if registration_count == 0 {
                 "MSI product code is not enumerated in an install context; repair cannot be trusted as available"
@@ -12117,7 +12118,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "Windows Installer context enumeration is incomplete; retry with sufficient privilege for cross-user evidence or service the exact owning user context instead of guessing".to_string(),
                 );
             }
-            if exact_context_resolution
+            if context_enumeration_trustworthy
                 && registration_count == 0
                 && entry.kind == wcleaner_core::InstallKind::Msi
             {
