@@ -18,6 +18,7 @@ Desktop inventory combines the Windows uninstall registry and Windows Installer 
 - Non-MSI registry identity includes the registry path, display name, and registry view.
 - Registry and MSI records for the same product and owner merge into one inventory row; complementary metadata is preserved rather than discarded.
 - `registry_view` is the architecture evidence captured for registry-backed entries (`X64` or `X86`). MSI-only records leave that evidence absent rather than guessing a product architecture that `MsiEnumProductsExW`/`MsiGetProductInfoExW` do not expose.
+- `size_bytes` comes from the uninstall registry `EstimatedSize` value. MSI-only records leave size absent rather than inventing a value that `MsiEnumProductsExW`/`MsiGetProductInfoExW` do not expose. Hidden/system-component visibility is likewise registry evidence; MSI-only records default to visible and non-system unless a merged registry record carries those flags.
 - The x64 and x86 HKLM uninstall branches are separate architecture-specific registry branches and never merge with each other merely because their logical key suffixes or display metadata match. Shared MSI product identity is stronger evidence and may merge those registrations; the same HKCU registration observed through both views is duplicate evidence and may merge.
 - Side-by-side versions remain separate.
 - The same product in different user SIDs remains separate.
