@@ -112,6 +112,31 @@ const EN: &[(&str, &str)] = &[
         "status.inventory-worker-error",
         "Inventory worker startup failed: {}",
     ),
+    (
+        "status.inventory-loading",
+        "Loading local inventories in the background...",
+    ),
+    (
+        "status.inventory-cancelled",
+        "Inventory scan cancelled; partial results discarded",
+    ),
+    (
+        "status.another-op-running",
+        "Another inventory operation is already running; wait for it to finish",
+    ),
+    ("status.autoruns-op-failed", "Autoruns operation failed: {}"),
+    (
+        "status.autoruns-queue-error",
+        "Autoruns operation could not be queued: {}",
+    ),
+    (
+        "status.cancellation-requested",
+        "Inventory scan cancellation requested",
+    ),
+    (
+        "status.windows-tool-queue-error",
+        "Could not queue Windows tool launch: {}",
+    ),
     ("junk.confirm-cleanup", "Confirm cleanup of {} file(s)"),
     ("junk.clean-count", "Clean {} eligible file(s)"),
     ("junk.cleaning", "Cleaning {} junk file(s)..."),
@@ -310,6 +335,34 @@ const DE: &[(&str, &str)] = &[
     (
         "status.inventory-worker-error",
         "Start des Inventar-Arbeitsprozesses fehlgeschlagen: {}",
+    ),
+    (
+        "status.inventory-loading",
+        "Lokale Inventare werden im Hintergrund geladen...",
+    ),
+    (
+        "status.inventory-cancelled",
+        "Inventarscan abgebrochen; Teilergebnisse verworfen",
+    ),
+    (
+        "status.another-op-running",
+        "Ein weiterer Inventarvorgang läuft bereits; bitte warten, bis er abgeschlossen ist",
+    ),
+    (
+        "status.autoruns-op-failed",
+        "Autoruns-Vorgang fehlgeschlagen: {}",
+    ),
+    (
+        "status.autoruns-queue-error",
+        "Autoruns-Vorgang konnte nicht eingereiht werden: {}",
+    ),
+    (
+        "status.cancellation-requested",
+        "Abbruch des Inventarscans angefordert",
+    ),
+    (
+        "status.windows-tool-queue-error",
+        "Windows-Werkzeugstart konnte nicht eingereiht werden: {}",
     ),
     (
         "junk.confirm-cleanup",

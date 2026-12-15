@@ -534,7 +534,12 @@ fn start_desktop_inventory_load(
 
     scan_running.set(true);
 
-    inventory_status.set("Loading local inventories in the background...".into());
+    let language = wcleaner_core::settings::load_settings().language;
+
+    inventory_status.set(wcleaner_core::resources::tr(
+        &language,
+        "status.inventory-loading",
+    ));
 
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -573,7 +578,11 @@ fn start_desktop_inventory_load(
                 running_result.set(false);
 
                 if completion_cancel.load(Ordering::Acquire) {
-                    status_result.set("Inventory scan cancelled; partial results discarded".into());
+                    let language = wcleaner_core::settings::load_settings().language;
+                    status_result.set(wcleaner_core::resources::tr(
+                        &language,
+                        "status.inventory-cancelled",
+                    ));
 
                     return;
                 }
@@ -637,12 +646,20 @@ fn start_desktop_inventory_load(
                     }
 
                     Ok(DesktopLoadOutcome::Cancelled) => {
-                        status_result
-                            .set("Inventory scan cancelled; partial results discarded".into());
+                        let language = wcleaner_core::settings::load_settings().language;
+                        status_result.set(wcleaner_core::resources::tr(
+                            &language,
+                            "status.inventory-cancelled",
+                        ));
                     }
 
                     Err(error) => {
-                        status_result.set(format!("Inventory loading failed: {error}"));
+                        let language = wcleaner_core::settings::load_settings().language;
+                        status_result.set(wcleaner_core::resources::trf(
+                            &language,
+                            "status.inventory-failed",
+                            &[&error.to_string()],
+                        ));
                     }
                 }
             });
@@ -651,7 +668,11 @@ fn start_desktop_inventory_load(
         Err(error) => {
             cancel_state.borrow_mut().take();
 
-            inventory_status.set(format!("Inventory could not be queued: {error}"));
+            inventory_status.set(wcleaner_core::resources::trf(
+                &language,
+                "status.inventory-queue-error",
+                &[&error.to_string()],
+            ));
 
             scan_running.set(false);
         }
@@ -700,8 +721,11 @@ fn spawn_desktop_operation(
     on_success: impl FnOnce(&DesktopExec) + 'static,
 ) {
     if exec.running.with_untracked(|running| *running) {
-        exec.status
-            .set("another inventory operation is already running; wait for it to finish".into());
+        let language = wcleaner_core::settings::load_settings().language;
+        exec.status.set(wcleaner_core::resources::tr(
+            &language,
+            "status.another-op-running",
+        ));
         return;
     }
     exec.running.set(true);
@@ -733,8 +757,12 @@ fn spawn_desktop_operation(
                         exec.status.set(error);
                     }
                     Err(error) => {
-                        exec.status
-                            .set(format!("autoruns operation failed: {error}"));
+                        let language = wcleaner_core::settings::load_settings().language;
+                        exec.status.set(wcleaner_core::resources::trf(
+                            &language,
+                            "status.autoruns-op-failed",
+                            &[&error.to_string()],
+                        ));
                     }
                 }
                 start_desktop_inventory_load(
@@ -751,8 +779,12 @@ fn spawn_desktop_operation(
         Err(error) => {
             exec.cancel_state.borrow_mut().take();
             exec.running.set(false);
-            exec.status
-                .set(format!("autoruns operation could not be queued: {error}"));
+            let language = wcleaner_core::settings::load_settings().language;
+            exec.status.set(wcleaner_core::resources::trf(
+                &language,
+                "status.autoruns-queue-error",
+                &[&error.to_string()],
+            ));
         }
     }
 }
@@ -1970,7 +2002,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             cancel_running.set(false);
 
-                            cancel_status.set("Inventory scan cancellation requested".into());
+                            cancel_status.set(wcleaner_core::resources::tr(
+        &wcleaner_core::settings::load_settings().language,
+        "status.cancellation-requested",
+    ));
                         });
 
                     column()
@@ -1981,7 +2016,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 Err(error) => {
-                    inventory_status.set(format!("Inventory worker startup failed: {error}"));
+                    inventory_status.set(wcleaner_core::resources::trf(
+        &wcleaner_core::settings::load_settings().language,
+        "status.inventory-worker-error",
+        &[&error.to_string()],
+    ));
 
                     button()
                         .w_full()
@@ -2973,7 +3012,14 @@ fn settings_view(
                             "Font scale set to {}%; takes effect on next launch",
                             (factor * 100.0) as u32
                         )),
-                        Err(error) => status.set(format!("Could not save settings: {error}")),
+                        Err(error) => {
+                            let language = wcleaner_core::settings::load_settings().language;
+                            status.set(wcleaner_core::resources::trf(
+                                &language,
+                                "status.save-error",
+                                &[&error.to_string()],
+                            ))
+                        }
                     };
                 })
         })
@@ -2994,7 +3040,14 @@ fn settings_view(
                         Ok(()) => status.set(format!(
                             "Start module set to {module_id}; takes effect on next launch"
                         )),
-                        Err(error) => status.set(format!("Could not save settings: {error}")),
+                        Err(error) => {
+                            let language = wcleaner_core::settings::load_settings().language;
+                            status.set(wcleaner_core::resources::trf(
+                                &language,
+                                "status.save-error",
+                                &[&error.to_string()],
+                            ))
+                        }
                     };
                 })
         })
@@ -3117,7 +3170,14 @@ fn settings_view(
                         Ok(()) => status.set(format!(
                             "Language set to {label}; takes effect on next launch"
                         )),
-                        Err(error) => status.set(format!("Could not save settings: {error}")),
+                        Err(error) => {
+                            let language = wcleaner_core::settings::load_settings().language;
+                            status.set(wcleaner_core::resources::trf(
+                                &language,
+                                "status.save-error",
+                                &[&error.to_string()],
+                            ))
+                        }
                     };
                 })
         })
@@ -3168,7 +3228,14 @@ fn settings_view(
                         Ok(()) => status.set(
                             "Picker appearance updated; applies to the next picker launch".into(),
                         ),
-                        Err(error) => status.set(format!("Could not save settings: {error}")),
+                        Err(error) => {
+                            let language = wcleaner_core::settings::load_settings().language;
+                            status.set(wcleaner_core::resources::trf(
+                                &language,
+                                "status.save-error",
+                                &[&error.to_string()],
+                            ))
+                        }
                     };
                 })
         })
@@ -3783,8 +3850,11 @@ fn spawn_tool_launch(
     let job = match exec.pool.spawn(operation) {
         Ok(job) => job,
         Err(error) => {
-            exec.status
-                .set(format!("Could not queue Windows tool launch: {error}"));
+            exec.status.set(wcleaner_core::resources::trf(
+                &wcleaner_core::settings::load_settings().language,
+                "status.windows-tool-queue-error",
+                &[&error.to_string()],
+            ));
             return;
         }
     };
