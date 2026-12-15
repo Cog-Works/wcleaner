@@ -4634,6 +4634,7 @@ dependencies = [
  "wcleaner-scanner",
  "windows",
  "windows-collections",
+ "windows-future",
  "windows-registry",
  "windows-result 0.101.0",
  "windows-sys 0.61.2",

@@ -584,6 +584,7 @@ pub enum PrivilegedOperation {
         operation_id: OperationId,
         package_full_name: String,
         expected_identity_sha256: String,
+        all_users: bool,
     },
     ResetStoreAppPackage {
         operation_id: OperationId,
@@ -642,6 +643,7 @@ pub struct PrivilegedRequest {
 pub enum PrivilegedRequestError {
     Approval(ApprovalError),
     OperationMismatch,
+    ScopeMismatch,
     TargetOutsidePlan,
 }
 
@@ -1248,8 +1250,17 @@ pub fn validate_privileged_request(
         PrivilegedOperation::RemoveStoreAppPackage {
             package_full_name,
             expected_identity_sha256,
+            all_users,
             ..
         } => {
+            let scope_matches = if *all_users {
+                request.plan.account_scope == AccountScope::AllUsers
+            } else {
+                request.plan.account_scope == AccountScope::CurrentUser
+            };
+            if !scope_matches {
+                return Err(PrivilegedRequestError::ScopeMismatch);
+            }
             let approved = request.plan.targets.iter().any(|target| {
                 matches!(
                     target,
@@ -1270,6 +1281,9 @@ pub fn validate_privileged_request(
             expected_identity_sha256,
             ..
         } => {
+            if request.plan.account_scope != AccountScope::CurrentUser {
+                return Err(PrivilegedRequestError::ScopeMismatch);
+            }
             let approved = request.plan.targets.iter().any(|target| {
                 matches!(
                     target,
@@ -2393,6 +2407,7 @@ mod tests {
                 operation_id: plan.id.clone(),
                 package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
                 expected_identity_sha256: "identity".into(),
+                all_users: false,
             },
             100,
         );
@@ -2403,6 +2418,7 @@ mod tests {
                 operation_id: plan.id.clone(),
                 package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
                 expected_identity_sha256: "changed".into(),
+                all_users: false,
             },
             100,
         );
@@ -2436,6 +2452,7 @@ mod tests {
                 operation_id: plan.id.clone(),
                 package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
                 expected_identity_sha256: "identity".into(),
+                all_users: false,
             },
             100,
         );

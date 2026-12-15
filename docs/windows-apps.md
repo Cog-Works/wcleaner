@@ -50,14 +50,26 @@ The comparison is family-based and distinguishes `same_registrations`, `left_onl
 
 ## Removal and reset scope
 
-Removal and reset remain intentionally narrower than inventory:
+Removal uses the native asynchronous `Windows.Management.Deployment.PackageManager` deployment API:
 
-- They operate only on exact current-user package registrations.
-- They do not deprovision machine packages, remove other users' registrations, or claim that provisioning changed.
-- Typed worker execution re-enumerates the live package immediately before mutation and binds the exact identity/safety metadata hash. Volatile package runtime status fields are not part of that hash.
-- `plan-remove` and `plan-reset` are read-only review commands. `remove` requires `--approve`; `reset` additionally requires `--confirm-data-loss`.
-- Batch removal is journaled per package, rejects duplicates, orders dependents before dependencies, refuses ambiguous dependency situations, and checks cancellation between packages.
-- `--scan-leftovers` after removal is read-only and never automatically deletes post-removal leftovers.
+- The default current-user scope calls `RemovePackageAsync` for the exact approved package full name.
+- `--all-users` calls `RemovePackageWithOptionsAsync` with `RemovalOptions::RemoveForAllUsers`; it requires Windows 10 version 1809 (build 17763) or later, elevation, and the separate `--confirm-all-users` confirmation. Selecting the scope is not itself confirmation. Exact all-account registration evidence must also be complete before approval; on systems where an unelevated query is denied, run the reviewing CLI in an elevated same-user shell or cancel rather than guessing.
+- WCleaner never calls deprovisioning APIs and offers no deprovision confirmation. Provisioned package identity/family state is queried before and after mutation when the OS supports `FindProvisionedPackages`. Results report `verified_unchanged`; when the OS or privileges do not allow that verification, the result carries an explicit warning instead of a silent success claim.
+- Package identity/safety metadata is rebound immediately before mutation. Volatile package runtime status fields are not part of that hash. All-user removal requires the exact identity evidence to agree across every successfully enumerated account; incomplete account inventory fails before mutation.
+- Current-user removal requires the helper to run as the same user. All-user removal requires an elevated helper running as that same approved user; approval-context elevation as a different administrator is refused rather than silently changing accountability. The typed operation scope must match the approved plan scope, so approval cannot be reused across current-user and all-user removal.
+- Removal is not treated as successful until post-operation inventory shows no remaining registration in the approved scope. Unexpected added/removed registrations outside the approved batch fail the item for manual review.
+- Batch removal rejects duplicates, orders dependents before dependencies, refuses ambiguous dependency situations, and checks cancellation between packages. Because Windows deployment can also remove dependency packages when no remaining registration depends on them, a batch that would make an unapproved dependency eligible for that cascade fails closed; the exact dependency must be included in the reviewed batch or the operation must be cancelled.
+- Deployment evidence includes the API method/options, asynchronous operation id and final status, captured progress callbacks, async/extended HRESULTs in decimal and hex, deployment error text, and activity id when Windows provides them. Per-item success/failure payloads are journaled in SQLite and echoed in machine-readable operation output.
+- `--scan-leftovers` after removal is a bounded read-only scan of the exact recorded install locations and never automatically deletes post-removal leftovers. The full scan is printed in operation output; a bounded summary (up to 100 candidates and 100 issues plus counts) is journaled as `evidence:store_app_leftover_scan` and included in CLI JSON history when `--include-targets` is explicit.
+
+Reset is deliberately distinct from removal:
+
+- Reset is current-user only. It deletes current-user app data while leaving the package registration installed; there is no all-user reset scope.
+- There is no inbox `Windows.Management.Deployment.PackageManager` reset API. WCleaner therefore uses the supported fixed-path, fixed-argument, non-interactive `Reset-AppxPackage` cmdlet with the package identity passed through the process environment rather than command interpolation. This is not asynchronous deployment progress; output records process lifecycle events, exit code, and bounded stdout/stderr honestly.
+- `reset` requires `--approve` and `--confirm-data-loss`. Reset approval uses the distinct `StoreAppPackageReset` target type and cannot be reused as removal approval.
+- Reset is not successful if the package disappears, the identity hash changes, or unrelated registrations change. Those outcomes fail for manual review rather than being reported as a normal reset.
+
+`plan-remove` and `plan-reset` are read-only review commands. Their output includes exact identity hashes, account registration evidence, provisioning evidence, required confirmations, batch contents, and protection/dependency failures before elevation.
 
 A read-only searchable zgx Windows apps page continues to show the current-user inventory. It is not an all-user/provisioned package action UI.
 
@@ -72,15 +84,27 @@ Hermetic end-to-end CLI tests use schema-validated synthetic inventory fixtures 
 - active inventory separated from unsupported pre-19041 provisioned inventory;
 - explicit unsupported-OS state and comparison failing closed;
 - incomplete/access-denied account inventory failing comparison closed;
-- malformed duplicate fixture identities rejected before package operations.
+- malformed duplicate fixture identities rejected before package operations;
+- reset approval/data-loss confirmation, distinct reset target journaling, and package-remains-installed evidence;
+- current-user removal success, asynchronous deployment progress/error-code evidence, read-only leftover scan output, bounded scan evidence in the SQLite journal, and that evidence surfaced in CLI JSON history;
+- all-user removal scope confirmation, `RemoveForAllUsers` evidence, account counts before/after, and provisioning verification;
+- structured deployment failure HRESULT/error-text/progress payloads in per-item output and failed history state;
+- provisioned-family identity changes after removal or reset failing as `store_app_provisioning_changed` rather than success;
+- reset operations that remove the package failing as `store_app_reset_removed_package` rather than reset success, reset process failures preserving non-async process evidence, and removal operations that leave the registration behind failing post-operation verification;
+- protected execution targets failing before fixture execution or database creation;
+- unapproved dependency-cascade batches failing closed and explicitly approved dependency batches completing;
+- all-user mutation refusing incomplete account inventory, cross-account identity mismatch, and pre-1809 platform evidence before database creation;
+- typed-worker rejection when current-user/all-user removal scope does not match the approved plan scope, when reset is attempted inside an all-user approval, and when the helper user differs from the approved user before deployment.
 
-The fixture seam is hidden test-only input to inventory/list/export/plan-remove commands; mutation commands do not accept fixture inventory. Tests write only temporary JSON and perform no real package, registry, or user-data mutation.
+The hidden fixture seam is test-only input. Inventory/list/export/plan commands use it as a static inventory document. Mutation commands additionally require an explicit `operation_simulation` object; the simulated backend mutates only that in-memory fixture model, never PowerShell, `PackageManager`, real package registrations, real user data, or the host package manager. Top-level operation output is marked `fixture_backed_simulation`, and journaled result/error payloads are marked `simulated_fixture_execution`, so fabricated evidence cannot be mistaken for real Windows validation. Tests write only temporary JSON/files and perform no real package, registry, or user-data mutation.
 
 Still requiring a resettable Windows VM or physical Windows validation matrix:
 
-- real `PackageManager` behavior and performance on supported Windows 10/11 installations;
+- real `PackageManager.RemovePackageAsync`/`RemovePackageWithOptionsAsync` behavior, including actual progress callbacks, HRESULT/extended-error shapes, in-use packages, reboot interaction, and cancellation behavior;
+- real `Reset-AppxPackage` behavior and failure text on supported Windows versions;
 - actual two-account native registration queries, including elevated and unelevated access-denied behavior;
+- real all-user removal behavior and provisioning preservation for provisioned package families;
 - actual unsupported OS/edition behavior rather than fixture-driven state handling;
-- `FindProvisionedPackages` coverage and administrator requirements on real machines;
+- `FindProvisionedPackages` coverage and administrator requirements on real machines, especially pre-19041 systems where verification is unavailable;
 - completeness of supplemental `NonRemovable` evidence for all-user inventories;
-- real removal/reset, in-use package, reboot, and negative-control behavior.
+- negative controls proving unrelated registrations/files survive real destructive operations.
