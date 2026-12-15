@@ -9,8 +9,8 @@ use wcleaner_backup::{
 use wcleaner_cleanup::Execution;
 use wcleaner_core::{
     AccountScope, Approval, CleanupTarget, Confidence, EvidenceKind, InstallEntry, InstallKind,
-    OperationPlan, OwnershipEvidence, RegistryView, ScanIntensity, install_entry_identity_hash,
-    reviewed_owner_matches,
+    OperationPlan, OwnershipEvidence, RegistryView, ReviewedSource, ScanIntensity,
+    install_entry_identity_hash, reviewed_owner_matches,
 };
 use wcleaner_scanner::{
     FileScanRoot, RegistryProvider, RegistryScanRoot,
@@ -445,4 +445,56 @@ fn disconnect_after_removal_protects_backup_and_resumes_only_unstarted_items() {
         .unwrap();
     assert_eq!((report.skipped_items, report.completed_items), (1, 3));
     f.check("keep", "keep");
+}
+
+#[test]
+fn low_disk_before_registry_backup_stops_before_registry_mutation() {
+    let f = Fixture::new();
+    let mut store = f.store();
+    let report = f
+        .execution(100)
+        .run(
+            &mut store,
+            false,
+            || false,
+            |i| {
+                let registry_target = matches!(
+                    &f.plan.targets[i],
+                    CleanupTarget::ReviewedLeftover {
+                        source: ReviewedSource::RegistryKey { .. },
+                        ..
+                    }
+                );
+                f.apply(i, !registry_target)
+            },
+        )
+        .unwrap();
+    assert_eq!((report.completed_items, report.failed_items), (3, 1));
+    assert_eq!(
+        store.operation_state("review").unwrap().as_deref(),
+        Some("failed")
+    );
+    for name in ["a", "b", "c"] {
+        assert!(!f.dir.path().join("app").join(name).exists());
+    }
+    f.check("keep", "keep");
+    assert!(!f.registry.removed.get());
+    let items = store.all_operation_items("review").unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item.state == "completed")
+            .count(),
+        3
+    );
+    let registry_item = items
+        .iter()
+        .find(|item| item.target_json.contains("RegistryKey"))
+        .unwrap();
+    assert_eq!(registry_item.state, "failed");
+    assert!(registry_item.payload_json.contains("fixture vault full"));
+    for entry in fs::read_dir(f.dir.path().join("vault")).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(!name.to_string_lossy().starts_with(".registry-staging"));
+    }
 }

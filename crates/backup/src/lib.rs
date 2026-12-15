@@ -1867,6 +1867,7 @@ mod tests {
         assert!(!source.join("two.txt").exists());
     }
 
+    #[cfg(windows)]
     #[test]
     fn quarantine_rejects_hard_linked_files_before_source_mutation() {
         let temp = tempfile::tempdir().unwrap();
@@ -1889,6 +1890,7 @@ mod tests {
         assert_eq!(std::fs::read(&sibling_link).unwrap(), b"linked");
     }
 
+    #[cfg(windows)]
     #[test]
     fn quarantine_rejects_alternate_streams_before_source_mutation() {
         let temp = tempfile::tempdir().unwrap();
@@ -2164,6 +2166,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&source).unwrap(), "original");
         assert!(!vault.join("backups").exists());
     }
+
+    #[cfg(windows)]
     #[test]
     fn backup_vault_paths_are_absolute_leaf_paths_without_traversal_or_quotes() {
         validate_backup_vault_path(Path::new(r"C:\BackupVault")).unwrap();

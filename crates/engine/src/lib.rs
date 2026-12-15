@@ -730,6 +730,7 @@ fn execute_vendor_uninstall_stage_with_mode(
     now_epoch_seconds: u64,
     stage_options: VendorStageOptions,
 ) -> Result<ExecutionReport, EngineError> {
+    let _cleanup_guard = store.lock_cleanup()?;
     approval
         .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
@@ -1169,6 +1170,7 @@ pub fn execute_plan(
     should_cancel: &mut dyn FnMut() -> bool,
     now_epoch_seconds: u64,
 ) -> Result<ExecutionReport, EngineError> {
+    let _cleanup_guard = store.lock_cleanup()?;
     approval
         .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
@@ -1389,6 +1391,7 @@ pub fn resume_vendor_uninstall_operation(
     should_cancel: &mut dyn FnMut() -> bool,
     now_epoch_seconds: u64,
 ) -> Result<ExecutionReport, EngineError> {
+    let _cleanup_guard = store.lock_cleanup()?;
     let plan = store
         .operation_plan(operation_id)?
         .ok_or_else(|| EngineError::MissingOperation(operation_id.into()))?;
@@ -1411,7 +1414,7 @@ pub fn resume_vendor_uninstall_operation(
         .validate(&plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
     let operation_items = store.all_operation_items(operation_id)?;
-    if state == "pending_restart" {
+    if state == "pending_restart" || operation_items_contain_reboot_required(&operation_items) {
         validate_pending_restart_booted(&operation_items)?;
     }
     if operation_items
@@ -1597,6 +1600,16 @@ pub fn resume_vendor_uninstall_operation(
     Ok(report)
 }
 
+fn operation_items_contain_reboot_required(
+    items: &[wcleaner_storage::OperationItemRecord],
+) -> bool {
+    items.iter().any(|item| {
+        serde_json::from_str::<serde_json::Value>(&item.payload_json)
+            .ok()
+            .is_some_and(|payload| json_contains_reboot_required(&payload))
+    })
+}
+
 fn validate_pending_restart_booted(
     items: &[wcleaner_storage::OperationItemRecord],
 ) -> Result<(), EngineError> {
@@ -1630,6 +1643,7 @@ pub fn resume_interrupted_operation(
     should_cancel: &mut dyn FnMut() -> bool,
     now_epoch_seconds: u64,
 ) -> Result<ExecutionReport, EngineError> {
+    let _cleanup_guard = store.lock_cleanup()?;
     let plan = store
         .operation_plan(operation_id)?
         .ok_or_else(|| EngineError::MissingOperation(operation_id.into()))?;
@@ -1643,7 +1657,7 @@ pub fn resume_interrupted_operation(
         .validate(&plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
     let operation_items = store.all_operation_items(operation_id)?;
-    if state == "pending_restart" {
+    if state == "pending_restart" || operation_items_contain_reboot_required(&operation_items) {
         validate_pending_restart_booted(&operation_items)?;
     }
     if is_app_removal_batch(&plan) {
@@ -1662,11 +1676,25 @@ pub fn resume_interrupted_operation(
             &operation_items,
         );
     }
-    let completed_keys = operation_items
-        .into_iter()
-        .filter(|item| item.state == "completed")
-        .map(|item| item.item_key)
-        .collect::<std::collections::BTreeSet<_>>();
+    let mut completed_keys = std::collections::BTreeSet::new();
+    let mut terminal_keys = std::collections::BTreeSet::new();
+    let mut failed_checkpoints = 0usize;
+    for item in operation_items {
+        match item.state.as_str() {
+            "completed" => {
+                completed_keys.insert(item.item_key.clone());
+                terminal_keys.insert(item.item_key);
+            }
+            "skipped" => {
+                terminal_keys.insert(item.item_key);
+            }
+            "failed" => {
+                failed_checkpoints += 1;
+                terminal_keys.insert(item.item_key);
+            }
+            _ => {}
+        }
+    }
     let has_unfinished_vendor_target = plan.targets.iter().any(|target| {
         matches!(target, CleanupTarget::InstallEntry { .. })
             && wcleaner_storage::operation_item_key(target)
@@ -1677,12 +1705,6 @@ pub fn resume_interrupted_operation(
             "vendor uninstall outcome is unknown after interruption; manual review required".into(),
         ));
     }
-    store.update_operation_state(
-        operation_id,
-        OperationState::Running,
-        &serde_json::json!({"reason":"approved restart resume"}),
-        now_epoch_seconds,
-    )?;
     let mut report = ExecutionReport {
         operation_id: operation_id.into(),
         completed_items: 0,
@@ -1690,9 +1712,28 @@ pub fn resume_interrupted_operation(
         cancelled: false,
         pending_restart: false,
     };
+    if failed_checkpoints > 0 {
+        report.failed_items = failed_checkpoints;
+        store.update_operation_state(
+            operation_id,
+            OperationState::Failed,
+            &serde_json::json!({
+                "reason":"terminal failed checkpoint preserved after interruption",
+                "failed_items":failed_checkpoints,
+            }),
+            now_epoch_seconds,
+        )?;
+        return Ok(report);
+    }
+    store.update_operation_state(
+        operation_id,
+        OperationState::Running,
+        &serde_json::json!({"reason":"approved restart resume"}),
+        now_epoch_seconds,
+    )?;
     for target in &plan.targets {
         let item_key = wcleaner_storage::operation_item_key(target)?;
-        if completed_keys.contains(&item_key) {
+        if terminal_keys.contains(&item_key) {
             continue;
         }
         if should_cancel() {
