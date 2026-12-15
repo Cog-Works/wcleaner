@@ -851,16 +851,27 @@ fn run_plan_items(
     // stopped before the aggregate operation state was committed.
     let mut terminal = std::collections::BTreeSet::new();
     let mut skipped_items = 0;
+    let mut stopped = false;
     for item in previous {
         match item.state.as_str() {
             "completed" => report.completed_items += 1,
-            "failed" => report.failed_items += 1,
+            "failed" => {
+                report.failed_items += 1;
+                // A crash can separate the failure checkpoint and the operation
+                // state update. Reapply the same stop policy before dispatch.
+                let payload: serde_json::Value =
+                    serde_json::from_str(&item.payload_json).map_err(StorageError::from)?;
+                stopped |= !can_continue_app_removal(&payload["error"]);
+            }
             "skipped" => skipped_items += 1,
             _ => continue,
         }
         terminal.insert(&item.item_key);
     }
     for target in &plan.targets {
+        if stopped {
+            break;
+        }
         if !terminal.is_empty() && terminal.contains(&wcleaner_storage::operation_item_key(target)?)
         {
             continue;

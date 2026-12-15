@@ -1252,3 +1252,74 @@ fn protected_dependent_keeps_its_dependency_without_blocking_independent_package
         json!([SHARED_APP])
     );
 }
+
+#[test]
+fn restart_after_verification_failure_preserves_the_queue_stop() {
+    struct NoDispatch;
+    impl wcleaner_engine::ItemExecutor for NoDispatch {
+        fn execute(
+            &mut self,
+            target: &wcleaner_core::CleanupTarget,
+        ) -> Result<serde_json::Value, String> {
+            panic!("unexpected dispatch after verification failure: {target:?}")
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("history.db");
+    let mut document = operation_fixture(temp.path(), "post_operation_regression", "success");
+    insert_behavior(
+        &mut document,
+        "remove",
+        UNRELATED_APP,
+        operation_behavior("success"),
+    );
+    let fixture = write_fixture(&temp, "verification.json", &document);
+    let args = mutation_args("remove", &fixture, &database, &[SHARED_APP, UNRELATED_APP]);
+    let (code, error, stdout) = cli_error(&args);
+    assert_eq!(code, 1, "{error}");
+    let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let id = output["removal"]["operation_id"].as_str().unwrap();
+    let before = history_details(&database, id);
+    assert_eq!(
+        before["item_state_counts"],
+        json!({"failed":1, "pending":1})
+    );
+
+    // Recreate the window between writing the failed item and finalizing the queue.
+    let mut store = wcleaner_storage::Store::open(&database).unwrap();
+    let plan = store.operation_plan(id).unwrap().unwrap();
+    let now = plan.created_epoch_seconds + 10;
+    store
+        .update_operation_state(
+            id,
+            wcleaner_storage::OperationState::Running,
+            &json!({}),
+            now,
+        )
+        .unwrap();
+    drop(store);
+    let mut store = wcleaner_storage::Store::open(&database).unwrap();
+    wcleaner_engine::reconcile_startup(&mut store, now + 1).unwrap();
+    let approval = wcleaner_core::Approval {
+        operation_id: id.into(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope: plan.account_scope,
+        granted_by_sid: plan.requested_by_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let report = wcleaner_engine::resume_interrupted_operation(
+        &mut store,
+        id,
+        &approval,
+        &mut NoDispatch,
+        &mut || false,
+        now + 2,
+    )
+    .unwrap();
+    assert_eq!(report.failed_items, 1);
+    drop(store);
+    let after = history_details(&database, id);
+    assert_eq!(after["state"], "failed");
+    assert_eq!(after["items"], before["items"]);
+}
