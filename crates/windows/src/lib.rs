@@ -9749,17 +9749,17 @@ pub enum VaultSecurityError {
 }
 
 pub fn ensure_protected_backup_vault(vault: &std::path::Path) -> Result<(), VaultSecurityError> {
-    std::fs::create_dir_all(vault)
-        .map_err(|error| VaultSecurityError::Create(error.to_string()))?;
     // A protected directory reached through reparse indirection is not
     // protected at all: the ACL lands on the reparse target (or worse, the
-    // creator swaps the link afterwards), so junctions and symlinks are
-    // refused rather than silently hardened in the wrong place.
-    if path_is_reparse_point(vault) {
+    // creator swaps the link afterwards). This applies equally to junctions in
+    // ancestor components, not just the final vault name.
+    if vault.ancestors().any(path_is_reparse_point) {
         return Err(VaultSecurityError::Security(
-            "protected directory must not be a reparse point".into(),
+            "protected directory path or ancestor must not be a reparse point".into(),
         ));
     }
+    std::fs::create_dir_all(vault)
+        .map_err(|error| VaultSecurityError::Create(error.to_string()))?;
     restrict_directory_to_system_and_administrators(vault)
 }
 
@@ -9801,21 +9801,100 @@ pub fn random_bytes(length: usize) -> Result<Vec<u8>, String> {
     Ok(buffer)
 }
 
+struct DirectoryHandleGuard(windows::Win32::Foundation::HANDLE);
+
+impl Drop for DirectoryHandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns a live CreateFileW handle exactly once.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn open_directory_security_handle(
+    path: &std::path::Path,
+) -> Result<
+    (
+        DirectoryHandleGuard,
+        windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+    ),
+    VaultSecurityError,
+> {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+    use windows::core::PCWSTR;
+
+    let wide = registry_wide(&path.to_string_lossy());
+    // SAFETY: `wide` is null-terminated UTF-16 and outlives the call. Opening
+    // with OPEN_REPARSE_POINT is deliberate: a junction must expose itself as
+    // the object being secured rather than silently redirecting the ACL to a
+    // different target.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|error| {
+        VaultSecurityError::Security(format!("protected directory open failed: {error}"))
+    })?;
+    let guard = DirectoryHandleGuard(handle);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `guard.0` is a live file handle and `info` is valid writable
+    // memory for the duration of the call.
+    unsafe { GetFileInformationByHandle(guard.0, &mut info) }.map_err(|error| {
+        VaultSecurityError::Security(format!(
+            "protected directory identity query failed: {error}"
+        ))
+    })?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(VaultSecurityError::Security(
+            "protected directory must not be a reparse point".into(),
+        ));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Err(VaultSecurityError::Security(
+            "protected vault path is not a directory".into(),
+        ));
+    }
+    Ok((guard, info))
+}
+
+fn same_file_identity(
+    left: &windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+    right: &windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+) -> bool {
+    left.dwVolumeSerialNumber == right.dwVolumeSerialNumber
+        && left.nFileIndexHigh == right.nFileIndexHigh
+        && left.nFileIndexLow == right.nFileIndexLow
+}
+
 fn restrict_directory_to_system_and_administrators(
     path: &std::path::Path,
 ) -> Result<(), VaultSecurityError> {
     use windows::Win32::Foundation::{GENERIC_ALL, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
         ConvertStringSidToSidW, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
-        SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+        SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
         TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use windows::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
-    use windows::core::{PCWSTR, PWSTR, w};
+    use windows::core::{PWSTR, w};
 
+    let (directory, identity) = open_directory_security_handle(path)?;
     let mut system_sid = windows::Win32::Security::PSID(std::ptr::null_mut());
     let mut administrators_sid = windows::Win32::Security::PSID(std::ptr::null_mut());
     // SAFETY: both output pointers reference distinct valid PSID values. The
@@ -9854,7 +9933,7 @@ fn restrict_directory_to_system_and_administrators(
     let mut acl: *mut ACL = std::ptr::null_mut();
     // SAFETY: `entries` outlives the call and each trustee references a valid
     // SID allocation. `acl` is a valid output pointer and the returned ACL is
-    // freed with LocalFree after SetNamedSecurityInfoW no longer needs it.
+    // freed with LocalFree after SetSecurityInfo no longer needs it.
     let result = unsafe { SetEntriesInAclW(Some(&entries), None, &mut acl) };
     if result.0 != 0 {
         unsafe {
@@ -9874,14 +9953,14 @@ fn restrict_directory_to_system_and_administrators(
     // the assignment; without it the API fails honestly rather than
     // half-applying protection.
     let _ = enable_process_privilege(windows::Win32::Security::SE_RESTORE_NAME);
-    let path_wide = registry_wide(&path.to_string_lossy());
-    // SAFETY: `path_wide` is null-terminated UTF-16 and outlives the call.
-    // `acl` is a valid ACL allocated by SetEntriesInAclW and both SIDs remain
-    // valid until the LocalFree calls below. The protected DACL replaces
-    // inherited access and ownership is assigned to Administrators.
+    // SAFETY: `directory.0` is a live handle pinning the exact directory object
+    // opened above. `acl` is a valid ACL allocated by SetEntriesInAclW and both
+    // SIDs remain valid until the LocalFree calls below. Applying security to
+    // the handle rather than the path prevents a pre-open namespace replacement
+    // from redirecting protection to a different object.
     let result = unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(path_wide.as_ptr()),
+        SetSecurityInfo(
+            directory.0,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION
                 | PROTECTED_DACL_SECURITY_INFORMATION
@@ -9900,6 +9979,19 @@ fn restrict_directory_to_system_and_administrators(
     if result.0 != 0 {
         return Err(VaultSecurityError::Security(
             std::io::Error::from_raw_os_error(result.0 as i32).to_string(),
+        ));
+    }
+
+    // Namespace replacement before the handle was secured must not turn the
+    // hardened object into a decoy while later path-based key/journal writes
+    // land in attacker-controlled replacement storage. Once the ACL above is
+    // applied an unprivileged attacker can no longer replace the protected
+    // directory, so proving that reopening the same path yields the same file
+    // identity closes the swap race rather than merely narrowing it.
+    let (_verification_handle, verification_identity) = open_directory_security_handle(path)?;
+    if !same_file_identity(&identity, &verification_identity) {
+        return Err(VaultSecurityError::Security(
+            "protected directory identity changed during security application".into(),
         ));
     }
     Ok(())
@@ -10909,6 +11001,20 @@ mod registry_encoding_tests {
         create_junction(&link, &target.display().to_string()).unwrap();
         assert!(path_is_reparse_point(&link));
         let error = ensure_protected_backup_vault(&link).unwrap_err();
+        assert!(
+            error.to_string().contains("reparse"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn protected_vault_rejects_reparse_ancestor_preplanting() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target-root");
+        std::fs::create_dir_all(&target).unwrap();
+        let link_root = temp.path().join("linked-root");
+        create_junction(&link_root, &target.display().to_string()).unwrap();
+        let error = ensure_protected_backup_vault(&link_root.join("vault")).unwrap_err();
         assert!(
             error.to_string().contains("reparse"),
             "unexpected error: {error}"
