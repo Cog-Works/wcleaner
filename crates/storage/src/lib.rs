@@ -531,13 +531,31 @@ impl Store {
         payload: &serde_json::Value,
         now_epoch_seconds: u64,
     ) -> Result<(), StorageError> {
+        self.transition_operation(operation_id, None, state, payload, now_epoch_seconds)
+    }
+
+    /// Compare and transition in the same transaction so two recovery clients
+    /// cannot both claim the same interrupted operation.
+    pub fn transition_operation(
+        &mut self,
+        operation_id: &str,
+        expected: Option<(&str, u64)>,
+        state: OperationState,
+        payload: &serde_json::Value,
+        now_epoch_seconds: u64,
+    ) -> Result<(), StorageError> {
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
-            "UPDATE operations SET state = ?2, updated_epoch_seconds = ?3 WHERE id = ?1",
+            "UPDATE operations SET state = ?2, updated_epoch_seconds = ?3 WHERE id = ?1
+             AND (?4 IS NULL OR (state = ?4 AND ?5 = (
+                 SELECT count(*) FROM journal_entries WHERE operation_id = ?1
+             )))",
             params![
                 operation_id,
                 state.as_str(),
                 i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX),
+                expected.map(|(state, _)| state),
+                expected.map(|(_, length)| length as i64),
             ],
         )?;
         if changed == 0 {

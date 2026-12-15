@@ -7,6 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+wcleaner-cleanup.workspace = true
 wcleaner-backup.workspace = true
 wcleaner-core.workspace = true
 wcleaner-storage.workspace = true

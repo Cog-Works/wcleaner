@@ -109,6 +109,53 @@ impl ElevatedItemExecutor {
         })
     }
 
+    pub fn run_reviewed_cleanup(
+        &mut self,
+        store: &mut Store,
+        resume: bool,
+        cancelled: impl FnMut() -> bool,
+        mut progress: impl FnMut(usize),
+    ) -> Result<wcleaner_cleanup::Report, String> {
+        let sid = wcleaner_windows::current_user_sid().ok_or("current user unavailable")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let execution = wcleaner_cleanup::Execution {
+            plan: &self.plan,
+            approval: &self.approval,
+            user_sid: &sid,
+            now,
+            boot: wcleaner_windows::approximate_boot_time_epoch_seconds(),
+        };
+        execution
+            .run(store, resume, cancelled, |index| {
+                progress(index + 1);
+                let request = PrivilegedRequest {
+                    plan: self.plan.clone(),
+                    approval: self.approval.clone(),
+                    executing_user_sid: sid.clone(),
+                    now_epoch_seconds: now,
+                    operation: PrivilegedOperation::ApplyReviewedLeftover {
+                        operation_id: self.plan.id.clone(),
+                        index,
+                    },
+                };
+                let response = self
+                    .session
+                    .send_request(&request)
+                    .map_err(|e| e.to_string())?;
+                if response["status"] != "completed" {
+                    return Err(response["detail"]
+                        .as_str()
+                        .unwrap_or("worker refused cleanup")
+                        .into());
+                }
+                serde_json::from_value(response["result"].clone()).map_err(|e| e.to_string())
+            })
+            .map_err(|e| e.to_string())
+    }
+
     pub fn create_restore_point(&mut self) -> Result<serde_json::Value, String> {
         let request = PrivilegedRequest {
             plan: self.plan.clone(),
@@ -481,6 +528,9 @@ fn privileged_delete_operation_for_target(
     store_app_all_users: bool,
 ) -> Result<PrivilegedOperation, String> {
     match target {
+        CleanupTarget::ReviewedLeftover { .. } => {
+            Err("reviewed leftovers require checkpointed cleanup".into())
+        }
         CleanupTarget::File { path } | CleanupTarget::Directory { path } => {
             Ok(PrivilegedOperation::QuarantineFile {
                 operation_id: operation_id.into(),

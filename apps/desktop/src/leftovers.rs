@@ -35,6 +35,7 @@ pub(super) enum Command {
     ClearExclusions,
     Summary,
     Approve,
+    Apply,
     Scroll(f32),
 }
 
@@ -83,6 +84,7 @@ struct Screen {
     review: Review,
     token: Arc<AtomicBool>,
     scanning: bool,
+    executing: bool,
     notices: Vec<String>,
     tree: Tree,
     cursor: usize,
@@ -137,7 +139,17 @@ fn scan(
         roots.roots,
         wcleaner_windows::registry_scan_roots_for_install(&entry),
         &wcleaner_windows::WindowsRegistryProvider,
-        token,
+        token.clone(),
+    );
+    let registry = wcleaner_windows::WindowsRegistryBackupIo::default();
+    review.capture_identities(
+        &wcleaner_core::install_entry_identity_hash(&entry),
+        |target| {
+            if token.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            wcleaner_backup::reviewed::preview(target, &registry)
+        },
     );
     (review, notices)
 }
@@ -163,6 +175,7 @@ impl DesktopExec {
             }),
             token: Arc::default(),
             scanning: false,
+            executing: false,
             notices: vec![],
             tree: Tree::Registry,
             cursor: 0,
@@ -243,11 +256,125 @@ impl DesktopExec {
         false
     }
 
+    fn apply_review(&self, screen: &mut Screen) {
+        if self.running.with_untracked(|r| *r) || !screen.summary {
+            return;
+        }
+        let Some((plan, approval)) = screen.review.approved(now()) else {
+            screen.status = "Review and approve the selection again.".into();
+            return;
+        };
+        let plan = plan.clone();
+        let approval = approval.clone();
+        let total = plan.targets.len();
+        let token = screen.token.clone();
+        let cancel = token.clone();
+        let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_progress = progress.clone();
+        let job = self.pool.spawn(move || -> Result<String, String> {
+            let mut store = wcleaner_storage::Store::open(super::desktop_history_database())
+                .map_err(|e| e.to_string())?;
+            let mut executor =
+                wcleaner_engine::ElevatedItemExecutor::connect(&plan, &approval, now())?;
+            let report = executor.run_reviewed_cleanup(
+                &mut store,
+                false,
+                || cancel.load(Ordering::Acquire),
+                |n| worker_progress.store(n, Ordering::Release),
+            )?;
+            let state = if report.cancelled {
+                "Cancelled"
+            } else if report.pending_restart {
+                "Locked item. Restart and review with recover plan before recover resume --approve"
+            } else if report.failed_items > 0 {
+                "Stopped after failure. See operation history"
+            } else {
+                "Finished"
+            };
+            Ok(format!(
+                "{state} · {} removed · {} skipped · {}",
+                report.completed_items, report.skipped_items, report.operation_id
+            ))
+        });
+        let job = match job {
+            Ok(job) => job,
+            Err(e) => {
+                screen.status = format!("Cleanup unavailable: {e}");
+                return;
+            }
+        };
+        screen.executing = true;
+        screen.status = "Waiting for the elevated worker…".into();
+        self.running.set(true);
+        *self.cancel_state.borrow_mut() = Some(token.clone());
+        let ui = self.review.clone();
+        let active = token.clone();
+        self.tasks.spawn(async move {
+            loop {
+                zgx::timer::sleep(std::time::Duration::from_millis(250)).await;
+                let mut state = ui.screen.borrow_mut();
+                let Some(screen) = state.as_mut() else { break };
+                if !screen.executing
+                    || !Arc::ptr_eq(&active, &screen.token)
+                    || active.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                let n = progress.load(Ordering::Acquire);
+                if n > 0 {
+                    screen.status = format!("Verifying and cleaning item {n} of {total}…");
+                    drop(state);
+                    ui.revision.update(|r| *r += 1);
+                }
+            }
+        });
+        let exec = self.clone();
+        self.tasks.spawn(async move {
+            let message = match job.await {
+                Ok(Ok(message)) => message,
+                Ok(Err(e)) => format!("Cleanup stopped: {e}"),
+                Err(e) => format!("Cleanup interrupted: {e}"),
+            };
+            if exec
+                .cancel_state
+                .borrow()
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, &token))
+            {
+                exec.cancel_state.borrow_mut().take();
+                exec.running.set(false);
+                exec.status.set(message.clone());
+            }
+            let mut state = exec.review.screen.borrow_mut();
+            if let Some(screen) = state.as_mut().filter(|s| Arc::ptr_eq(&s.token, &token)) {
+                screen.review.cancel();
+                screen.executing = false;
+                screen.summary = false;
+                screen.status = message;
+                drop(state);
+                exec.review.redraw();
+            }
+        });
+    }
+
     fn dispatch(&self, command: Command) {
+        if let Some(screen) = self
+            .review
+            .screen
+            .borrow_mut()
+            .as_mut()
+            .filter(|s| s.executing)
+        {
+            if matches!(command, Command::Cancel) {
+                screen.token.store(true, Ordering::Release);
+                screen.status = "Stopping after the current item…".into();
+                self.review.revision.update(|r| *r += 1);
+            }
+            return;
+        }
         if matches!(command, Command::Cancel) {
             self.review.close();
-            self.status
-                .set("Leftover review cancelled. No cleanup performed.".into());
+            self.status.set("Leftover review closed.".into());
             self.review.redraw();
             return;
         }
@@ -317,6 +444,7 @@ impl DesktopExec {
                     screen.summary_start += SUMMARY_PAGE;
                 }
             }
+            Command::Apply => self.apply_review(screen),
             Command::Approve if screen.summary => {
                 if let Some(sid) = wcleaner_windows::current_user_sid() {
                     let stamp = now();
@@ -416,7 +544,7 @@ impl DesktopExec {
         if !screen.status.is_empty() {
             page = page.child(line(&screen.status));
         }
-        if screen.scanning {
+        if screen.scanning || screen.executing {
             return Some(page);
         }
         let files = review.items(Tree::Files);
@@ -435,13 +563,17 @@ impl DesktopExec {
             .child(self.control(if screen.summary { "Back · F10" } else { "Review selection · F10" }, Command::Summary)))
             .child(line(format!("Selected   Registry {selected_keys}/{}   Files {selected_files}/{}   Logical size {bytes}/{total} B",
                 registry.len(), files.len())))
-            .child(line(format!("{} exclusions · {} scan notices · Review only. Backup and recovery pending.",
+            .child(line(format!("{} exclusions · {} scan notices",
                 options.exclusions.len(), review.notices().len() + screen.notices.len())));
-        if let Some((plan, _)) = review.approved(now()) {
-            page = page.child(line(format!(
-                "Approved {} targets for this review. No cleanup performed.",
-                plan.targets.len()
-            )));
+        if let Some((plan, _)) = review.approved(now())
+            && screen.summary
+        {
+            page = page
+                .child(line(format!(
+                    "Approved {} targets. Restoring leftovers cannot undo a vendor uninstall.",
+                    plan.targets.len()
+                )))
+                .child(self.control("Back up and remove approved items", Command::Apply));
         }
         if screen.summary {
             if selected_files + selected_keys == 0 {

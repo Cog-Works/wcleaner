@@ -1,0 +1,282 @@
+//! Recovery for individually reviewed leaves. Never remove by a parent selection.
+use super::{
+    BackupError, DiskSpaceProbe, SecurityMetadataIo, backup_path, is_reparse_point,
+    reject_alternate_streams,
+};
+use crate::registry::{RegistryBackupIo, backup_registry_key};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+use wcleaner_core::{CleanupTarget, ReviewedSource, approval_fingerprint};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Outcome {
+    Applied { backup_id: String },
+    Skipped { reason: String },
+    Locked,
+}
+
+fn stale() -> Outcome {
+    Outcome::Skipped {
+        reason: "changed, missing or unreadable since preview".into(),
+    }
+}
+
+#[cfg(windows)]
+fn file_id(file: &fs::File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns a live handle and info is writable for this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(std::io::Error::other("shared file"));
+    }
+    Ok(format!(
+        "{}:{}:{}:{}:{}",
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        info.ftCreationTime.dwHighDateTime,
+        info.ftCreationTime.dwLowDateTime
+    ))
+}
+
+#[cfg(unix)]
+fn file_id(file: &fs::File) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let info = file.metadata()?;
+    if info.nlink() != 1 {
+        return Err(std::io::Error::other("shared file"));
+    }
+    Ok(format!(
+        "{}:{}:{}:{}",
+        info.dev(),
+        info.ino(),
+        info.ctime(),
+        info.ctime_nsec()
+    ))
+}
+
+fn open_leaf(path: &Path, deleting: bool) -> Result<fs::File, BackupError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(BackupError::UnsafeBackupPath);
+    }
+    for ancestor in path.ancestors() {
+        if is_reparse_point(&fs::symlink_metadata(ancestor)?) {
+            return Err(BackupError::LinkNotSupported(path.display().to_string()));
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    if deleting {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::GENERIC_READ,
+            Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ},
+        };
+        options
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(windows))]
+    let _ = deleting;
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Err(BackupError::UnsafeBackupPath);
+    }
+    reject_alternate_streams(path)?;
+    Ok(file)
+}
+
+fn file_source(path: &str, file: &fs::File) -> Result<ReviewedSource, BackupError> {
+    Ok(ReviewedSource::File {
+        path: path.into(),
+        file_id: file_id(file)?,
+        sha256: super::hash_reader(file)?,
+    })
+}
+
+pub fn preview(
+    target: &CleanupTarget,
+    io: &dyn RegistryBackupIo,
+) -> Result<ReviewedSource, String> {
+    match target {
+        CleanupTarget::File { path } => open_leaf(Path::new(path), false)
+            .and_then(|file| file_source(path, &file))
+            .map_err(|e| e.to_string()),
+        CleanupTarget::RegistryKey { path, view } => {
+            let snapshot = io.snapshot_key(view, path)?;
+            if !snapshot.subkeys.is_empty() {
+                return Err("not a leaf".into());
+            }
+            Ok(ReviewedSource::RegistryKey {
+                path: path.clone(),
+                view: view.clone(),
+                sha256: approval_fingerprint(
+                    &serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?,
+                ),
+            })
+        }
+        _ => Err("expected an exclusively owned file or registry leaf".into()),
+    }
+}
+
+#[cfg(windows)]
+fn remove_leaf(file: fs::File, _path: &Path) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: mark only the verified, exclusively write/delete-locked file for
+    // deletion. The handle and the correctly sized disposition outlive the call.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_leaf(_file: fs::File, path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)
+}
+
+pub struct Recovery<'a> {
+    pub vault: &'a Path,
+    pub operation_id: &'a str,
+    pub now: u64,
+    pub space: &'a dyn DiskSpaceProbe,
+    pub security: Option<&'a dyn SecurityMetadataIo>,
+    pub registry: &'a dyn RegistryBackupIo,
+}
+
+impl Recovery<'_> {
+    pub fn apply(
+        &self,
+        target: &CleanupTarget,
+        revalidate: impl FnOnce() -> Result<bool, String>,
+        delete_registry: impl FnOnce(&ReviewedSource) -> Result<bool, String>,
+    ) -> Result<Outcome, String> {
+        let CleanupTarget::ReviewedLeftover { source, .. } = target else {
+            return Err("missing review".into());
+        };
+        let ReviewedSource::RegistryKey {
+            path,
+            view,
+            sha256: hash,
+        } = source
+        else {
+            return self.file(target, source, revalidate);
+        };
+        let plain = CleanupTarget::RegistryKey {
+            path: path.clone(),
+            view: view.clone(),
+        };
+        if preview(&plain, self.registry).as_ref().ok() != Some(source) {
+            return Ok(stale());
+        }
+        let manifest = backup_registry_key(
+            self.registry,
+            self.vault,
+            self.operation_id,
+            view,
+            path,
+            self.now,
+        )
+        .map_err(|e| e.to_string())?;
+        if preview(&plain, self.registry).as_ref().ok() != Some(source) {
+            return Ok(stale());
+        }
+        if manifest.snapshot_sha256 != *hash
+            || manifest.machine_fingerprint != self.registry.machine_fingerprint()
+        {
+            return Err("registry backup differs from approval".into());
+        }
+        if !revalidate()? || !delete_registry(source)? {
+            return Ok(stale());
+        }
+        Ok(Outcome::Applied {
+            backup_id: manifest.backup_id,
+        })
+    }
+
+    fn file(
+        &self,
+        target: &CleanupTarget,
+        source: &ReviewedSource,
+        revalidate: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<Outcome, String> {
+        let ReviewedSource::File { path, sha256, .. } = source else {
+            return Err(BackupError::InvalidManifest.to_string());
+        };
+        let leaf = Path::new(path);
+        let checked_open = |deleting| -> Result<fs::File, Outcome> {
+            let file = open_leaf(leaf, deleting).map_err(|error| {
+                #[cfg(windows)]
+                if matches!(&error, BackupError::Io(e) if matches!(e.raw_os_error(), Some(32 | 33)))
+                {
+                    return Outcome::Locked;
+                }
+                let _ = error;
+                stale()
+            })?;
+            if file_source(path, &file).as_ref().ok() != Some(source) {
+                return Err(stale());
+            }
+            Ok(file)
+        };
+        if let Err(outcome) = checked_open(false) {
+            return Ok(outcome);
+        }
+        let manifest = backup_path(
+            leaf,
+            self.vault,
+            self.operation_id,
+            target,
+            self.now,
+            self.space,
+            self.security,
+        )
+        .map_err(|e| e.to_string())?;
+        if !revalidate()? {
+            return Ok(stale());
+        }
+        let file = match checked_open(true) {
+            Ok(file) => file,
+            Err(outcome) => return Ok(outcome),
+        };
+        if manifest.original_is_directory
+            || manifest.original_path != *path
+            || manifest.operation_id != self.operation_id
+            || manifest.item_key
+                != wcleaner_storage::operation_item_key(target).map_err(|e| e.to_string())?
+            || manifest.entries.len() != 1
+            || manifest.entries[0].sha256.as_ref() != Some(sha256)
+        {
+            return Err(BackupError::InvalidManifest.to_string());
+        }
+        remove_leaf(file, leaf).map_err(|e| e.to_string())?;
+        Ok(Outcome::Applied {
+            backup_id: manifest.backup_id,
+        })
+    }
+}

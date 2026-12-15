@@ -3715,6 +3715,39 @@ pub fn registry_key_exists(view: &RegistryView, key_path: &str) -> Result<bool, 
     }
 }
 
+/// Never recurse into subkeys created after preview.
+pub fn delete_reviewed_registry_leaf(
+    target: &wcleaner_core::ReviewedSource,
+) -> Result<bool, String> {
+    let wcleaner_core::ReviewedSource::RegistryKey { path, view, sha256 } = target else {
+        return Err("not an exclusively owned registry leaf".into());
+    };
+    validate_registry_delete_path(path).map_err(|e| e.to_string())?;
+    let (root, relative) = registry_root_parts(path)?;
+    let transaction = windows_registry::Transaction::new().map_err(|e| e.to_string())?;
+    // Compare the leaf inside the same registry transaction as the delete.
+    let mut options = root.options();
+    options.read().transaction(&transaction);
+    match view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    let key = options.open(&relative).map_err(|e| e.to_string())?;
+    let Ok(snapshot) = snapshot_registry_key_recursive(&key, path, view, 0, &mut 0, 0, 100_000)
+    else {
+        return Ok(false);
+    };
+    if approval_fingerprint(&serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?)
+        != *sha256
+    {
+        return Ok(false);
+    }
+    drop(key);
+    delete_registry_key_transacted(root, &relative, registry_view_access(view), &transaction)?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn delete_registry_key(view: &RegistryView, key_path: &str) -> Result<(), RegistryDeleteError> {
     validate_registry_delete_path(key_path)?;
     match open_registry_path_raw(view, key_path, false) {

@@ -1,4 +1,5 @@
 pub mod registry;
+pub mod reviewed;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -293,21 +294,39 @@ pub fn quarantine_path_with_security(
     disk_space_probe: &dyn DiskSpaceProbe,
     security_io: Option<&dyn SecurityMetadataIo>,
 ) -> Result<BackupManifest, BackupError> {
+    let manifest = backup_path(
+        source,
+        vault,
+        operation_id,
+        item_key_seed,
+        now_epoch_seconds,
+        disk_space_probe,
+        security_io,
+    )?;
+    if source.try_exists()? {
+        if manifest.original_is_directory {
+            fs::remove_dir_all(source)?;
+        } else {
+            fs::remove_file(source)?;
+        }
+    }
+    Ok(manifest)
+}
+
+fn backup_path(
+    source: &Path,
+    vault: &Path,
+    operation_id: &str,
+    item_key_seed: &wcleaner_core::CleanupTarget,
+    now_epoch_seconds: u64,
+    disk_space_probe: &dyn DiskSpaceProbe,
+    security_io: Option<&dyn SecurityMetadataIo>,
+) -> Result<BackupManifest, BackupError> {
     let item_key = operation_item_key(item_key_seed)?;
     let backup_id = stable_hex_digest(format!("{operation_id}:{item_key}").as_bytes());
     let final_root = backup_root(vault, &backup_id);
     if final_root.join("manifest.json").exists() {
-        let manifest = BackupManifest::load(vault, &backup_id)?;
-        verify_backup_entries(&final_root, &manifest.entries)?;
-        if source.exists() {
-            let source_meta = fs::symlink_metadata(source)?;
-            if source_meta.is_dir() {
-                fs::remove_dir_all(source)?;
-            } else {
-                fs::remove_file(source)?;
-            }
-        }
-        return Ok(manifest);
+        return verify_backup(vault, &backup_id);
     }
     if !source.exists() {
         return Err(BackupError::MissingBackup);
@@ -367,11 +386,6 @@ pub fn quarantine_path_with_security(
     }
     fs::rename(&staging, &final_root)?;
 
-    if source_meta.is_dir() {
-        fs::remove_dir_all(source)?;
-    } else {
-        fs::remove_file(source)?;
-    }
     Ok(manifest)
 }
 
@@ -1164,7 +1178,10 @@ fn verify_single_file_backup(root: &Path, entry: &BackupEntry) -> Result<(), Bac
 }
 
 fn hash_file(path: &Path) -> Result<String, BackupError> {
-    let mut file = fs::File::open(path)?;
+    hash_reader(fs::File::open(path)?)
+}
+
+fn hash_reader(mut file: impl Read) -> Result<String, BackupError> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -1221,6 +1238,12 @@ fn validate_erasure_passes(passes: u8) -> Result<(), BackupError> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+#[cfg(windows)]
 fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.file_type().is_symlink()
