@@ -70,6 +70,8 @@ pub enum DesktopInstallSourceRecord {
         version: Option<String>,
         publisher: Option<String>,
         install_location: Option<String>,
+        #[serde(default)]
+        local_package: Option<String>,
     },
 }
 
@@ -77,6 +79,14 @@ pub enum DesktopInstallSourceRecord {
 pub struct DesktopInstallDiscoveryFixture {
     pub schema_version: u32,
     pub source_records: Vec<DesktopInstallSourceRecord>,
+    /// Synthetic execution-user context used only by hermetic maintenance
+    /// inspection fixtures. Live discovery always uses the process token SID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_user_sid: Option<String>,
+    /// Synthetic enumeration failures used only by hermetic maintenance
+    /// fixtures to prove incomplete context evidence fails closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub msi_enumeration_issues: Vec<MsiEnumerationIssue>,
 }
 
 impl DesktopInstallDiscoveryFixture {
@@ -84,6 +94,8 @@ impl DesktopInstallDiscoveryFixture {
         Self {
             schema_version: DESKTOP_INSTALL_DISCOVERY_FIXTURE_SCHEMA_VERSION,
             source_records,
+            execution_user_sid: None,
+            msi_enumeration_issues: Vec::new(),
         }
     }
 }
@@ -614,7 +626,30 @@ pub fn current_process_memory_usage() -> Result<ProcessMemoryUsage, WindowsAdapt
     })
 }
 
+#[cfg(feature = "test-msi-inventory-override")]
+pub const TEST_DESKTOP_INSTALL_FIXTURE_ENV: &str = "WCLEANER_TEST_DESKTOP_INSTALL_FIXTURE";
+
+#[cfg(feature = "test-msi-inventory-override")]
+fn test_desktop_install_fixture_path() -> Option<std::path::PathBuf> {
+    let value = std::env::var_os(TEST_DESKTOP_INSTALL_FIXTURE_ENV)?;
+    if value.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(value))
+    }
+}
+
 pub fn discover_desktop_installs() -> Result<Vec<InstallEntry>, WindowsAdapterError> {
+    #[cfg(feature = "test-msi-inventory-override")]
+    if let Some(path) = test_desktop_install_fixture_path() {
+        return load_desktop_install_discovery_fixture(&path).map_err(|detail| {
+            WindowsAdapterError::Os {
+                operation: format!("load desktop install discovery fixture {}", path.display()),
+                detail,
+            }
+        });
+    }
+
     let mut entries = Vec::new();
     let current_user_sid = current_user_sid();
     for root in [RegistryRoot::CurrentUser, RegistryRoot::LocalMachine] {
@@ -889,6 +924,7 @@ pub fn install_entry_from_source_record(
             version,
             publisher,
             install_location,
+            local_package: _,
         } => install_entry_from_msi_product_record(
             product_id,
             *context,
@@ -901,9 +937,9 @@ pub fn install_entry_from_source_record(
     }
 }
 
-pub fn load_desktop_install_discovery_fixture(
+pub fn load_desktop_install_discovery_fixture_document(
     path: &std::path::Path,
-) -> Result<Vec<InstallEntry>, String> {
+) -> Result<DesktopInstallDiscoveryFixture, String> {
     let bytes = std::fs::read(path).map_err(|error| {
         format!(
             "failed to read desktop install discovery fixture {}: {error}",
@@ -930,6 +966,12 @@ pub fn load_desktop_install_discovery_fixture(
             document.source_records.len()
         ));
     }
+    Ok(document)
+}
+
+pub fn install_entries_from_desktop_install_discovery_fixture(
+    document: &DesktopInstallDiscoveryFixture,
+) -> Result<Vec<InstallEntry>, String> {
     let entries = document
         .source_records
         .iter()
@@ -940,6 +982,13 @@ pub fn load_desktop_install_discovery_fixture(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(finalize_desktop_install_entries(entries))
+}
+
+pub fn load_desktop_install_discovery_fixture(
+    path: &std::path::Path,
+) -> Result<Vec<InstallEntry>, String> {
+    let document = load_desktop_install_discovery_fixture_document(path)?;
+    install_entries_from_desktop_install_discovery_fixture(&document)
 }
 
 fn scan_uninstall_view(
@@ -1069,21 +1118,28 @@ fn scan_msi_context(
     user_sid: Option<PCWSTR>,
     entries: &mut Vec<InstallEntry>,
 ) -> bool {
-    let (found, records) = scan_msi_context_records(context, user_sid);
+    let scan = scan_msi_context_records_detailed(context, user_sid);
     entries.extend(
-        records
+        scan.records
             .iter()
             .filter_map(|record| install_entry_from_source_record(record).ok()),
     );
-    found
+    scan.saw_success
 }
 
-fn scan_msi_context_records(
+struct MsiContextRecordScan {
+    saw_success: bool,
+    records: Vec<DesktopInstallSourceRecord>,
+    error_status: Option<u32>,
+}
+
+fn scan_msi_context_records_detailed(
     context: MSIINSTALLCONTEXT,
     user_sid: Option<PCWSTR>,
-) -> (bool, Vec<DesktopInstallSourceRecord>) {
-    let mut found = false;
+) -> MsiContextRecordScan {
+    let mut saw_success = false;
     let mut records = Vec::new();
+    let mut error_status = None;
     for index in 0u32.. {
         let mut product = [0u16; 39];
         let mut installed_context = MSIINSTALLCONTEXT(0);
@@ -1113,14 +1169,19 @@ fn scan_msi_context_records(
                 context = installed_context.0,
                 "MSI enumeration unavailable"
             );
+            error_status = Some(status);
             break;
         }
-        found = true;
+        saw_success = true;
         if let Some(record) = read_msi_source_record(&product, installed_context, &sid_buffer) {
             records.push(record);
         }
     }
-    (found, records)
+    MsiContextRecordScan {
+        saw_success,
+        records,
+        error_status,
+    }
 }
 
 fn read_msi_source_record(
@@ -1129,7 +1190,7 @@ fn read_msi_source_record(
     sid_buffer: &[u16; 256],
 ) -> Option<DesktopInstallSourceRecord> {
     let product_id = wide_string(product)?;
-    let owner_sid = wide_string(sid_buffer).filter(|sid| sid != "s-1-1-0");
+    let owner_sid = wide_string(sid_buffer).filter(|sid| !sid.eq_ignore_ascii_case("s-1-1-0"));
     let owner_wide = owner_sid.as_deref().map(wide_null);
     let owner_pcwstr = owner_wide
         .as_ref()
@@ -1140,10 +1201,9 @@ fn read_msi_source_record(
         owner_pcwstr,
         context,
         INSTALLPROPERTY_PRODUCTNAME,
-    )?;
-    if display_name.trim().is_empty() {
-        return None;
-    }
+    )
+    .filter(|value| !value.trim().is_empty())
+    .unwrap_or_else(|| product_id.clone());
     let install_context = if context == MSIINSTALLCONTEXT_MACHINE {
         MsiInstallContext::Machine
     } else if context == MSIINSTALLCONTEXT_USERMANAGED {
@@ -1176,15 +1236,13 @@ fn read_msi_source_record(
             context,
             INSTALLPROPERTY_INSTALLLOCATION,
         ),
+        local_package: msi_property(
+            product_pcwstr,
+            owner_pcwstr,
+            context,
+            INSTALLPROPERTY_LOCALPACKAGE,
+        ),
     })
-}
-
-fn raw_msi_context(context: MsiInstallContext) -> MSIINSTALLCONTEXT {
-    match context {
-        MsiInstallContext::Machine => MSIINSTALLCONTEXT_MACHINE,
-        MsiInstallContext::UserManaged => MSIINSTALLCONTEXT_USERMANAGED,
-        MsiInstallContext::UserUnmanaged => MSIINSTALLCONTEXT_USERUNMANAGED,
-    }
 }
 
 fn msi_property(
@@ -1318,6 +1376,10 @@ fn optional_string(key: &Key, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn msi_cached_package_exists(local_package: Option<&str>) -> Option<bool> {
+    local_package.and_then(|path| std::path::Path::new(path).try_exists().ok())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MsiProductInstallationInfo {
     pub product_id: String,
@@ -1333,84 +1395,213 @@ pub struct MsiProductInstallationInfo {
     pub local_package_exists: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MsiEnumerationUserScope {
+    Machine,
+    AllUsers,
+    CurrentUser,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MsiEnumerationIssue {
+    pub context: MsiInstallContext,
+    pub user_scope: MsiEnumerationUserScope,
+    pub status: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MsiProductInstallationInspection {
+    pub installations: Vec<MsiProductInstallationInfo>,
+    pub enumeration_complete: bool,
+    pub enumeration_issues: Vec<MsiEnumerationIssue>,
+}
+
 #[derive(Debug, Error)]
 pub enum MsiProductInspectionError {
     #[error("invalid MSI product code: {0}")]
     InvalidProductCode(String),
+    #[error("MSI product inspection fixture is invalid: {0}")]
+    Fixture(String),
+}
+
+fn matching_msi_installation(
+    record: &DesktopInstallSourceRecord,
+    canonical_product_id: &str,
+) -> Option<MsiProductInstallationInfo> {
+    let DesktopInstallSourceRecord::MsiProduct {
+        product_id: candidate,
+        context,
+        owner_sid,
+        display_name,
+        version,
+        publisher,
+        install_location,
+        local_package,
+    } = record
+    else {
+        return None;
+    };
+    if !candidate.eq_ignore_ascii_case(canonical_product_id) {
+        return None;
+    }
+    let local_package_exists = msi_cached_package_exists(local_package.as_deref());
+    Some(MsiProductInstallationInfo {
+        product_id: canonical_product_id.to_string(),
+        context: *context,
+        owner_sid: owner_sid.clone(),
+        display_name: display_name.clone(),
+        version: version.clone(),
+        publisher: publisher.clone(),
+        install_location: install_location.clone(),
+        local_package: local_package.clone(),
+        local_package_exists,
+    })
+}
+
+fn same_msi_installation_identity(
+    left: &MsiProductInstallationInfo,
+    right: &MsiProductInstallationInfo,
+) -> bool {
+    left.context == right.context
+        && match left.context {
+            MsiInstallContext::Machine => true,
+            MsiInstallContext::UserManaged | MsiInstallContext::UserUnmanaged => {
+                match (&left.owner_sid, &right.owner_sid) {
+                    (Some(left_sid), Some(right_sid)) => left_sid.eq_ignore_ascii_case(right_sid),
+                    _ => false,
+                }
+            }
+        }
+}
+
+fn push_matching_msi_installations(
+    records: &[DesktopInstallSourceRecord],
+    canonical_product_id: &str,
+    installations: &mut Vec<MsiProductInstallationInfo>,
+) {
+    for record in records {
+        if let Some(installation) = matching_msi_installation(record, canonical_product_id)
+            && !installations
+                .iter()
+                .any(|existing| same_msi_installation_identity(existing, &installation))
+        {
+            installations.push(installation);
+        }
+    }
+}
+
+fn msi_context_sort_rank(context: MsiInstallContext) -> u8 {
+    match context {
+        MsiInstallContext::Machine => 0,
+        MsiInstallContext::UserManaged => 1,
+        MsiInstallContext::UserUnmanaged => 2,
+    }
+}
+
+fn sort_msi_installations(installations: &mut [MsiProductInstallationInfo]) {
+    installations.sort_by(|left, right| {
+        msi_context_sort_rank(left.context)
+            .cmp(&msi_context_sort_rank(right.context))
+            .then_with(|| left.owner_sid.cmp(&right.owner_sid))
+            .then_with(|| left.display_name.cmp(&right.display_name))
+    });
 }
 
 /// Resolve a canonical MSI product code across machine, managed-user, and
 /// unmanaged-user installation contexts without executing msiexec. This is
 /// read-only maintenance evidence: it never repairs, removes, hides, or
-/// changes the product.
+/// changes the product. Cross-user enumeration errors are explicit because a
+/// partial context view must never be mistaken for exact resolution.
 pub fn inspect_msi_product_installations(
     product_id: &str,
-) -> Result<Vec<MsiProductInstallationInfo>, MsiProductInspectionError> {
+) -> Result<MsiProductInstallationInspection, MsiProductInspectionError> {
+    #[cfg(feature = "test-msi-inventory-override")]
+    if let Some(path) = test_desktop_install_fixture_path() {
+        let document = load_desktop_install_discovery_fixture_document(&path)
+            .map_err(MsiProductInspectionError::Fixture)?;
+        return inspect_msi_product_installations_from_fixture(&document, product_id);
+    }
+
     let canonical = canonical_msi_product_code(product_id)
         .ok_or_else(|| MsiProductInspectionError::InvalidProductCode(product_id.to_string()))?;
-    let mut records = Vec::new();
-    records.extend(scan_msi_context_records(MSIINSTALLCONTEXT_MACHINE, None).1);
     let all_users = w!("s-1-1-0");
-    let mut scanned_user_context = false;
-    let mut user_records = Vec::new();
-    for context in [
-        MSIINSTALLCONTEXT_USERMANAGED,
-        MSIINSTALLCONTEXT_USERUNMANAGED,
-    ] {
-        let (found, mut context_records) = scan_msi_context_records(context, Some(all_users));
-        scanned_user_context |= found;
-        user_records.append(&mut context_records);
+    let mut installations = Vec::new();
+    let mut enumeration_issues = Vec::new();
+    let machine_scan = scan_msi_context_records_detailed(MSIINSTALLCONTEXT_MACHINE, None);
+    if let Some(status) = machine_scan.error_status {
+        enumeration_issues.push(MsiEnumerationIssue {
+            context: MsiInstallContext::Machine,
+            user_scope: MsiEnumerationUserScope::Machine,
+            status,
+        });
     }
-    if !scanned_user_context {
-        for context in [
+    push_matching_msi_installations(&machine_scan.records, &canonical, &mut installations);
+    for (raw_context, install_context) in [
+        (
             MSIINSTALLCONTEXT_USERMANAGED,
+            MsiInstallContext::UserManaged,
+        ),
+        (
             MSIINSTALLCONTEXT_USERUNMANAGED,
+            MsiInstallContext::UserUnmanaged,
+        ),
+    ] {
+        for (user_sid, user_scope) in [
+            (Some(all_users), MsiEnumerationUserScope::AllUsers),
+            (None, MsiEnumerationUserScope::CurrentUser),
         ] {
-            user_records.extend(scan_msi_context_records(context, None).1);
+            let scan = scan_msi_context_records_detailed(raw_context, user_sid);
+            if let Some(status) = scan.error_status {
+                enumeration_issues.push(MsiEnumerationIssue {
+                    context: install_context,
+                    user_scope,
+                    status,
+                });
+            }
+            push_matching_msi_installations(&scan.records, &canonical, &mut installations);
         }
     }
-    records.extend(user_records);
-    Ok(records
-        .into_iter()
-        .filter_map(|record| match record {
-            DesktopInstallSourceRecord::MsiProduct {
-                product_id: candidate,
-                context,
-                owner_sid,
-                display_name,
-                version,
-                publisher,
-                install_location,
-            } if candidate.eq_ignore_ascii_case(&canonical) => {
-                let product_wide = wide_null(&candidate);
-                let owner_wide = owner_sid.as_deref().map(wide_null);
-                let owner_pcwstr = owner_wide
-                    .as_ref()
-                    .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr()));
-                let local_package = msi_property(
-                    PCWSTR(product_wide.as_ptr()),
-                    owner_pcwstr,
-                    raw_msi_context(context),
-                    INSTALLPROPERTY_LOCALPACKAGE,
-                );
-                let local_package_exists = local_package
-                    .as_deref()
-                    .and_then(|path| std::path::Path::new(path).try_exists().ok());
-                Some(MsiProductInstallationInfo {
-                    product_id: candidate,
-                    context,
-                    owner_sid,
-                    display_name,
-                    version,
-                    publisher,
-                    install_location,
-                    local_package,
-                    local_package_exists,
-                })
+    sort_msi_installations(&mut installations);
+    Ok(MsiProductInstallationInspection {
+        installations,
+        enumeration_complete: enumeration_issues.is_empty(),
+        enumeration_issues,
+    })
+}
+
+pub fn msi_installation_matches_execution_user(
+    installation: &MsiProductInstallationInfo,
+    current_user_sid: Option<&str>,
+) -> bool {
+    match installation.context {
+        MsiInstallContext::Machine => true,
+        MsiInstallContext::UserManaged | MsiInstallContext::UserUnmanaged => {
+            match (installation.owner_sid.as_deref(), current_user_sid) {
+                (Some(owner_sid), Some(current_user_sid)) => {
+                    owner_sid.eq_ignore_ascii_case(current_user_sid)
+                }
+                _ => false,
             }
-            _ => None,
-        })
-        .collect())
+        }
+    }
+}
+
+pub fn inspect_msi_product_installations_from_fixture(
+    document: &DesktopInstallDiscoveryFixture,
+    product_id: &str,
+) -> Result<MsiProductInstallationInspection, MsiProductInspectionError> {
+    let canonical = canonical_msi_product_code(product_id)
+        .ok_or_else(|| MsiProductInspectionError::InvalidProductCode(product_id.to_string()))?;
+    let mut installations = Vec::new();
+    push_matching_msi_installations(&document.source_records, &canonical, &mut installations);
+    sort_msi_installations(&mut installations);
+    let enumeration_issues = document.msi_enumeration_issues.clone();
+    Ok(MsiProductInstallationInspection {
+        installations,
+        enumeration_complete: enumeration_issues.is_empty(),
+        enumeration_issues,
+    })
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -5687,6 +5878,8 @@ pub struct VendorUninstallInvocation {
     pub program: String,
     pub arguments: Vec<String>,
     pub windows_installer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msi_product_code: Option<String>,
     pub quiet_command: bool,
 }
 
@@ -5706,6 +5899,14 @@ pub enum VendorUninstallPlanError {
     MissingOrInvalidProductCode,
     #[error("install entry changed or disappeared after approval: {0}")]
     TargetChanged(String),
+}
+
+pub fn windows_installer_executable_path() -> String {
+    system_tools_directory()
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32"))
+        .join("msiexec.exe")
+        .display()
+        .to_string()
 }
 
 pub fn validate_vendor_maintenance_command(
@@ -5753,13 +5954,16 @@ pub fn launch_vendor_maintenance_program(
     program: &str,
     arguments: &[String],
 ) -> Result<u32, String> {
-    let executable = if std::path::Path::new(program).is_absolute() {
+    let file_name = std::path::Path::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let executable = if file_name == "msiexec.exe" || file_name == "msiexec" {
+        windows_installer_executable_path()
+    } else if std::path::Path::new(program).is_absolute() {
         program.to_string()
     } else {
-        std::path::Path::new(r"C:\Windows\System32")
-            .join(program)
-            .display()
-            .to_string()
+        return Err("maintenance program path is not absolute".into());
     };
     let child = std::process::Command::new(&executable)
         .args(arguments)
@@ -5853,12 +6057,18 @@ fn resolve_vendor_uninstall_invocation_with_mode(
             ));
         }
     }
+    let program = if parsed.windows_installer {
+        windows_installer_executable_path()
+    } else {
+        parsed.program
+    };
     Ok(VendorUninstallInvocation {
         stable_id: entry.stable_id.clone(),
         display_name: entry.display_name.clone(),
-        program: parsed.program,
+        program,
         arguments: parsed.arguments,
         windows_installer: parsed.windows_installer,
+        msi_product_code: None,
         quiet_command,
     })
 }
@@ -5912,7 +6122,7 @@ pub fn resolve_forced_msi_uninstall_invocation(
     Ok(VendorUninstallInvocation {
         stable_id: entry.stable_id.clone(),
         display_name: entry.display_name.clone(),
-        program: "msiexec.exe".into(),
+        program: windows_installer_executable_path(),
         // Forced removal is the non-interactive recovery path for broken or
         // missing uninstallers. Interactive msiexec can block forever on a
         // modal error dialog (for example when the cached installer is gone),
@@ -5923,6 +6133,7 @@ pub fn resolve_forced_msi_uninstall_invocation(
             "/norestart".into(),
         ],
         windows_installer: true,
+        msi_product_code: Some(product_code),
         quiet_command: true,
     })
 }
@@ -10906,7 +11117,19 @@ mod registry_encoding_tests {
         let resolved =
             resolve_forced_msi_uninstall_invocation(std::slice::from_ref(&entry), "fixture-msi")
                 .unwrap();
-        assert_eq!(resolved.program, "msiexec.exe");
+        assert!(std::path::Path::new(&resolved.program).is_absolute());
+        assert!(
+            resolved
+                .program
+                .to_ascii_lowercase()
+                .ends_with(r"system32\msiexec.exe")
+                || resolved
+                    .program
+                    .to_ascii_lowercase()
+                    .ends_with(r"sysnative\msiexec.exe"),
+            "forced MSI removal must use the fixed system Windows Installer binary: {}",
+            resolved.program
+        );
         assert_eq!(
             resolved.arguments,
             vec![

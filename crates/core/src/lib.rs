@@ -544,7 +544,7 @@ pub struct PrivilegedSessionHello {
     pub session_secret: String,
 }
 
-pub const PRIVILEGED_IPC_PROTOCOL_VERSION: u32 = 2;
+pub const PRIVILEGED_IPC_PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PrivilegedOperation {

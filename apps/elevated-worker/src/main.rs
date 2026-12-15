@@ -213,6 +213,70 @@ fn windows_installer_exit_detail(exit_code: Option<i32>) -> Option<(&'static str
     }
 }
 
+fn msi_enumeration_issue_summary(issue: &wcleaner_windows::MsiEnumerationIssue) -> String {
+    let context = match issue.context {
+        wcleaner_windows::MsiInstallContext::Machine => "machine",
+        wcleaner_windows::MsiInstallContext::UserManaged => "user-managed",
+        wcleaner_windows::MsiInstallContext::UserUnmanaged => "user-unmanaged",
+    };
+    let user_scope = match issue.user_scope {
+        wcleaner_windows::MsiEnumerationUserScope::Machine => "machine",
+        wcleaner_windows::MsiEnumerationUserScope::AllUsers => "all-users",
+        wcleaner_windows::MsiEnumerationUserScope::CurrentUser => "current-user",
+    };
+    format!("{context}/{user_scope} Windows status {}", issue.status)
+}
+
+fn validate_forced_msi_installation_context(
+    invocation: &wcleaner_windows::VendorUninstallInvocation,
+) -> Result<(), String> {
+    let product_code = invocation.msi_product_code.as_deref().ok_or_else(|| {
+        "forced MSI invocation is missing canonical product-code evidence".to_string()
+    })?;
+    let inspection = wcleaner_windows::inspect_msi_product_installations(product_code)
+        .map_err(|error| error.to_string())?;
+    if !inspection.enumeration_complete {
+        let detail = inspection
+            .enumeration_issues
+            .iter()
+            .map(msi_enumeration_issue_summary)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "forced MSI removal refused: Windows Installer context enumeration for product code {product_code} is incomplete ({detail}); exact context-specific execution is required instead of guessing machine/user context; retry with sufficient privilege for cross-user evidence or service the exact owning user context"
+        ));
+    }
+    match inspection.installations.as_slice() {
+        [] => Err(format!(
+            "forced MSI removal refused: product code {product_code} is not enumerated in any install context; hiding or removing the listing is not uninstallation; use original vendor media or a reviewed forced-scan recovery path instead"
+        )),
+        [installation] => match installation.context {
+            wcleaner_windows::MsiInstallContext::Machine => Ok(()),
+            wcleaner_windows::MsiInstallContext::UserManaged
+            | wcleaner_windows::MsiInstallContext::UserUnmanaged => {
+                let current_user_sid = wcleaner_windows::current_user_sid().ok_or_else(|| {
+                    "forced MSI removal refused: current user SID is unavailable for context validation"
+                        .to_string()
+                })?;
+                if wcleaner_windows::msi_installation_matches_execution_user(
+                    installation,
+                    Some(current_user_sid.as_str()),
+                ) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "forced MSI removal refused: product code {product_code} resolves to a different user's install context; use a vendor-supported path in that user's context instead of guessing"
+                    ))
+                }
+            }
+        },
+        _ => Err(format!(
+            "forced MSI removal refused: product code {product_code} resolves to {} install contexts; resolve the exact machine/owning-user context instead of guessing",
+            inspection.installations.len()
+        )),
+    }
+}
+
 fn run_vendor_invocation(
     invocation: &wcleaner_windows::VendorUninstallInvocation,
 ) -> Result<serde_json::Value, String> {
@@ -2057,28 +2121,25 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 });
             resolution.and_then(|invocations| {
                 let mut results = Vec::new();
+                let mut stopped_after_failure = false;
                 for invocation in invocations {
+                    if forced_msi {
+                        validate_forced_msi_installation_context(&invocation)?;
+                    }
                     let result = run_vendor_invocation(&invocation)?;
                     let failed = result
                         .get("success")
                         .and_then(serde_json::Value::as_bool)
                         == Some(false);
-                    let failing_exit_code = result.get("exit_code").cloned();
                     results.push(result);
                     if failed {
-                        return Err(format!(
-                            "vendor uninstaller failed with exit code {} after {} completed item(s)",
-                            failing_exit_code
-                                .as_ref()
-                                .map(|code| code.to_string())
-                                .unwrap_or_else(|| "unavailable".into()),
-                            results.len().saturating_sub(1)
-                        ));
+                        stopped_after_failure = true;
+                        break;
                     }
                 }
                 Ok(serde_json::json!({
                     "vendor_uninstallers": results,
-                    "stopped_after_failure": false
+                    "stopped_after_failure": stopped_after_failure
                 }))
             })
         }
@@ -2944,6 +3005,7 @@ mod tests {
                 script.into(),
             ],
             windows_installer: false,
+            msi_product_code: None,
             quiet_command: false,
         }
     }
@@ -2974,33 +3036,77 @@ mod tests {
 
     #[test]
     fn windows_installer_exit_codes_carry_recovery_meaning() {
-        let mut invocation = powershell_invocation("exit 1618");
-        invocation.windows_installer = true;
-        let busy = run_vendor_invocation(&invocation).unwrap();
-        assert_eq!(
-            busy.get("outcome").and_then(serde_json::Value::as_str),
-            Some("failed")
-        );
-        assert_eq!(
-            busy.get("windows_installer_error")
-                .and_then(serde_json::Value::as_str),
-            Some("another windows installer operation is busy")
-        );
-        assert!(
-            busy.get("windows_installer_recovery")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|hint| hint.contains("wait for the active installer"))
-        );
-
-        let mut invocation = powershell_invocation("exit 1605");
-        invocation.windows_installer = true;
-        let missing = run_vendor_invocation(&invocation).unwrap();
-        assert_eq!(
-            missing
-                .get("windows_installer_error")
-                .and_then(serde_json::Value::as_str),
-            Some("windows installer product is not currently installed in the resolved context")
-        );
+        for (exit_code, outcome, success, installer_error, recovery_evidence) in [
+            (
+                1618,
+                "failed",
+                false,
+                "another windows installer operation is busy",
+                "wait for the active installer",
+            ),
+            (
+                1602,
+                "cancelled",
+                false,
+                "windows installer operation cancelled by the user",
+                "no removal success is implied",
+            ),
+            (
+                1603,
+                "failed",
+                false,
+                "windows installer fatal error during maintenance",
+                "vendor/MSI log",
+            ),
+            (
+                3010,
+                "reboot_required",
+                true,
+                "windows installer requires a restart",
+                "restart before continuing cleanup",
+            ),
+            (
+                1605,
+                "failed",
+                false,
+                "windows installer product is not currently installed in the resolved context",
+                "hiding the listing is not removal",
+            ),
+        ] {
+            let mut invocation = powershell_invocation(&format!("exit {exit_code}"));
+            invocation.windows_installer = true;
+            let started = std::time::Instant::now();
+            let result = run_vendor_invocation(&invocation).unwrap();
+            assert_eq!(
+                result.get("outcome").and_then(serde_json::Value::as_str),
+                Some(outcome),
+                "unexpected outcome for exit {exit_code}: {result}"
+            );
+            assert_eq!(
+                result.get("success").and_then(serde_json::Value::as_bool),
+                Some(success),
+                "unexpected success evidence for exit {exit_code}: {result}"
+            );
+            assert_eq!(
+                result
+                    .get("windows_installer_error")
+                    .and_then(serde_json::Value::as_str),
+                Some(installer_error),
+                "unexpected installer error evidence for exit {exit_code}: {result}"
+            );
+            assert!(
+                result
+                    .get("windows_installer_recovery")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|hint| hint.contains(recovery_evidence)),
+                "missing installer recovery evidence for exit {exit_code}: {result}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "exited installer fixture took too long for exit {exit_code}: {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]

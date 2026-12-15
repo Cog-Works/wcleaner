@@ -729,10 +729,12 @@ impl VendorUninstallExecutor for RebootVendorExecutor {
         self.log_calls(stable_id);
         if stable_id == "first-fixture" {
             Ok(
-                serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"reboot_required"}]}}),
+                serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"reboot_required","success":true}]}}),
             )
         } else {
-            Ok(serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"success"}]}}))
+            Ok(
+                serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"completed","success":true}]}}),
+            )
         }
     }
 }
