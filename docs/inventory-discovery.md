@@ -17,9 +17,18 @@ Desktop inventory combines the Windows uninstall registry and Windows Installer 
 - MSI product identity is the uppercase product GUID plus account scope and owner SID where applicable.
 - Non-MSI registry identity includes the registry path, display name, and registry view.
 - Registry and MSI records for the same product and owner merge into one inventory row; complementary metadata is preserved rather than discarded.
+- `registry_view` is the architecture evidence captured for registry-backed entries (`X64` or `X86`). MSI-only records leave that evidence absent rather than guessing a product architecture that `MsiEnumProductsExW`/`MsiGetProductInfoExW` do not expose.
+- `size_bytes` comes from the uninstall registry `EstimatedSize` value. MSI-only records leave size absent rather than inventing a value that `MsiEnumProductsExW`/`MsiGetProductInfoExW` do not expose. Hidden/system-component visibility is likewise registry evidence; MSI-only records default to visible and non-system unless a merged registry record carries those flags.
+- The x64 and x86 HKLM uninstall branches are separate architecture-specific registry branches and never merge with each other merely because their logical key suffixes or display metadata match. Shared MSI product identity is stronger evidence and may merge those registrations; the same HKCU registration observed through both views is duplicate evidence and may merge.
 - Side-by-side versions remain separate.
 - The same product in different user SIDs remains separate.
 - Hidden/system-component flags are preserved and never used as deletion evidence by themselves.
+
+## Deterministic discovery fixtures
+
+For hermetic end-to-end tests, `inventory list` and `inventory export` accept a hidden `--inventory-fixture <path>` option. The schema-one JSON document contains pre-merge `source_records` tagged as `uninstall_registry` or `msi_product`; it is test data, not a production inventory-import format. The loader bounds the input, validates source-specific shape, converts records through the same conversion and merge pipeline used by live discovery, and produces deterministic sorted entries. Fixture mode performs no host registry or Windows Installer enumeration and never executes registered uninstall, repair, or maintenance command strings.
+
+`apps/cli/tests/desktop_inventory.rs` materializes the WC-04 synthetic lab in a temporary directory and drives the real CLI against that fixture. Coverage includes machine-scope registry/MSI duplicate merging with complementary metadata, product-identical cross-view HKLM duplicate merging, duplicate cross-view HKCU registration merging, distinct x86/x64 HKLM registrations without shared product identity, separate per-user installs of one MSI product, side-by-side versions, hidden/system-component capture and filtering, export count/content, fixture immutability, maintenance-command non-execution, and rejection of an unsupported schema before host inventory is read.
 
 ## Program details metadata
 
@@ -27,7 +36,7 @@ Desktop inventory combines the Windows uninstall registry and Windows Installer 
 
 ## Current qualification evidence
 
-On Windows Server 2022 x64, the CLI inventory smoke test returned 112 total exported records, including 107 MSI records. Export is local JSON and contains no telemetry upload. Live Git for Windows detail output on the same platform reported an existing non-redirected install location, a readable exact registry key, publisher help/about links, `NoModify=true`, and no execution of maintenance actions. Fixture equality and repair-negative validation still require the disposable installer lab from WC-04.
+On Windows Server 2022 x64, the CLI inventory smoke test returned 112 total exported records, including 107 MSI records. Export is local JSON and contains no telemetry upload. Live Git for Windows detail output on the same platform reported an existing non-redirected install location, a readable exact registry key, publisher help/about links, `NoModify=true`, and no execution of maintenance actions. The deterministic CLI fixture tests cover source-record conversion, merge/separation behavior, architecture-view preservation, filtering, export, and rejection paths without host mutation. They do not prove live Windows Installer behavior: fixture equality against real MSI registrations and repair-negative validation still require the disposable installer lab from WC-04 on a resettable Windows VM.
 
 
 Install-listing removal (`inventory remove-list-entry --stable-id <id> --approve`) is a typed privileged maintenance operation distinct from uninstall: the worker revalidates the exact install-entry identity hash and current registry key before mutation, refuses system components, backs up the full uninstall registry key into the protected vault, and only then deletes the key. Program files are never touched and the vendor uninstaller never runs; the journaled output states `does_not_uninstall: true` explicitly. Recovery uses the existing verified registry backup restore. Negative CLI evidence on Windows Server 2022 x64: missing `--approve` exits 3 and an unknown stable ID exits 4 before worker launch. Adapter tests cover identity-change, disappearance, and system-component refusal. Real registry mutation round-trips require disposable VM fixtures; rename editing of `DisplayName` is not yet implemented.

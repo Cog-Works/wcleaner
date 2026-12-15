@@ -68,17 +68,25 @@ impl ItemExecutor for QuarantineExecutor<'_> {
                 "path": path,
             }));
         }
-        let manifest = wcleaner_backup::quarantine_path_with_security(
+        let removal = wcleaner_backup::remove_recoverably(
             std::path::Path::new(path),
-            self.vault,
-            self.operation_id,
             target,
-            self.now_epoch_seconds,
-            &WindowsDiskSpaceProbe,
-            Some(&wcleaner_windows::WindowsSecurityMetadataIo),
+            wcleaner_backup::RecoverableRemovalContext {
+                vault: self.vault,
+                operation_id: self.operation_id,
+                now_epoch_seconds: self.now_epoch_seconds,
+                disk_space_probe: &WindowsDiskSpaceProbe,
+                security_io: Some(&wcleaner_windows::WindowsSecurityMetadataIo),
+                recycle_bin: Some(&wcleaner_windows::WindowsRecycleBinIo),
+            },
         )
         .map_err(|error| error.to_string())?;
-        serde_json::to_value(&manifest).map_err(|error| error.to_string())
+        match removal {
+            wcleaner_backup::RecoverableRemoval::Vault { manifest } => {
+                serde_json::to_value(&manifest).map_err(|error| error.to_string())
+            }
+            recycled => serde_json::to_value(&recycled).map_err(|error| error.to_string()),
+        }
     }
 }
 
@@ -104,7 +112,7 @@ impl ElevatedItemExecutor {
         approval: &Approval,
         now_epoch_seconds: u64,
     ) -> Result<Self, wcleaner_windows::ElevatedIpcError> {
-        let session = wcleaner_windows::launch_authenticated_worker_session(&plan.id)?;
+        let session = wcleaner_windows::launch_authenticated_worker_session(plan)?;
         Ok(Self {
             session,
             plan: plan.clone(),

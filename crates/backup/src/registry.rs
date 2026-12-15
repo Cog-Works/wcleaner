@@ -1,13 +1,15 @@
 use crate::{DiskSpaceProbe, validate_backup_id};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use wcleaner_core::{RegistryView, stable_hex_digest};
 
-const REGISTRY_BACKUP_FORMAT_VERSION: u32 = 2;
+const REGISTRY_BACKUP_FORMAT_VERSION: u32 = 3;
+const REGISTRY_HIVE_BACKUP_FORMAT_VERSION: u32 = 1;
+const WINDOWS_REGF_MAGIC: &[u8; 4] = b"regf";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RegistryValueData {
@@ -30,6 +32,8 @@ pub struct RegistryValueSnapshot {
 pub struct RegistryKeySnapshot {
     pub key_path: String,
     pub view: RegistryView,
+    #[serde(default)]
+    pub security_descriptor_sddl: Option<String>,
     pub values: Vec<RegistryValueSnapshot>,
     pub subkeys: BTreeMap<String, RegistryKeySnapshot>,
 }
@@ -42,6 +46,8 @@ pub struct RegistryBackupManifest {
     pub key_path: String,
     pub view: RegistryView,
     pub machine_fingerprint: String,
+    #[serde(default)]
+    pub account: Option<String>,
     #[serde(default)]
     pub selected_value_names: Vec<String>,
     pub snapshot_sha256: String,
@@ -68,10 +74,15 @@ pub enum RegistryBackupError {
     InsufficientSpace(String),
     #[error("registry restore selection matched no backed-up values")]
     EmptySelection,
+    #[error("registry hive rehearsal target is unsafe: {0}")]
+    UnsafeRehearsalTarget(String),
 }
 
 pub trait RegistryBackupIo {
     fn machine_fingerprint(&self) -> String;
+    fn account_identity(&self) -> Option<String> {
+        None
+    }
     fn snapshot_key(
         &self,
         view: &RegistryView,
@@ -148,6 +159,7 @@ pub fn backup_registry_key(
         key_path: key_path.into(),
         view: view.clone(),
         machine_fingerprint: io.machine_fingerprint(),
+        account: io.account_identity(),
         selected_value_names: Vec::new(),
         snapshot_sha256: snapshot_hash,
         created_epoch_seconds: context.now_epoch_seconds,
@@ -235,6 +247,7 @@ pub fn backup_registry_values(
         key_path: key_path.into(),
         view: view.clone(),
         machine_fingerprint: io.machine_fingerprint(),
+        account: io.account_identity(),
         selected_value_names: selected_names,
         snapshot_sha256: snapshot_hash,
         created_epoch_seconds: context.now_epoch_seconds,
@@ -529,6 +542,567 @@ pub fn diff_registry_snapshots(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryHiveBackupKind {
+    Full,
+    SyntheticRehearsal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryHiveFormat {
+    WindowsRegf,
+    SyntheticHive,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistryHiveTarget {
+    pub hive_name: String,
+    pub source_key_path: String,
+    pub view: RegistryView,
+}
+
+pub fn default_full_registry_hive_targets() -> Vec<RegistryHiveTarget> {
+    vec![
+        RegistryHiveTarget {
+            hive_name: "HKLM_SYSTEM".into(),
+            source_key_path: r"HKLM\SYSTEM".into(),
+            view: RegistryView::X64,
+        },
+        RegistryHiveTarget {
+            hive_name: "HKLM_SOFTWARE".into(),
+            source_key_path: r"HKLM\SOFTWARE".into(),
+            view: RegistryView::X64,
+        },
+        RegistryHiveTarget {
+            hive_name: "HKLM_SAM".into(),
+            source_key_path: r"HKLM\SAM".into(),
+            view: RegistryView::X64,
+        },
+        RegistryHiveTarget {
+            hive_name: "HKLM_SECURITY".into(),
+            source_key_path: r"HKLM\SECURITY".into(),
+            view: RegistryView::X64,
+        },
+        RegistryHiveTarget {
+            hive_name: "HKU_DEFAULT".into(),
+            source_key_path: r"HKU\.DEFAULT".into(),
+            view: RegistryView::X64,
+        },
+        RegistryHiveTarget {
+            hive_name: "HKCU".into(),
+            source_key_path: "HKCU".into(),
+            view: RegistryView::X64,
+        },
+    ]
+}
+
+pub fn resolve_registry_hive_targets(
+    requested: &[String],
+) -> Result<Vec<RegistryHiveTarget>, RegistryBackupError> {
+    let defaults = default_full_registry_hive_targets();
+    if requested.is_empty() {
+        return Ok(defaults);
+    }
+    let mut resolved = Vec::with_capacity(requested.len());
+    let mut seen = BTreeSet::new();
+    for raw_name in requested {
+        let trimmed = raw_name.trim();
+        let Some(target) = defaults
+            .iter()
+            .find(|candidate| candidate.hive_name.eq_ignore_ascii_case(trimmed))
+        else {
+            return Err(RegistryBackupError::Source(format!(
+                "unknown registry hive target: {raw_name}"
+            )));
+        };
+        if seen.insert(target.hive_name.clone()) {
+            resolved.push(target.clone());
+        }
+    }
+    Ok(resolved)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExportedRegistryHive {
+    pub format: RegistryHiveFormat,
+    #[serde(default)]
+    pub security_descriptor_sddl: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistryHiveArtifact {
+    pub hive_name: String,
+    pub source_key_path: String,
+    pub view: RegistryView,
+    pub relative_file: String,
+    pub format: RegistryHiveFormat,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub security_descriptor_sddl: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistryHiveBackupManifest {
+    pub format_version: u32,
+    pub backup_id: String,
+    pub operation_id: String,
+    pub kind: RegistryHiveBackupKind,
+    pub machine_fingerprint: String,
+    pub account: String,
+    pub hives: Vec<RegistryHiveArtifact>,
+    pub created_epoch_seconds: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistryHiveBackupCatalog {
+    pub backups: Vec<RegistryHiveBackupManifest>,
+    pub corrupt_backup_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistryHiveRehearsalItem {
+    pub hive_name: String,
+    pub rehearsal_key_path: String,
+    pub view: RegistryView,
+    pub verified: bool,
+    pub restored_value_count: usize,
+    pub restored_subkey_count: usize,
+    pub permissions_restored: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistryHiveRehearsalReport {
+    pub backup_id: String,
+    pub operation_id: String,
+    pub kind: RegistryHiveBackupKind,
+    pub machine_fingerprint: String,
+    pub account: String,
+    pub rehearsal_root: String,
+    pub hives: Vec<RegistryHiveRehearsalItem>,
+    pub verified: bool,
+}
+
+pub trait RegistryHiveIo {
+    fn machine_fingerprint(&self) -> String;
+    fn account_identity(&self) -> String;
+    fn export_hive(
+        &self,
+        target: &RegistryHiveTarget,
+        destination_file: &Path,
+    ) -> Result<ExportedRegistryHive, String>;
+    fn restore_hive_to_disposable_target(
+        &mut self,
+        artifact: &RegistryHiveArtifact,
+        hive_file: &Path,
+        rehearsal_key_path: &str,
+    ) -> Result<RegistryHiveRehearsalItem, String>;
+}
+
+pub fn validate_hive_name(name: &str) -> Result<(), RegistryBackupError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(RegistryBackupError::Source(format!(
+            "invalid registry hive name: {name}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_rehearsal_root(rehearsal_root: &str) -> Result<(), RegistryBackupError> {
+    let trimmed = rehearsal_root.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('"')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(RegistryBackupError::UnsafeRehearsalTarget(
+            "rehearsal root is empty or contains unsafe path characters".into(),
+        ));
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let segments: Vec<&str> = normalized
+        .split('\\')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() < 3 {
+        return Err(RegistryBackupError::UnsafeRehearsalTarget(format!(
+            "rehearsal root must be a disposable nested key, not a live root hive: {rehearsal_root}"
+        )));
+    }
+    let root_upper = segments[0].to_ascii_uppercase();
+    let second_upper = segments[1].to_ascii_uppercase();
+    if matches!(
+        root_upper.as_str(),
+        "HKLM"
+            | "HKEY_LOCAL_MACHINE"
+            | "HKU"
+            | "HKEY_USERS"
+            | "HKCR"
+            | "HKEY_CLASSES_ROOT"
+            | "HKCC"
+            | "HKEY_CURRENT_CONFIG"
+    ) && matches!(
+        second_upper.as_str(),
+        "SYSTEM" | "SAM" | "SECURITY" | "HARDWARE" | "BCD00000000" | ".DEFAULT"
+    ) {
+        return Err(RegistryBackupError::UnsafeRehearsalTarget(format!(
+            "rehearsal root refuses protected OS hive branch: {rehearsal_root}"
+        )));
+    }
+    if matches!(root_upper.as_str(), "HKLM" | "HKEY_LOCAL_MACHINE")
+        && second_upper == "SOFTWARE"
+        && segments.get(2).is_some_and(|third| {
+            matches!(
+                third.to_ascii_uppercase().as_str(),
+                "MICROSOFT" | "CLASSES" | "POLICIES" | "WOW6432NODE"
+            )
+        })
+    {
+        return Err(RegistryBackupError::UnsafeRehearsalTarget(format!(
+            "rehearsal root refuses protected HKLM\\SOFTWARE branch: {rehearsal_root}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn registry_hive_backup_root(vault: &Path, backup_id: &str) -> PathBuf {
+    vault.join("registry-hive-backups").join(backup_id)
+}
+
+fn registry_hive_backup_id(
+    operation_id: &str,
+    kind: RegistryHiveBackupKind,
+    targets: &[RegistryHiveTarget],
+) -> String {
+    let kind_label = match kind {
+        RegistryHiveBackupKind::Full => "full",
+        RegistryHiveBackupKind::SyntheticRehearsal => "synthetic-rehearsal",
+    };
+    let mut parts: Vec<String> = targets
+        .iter()
+        .map(|target| {
+            format!(
+                "{}:{}:{}",
+                target.hive_name.to_ascii_lowercase(),
+                view_name(&target.view),
+                target.source_key_path.to_ascii_lowercase()
+            )
+        })
+        .collect();
+    parts.sort();
+    stable_hex_digest(
+        format!(
+            "registry-hive:{operation_id}:{kind_label}:{}",
+            parts.join("|")
+        )
+        .as_bytes(),
+    )
+}
+
+fn validate_hive_relative_file(relative_file: &str) -> Result<(), RegistryBackupError> {
+    if !relative_file.starts_with("hives/") || !relative_file.ends_with(".hiv") {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    let leaf = &relative_file["hives/".len()..relative_file.len() - ".hiv".len()];
+    if leaf.is_empty()
+        || !leaf
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    Ok(())
+}
+
+fn validate_hive_payload_format(
+    format: RegistryHiveFormat,
+    bytes: &[u8],
+) -> Result<(), RegistryBackupError> {
+    if bytes.is_empty() {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    match format {
+        RegistryHiveFormat::WindowsRegf => {
+            if bytes.len() < WINDOWS_REGF_MAGIC.len() || &bytes[..4] != WINDOWS_REGF_MAGIC {
+                return Err(RegistryBackupError::CorruptBackup);
+            }
+        }
+        RegistryHiveFormat::SyntheticHive => {
+            let _: RegistryKeySnapshot =
+                serde_json::from_slice(bytes).map_err(|_| RegistryBackupError::CorruptBackup)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn backup_registry_hives(
+    io: &dyn RegistryHiveIo,
+    targets: &[RegistryHiveTarget],
+    kind: RegistryHiveBackupKind,
+    context: RegistryBackupContext<'_>,
+) -> Result<RegistryHiveBackupManifest, RegistryBackupError> {
+    if targets.is_empty() {
+        return Err(RegistryBackupError::Source(
+            "registry hive backup requires at least one hive target".into(),
+        ));
+    }
+    let mut normalized_targets = targets.to_vec();
+    normalized_targets.sort_by_key(|target| target.hive_name.to_ascii_lowercase());
+    for pair in normalized_targets.windows(2) {
+        if pair[0].hive_name.eq_ignore_ascii_case(&pair[1].hive_name) {
+            return Err(RegistryBackupError::Source(format!(
+                "duplicate registry hive name: {}",
+                pair[0].hive_name
+            )));
+        }
+    }
+    for target in &normalized_targets {
+        validate_hive_name(&target.hive_name)?;
+    }
+
+    let backup_id = registry_hive_backup_id(context.operation_id, kind, &normalized_targets);
+    let root = registry_hive_backup_root(context.vault, &backup_id);
+    if root.exists() {
+        let existing = verify_registry_hive_backup_at(&root)?;
+        if existing.operation_id != context.operation_id
+            || existing.kind != kind
+            || existing.hives.len() != normalized_targets.len()
+            || !existing
+                .hives
+                .iter()
+                .zip(normalized_targets.iter())
+                .all(|(artifact, target)| {
+                    artifact.hive_name.eq_ignore_ascii_case(&target.hive_name)
+                        && artifact
+                            .source_key_path
+                            .eq_ignore_ascii_case(&target.source_key_path)
+                        && artifact.view == target.view
+                })
+        {
+            return Err(RegistryBackupError::CorruptBackup);
+        }
+        return Ok(existing);
+    }
+
+    context
+        .disk_space_probe
+        .ensure_free_space(context.vault, 1)
+        .map_err(RegistryBackupError::InsufficientSpace)?;
+
+    struct StagingCleanupGuard<'a> {
+        path: &'a Path,
+        active: bool,
+    }
+
+    impl Drop for StagingCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if self.active && self.path.exists() {
+                let _ = fs::remove_dir_all(self.path);
+            }
+        }
+    }
+
+    let staging = context
+        .vault
+        .join(format!(".registry-hive-staging-{backup_id}"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    let mut staging_guard = StagingCleanupGuard {
+        path: &staging,
+        active: true,
+    };
+    let staging_hives = staging.join("hives");
+    fs::create_dir_all(&staging_hives)?;
+
+    let mut artifacts = Vec::with_capacity(normalized_targets.len());
+    for target in &normalized_targets {
+        let relative_file = format!("hives/{}.hiv", target.hive_name.to_ascii_lowercase());
+        let destination = staging.join(&relative_file);
+        let exported = io
+            .export_hive(target, &destination)
+            .map_err(RegistryBackupError::Source)?;
+        let bytes = fs::read(&destination)?;
+        validate_hive_payload_format(exported.format, &bytes)?;
+        let size_bytes = bytes.len() as u64;
+        artifacts.push(RegistryHiveArtifact {
+            hive_name: target.hive_name.clone(),
+            source_key_path: target.source_key_path.clone(),
+            view: target.view.clone(),
+            relative_file,
+            format: exported.format,
+            size_bytes,
+            sha256: sha256_hex(&bytes),
+            security_descriptor_sddl: exported.security_descriptor_sddl,
+        });
+    }
+
+    let manifest = RegistryHiveBackupManifest {
+        format_version: REGISTRY_HIVE_BACKUP_FORMAT_VERSION,
+        backup_id: backup_id.clone(),
+        operation_id: context.operation_id.into(),
+        kind,
+        machine_fingerprint: io.machine_fingerprint(),
+        account: io.account_identity(),
+        hives: artifacts,
+        created_epoch_seconds: context.now_epoch_seconds,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    context
+        .disk_space_probe
+        .ensure_free_space(context.vault, manifest_json.len() as u64)
+        .map_err(RegistryBackupError::InsufficientSpace)?;
+
+    fs::write(staging.join("manifest.json"), manifest_json)?;
+    verify_registry_hive_backup_at(&staging)?;
+    if let Some(parent) = root.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&staging, &root)?;
+    staging_guard.active = false;
+    Ok(manifest)
+}
+
+fn verify_registry_hive_backup_at(
+    root: &Path,
+) -> Result<RegistryHiveBackupManifest, RegistryBackupError> {
+    let manifest: RegistryHiveBackupManifest =
+        serde_json::from_str(&fs::read_to_string(root.join("manifest.json"))?)?;
+    if manifest.format_version != REGISTRY_HIVE_BACKUP_FORMAT_VERSION
+        || manifest.hives.is_empty()
+        || manifest.machine_fingerprint.trim().is_empty()
+        || manifest.account.trim().is_empty()
+    {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    for artifact in &manifest.hives {
+        validate_hive_name(&artifact.hive_name).map_err(|_| RegistryBackupError::CorruptBackup)?;
+        validate_hive_relative_file(&artifact.relative_file)?;
+        let file_path = root.join(&artifact.relative_file);
+        if !file_path.is_file() {
+            return Err(RegistryBackupError::CorruptBackup);
+        }
+        let bytes = fs::read(&file_path)?;
+        if bytes.len() as u64 != artifact.size_bytes {
+            return Err(RegistryBackupError::CorruptBackup);
+        }
+        if sha256_hex(&bytes) != artifact.sha256 {
+            return Err(RegistryBackupError::CorruptBackup);
+        }
+        validate_hive_payload_format(artifact.format, &bytes)?;
+    }
+    Ok(manifest)
+}
+
+pub fn verify_registry_hive_backup(
+    vault: &Path,
+    backup_id: &str,
+) -> Result<RegistryHiveBackupManifest, RegistryBackupError> {
+    validate_backup_id(backup_id).map_err(|_| RegistryBackupError::InvalidBackupId)?;
+    let manifest = verify_registry_hive_backup_at(&registry_hive_backup_root(vault, backup_id))?;
+    if manifest.backup_id != backup_id {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    Ok(manifest)
+}
+
+pub fn list_registry_hive_backups(
+    vault: &Path,
+) -> Result<RegistryHiveBackupCatalog, RegistryBackupError> {
+    let root = vault.join("registry-hive-backups");
+    if !root.exists() {
+        return Ok(RegistryHiveBackupCatalog {
+            backups: Vec::new(),
+            corrupt_backup_ids: Vec::new(),
+        });
+    }
+    let mut backups = Vec::new();
+    let mut corrupt_backup_ids = Vec::new();
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let backup_id = entry.file_name().to_string_lossy().into_owned();
+        match verify_registry_hive_backup(vault, &backup_id) {
+            Ok(manifest) => backups.push(manifest),
+            Err(_) => corrupt_backup_ids.push(backup_id),
+        }
+    }
+    backups.sort_by_key(|manifest| {
+        (
+            manifest.created_epoch_seconds,
+            manifest.operation_id.clone(),
+            manifest.backup_id.clone(),
+        )
+    });
+    corrupt_backup_ids.sort();
+    Ok(RegistryHiveBackupCatalog {
+        backups,
+        corrupt_backup_ids,
+    })
+}
+
+pub fn rehearse_registry_hive_recovery(
+    io: &mut dyn RegistryHiveIo,
+    vault: &Path,
+    backup_id: &str,
+    rehearsal_root: &str,
+) -> Result<RegistryHiveRehearsalReport, RegistryBackupError> {
+    validate_rehearsal_root(rehearsal_root)?;
+    let manifest = verify_registry_hive_backup(vault, backup_id)?;
+    if manifest.machine_fingerprint != io.machine_fingerprint() {
+        return Err(RegistryBackupError::WrongMachine);
+    }
+    let backup_root = registry_hive_backup_root(vault, backup_id);
+    let trimmed_root = rehearsal_root.trim().trim_end_matches('\\');
+    let mut items = Vec::with_capacity(manifest.hives.len());
+    for artifact in &manifest.hives {
+        let hive_file = backup_root.join(&artifact.relative_file);
+        let rehearsal_key_path = format!("{trimmed_root}\\{}", artifact.hive_name);
+        validate_rehearsal_root(&rehearsal_key_path)?;
+        let item = io
+            .restore_hive_to_disposable_target(artifact, &hive_file, &rehearsal_key_path)
+            .map_err(RegistryBackupError::Target)?;
+        items.push(item);
+    }
+    let verified = !items.is_empty() && items.iter().all(|item| item.verified);
+    Ok(RegistryHiveRehearsalReport {
+        backup_id: manifest.backup_id,
+        operation_id: manifest.operation_id,
+        kind: manifest.kind,
+        machine_fingerprint: manifest.machine_fingerprint,
+        account: manifest.account,
+        rehearsal_root: trimmed_root.into(),
+        hives: items,
+        verified,
+    })
+}
+
+pub fn purge_registry_hive_backup(
+    vault: &Path,
+    backup_id: &str,
+) -> Result<bool, RegistryBackupError> {
+    validate_backup_id(backup_id).map_err(|_| RegistryBackupError::InvalidBackupId)?;
+    let root = registry_hive_backup_root(vault, backup_id);
+    if !root.exists() {
+        return Ok(false);
+    }
+    if !root.is_dir() {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,6 +1179,7 @@ mod tests {
         RegistryKeySnapshot {
             key_path: r"HKCU\Software\Fixture".into(),
             view: RegistryView::X64,
+            security_descriptor_sddl: None,
             values: vec![
                 RegistryValueSnapshot {
                     name: "Binary".into(),
@@ -639,6 +1214,7 @@ mod tests {
                 RegistryKeySnapshot {
                     key_path: r"HKCU\Software\Fixture\Child".into(),
                     view: RegistryView::X64,
+                    security_descriptor_sddl: None,
                     values: vec![RegistryValueSnapshot {
                         name: "Name".into(),
                         data: RegistryValueData::String("value".into()),
@@ -654,6 +1230,7 @@ mod tests {
         let mut before = RegistryKeySnapshot {
             key_path: r"HKCU\Software\Fixture".into(),
             view: wcleaner_core::RegistryView::X64,
+            security_descriptor_sddl: None,
             values: vec![
                 RegistryValueSnapshot {
                     name: "same".into(),
@@ -675,6 +1252,7 @@ mod tests {
             RegistryKeySnapshot {
                 key_path: r"HKCU\Software\Fixture\Old".into(),
                 view: wcleaner_core::RegistryView::X64,
+                security_descriptor_sddl: None,
                 values: vec![],
                 subkeys: Default::default(),
             },
@@ -692,6 +1270,7 @@ mod tests {
             RegistryKeySnapshot {
                 key_path: r"HKCU\Software\Fixture\New".into(),
                 view: wcleaner_core::RegistryView::X64,
+                security_descriptor_sddl: None,
                 values: vec![],
                 subkeys: Default::default(),
             },

@@ -335,3 +335,42 @@ fn cli_explicit_loaded_user_hive_scan_is_opt_in() {
         assert_eq!(found[0]["kind"].as_str(), Some("Value"));
     }
 }
+
+#[test]
+fn cli_registry_scan_does_not_require_the_elevated_worker_sibling() {
+    let fixture = RegistryFixture::new("browse-without-worker");
+    let shared_key = write_shared_fixture(&fixture);
+    let temp = tempfile::tempdir().unwrap();
+    let copied_cli = temp.path().join("wcleaner-cli-copy.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_wcleaner-cli"), &copied_cli).unwrap();
+    assert!(
+        !temp.path().join("wcleaner-elevated-worker.exe").exists(),
+        "test setup must not contain the elevated worker beside the copied CLI"
+    );
+
+    let output = Command::new(&copied_cli)
+        .args([
+            "scan",
+            "registry",
+            "--key",
+            &shared_key,
+            "--view",
+            "x64",
+            "--shared",
+            "--match",
+            "wc21-fixture",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "read-only registry browsing failed without the elevated worker: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(candidates(&report).len(), 1, "{report}");
+    assert_eq!(report["cancelled"].as_bool(), Some(false));
+}

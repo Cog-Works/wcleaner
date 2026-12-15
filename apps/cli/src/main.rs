@@ -727,6 +727,18 @@ enum BackupCommand {
         #[arg(long)]
         vault: Option<PathBuf>,
     },
+    ListHives {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    CreateHives {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        hive: Vec<String>,
+    },
     StorageInfo {
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -756,6 +768,20 @@ enum BackupCommand {
         vault: Option<PathBuf>,
         #[arg(long)]
         backup_id: String,
+    },
+    VerifyHives {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+    },
+    RehearseHives {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+        #[arg(long)]
+        rehearsal_root: String,
     },
     RestoreFile {
         #[arg(long)]
@@ -805,6 +831,16 @@ enum BackupCommand {
         database: PathBuf,
     },
     PurgeRegistry {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        backup_id: String,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+    },
+    PurgeHives {
         #[arg(long)]
         vault: Option<PathBuf>,
         #[arg(long)]
@@ -2608,6 +2644,8 @@ enum InventoryCommand {
         /// Machine-readable output format; omit for legacy tab-separated rows.
         #[arg(long, value_enum)]
         format: Option<InventoryOutputFormat>,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
     Export {
         #[arg(long)]
@@ -2622,6 +2660,8 @@ enum InventoryCommand {
         offset: usize,
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
 }
 
@@ -3494,6 +3534,20 @@ fn office_history_targets(
             "unsupported Office history category: {category}"
         ))),
     }
+}
+
+fn load_desktop_install_entries_for_cli(
+    inventory_fixture: Option<&PathBuf>,
+) -> anyhow::Result<Vec<wcleaner_core::InstallEntry>> {
+    if let Some(path) = inventory_fixture {
+        return wcleaner_windows::load_desktop_install_discovery_fixture(path).map_err(|error| {
+            target_invalid(format!(
+                "invalid desktop install discovery fixture {}: {error}",
+                path.display()
+            ))
+        });
+    }
+    wcleaner_windows::discover_desktop_installs().map_err(|error| anyhow::anyhow!(error))
 }
 
 fn load_store_app_inventory_for_cli(
@@ -7327,7 +7381,7 @@ fn execute_worker_monitored_capture(
         executing_user_sid: plan.requested_by_sid.clone(),
         now_epoch_seconds: now,
     };
-    let mut session = wcleaner_windows::launch_authenticated_worker_session(&plan.id)
+    let mut session = wcleaner_windows::launch_authenticated_worker_session(&plan)
         .map_err(elevated_connect_failure)?;
     let response = session
         .send_request(&request)
@@ -9281,9 +9335,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     offset,
                     limit,
                     format,
+                    inventory_fixture,
                 },
         } => {
-            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let entries = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?;
             let selected: Vec<_> = entries
                 .iter()
                 .filter(|entry| include_hidden || !entry.hidden)
@@ -9341,9 +9396,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     match_patterns,
                     offset,
                     limit,
+                    inventory_fixture,
                 },
         } => {
-            let entries = wcleaner_windows::discover_desktop_installs()?
+            let entries = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?
                 .into_iter()
                 .filter(|entry| include_hidden || !entry.hidden)
                 .filter(|entry| inventory_matches(entry, &match_patterns))
@@ -9878,11 +9934,64 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             );
         }
         Command::Backup {
+            command: BackupCommand::ListHives { vault },
+        } => {
+            let vault = resolve_backup_vault(vault)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &wcleaner_backup::registry::list_registry_hive_backups(&vault)?
+                )?
+            );
+        }
+        Command::Backup {
+            command:
+                BackupCommand::CreateHives {
+                    vault,
+                    operation_id,
+                    hive,
+                },
+        } => {
+            struct CliDiskSpaceProbe;
+            impl wcleaner_backup::DiskSpaceProbe for CliDiskSpaceProbe {
+                fn ensure_free_space(
+                    &self,
+                    vault: &std::path::Path,
+                    required_bytes: u64,
+                ) -> Result<(), String> {
+                    wcleaner_windows::ensure_free_space(vault, required_bytes)
+                        .map_err(|error| error.to_string())?;
+                    Ok(())
+                }
+            }
+            let targets = wcleaner_backup::registry::resolve_registry_hive_targets(&hive)?;
+            let vault = resolve_backup_vault(vault)?;
+            wcleaner_windows::ensure_protected_backup_vault(&vault)
+                .map_err(|error| anyhow::anyhow!("backup vault protection failed: {error}"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let io = wcleaner_windows::WindowsRegistryHiveIo;
+            let manifest = wcleaner_backup::registry::backup_registry_hives(
+                &io,
+                &targets,
+                wcleaner_backup::registry::RegistryHiveBackupKind::Full,
+                wcleaner_backup::registry::RegistryBackupContext {
+                    vault: &vault,
+                    operation_id: &operation_id,
+                    now_epoch_seconds: now,
+                    disk_space_probe: &CliDiskSpaceProbe,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+        }
+        Command::Backup {
             command: BackupCommand::StorageInfo { vault },
         } => {
             let vault = resolve_backup_vault(vault)?;
             let files = wcleaner_backup::list_file_backups(&vault)?;
             let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
+            let hives = wcleaner_backup::registry::list_registry_hive_backups(&vault)?;
             let mut vault_bytes = 0u64;
             if vault.is_dir() {
                 for entry in walkdir::WalkDir::new(&vault).follow_links(false) {
@@ -9902,6 +10011,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "corrupt_file_backup_count": files.corrupt_backup_ids.len(),
                     "registry_backup_count": registry.backups.len(),
                     "corrupt_registry_backup_count": registry.corrupt_backup_ids.len(),
+                    "registry_hive_backup_count": hives.backups.len(),
+                    "corrupt_registry_hive_backup_count": hives.corrupt_backup_ids.len(),
                     "vault_file_bytes": vault_bytes,
                     "configuration_environment_variable": "WCLEANER_BACKUP_VAULT",
                 }))?
@@ -9928,12 +10039,14 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             attach_backup_links(&mut output, &vault)?;
             let files = wcleaner_backup::list_file_backups(&vault)?;
             let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
+            let hives = wcleaner_backup::registry::list_registry_hive_backups(&vault)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "operation": output[0],
                     "file_backups": files.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
                     "registry_backups": registry.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
+                    "registry_hive_backups": hives.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
                     "vendor_changes_reversible": false,
                     "read_only": true,
                 }))?
@@ -9970,6 +10083,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "recovery_guidance": [
                         "Use `recover plan --operation-id <id>` for read-only recovery review.",
                         "Use `recover resume --operation-id <id> --approve` only after reviewing the plan and machine state.",
+                        "Use `backup verify-hives --backup-id <id>` before offline WinRE hive recovery; see docs/registry-backup.md.",
                         "Backups referenced by unfinished operations are protected from manual and age-based purge.",
                         "Restoring leftover backups does not reinstall or undo a vendor uninstaller."
                     ],
@@ -9990,6 +10104,32 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let vault = resolve_backup_vault(vault)?;
             let manifest = wcleaner_backup::registry::verify_registry_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
+        }
+        Command::Backup {
+            command: BackupCommand::VerifyHives { vault, backup_id },
+        } => {
+            let vault = resolve_backup_vault(vault)?;
+            let manifest =
+                wcleaner_backup::registry::verify_registry_hive_backup(&vault, &backup_id)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+        }
+        Command::Backup {
+            command:
+                BackupCommand::RehearseHives {
+                    vault,
+                    backup_id,
+                    rehearsal_root,
+                },
+        } => {
+            let vault = resolve_backup_vault(vault)?;
+            let mut io = wcleaner_windows::WindowsRegistryHiveIo;
+            let report = wcleaner_backup::registry::rehearse_registry_hive_recovery(
+                &mut io,
+                &vault,
+                &backup_id,
+                &rehearsal_root,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Backup {
             command:
@@ -10080,8 +10220,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let active_backup_ids = active_recovery_backup_ids(&database)?;
             let files = wcleaner_backup::list_file_backups(&vault)?;
             let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
+            let hives = wcleaner_backup::registry::list_registry_hive_backups(&vault)?;
             let mut protected_files = Vec::new();
             let mut protected_registry = Vec::new();
+            let mut protected_hives = Vec::new();
             let mut purged_files = Vec::new();
             for backup in files
                 .backups
@@ -10109,18 +10251,37 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     purged_registry.push(backup.backup_id.clone());
                 }
             }
+            let mut purged_hives = Vec::new();
+            for backup in hives
+                .backups
+                .iter()
+                .filter(|backup| backup.created_epoch_seconds < cutoff)
+            {
+                if active_backup_ids.contains(&backup.backup_id) {
+                    protected_hives.push(backup.backup_id.clone());
+                } else if wcleaner_backup::registry::purge_registry_hive_backup(
+                    &vault,
+                    &backup.backup_id,
+                )? {
+                    purged_hives.push(backup.backup_id.clone());
+                }
+            }
             protected_files.sort();
             protected_registry.sort();
+            protected_hives.sort();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "cutoff_epoch_seconds": cutoff,
                     "purged_files": purged_files,
                     "purged_registry": purged_registry,
+                    "purged_registry_hives": purged_hives,
                     "active_file_backup_ids_retained": protected_files,
                     "active_registry_backup_ids_retained": protected_registry,
+                    "active_registry_hive_backup_ids_retained": protected_hives,
                     "corrupt_file_backup_ids_retained": files.corrupt_backup_ids,
                     "corrupt_registry_backup_ids_retained": registry.corrupt_backup_ids,
+                    "corrupt_registry_hive_backup_ids_retained": hives.corrupt_backup_ids,
                 }))?
             );
         }
@@ -10164,6 +10325,27 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             let vault = resolve_backup_vault(vault)?;
             let purged = wcleaner_backup::registry::purge_registry_backup(&vault, &backup_id)?;
+            println!("{}", serde_json::to_string_pretty(&purged)?);
+        }
+        Command::Backup {
+            command:
+                BackupCommand::PurgeHives {
+                    vault,
+                    backup_id,
+                    confirm,
+                    database,
+                },
+        } => {
+            if !confirm {
+                return Err(approval_required("purging a backup requires --confirm"));
+            }
+            if active_recovery_backup_ids(&database)?.contains(&backup_id) {
+                return Err(blocked_by_state(
+                    "backup is referenced by an unfinished operation; purge refused",
+                ));
+            }
+            let vault = resolve_backup_vault(vault)?;
+            let purged = wcleaner_backup::registry::purge_registry_hive_backup(&vault, &backup_id)?;
             println!("{}", serde_json::to_string_pretty(&purged)?);
         }
         Command::ShellIntegration { command } => {

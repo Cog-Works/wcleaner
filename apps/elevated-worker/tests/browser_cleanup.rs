@@ -1,8 +1,9 @@
 #![cfg(windows)]
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+
+#[path = "support/ipc.rs"]
+mod ipc;
 use wcleaner_core::{
     AccountScope, Approval, CleanupTarget, Module, OperationPlan, PrivilegedOperation,
     PrivilegedRequest, ScanIntensity,
@@ -15,32 +16,21 @@ fn run_worker(
     roaming_app_data: &Path,
 ) -> (serde_json::Value, String) {
     let input = serde_json::to_string(request).unwrap() + "\n";
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"))
-        .env("WCLEANER_BACKUP_VAULT", vault)
-        .env("LOCALAPPDATA", local_app_data)
-        .env("APPDATA", roaming_app_data)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stdout = ipc::worker_output(
+        &input,
+        vault,
+        &[
+            ("LOCALAPPDATA", local_app_data),
+            ("APPDATA", roaming_app_data),
+        ],
+    );
     let first_line = stdout
         .lines()
         .next()
-        .unwrap_or_else(|| panic!("worker produced no stdout; stderr: {stderr}"));
-    let json = serde_json::from_str(first_line).unwrap_or_else(|error| {
-        panic!("worker output was not JSON: {error}; stdout: {stdout}; stderr: {stderr}")
-    });
-    (json, stderr)
+        .unwrap_or_else(|| panic!("worker produced no IPC response"));
+    let json = serde_json::from_str(first_line)
+        .unwrap_or_else(|error| panic!("worker output was not JSON: {error}; stdout: {stdout}"));
+    (json, String::new())
 }
 
 fn browser_request(
@@ -64,8 +54,8 @@ fn browser_request(
         account_scope: AccountScope::CurrentUser,
         scan_intensity: Some(ScanIntensity::Safe),
         targets: vec![target],
-        requested_by_sid: "S-1-5-browser-fixture-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     PrivilegedRequest {
         approval: Approval {
@@ -73,7 +63,7 @@ fn browser_request(
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::CleanBrowserProfileCategory {
             operation_id: plan.id.clone(),
@@ -84,7 +74,7 @@ fn browser_request(
             expected_paths,
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     }
 }

@@ -6,7 +6,7 @@ Implemented:
 - File backups support selective restore by vault-relative path. A subset can be restored first and disjoint remainder later; unknown selections fail before any restore output is created. `backup restore-file --preview` verifies the backup and reports destination, selected entry/file/byte counts, and all current conflicts without copying or changing either side.
 - Existing root directories are accepted only for explicit selective directory restores. Existing root files and nested target files/links conflict before any selected payload is copied, are never replaced, and all detected file conflicts are returned together through the CLI's structured target/error output rather than stopping at the first conflict.
 - Manual purge is typed by validated backup ID and requires explicit CLI confirmation.
-- CLI surface: `backup list-files`, `backup list-registry`, `backup storage-info`, `backup operation-details`, `backup recovery-help`, `backup verify-file`, `backup verify-registry`, `backup restore-file`, `backup restore-registry`, `backup purge-file`, `backup purge-registry`, and `backup purge-older-than`.
+- CLI surface: `backup list-files`, `backup list-registry`, `backup list-hives`, `backup create-hives`, `backup storage-info`, `backup operation-details`, `backup recovery-help`, `backup verify-file`, `backup verify-registry`, `backup verify-hives`, `backup rehearse-hives`, `backup restore-file`, `backup restore-registry`, `backup purge-file`, `backup purge-registry`, `backup purge-hives`, and `backup purge-older-than`.
 - Registry restoration continues to verify snapshot hash, machine identity, and typed values before mutation.
 
 Explicit gaps:
@@ -15,7 +15,7 @@ Explicit gaps:
 - Full-key registry restoration remains broad by design. Selective registry-value backups restore only approved values and preserve siblings; values absent when backed up are removed if they reappear before restore. The absence-restore behavior is covered by adapter-level tests, while live registry round-trip evidence remains disposable-VM validation.
 - Vendor uninstaller changes remain separate and are not represented as reversible backup entries.
 - CLI restore runs in the invoking security context. Production rollback should route through the authenticated elevated worker when elevated ownership or ACL restoration is required.
-- Shell Recycle Bin integration, alternate streams, timestamps, and offline recovery media guidance remain incomplete.
+- Recycle Bin fallback items (see [file-quarantine.md](file-quarantine.md)) are reported by receipt only and are not listed, verified, or restored here. Alternate streams are not preserved inside the vault. Offline recovery media guidance remains incomplete.
 
 A read-only zgx Backup Manager catalog page now lists file and registry backups, corrupt backup IDs, operation IDs, source paths, entry counts, registry snapshot hashes, and per-backup verification status computed in the existing background inventory load. Restore/purge actions remain unavailable in the GUI pending confirmation and recovery workflow wiring.
 

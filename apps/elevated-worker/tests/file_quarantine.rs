@@ -1,0 +1,310 @@
+#![cfg(windows)]
+//! End-to-end file quarantine through the authenticated worker against
+//! synthetic temp-dir fixtures. Nothing here recycles or deletes host data.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[path = "support/ipc.rs"]
+mod ipc;
+
+use wcleaner_backup::SecurityMetadataIo;
+use wcleaner_core::{
+    AccountScope, Approval, CleanupTarget, Module, OperationPlan, PrivilegedOperation,
+    PrivilegedRequest, ScanIntensity::Safe,
+};
+use wcleaner_windows::WindowsSecurityMetadataIo;
+
+const SECRET: &str = "file-quarantine-secret-0123456789012345678901";
+
+struct Session {
+    _worker: ipc::WorkerProcess,
+    stream: std::net::TcpStream,
+    reader: std::io::BufReader<std::net::TcpStream>,
+}
+
+impl Session {
+    fn start(temp: &Path, vault: &Path, plan: &OperationPlan) -> Self {
+        let secret_path = temp.join("session.secret");
+        let worker = ipc::WorkerProcess::spawn(&secret_path, SECRET, vault, &[]);
+        let port = ipc::wait_for_port(&secret_path);
+        let (stream, reader, ready) = ipc::connect_authenticated(
+            port,
+            SECRET,
+            &plan.id,
+            &plan.fingerprint(),
+            &plan.requested_by_sid,
+        );
+        assert!(ready.contains("ready"), "{ready}");
+        Self {
+            _worker: worker,
+            stream,
+            reader,
+        }
+    }
+
+    fn read_line(&mut self) -> String {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        line
+    }
+
+    fn send(&mut self, request: &PrivilegedRequest) -> serde_json::Value {
+        self.stream
+            .write_all((serde_json::to_string(request).unwrap() + "\n").as_bytes())
+            .unwrap();
+        self.stream.flush().unwrap();
+        serde_json::from_str(&self.read_line()).unwrap()
+    }
+}
+
+fn quarantine_plan(target: CleanupTarget) -> OperationPlan {
+    OperationPlan {
+        id: "op-quarantine".into(),
+        module: Module::DesktopUninstall,
+        account_scope: AccountScope::Machine,
+        scan_intensity: Some(Safe),
+        targets: vec![target],
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
+    }
+}
+
+fn request(plan: &OperationPlan, operation: PrivilegedOperation) -> PrivilegedRequest {
+    PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
+        },
+        operation,
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: ipc::now_epoch_seconds(),
+        plan: plan.clone(),
+    }
+}
+
+fn delete_request(plan: &OperationPlan) -> PrivilegedRequest {
+    request(
+        plan,
+        PrivilegedOperation::DeleteApprovedTargets {
+            operation_id: plan.id.clone(),
+        },
+    )
+}
+
+fn restore_request(plan: &OperationPlan, backup_id: &str) -> PrivilegedRequest {
+    request(
+        plan,
+        PrivilegedOperation::RestoreQuarantinedFile {
+            operation_id: plan.id.clone(),
+            backup_id: backup_id.into(),
+        },
+    )
+}
+
+fn run_worker(request: &PrivilegedRequest, vault: &Path) -> serde_json::Value {
+    let input = serde_json::to_string(request).unwrap() + "\n";
+    let output = ipc::worker_output(&input, vault, &[]);
+    let first_line = output
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("worker produced no IPC response"));
+    serde_json::from_str(first_line)
+        .unwrap_or_else(|error| panic!("worker output was not JSON: {error}; output: {output}"))
+}
+
+fn file_target(path: &Path) -> CleanupTarget {
+    CleanupTarget::File {
+        path: path.display().to_string(),
+    }
+}
+
+fn directory_target(path: &Path) -> CleanupTarget {
+    CleanupTarget::Directory {
+        path: path.display().to_string(),
+    }
+}
+
+fn find_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .and_then(|found| found.as_str().map(str::to_string))
+            .or_else(|| map.values().find_map(|nested| find_string(nested, key))),
+        serde_json::Value::Array(items) => items.iter().find_map(|item| find_string(item, key)),
+        _ => None,
+    }
+}
+
+fn status(value: &serde_json::Value) -> &str {
+    value["status"].as_str().unwrap_or_default()
+}
+
+fn long_unicode_dir(root: &Path) -> PathBuf {
+    let mut dir = root.join("Ünïcødé-日本語-🧹");
+    while dir.to_string_lossy().encode_utf16().count() < 320 {
+        dir = dir.join("ディレクトリ-répertoire-каталог");
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn dacl(sddl: &str) -> &str {
+    let start = sddl.find("D:").expect("descriptor has a DACL");
+    let end = sddl[start..]
+        .find("S:")
+        .map_or(sddl.len(), |offset| start + offset);
+    &sddl[start..end]
+}
+
+#[test]
+fn long_unicode_path_and_explicit_acl_round_trip_through_worker() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    let source = long_unicode_dir(temp.path()).join("設定-ü.json");
+    std::fs::write(&source, "{\"κλειδί\":true}").unwrap();
+    let security = WindowsSecurityMetadataIo;
+    let original = security.capture_security_descriptor(&source).unwrap();
+    let sid = wcleaner_windows::current_user_sid().unwrap();
+    let owner_group = &original[..original.find("D:").unwrap()];
+    let custom = format!("{owner_group}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)");
+    security
+        .apply_security_descriptor(&source, &custom)
+        .unwrap();
+    let before = security.capture_security_descriptor(&source).unwrap();
+    assert!(dacl(&before).contains(";;;WD)"), "{before}");
+
+    let plan = quarantine_plan(file_target(&source));
+    let mut session = Session::start(temp.path(), &vault, &plan);
+    let removed = session.send(&delete_request(&plan));
+    assert_eq!(status(&removed), "completed", "{removed}");
+    assert!(!source.exists());
+    let backup_id = find_string(&removed, "file_backup_id").expect("vault backup id");
+
+    let restored = session.send(&restore_request(&plan, &backup_id));
+    assert_eq!(status(&restored), "completed", "{restored}");
+    assert_eq!(
+        std::fs::read_to_string(&source).unwrap(),
+        "{\"κλειδί\":true}"
+    );
+    let after = security.capture_security_descriptor(&source).unwrap();
+    assert_eq!(dacl(&after), dacl(&before));
+}
+
+#[test]
+fn worker_retry_refuses_to_delete_file_changed_since_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    let source = long_unicode_dir(temp.path()).join("report.docx");
+    std::fs::write(&source, "reviewed").unwrap();
+    let plan = quarantine_plan(file_target(&source));
+    let mut session = Session::start(temp.path(), &vault, &plan);
+    let removed = session.send(&delete_request(&plan));
+    let backup_id = find_string(&removed, "file_backup_id").expect("vault backup id");
+    let restored = session.send(&restore_request(&plan, &backup_id));
+    assert_eq!(status(&restored), "completed", "{restored}");
+    std::fs::write(&source, "newer user edit").unwrap();
+
+    let retried = session.send(&delete_request(&plan));
+
+    assert_ne!(status(&retried), "completed", "{retried}");
+    assert!(
+        retried.to_string().contains("source changed since backup"),
+        "{retried}"
+    );
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "newer user edit");
+}
+
+#[test]
+fn worker_never_follows_junction_inside_approved_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    let outside = temp.path().join("outside-user-data");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "must survive").unwrap();
+    let source = temp.path().join("Vendor ü");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("leftover.log"), "log").unwrap();
+    let junction = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(source.join("redirect"))
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+
+    let plan = quarantine_plan(directory_target(&source));
+    let result = run_worker(&delete_request(&plan), &vault);
+
+    assert_ne!(status(&result), "completed", "{result}");
+    assert!(
+        result.to_string().contains("links are not quarantined"),
+        "{result}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(source.join("leftover.log")).unwrap(),
+        "log"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "must survive"
+    );
+}
+
+#[test]
+fn worker_leaves_unpreservable_long_path_file_in_place() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    let source = long_unicode_dir(temp.path()).join("download.exe");
+    std::fs::write(&source, "main stream").unwrap();
+    let mut stream = source.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(PathBuf::from(&stream), "ZoneId=3").unwrap();
+
+    let plan = quarantine_plan(file_target(&source));
+    let result = run_worker(&delete_request(&plan), &vault);
+
+    assert_ne!(status(&result), "completed", "{result}");
+    assert!(result.to_string().contains("MAX_PATH"), "{result}");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "main stream");
+    assert_eq!(
+        std::fs::read_to_string(PathBuf::from(&stream)).unwrap(),
+        "ZoneId=3"
+    );
+}
+
+#[test]
+#[ignore = "moves a synthetic file into the host Recycle Bin; run only on a resettable Windows VM"]
+fn worker_recycles_alternate_stream_file_with_verified_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    let source = temp.path().join("wcleaner-recycle-fixture-ü.exe");
+    std::fs::write(&source, "main stream").unwrap();
+    let mut stream = source.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(PathBuf::from(&stream), "ZoneId=3").unwrap();
+
+    let plan = quarantine_plan(file_target(&source));
+    let result = run_worker(&delete_request(&plan), &vault);
+
+    assert_eq!(status(&result), "completed", "{result}");
+    assert!(!source.exists());
+    let recycled = PathBuf::from(find_string(&result, "recycled_path").expect("receipt"));
+    assert_eq!(std::fs::read_to_string(&recycled).unwrap(), "main stream");
+    assert_eq!(
+        find_string(&result, "original_path")
+            .unwrap()
+            .to_lowercase(),
+        source.display().to_string().to_lowercase()
+    );
+    let mut recycled_stream = recycled.into_os_string();
+    recycled_stream.push(":Zone.Identifier");
+    assert_eq!(
+        std::fs::read_to_string(PathBuf::from(recycled_stream)).unwrap(),
+        "ZoneId=3"
+    );
+}

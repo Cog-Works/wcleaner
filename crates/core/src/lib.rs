@@ -502,10 +502,12 @@ impl Approval {
 pub struct PrivilegedSessionHello {
     pub protocol_version: u32,
     pub operation_id: OperationId,
+    pub plan_fingerprint: String,
+    pub requesting_user_sid: String,
     pub session_secret: String,
 }
 
-pub const PRIVILEGED_IPC_PROTOCOL_VERSION: u32 = 1;
+pub const PRIVILEGED_IPC_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PrivilegedOperation {
@@ -524,6 +526,15 @@ pub enum PrivilegedOperation {
     RestoreRegistryKey {
         operation_id: OperationId,
         backup_id: String,
+    },
+    BackupRegistryHives {
+        operation_id: OperationId,
+        hives: Vec<String>,
+    },
+    RehearseRegistryHiveRecovery {
+        operation_id: OperationId,
+        backup_id: String,
+        rehearsal_root: String,
     },
     QuarantineFile {
         operation_id: OperationId,
@@ -700,6 +711,8 @@ impl PrivilegedOperation {
             | Self::CreateRestorePoint { operation_id }
             | Self::BackupRegistryKey { operation_id, .. }
             | Self::RestoreRegistryKey { operation_id, .. }
+            | Self::BackupRegistryHives { operation_id, .. }
+            | Self::RehearseRegistryHiveRecovery { operation_id, .. }
             | Self::QuarantineFile { operation_id, .. }
             | Self::RestoreQuarantinedFile { operation_id, .. }
             | Self::DeleteRegistryKey { operation_id, .. }
@@ -1467,8 +1480,23 @@ pub fn validate_privileged_request(
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
         }
+        PrivilegedOperation::RehearseRegistryHiveRecovery { rehearsal_root, .. } => {
+            let trimmed_root = rehearsal_root.trim();
+            let approved = !trimmed_root.is_empty()
+                && request.plan.targets.iter().any(|target| {
+                    matches!(
+                        target,
+                        CleanupTarget::RegistryKey { path, .. }
+                            if path.trim().eq_ignore_ascii_case(trimmed_root)
+                    )
+                });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
         PrivilegedOperation::CreateRestorePoint { .. }
         | PrivilegedOperation::RestoreRegistryKey { .. }
+        | PrivilegedOperation::BackupRegistryHives { .. }
         | PrivilegedOperation::RestoreQuarantinedFile { .. }
         | PrivilegedOperation::DeleteApprovedTargets { .. } => {}
     }

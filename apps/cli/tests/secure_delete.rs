@@ -218,6 +218,56 @@ fn stale_review_fingerprint_is_rejected_before_elevation_or_mutation() {
 }
 
 #[test]
+fn confirmed_secure_delete_fails_closed_when_the_elevated_worker_is_unavailable() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("must-survive-launch-failure.txt");
+    let database = temp.path().join("history.db");
+    let vault = temp.path().join("vault");
+    std::fs::write(&target, b"must survive launch failure").unwrap();
+    let scan = scan_only_json(&target, &database, &vault);
+    let fingerprint = scan["preview"]["fingerprint"].as_str().unwrap();
+
+    let isolated = temp.path().join("isolated-cli");
+    std::fs::create_dir(&isolated).unwrap();
+    let copied_cli = isolated.join("wcleaner-cli-copy.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_wcleaner-cli"), &copied_cli).unwrap();
+    assert!(
+        !isolated.join("wcleaner-elevated-worker.exe").exists(),
+        "test setup must not contain the elevated worker beside the copied CLI"
+    );
+    let mut args = secure_delete_args(&target, &database, false);
+    args.push("--confirm-irreversible".into());
+    args.push("--approval-fingerprint".into());
+    args.push(fingerprint.into());
+
+    let output = Command::new(&copied_cli)
+        .args(&args)
+        .env("WCLEANER_BACKUP_VAULT", &vault)
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "secure deletion unexpectedly succeeded without the elevated worker: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("elevated worker"),
+        "failure did not identify the elevated worker launch boundary: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"must survive launch failure",
+        "failed worker launch must not mutate the reviewed target"
+    );
+    assert!(
+        !database.exists(),
+        "failed worker launch created a history database"
+    );
+}
+
+#[test]
 fn exact_user_data_root_requires_explicit_allowance_before_review() {
     let temp = tempfile::tempdir().unwrap();
     let database = temp.path().join("history.db");
