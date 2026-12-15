@@ -62,6 +62,14 @@ Removal uses the native asynchronous `Windows.Management.Deployment.PackageManag
 - Deployment evidence includes the API method/options, asynchronous operation id and final status, captured progress callbacks, async/extended HRESULTs in decimal and hex, deployment error text, and activity id when Windows provides them. Per-item success/failure payloads are journaled in SQLite and echoed in machine-readable operation output.
 - `--scan-leftovers` after removal is a bounded read-only scan of the exact recorded install locations and never automatically deletes post-removal leftovers. The full scan is printed in operation output; a bounded summary (up to 100 candidates and 100 issues plus counts) is journaled as `evidence:store_app_leftover_scan` and included in CLI JSON history when `--include-targets` is explicit.
 
+### Mixed removal queues
+
+Repeat `--package-full-name` on `windows-apps plan-remove` and `windows-apps remove --approve` for one queue in one account scope. Review each package's dependencies and `skip_reason`. A protected selection or missing protection evidence becomes a review-only `StoreAppPackageSkipped` entry in a multi-package plan. The worker receives removal authorization only for executable entries. A skipped package remains outside the approved dependency set. Single protected selections still fail before opening the database.
+
+Preflight skips are journaled before deployment. A deployment failure such as resources in use (`0x80073D02`) records the HRESULT and allows later packages to proceed through fresh checks. A dependency still required by a failed package is skipped. Transport and verification failures stop execution. Any failed item makes the operation fail with CLI exit 1. Leftover scanning requires every selection to complete.
+
+After restart, `history details --operation-id ID --include-targets` shows each package's target, state and `package_outcome`. For interrupted queues use `recover reconcile`, review `recover plan --operation-id ID`, then use `recover resume --operation-id ID --approve`. Completed, skipped and failed checkpoints are terminal. The resumed totals include earlier outcomes.
+
 Reset is deliberately distinct from removal:
 
 - Reset is current-user only. It deletes current-user app data while leaving the package registration installed; there is no all-user reset scope.
@@ -91,7 +99,7 @@ Hermetic end-to-end CLI tests use schema-validated synthetic inventory fixtures 
 - structured deployment failure HRESULT/error-text/progress payloads in per-item output and failed history state;
 - provisioned-family identity changes after removal or reset failing as `store_app_provisioning_changed` rather than success;
 - reset operations that remove the package failing as `store_app_reset_removed_package` rather than reset success, reset process failures preserving non-async process evidence, and removal operations that leave the registration behind failing post-operation verification;
-- protected execution targets failing before fixture execution or database creation;
+- individual protected execution targets failing before fixture execution or database creation;
 - unapproved dependency-cascade batches failing closed and explicitly approved dependency batches completing;
 - all-user mutation refusing incomplete account inventory, cross-account identity mismatch, and pre-1809 platform evidence before database creation;
 - typed-worker rejection when current-user/all-user removal scope does not match the approved plan scope, when reset is attempted inside an all-user approval, and when the helper user differs from the approved user before deployment.

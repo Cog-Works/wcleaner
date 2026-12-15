@@ -225,6 +225,11 @@ fn history_details(database: &Path, operation_id: &str) -> serde_json::Value {
     cli_json(&[
         "history".into(),
         "details".into(),
+        "--vault".into(),
+        database
+            .with_file_name("fixture-vault")
+            .display()
+            .to_string(),
         "--database".into(),
         database.display().to_string(),
         "--operation-id".into(),
@@ -986,4 +991,335 @@ fn reset_process_failure_is_structured_without_claiming_async_deployment() {
             .contains("Reset-AppxPackage"),
         "{deployment}"
     );
+}
+
+#[test]
+fn mixed_batch_keeps_skips_in_use_errors_and_later_success_after_restart() {
+    for all_users in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("history.db");
+        let mut document = operation_fixture(temp.path(), "deployment_failure", "success");
+        let mut protected = package(SYSTEM_APP, "ProtectedSystem_fixturepub");
+        protected["system_app"] = json!(true);
+        for account in document["accounts"].as_array_mut().unwrap() {
+            account["registrations"]
+                .as_array_mut()
+                .unwrap()
+                .push(protected.clone());
+        }
+        let busy = &mut document["operation_simulation"]["remove"][SHARED_APP];
+        busy["async_error_code"] = json!(0x8007_3D02_u32 as i32);
+        busy["extended_error_code"] = busy["async_error_code"].clone();
+        busy["error_text"] = json!("fixture package is in use");
+        insert_behavior(
+            &mut document,
+            "remove",
+            UNRELATED_APP,
+            operation_behavior("success"),
+        );
+        let fixture = write_fixture(&temp, "mixed.json", &document);
+        let packages = [SYSTEM_APP, SHARED_APP, UNRELATED_APP];
+        let mut review = vec![
+            "windows-apps".into(),
+            "plan-remove".into(),
+            "--inventory-fixture".into(),
+            fixture.clone(),
+        ];
+        for name in packages {
+            review.extend(["--package-full-name".into(), name.into()]);
+        }
+        let mut args = mutation_args("remove", &fixture, &database, &packages);
+        if all_users {
+            review.push("--all-users".into());
+            args.extend(["--all-users".into(), "--confirm-all-users".into()]);
+        }
+        let plan = cli_json(&review);
+        assert_eq!(plan["packages"][0]["package_full_name"], SYSTEM_APP);
+        assert!(
+            plan["packages"][0]["skip_reason"]
+                .as_str()
+                .unwrap()
+                .contains("protected")
+        );
+        assert!(!database.exists());
+
+        args.push("--scan-leftovers".into());
+        let (code, error, stdout) = cli_error(&args);
+        assert_eq!(code, 1, "{error}");
+        let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(output["fixture_backed_simulation"], true);
+        assert_eq!(output["skipped_items"], 1);
+        assert_eq!(output["removal"]["completed_items"], 1);
+        assert_eq!(output["removal"]["failed_items"], 1);
+        assert_eq!(output["leftover_scan"]["skipped"], true);
+
+        let id = output["removal"]["operation_id"].as_str().unwrap();
+        let history = history_details(&database, id);
+        assert_eq!(history["state"], "failed");
+        assert_eq!(
+            history["account_scope"],
+            if all_users { "AllUsers" } else { "CurrentUser" }
+        );
+        assert_eq!(history["unfinished_items"], 0);
+        assert_eq!(
+            history["item_state_counts"],
+            json!({"skipped":1,"completed":1,"failed":1})
+        );
+        for item in history["items"].as_array().unwrap() {
+            let outcome = &item["package_outcome"];
+            let original = output["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["item_key"] == item["item_key"])
+                .unwrap();
+            assert_eq!(original["payload"], *outcome);
+            match item["state"].as_str().unwrap() {
+                "skipped" => {
+                    assert_eq!(
+                        item["target"]["StoreAppPackageSkipped"]["package_full_name"],
+                        SYSTEM_APP
+                    );
+                    assert_eq!(outcome["stage"], "preflight");
+                }
+                "failed" => {
+                    assert_eq!(
+                        item["target"]["StoreAppPackage"]["package_full_name"],
+                        SHARED_APP
+                    );
+                    assert_eq!(
+                        outcome["error"]["store_app_error"]["deployment"]["extended_error_code"]["hex"],
+                        "0x80073D02"
+                    );
+                }
+                "completed" => {
+                    assert_eq!(
+                        item["target"]["StoreAppPackage"]["package_full_name"],
+                        UNRELATED_APP
+                    );
+                    assert_eq!(
+                        outcome["result"]["registered_accounts_before"],
+                        if all_users { 2 } else { 1 }
+                    );
+                    assert_eq!(outcome["result"]["registered_accounts_after"], 0);
+                }
+                other => panic!("unexpected state {other}"),
+            }
+        }
+        verify_interrupted_batch(&database, id, &history);
+    }
+}
+
+#[test]
+fn skipped_package_cannot_authorize_dependency_cascade() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("history.db");
+    let mut document = operation_fixture(temp.path(), "success", "success");
+    let registrations = &mut document["accounts"][0]["registrations"];
+    registrations[0]["dependencies"] = json!([UNRELATED_APP]);
+    registrations[1]["non_removable"] = json!(true);
+    let fixture = write_fixture(&temp, "cascade.json", &document);
+    let args = mutation_args("remove", &fixture, &database, &[SHARED_APP, UNRELATED_APP]);
+    let (code, error, _) = cli_error(&args);
+    assert_eq!(code, 4, "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unapproved dependency")
+    );
+    assert!(!database.exists());
+}
+
+// Model a crash after the three durable CLI outcomes and while a fourth
+// package is in progress. Only the synthetic fourth target may be dispatched.
+fn verify_interrupted_batch(database: &Path, id: &str, history: &serde_json::Value) {
+    use wcleaner_core::{Approval, CleanupTarget};
+    use wcleaner_storage::{OperationItemState, OperationState, Store};
+
+    struct FixtureExecutor;
+    impl wcleaner_engine::ItemExecutor for FixtureExecutor {
+        fn execute(&mut self, target: &CleanupTarget) -> Result<serde_json::Value, String> {
+            assert!(
+                matches!(target, CleanupTarget::StoreAppPackage { package_full_name, .. }
+                if package_full_name == DEPENDENT_APP),
+                "replayed {target:?}"
+            );
+            Ok(json!({"simulated_fixture_execution":true}))
+        }
+    }
+
+    let mut store = Store::open(database).unwrap();
+    let mut plan = store.operation_plan(id).unwrap().unwrap();
+    plan.id = "interrupted-batch".into();
+    let pending = CleanupTarget::StoreAppPackage {
+        package_full_name: DEPENDENT_APP.into(),
+        expected_identity_sha256: "a".repeat(64),
+    };
+    plan.targets.push(pending.clone());
+    let now = plan.created_epoch_seconds + 10;
+    store
+        .record_operation(&plan, OperationState::Running, now)
+        .unwrap();
+    for item in history["items"].as_array().unwrap() {
+        let target = serde_json::from_value(item["target"].clone()).unwrap();
+        let state = match item["state"].as_str().unwrap() {
+            "completed" => OperationItemState::Completed,
+            "failed" => OperationItemState::Failed,
+            "skipped" => OperationItemState::Skipped,
+            other => panic!("unexpected state {other}"),
+        };
+        store
+            .record_item_checkpoint(&plan.id, &target, state, &item["package_outcome"], now)
+            .unwrap();
+    }
+    store
+        .record_item_checkpoint(
+            &plan.id,
+            &pending,
+            OperationItemState::InProgress,
+            &json!({}),
+            now,
+        )
+        .unwrap();
+    drop(store);
+
+    let recovered = cli_json(&[
+        "recover".into(),
+        "reconcile".into(),
+        "--database".into(),
+        database.display().to_string(),
+    ]);
+    assert_eq!(recovered[0]["interrupted_items"], 1);
+    let approval = Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope: plan.account_scope.clone(),
+        granted_by_sid: plan.requested_by_sid.clone(),
+        expires_epoch_seconds: now + 300,
+    };
+    let mut store = Store::open(database).unwrap();
+    let report = wcleaner_engine::resume_interrupted_operation(
+        &mut store,
+        &plan.id,
+        &approval,
+        &mut FixtureExecutor,
+        &mut || false,
+        now + 1,
+    )
+    .unwrap();
+    assert_eq!(report.completed_items, 2);
+    assert_eq!(report.failed_items, 1);
+    drop(store);
+    let resumed = history_details(database, &plan.id);
+    assert_eq!(resumed["state"], "failed");
+    assert_eq!(
+        resumed["item_state_counts"],
+        json!({"skipped":1,"completed":2,"failed":1})
+    );
+}
+
+#[test]
+fn protected_dependent_keeps_its_dependency_without_blocking_independent_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("history.db");
+    let mut document = operation_fixture(temp.path(), "success", "success");
+    let mut protected = package(SYSTEM_APP, "ProtectedSystem_fixturepub");
+    protected["system_app"] = json!(true);
+    protected["dependencies"] = json!([UNRELATED_APP]);
+    document["accounts"][0]["registrations"]
+        .as_array_mut()
+        .unwrap()
+        .push(protected);
+    let fixture = write_fixture(&temp, "dependent.json", &document);
+    let args = mutation_args(
+        "remove",
+        &fixture,
+        &database,
+        &[UNRELATED_APP, SYSTEM_APP, SHARED_APP],
+    );
+    let output = cli_json(&args);
+    assert_eq!(output["skipped_items"], 2);
+    assert_eq!(output["removal"]["completed_items"], 1);
+    let completed = output["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["state"] == "completed")
+        .unwrap();
+    assert_eq!(
+        completed["payload"]["result"]["approved_batch_package_full_names"],
+        json!([SHARED_APP])
+    );
+}
+
+#[test]
+fn restart_after_verification_failure_preserves_the_queue_stop() {
+    struct NoDispatch;
+    impl wcleaner_engine::ItemExecutor for NoDispatch {
+        fn execute(
+            &mut self,
+            target: &wcleaner_core::CleanupTarget,
+        ) -> Result<serde_json::Value, String> {
+            panic!("unexpected dispatch after verification failure: {target:?}")
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("history.db");
+    let mut document = operation_fixture(temp.path(), "post_operation_regression", "success");
+    insert_behavior(
+        &mut document,
+        "remove",
+        UNRELATED_APP,
+        operation_behavior("success"),
+    );
+    let fixture = write_fixture(&temp, "verification.json", &document);
+    let args = mutation_args("remove", &fixture, &database, &[SHARED_APP, UNRELATED_APP]);
+    let (code, error, stdout) = cli_error(&args);
+    assert_eq!(code, 1, "{error}");
+    let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let id = output["removal"]["operation_id"].as_str().unwrap();
+    let before = history_details(&database, id);
+    assert_eq!(
+        before["item_state_counts"],
+        json!({"failed":1, "pending":1})
+    );
+
+    // Recreate the window between writing the failed item and finalizing the queue.
+    let mut store = wcleaner_storage::Store::open(&database).unwrap();
+    let plan = store.operation_plan(id).unwrap().unwrap();
+    let now = plan.created_epoch_seconds + 10;
+    store
+        .update_operation_state(
+            id,
+            wcleaner_storage::OperationState::Running,
+            &json!({}),
+            now,
+        )
+        .unwrap();
+    drop(store);
+    let mut store = wcleaner_storage::Store::open(&database).unwrap();
+    wcleaner_engine::reconcile_startup(&mut store, now + 1).unwrap();
+    let approval = wcleaner_core::Approval {
+        operation_id: id.into(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope: plan.account_scope,
+        granted_by_sid: plan.requested_by_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let report = wcleaner_engine::resume_interrupted_operation(
+        &mut store,
+        id,
+        &approval,
+        &mut NoDispatch,
+        &mut || false,
+        now + 2,
+    )
+    .unwrap();
+    assert_eq!(report.failed_items, 1);
+    drop(store);
+    let after = history_details(&database, id);
+    assert_eq!(after["state"], "failed");
+    assert_eq!(after["items"], before["items"]);
 }
