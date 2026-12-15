@@ -1,0 +1,906 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use wcleaner_core::{
+    InstallEntry,
+    inventory_view::{
+        InventoryColumn, InventoryEntryMetadata, InventoryGroupMode, InventoryListRow,
+        InventoryMergeSummary, InventoryProjection, InventoryRow, InventorySortDirection,
+        InventoryViewMode, InventoryViewState, InventoryVisualRow, inventory_empty_state_message,
+        project_inventory, save_inventory_view_state, visual_inventory_rows,
+    },
+};
+use zgx::{compose::prelude::*, reactive::Signal};
+
+use super::{
+    DesktopExec, execute_vendor_uninstall_entry, match_catalog_entry, scaled_font,
+    spawn_desktop_operation,
+};
+
+fn now_epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn mutate_view_state(
+    view_state: &Signal<InventoryViewState>,
+    status: &Signal<String>,
+    persist: bool,
+    mutate: impl FnOnce(&mut InventoryViewState),
+) {
+    let current = view_state.with_untracked(Clone::clone);
+    let mut next = current.clone();
+    mutate(&mut next);
+    let save_result = (persist && next != current).then(|| save_inventory_view_state(&next));
+    view_state.set(next);
+    if let Some(Err(error)) = save_result {
+        status.set(format!("Inventory view preference was not saved: {error}"));
+    }
+}
+
+fn try_mutate_view_state(
+    view_state: &Signal<InventoryViewState>,
+    status: &Signal<String>,
+    mutate: impl FnOnce(&mut InventoryViewState) -> Result<(), String>,
+) -> bool {
+    let current = view_state.with_untracked(Clone::clone);
+    let mut next = current.clone();
+    if let Err(error) = mutate(&mut next) {
+        status.set(error);
+        return false;
+    }
+    let save_result = (next != current).then(|| save_inventory_view_state(&next));
+    view_state.set(next);
+    if let Some(Err(error)) = save_result {
+        status.set(format!("Inventory view preference was not saved: {error}"));
+    }
+    true
+}
+
+fn state_button(
+    label: impl Into<String>,
+    view_state: Signal<InventoryViewState>,
+    status: Signal<String>,
+    mutate: impl Fn(&mut InventoryViewState) + 'static,
+) -> View {
+    button()
+        .px(8.)
+        .py(4.)
+        .child(text(label.into()).text_size(scaled_font(12.)))
+        .on_click(move || {
+            mutate_view_state(&view_state, &status, true, |state| mutate(state));
+        })
+}
+
+fn mode_name(mode: InventoryViewMode) -> &'static str {
+    match mode {
+        InventoryViewMode::Details => "Details",
+        InventoryViewMode::List => "List",
+        InventoryViewMode::Icons => "Icons",
+    }
+}
+
+fn group_mode_name(mode: InventoryGroupMode) -> &'static str {
+    match mode {
+        InventoryGroupMode::None => "No grouping",
+        InventoryGroupMode::NewInstalls => "New programs",
+        InventoryGroupMode::Publisher => "Publisher",
+        InventoryGroupMode::Type => "Type",
+        InventoryGroupMode::AccountScope => "Account scope",
+        InventoryGroupMode::Custom => "Custom groups",
+    }
+}
+
+fn next_group_mode(mode: InventoryGroupMode) -> InventoryGroupMode {
+    match mode {
+        InventoryGroupMode::NewInstalls => InventoryGroupMode::None,
+        InventoryGroupMode::None => InventoryGroupMode::Publisher,
+        InventoryGroupMode::Publisher => InventoryGroupMode::Type,
+        InventoryGroupMode::Type => InventoryGroupMode::AccountScope,
+        InventoryGroupMode::AccountScope => InventoryGroupMode::Custom,
+        InventoryGroupMode::Custom => InventoryGroupMode::NewInstalls,
+    }
+}
+
+fn next_sort_column(column: InventoryColumn) -> InventoryColumn {
+    let position = InventoryColumn::ALL
+        .iter()
+        .position(|candidate| *candidate == column)
+        .unwrap_or(0);
+    InventoryColumn::ALL[(position + 1) % InventoryColumn::ALL.len()]
+}
+
+fn column_width(column: InventoryColumn) -> f32 {
+    match column {
+        InventoryColumn::Name => 205.,
+        InventoryColumn::Size => 62.,
+        InventoryColumn::Version => 72.,
+        InventoryColumn::Type => 58.,
+        InventoryColumn::InstallationDate => 92.,
+        InventoryColumn::Company => 118.,
+        InventoryColumn::Comment => 128.,
+        InventoryColumn::UninstallString => 170.,
+        InventoryColumn::RegistryKey => 170.,
+        InventoryColumn::Website => 140.,
+        InventoryColumn::AccountScope => 82.,
+        InventoryColumn::ProductId => 105.,
+    }
+}
+
+fn format_size(size_bytes: Option<u64>) -> String {
+    let Some(bytes) = size_bytes else {
+        return String::new();
+    };
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn column_value(column: InventoryColumn, row: &InventoryRow) -> String {
+    match column {
+        InventoryColumn::Name => row.entry.display_name.clone(),
+        InventoryColumn::Size => format_size(row.entry.size_bytes),
+        InventoryColumn::Version => row.entry.version.clone().unwrap_or_default(),
+        InventoryColumn::Type => format!("{:?}", row.entry.kind),
+        InventoryColumn::InstallationDate => row.install_date.clone().unwrap_or_default(),
+        InventoryColumn::Company => row.entry.publisher.clone().unwrap_or_default(),
+        InventoryColumn::Comment => row.comment.clone(),
+        InventoryColumn::UninstallString => row.entry.uninstall_command.clone().unwrap_or_default(),
+        InventoryColumn::RegistryKey => row.entry.registry_key.clone().unwrap_or_default(),
+        InventoryColumn::Website => row.website.clone().unwrap_or_default(),
+        InventoryColumn::AccountScope => format!("{:?}", row.entry.account_scope),
+        InventoryColumn::ProductId => row.entry.product_id.clone().unwrap_or_default(),
+    }
+}
+
+fn sort_header_button(
+    column: InventoryColumn,
+    state: &InventoryViewState,
+    view_state: Signal<InventoryViewState>,
+    status: Signal<String>,
+) -> View {
+    let marker = if state.sort_column == column {
+        match state.sort_direction {
+            InventorySortDirection::Ascending => " ↑",
+            InventorySortDirection::Descending => " ↓",
+        }
+    } else {
+        ""
+    };
+    state_button(
+        format!("{}{marker}", column.label()),
+        view_state,
+        status,
+        move |state| {
+            if state.sort_column == column {
+                state.sort_direction = match state.sort_direction {
+                    InventorySortDirection::Ascending => InventorySortDirection::Descending,
+                    InventorySortDirection::Descending => InventorySortDirection::Ascending,
+                };
+            } else {
+                state.sort_column = column;
+                state.sort_direction = InventorySortDirection::Ascending;
+            }
+        },
+    )
+    .w(column_width(column))
+}
+
+fn selection_button(
+    row: &InventoryRow,
+    view_state: Signal<InventoryViewState>,
+    status: Signal<String>,
+) -> View {
+    let stable_id = row.entry.stable_id.clone();
+    let selected = row.selected;
+    button()
+        .px(5.)
+        .py(3.)
+        .accessible_label(format!(
+            "{} {}",
+            if selected { "Deselect" } else { "Select" },
+            row.entry.display_name
+        ))
+        .child(text(if selected { "[x]" } else { "[ ]" }).text_size(scaled_font(12.)))
+        .on_click(move || {
+            let stable_id = stable_id.clone();
+            mutate_view_state(&view_state, &status, false, |state| {
+                state.toggle_selected(&stable_id);
+            });
+        })
+}
+
+fn entry_badges(row: &InventoryRow) -> String {
+    let mut badges = Vec::new();
+    if row.is_new {
+        badges.push("New");
+    }
+    if row.is_update {
+        badges.push("Update");
+    }
+    if row.entry.hidden {
+        badges.push("Hidden");
+    }
+    if row.entry.system_component {
+        badges.push("System");
+    }
+    badges.join(" · ")
+}
+
+fn detail_candidate(projection: &InventoryProjection) -> Option<InventoryRow> {
+    let mut entries = projection.rows.iter().filter_map(|row| match row {
+        InventoryListRow::Entry(row) => Some(row.as_ref()),
+        InventoryListRow::GroupHeader { .. } => None,
+    });
+    entries
+        .find(|row| row.selected)
+        .or_else(|| {
+            projection.rows.iter().find_map(|row| match row {
+                InventoryListRow::Entry(row) => Some(row.as_ref()),
+                InventoryListRow::GroupHeader { .. } => None,
+            })
+        })
+        .cloned()
+}
+
+fn uninstall_action(
+    inventory_row: &InventoryRow,
+    exec: Rc<DesktopExec>,
+    armed_uninstall: Signal<Option<String>>,
+) -> View {
+    let entry = inventory_row.entry.clone();
+    let stable_id = entry.stable_id.clone();
+    let armed_now =
+        armed_uninstall.with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
+    let armed_state = armed_uninstall.clone();
+    button()
+        .px(10.)
+        .py(5.)
+        .child(
+            text(if armed_now {
+                "Confirm uninstall"
+            } else {
+                "Uninstall"
+            })
+            .text_size(scaled_font(13.)),
+        )
+        .on_click(move || {
+            let row_id_click = stable_id.clone();
+            let is_armed =
+                armed_state.with_untracked(|armed| armed.as_deref() == Some(row_id_click.as_str()));
+            if !is_armed {
+                armed_state.set(Some(row_id_click));
+                return;
+            }
+            armed_state.set(None);
+            let entry_operation = entry.clone();
+            // Keep the original scan roots even if the vendor removes its
+            // inventory registration.
+            let review_entry = entry_operation.clone();
+            let review_armed = armed_state.clone();
+            spawn_desktop_operation(
+                &exec,
+                format!(
+                    "Running vendor uninstaller for {}...",
+                    entry_operation.display_name
+                ),
+                move || execute_vendor_uninstall_entry(&entry_operation),
+                move |exec| {
+                    exec.running.set(false);
+                    if !exec.review.is_open() {
+                        exec.open_review(review_entry, &review_armed);
+                    }
+                },
+            );
+        })
+}
+
+fn details_panel(
+    inventory_row: InventoryRow,
+    exec: Option<Rc<DesktopExec>>,
+    armed_uninstall: Signal<Option<String>>,
+    status: Signal<String>,
+) -> View {
+    let entry = inventory_row.entry.clone();
+    let mut panel = column()
+        .w_full()
+        .gap(3.)
+        .p(8.)
+        .child(text(format!("Details — {}", entry.display_name)).text_size(scaled_font(16.)))
+        .child(
+            text(format!(
+                "Version {} · {} · {:?} · {:?} · {}",
+                entry.version.as_deref().unwrap_or("unknown"),
+                entry.publisher.as_deref().unwrap_or("unknown publisher"),
+                entry.kind,
+                entry.account_scope,
+                format_size(entry.size_bytes)
+            ))
+            .text_size(scaled_font(12.)),
+        )
+        .child(
+            text(format!(
+                "Install date {} · location {} · product {}",
+                inventory_row.install_date.as_deref().unwrap_or("unknown"),
+                entry.install_location.as_deref().unwrap_or("unknown"),
+                entry.product_id.as_deref().unwrap_or("unknown")
+            ))
+            .text_size(scaled_font(12.)),
+        )
+        .child(
+            text(format!(
+                "Registry {} · uninstall {}",
+                entry.registry_key.as_deref().unwrap_or("unavailable"),
+                entry.uninstall_command.as_deref().unwrap_or("unavailable")
+            ))
+            .text_size(scaled_font(11.)),
+        );
+    if !inventory_row.comment.is_empty() {
+        panel = panel
+            .child(text(format!("Comment: {}", inventory_row.comment)).text_size(scaled_font(12.)));
+    }
+    if let Some(website) = inventory_row
+        .website
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        panel = panel.child(text(format!("Website: {website}")).text_size(scaled_font(12.)));
+    }
+    let badges = entry_badges(&inventory_row);
+    if !badges.is_empty() {
+        panel = panel.child(text(badges).text_size(scaled_font(12.)));
+    }
+
+    let catalog_status = status.clone();
+    let entry_for_catalog = entry.clone();
+    let mut actions = row().gap(8.).flex_wrap().child(
+        button()
+            .px(10.)
+            .py(5.)
+            .child(text("Catalog").text_size(scaled_font(13.)))
+            .on_click(move || {
+                catalog_status.set(match_catalog_entry(&entry_for_catalog));
+            }),
+    );
+    if let Some(exec) = exec {
+        let review_exec = exec.clone();
+        let review_entry = entry.clone();
+        let review_armed = armed_uninstall.clone();
+        actions = actions.child(
+            button()
+                .px(8.)
+                .py(5.)
+                .child(text("Leftovers").text_size(scaled_font(13.)))
+                .on_click(move || review_exec.open_review(review_entry.clone(), &review_armed)),
+        );
+        actions = actions.child(uninstall_action(&inventory_row, exec, armed_uninstall));
+    }
+    panel.child(actions)
+}
+
+fn icon_card(
+    inventory_row: &InventoryRow,
+    view_state: Signal<InventoryViewState>,
+    status: Signal<String>,
+) -> View {
+    let initial = inventory_row
+        .entry
+        .display_name
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .collect::<String>();
+    column()
+        .w(270.)
+        .h_full()
+        .p(8.)
+        .gap(3.)
+        .child(
+            row()
+                .items_center()
+                .gap(8.)
+                .child(text(initial).text_size(scaled_font(28.)))
+                .child(selection_button(inventory_row, view_state, status)),
+        )
+        .child(text(inventory_row.entry.display_name.clone()).text_size(scaled_font(14.)))
+        .child(
+            text(format!(
+                "{} · {}",
+                inventory_row.entry.version.as_deref().unwrap_or("unknown"),
+                inventory_row
+                    .entry
+                    .publisher
+                    .as_deref()
+                    .unwrap_or("unknown publisher")
+            ))
+            .text_size(scaled_font(11.)),
+        )
+        .child(text(entry_badges(inventory_row)).text_size(scaled_font(11.)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inventory_list_filtered(
+    entries: Rc<Vec<InstallEntry>>,
+    metadata: Rc<BTreeMap<String, InventoryEntryMetadata>>,
+    inventory_error: Option<String>,
+    merge_summary: InventoryMergeSummary,
+    search: &str,
+    offset: Signal<f32>,
+    export_status: Signal<String>,
+    view_state: Signal<InventoryViewState>,
+    group_input: Signal<String>,
+    comment_input: Signal<String>,
+    exec: Option<Rc<DesktopExec>>,
+    armed_uninstall: Signal<Option<String>>,
+) -> View {
+    let state = view_state.get();
+    let projection = project_inventory(&state, &entries, &metadata, search, now_epoch_seconds());
+    let mut visible_id_set = BTreeSet::new();
+    let visible_ids = Rc::new(
+        projection
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                InventoryListRow::Entry(row) => {
+                    visible_id_set.insert(row.entry.stable_id.clone());
+                    Some(row.entry.stable_id.clone())
+                }
+                InventoryListRow::GroupHeader { .. } => None,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let export_entries = Rc::new(
+        projection
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                InventoryListRow::Entry(row) => Some(row.entry.clone()),
+                InventoryListRow::GroupHeader { .. } => None,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let detail_row = detail_candidate(&projection);
+    let empty_message = inventory_empty_state_message(
+        inventory_error.as_deref(),
+        projection.total_entries,
+        projection.visible_entries,
+        search,
+        &state,
+    );
+    let visual = Rc::new(visual_inventory_rows(&projection, state.view_mode));
+    let visual_count = visual.len();
+    let key_rows = visual.clone();
+    let rows_by_key = Rc::new(
+        visual
+            .iter()
+            .map(|row| (row.key(), row.clone()))
+            .collect::<HashMap<_, _>>(),
+    );
+    let selected_count = state.selected_ids.intersection(&visible_id_set).count();
+
+    let mut mode_row = row().gap(6.).flex_wrap().items_center().child(
+        text(format!(
+            "{} of {} entries · {} selected · refresh +{} ~{} -{} · F2 reviews the first match",
+            projection.visible_entries,
+            projection.total_entries,
+            selected_count,
+            merge_summary.added,
+            merge_summary.changed,
+            merge_summary.removed,
+        ))
+        .text_size(scaled_font(12.)),
+    );
+    for mode in [
+        InventoryViewMode::Details,
+        InventoryViewMode::List,
+        InventoryViewMode::Icons,
+    ] {
+        let label = if state.view_mode == mode {
+            format!("{} ✓", mode_name(mode))
+        } else {
+            mode_name(mode).to_string()
+        };
+        mode_row = mode_row.child(state_button(
+            label,
+            view_state.clone(),
+            export_status.clone(),
+            move |state| state.view_mode = mode,
+        ));
+    }
+    mode_row = mode_row.child(state_button(
+        format!("Group: {}", group_mode_name(state.group_mode)),
+        view_state.clone(),
+        export_status.clone(),
+        move |state| state.group_mode = next_group_mode(state.group_mode),
+    ));
+    mode_row = mode_row.child(state_button(
+        format!("Sort: {}", state.sort_column.label()),
+        view_state.clone(),
+        export_status.clone(),
+        move |state| state.sort_column = next_sort_column(state.sort_column),
+    ));
+    mode_row = mode_row.child(state_button(
+        match state.sort_direction {
+            InventorySortDirection::Ascending => "Ascending",
+            InventorySortDirection::Descending => "Descending",
+        },
+        view_state.clone(),
+        export_status.clone(),
+        move |state| {
+            state.sort_direction = match state.sort_direction {
+                InventorySortDirection::Ascending => InventorySortDirection::Descending,
+                InventorySortDirection::Descending => InventorySortDirection::Ascending,
+            };
+        },
+    ));
+
+    let export_entries_for_click = export_entries.clone();
+    let export_status_for_click = export_status.clone();
+    mode_row = mode_row.child(
+        button()
+            .px(10.)
+            .py(5.)
+            .child(text("Export HTML").text_size(scaled_font(13.)))
+            .on_click(move || {
+                let rows = wcleaner_exporters::inventory_rows(&export_entries_for_click);
+                let contents = wcleaner_exporters::export_inventory(
+                    &rows,
+                    wcleaner_exporters::InventoryExportFormat::Html,
+                );
+                let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+                    export_status_for_click.set("Export failed: LOCALAPPDATA unavailable".into());
+                    return;
+                };
+                let directory = std::path::PathBuf::from(base)
+                    .join("WCleaner")
+                    .join("Exports");
+                let result = std::fs::create_dir_all(&directory).and_then(|_| {
+                    let stamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|duration| duration.as_secs())
+                        .unwrap_or(0);
+                    let path = directory.join(format!("inventory-{stamp}.html"));
+                    std::fs::write(&path, contents).map(|_| path)
+                });
+                match result {
+                    Ok(path) => {
+                        export_status_for_click.set(format!(
+                            "Exported {} inventory rows to {}",
+                            rows.len(),
+                            path.display()
+                        ));
+                    }
+                    Err(error) => {
+                        export_status_for_click.set(format!("Inventory export failed: {error}"));
+                    }
+                }
+            }),
+    );
+
+    let mut filter_row = row().gap(6.).flex_wrap();
+    filter_row = filter_row.child(state_button(
+        if state.new_only {
+            "New only ✓"
+        } else {
+            "New only"
+        },
+        view_state.clone(),
+        export_status.clone(),
+        |state| state.new_only = !state.new_only,
+    ));
+    filter_row = filter_row.child(state_button(
+        if state.updates_only {
+            "Updates only ✓"
+        } else {
+            "Updates only"
+        },
+        view_state.clone(),
+        export_status.clone(),
+        |state| state.updates_only = !state.updates_only,
+    ));
+    filter_row = filter_row.child(state_button(
+        if state.include_hidden {
+            "Hidden shown ✓"
+        } else {
+            "Show hidden"
+        },
+        view_state.clone(),
+        export_status.clone(),
+        |state| state.include_hidden = !state.include_hidden,
+    ));
+    filter_row = filter_row.child(state_button(
+        if state.include_system {
+            "System shown ✓"
+        } else {
+            "Show system"
+        },
+        view_state.clone(),
+        export_status.clone(),
+        |state| state.include_system = !state.include_system,
+    ));
+    let select_visible_ids = visible_ids.clone();
+    let select_view_state = view_state.clone();
+    let select_status = export_status.clone();
+    filter_row = filter_row.child(
+        button()
+            .px(8.)
+            .py(4.)
+            .child(text("Select visible").text_size(scaled_font(12.)))
+            .on_click(move || {
+                let ids = select_visible_ids.clone();
+                mutate_view_state(&select_view_state, &select_status, false, |state| {
+                    state.select_ids(ids.iter().cloned());
+                });
+            }),
+    );
+    let clear_view_state = view_state.clone();
+    let clear_status = export_status.clone();
+    filter_row = filter_row.child(
+        button()
+            .px(8.)
+            .py(4.)
+            .child(text("Clear selection").text_size(scaled_font(12.)))
+            .on_click(move || {
+                mutate_view_state(&clear_view_state, &clear_status, false, |state| {
+                    state.clear_selection();
+                });
+            }),
+    );
+
+    let mut customization_row = row().gap(6.).flex_wrap().items_center();
+    customization_row =
+        customization_row.child(text_input("Group name", group_input.clone()).w(170.));
+    let assign_group_input = group_input.clone();
+    let assign_view_state = view_state.clone();
+    let assign_status = export_status.clone();
+    customization_row = customization_row.child(
+        button()
+            .px(8.)
+            .py(4.)
+            .child(text("Assign selected").text_size(scaled_font(12.)))
+            .on_click(move || {
+                let group_name =
+                    assign_group_input.with_untracked(|value| value.trim().to_string());
+                let selected = assign_view_state
+                    .with_untracked(|state| state.selected_ids.iter().cloned().collect::<Vec<_>>());
+                if selected.is_empty() {
+                    assign_status
+                        .set("Select one or more programs before assigning a group".into());
+                    return;
+                }
+                if try_mutate_view_state(&assign_view_state, &assign_status, |state| {
+                    state.assign_group(&selected, &group_name).map(|_| ())
+                }) {
+                    assign_group_input.set(String::new());
+                }
+            }),
+    );
+    let ungroup_view_state = view_state.clone();
+    let ungroup_status = export_status.clone();
+    customization_row = customization_row.child(
+        button()
+            .px(8.)
+            .py(4.)
+            .child(text("Ungroup selected").text_size(scaled_font(12.)))
+            .on_click(move || {
+                let selected = ungroup_view_state
+                    .with_untracked(|state| state.selected_ids.iter().cloned().collect::<Vec<_>>());
+                mutate_view_state(&ungroup_view_state, &ungroup_status, true, |state| {
+                    state.ungroup(&selected);
+                });
+            }),
+    );
+    customization_row =
+        customization_row.child(text_input("Comment", comment_input.clone()).w(190.));
+    let comment_target = detail_row.as_ref().map(|row| row.entry.stable_id.clone());
+    let comment_input_for_click = comment_input.clone();
+    let comment_view_state = view_state.clone();
+    let comment_status = export_status.clone();
+    customization_row = customization_row.child(
+        button()
+            .px(8.)
+            .py(4.)
+            .child(text("Set comment").text_size(scaled_font(12.)))
+            .on_click(move || {
+                let selected = comment_view_state
+                    .with_untracked(|state| state.selected_ids.iter().cloned().collect::<Vec<_>>());
+                let target = if selected.len() == 1 {
+                    selected.first().cloned()
+                } else {
+                    comment_target.clone()
+                };
+                let Some(target) = target else {
+                    comment_status.set("No visible program can receive a comment".into());
+                    return;
+                };
+                if selected.len() > 1 {
+                    comment_status.set(
+                        "Comments apply to one program; select exactly one or use the details row"
+                            .into(),
+                    );
+                    return;
+                }
+                let comment = comment_input_for_click.with_untracked(|value| value.clone());
+                if try_mutate_view_state(&comment_view_state, &comment_status, |state| {
+                    state.set_comment(&target, &comment).map(|_| ())
+                }) {
+                    comment_input_for_click.set(String::new());
+                }
+            }),
+    );
+
+    let mut column_row = row()
+        .gap(5.)
+        .flex_wrap()
+        .child(text("Columns").text_size(scaled_font(12.)));
+    for column in InventoryColumn::ALL {
+        let visible = state.visible_columns.contains(&column);
+        column_row = column_row.child(
+            state_button(
+                format!("{}{}", column.label(), if visible { " ✓" } else { "" }),
+                view_state.clone(),
+                export_status.clone(),
+                move |state| {
+                    state.toggle_column(column);
+                },
+            )
+            .disabled(column == InventoryColumn::Name),
+        );
+    }
+
+    let mut page = column()
+        .w_full()
+        .h_full()
+        .gap(7.)
+        .child(mode_row)
+        .child(filter_row)
+        .child(customization_row)
+        .child(column_row);
+
+    if state.view_mode == InventoryViewMode::Details {
+        let mut header = row().w_full().items_center().gap(4.).child(text("").w(34.));
+        for column in &state.visible_columns {
+            header = header.child(sort_header_button(
+                *column,
+                &state,
+                view_state.clone(),
+                export_status.clone(),
+            ));
+        }
+        page = page.child(header);
+    }
+
+    if let Some(row) = detail_row {
+        page = page.child(details_panel(
+            row,
+            exec.clone(),
+            armed_uninstall.clone(),
+            export_status.clone(),
+        ));
+    }
+
+    if let Some(message) = empty_message {
+        page = page.child(text(message).text_size(scaled_font(14.)).text_wrap(true));
+    }
+    if let Some(error) = inventory_error
+        && projection.visible_entries != 0
+    {
+        page = page.child(
+            text(format!(
+                "Inventory discovery error after showing the previous snapshot: {error}"
+            ))
+            .text_size(scaled_font(12.)),
+        );
+    }
+
+    let row_height = match state.view_mode {
+        InventoryViewMode::Details => 48.,
+        InventoryViewMode::List => 40.,
+        InventoryViewMode::Icons => 92.,
+    };
+    let list_view_state = view_state.clone();
+    let list_status = export_status.clone();
+    let visible_columns = state.visible_columns.clone();
+    let mode = state.view_mode;
+    page.child(
+        virtual_list(
+            offset,
+            row_height,
+            4,
+            move || visual_count,
+            move |index| key_rows[index].key(),
+            move |_, key, _| {
+                let Some(visual_row) = rows_by_key.get(&key) else {
+                    return text("Inventory row unavailable");
+                };
+                match visual_row {
+                    InventoryVisualRow::GroupHeader { name, count } => row()
+                        .w_full()
+                        .h_full()
+                        .px(8.)
+                        .items_center()
+                        .child(text(format!("{name} ({count})")).text_size(scaled_font(14.))),
+                    InventoryVisualRow::Entry(inventory_row)
+                        if mode == InventoryViewMode::Details =>
+                    {
+                        let mut line = row().w_full().h_full().px(4.).items_center().gap(4.).child(
+                            selection_button(
+                                inventory_row,
+                                list_view_state.clone(),
+                                list_status.clone(),
+                            ),
+                        );
+                        for column in &visible_columns {
+                            line = line.child(
+                                text(column_value(*column, inventory_row))
+                                    .w(column_width(*column))
+                                    .text_size(scaled_font(11.)),
+                            );
+                        }
+                        line
+                    }
+                    InventoryVisualRow::Entry(inventory_row) => row()
+                        .w_full()
+                        .h_full()
+                        .px(8.)
+                        .items_center()
+                        .gap(8.)
+                        .child(selection_button(
+                            inventory_row,
+                            list_view_state.clone(),
+                            list_status.clone(),
+                        ))
+                        .child(
+                            text(inventory_row.entry.display_name.clone())
+                                .w(300.)
+                                .text_size(scaled_font(14.)),
+                        )
+                        .child(
+                            text(inventory_row.entry.version.clone().unwrap_or_default())
+                                .w(90.)
+                                .text_size(scaled_font(12.)),
+                        )
+                        .child(
+                            text(inventory_row.entry.publisher.clone().unwrap_or_default())
+                                .w(180.)
+                                .text_size(scaled_font(12.)),
+                        )
+                        .child(
+                            text(entry_badges(inventory_row))
+                                .w_full()
+                                .text_size(scaled_font(11.)),
+                        ),
+                    InventoryVisualRow::IconSet(rows) => {
+                        let cards = rows
+                            .iter()
+                            .map(|inventory_row| {
+                                icon_card(
+                                    inventory_row,
+                                    list_view_state.clone(),
+                                    list_status.clone(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        row().w_full().h_full().px(6.).gap(8.).children_vec(cards)
+                    }
+                }
+            },
+        )
+        .w_full()
+        .h_full()
+        .keyboard_navigation(true)
+        .id("inventory-list"),
+    )
+}
