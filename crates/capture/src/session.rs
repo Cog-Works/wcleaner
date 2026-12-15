@@ -2108,7 +2108,10 @@ mod tests {
         use std::io::Write as _;
         for _ in 0..64 {
             file.write_all(&[7u8; 1024]).unwrap();
-            thread::sleep(Duration::from_millis(5));
+            // Stay slower than the monitor polling interval so full-suite
+            // scheduling load cannot let the helper finish before the output
+            // limiter observes the violation.
+            thread::sleep(Duration::from_millis(25));
         }
     }
 
