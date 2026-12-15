@@ -306,23 +306,26 @@ fn load_browser_privacy_rows(cancel: Arc<AtomicBool>) -> Vec<BrowserPrivacyRow> 
 
 fn inventory_entries_metadata(
     entries: &[InstallEntry],
-) -> BTreeMap<String, wcleaner_core::inventory_view::InventoryEntryMetadata> {
-    entries
-        .iter()
-        .map(|entry| {
-            let details = wcleaner_windows::program_details_metadata(entry);
-            (
-                entry.stable_id.clone(),
-                wcleaner_core::inventory_view::InventoryEntryMetadata {
-                    display_icon: details.display_icon,
-                    install_date: details.install_date,
-                    website: details.url_info_about,
-                    update_link: details.url_update_info,
-                    help_link: details.help_link,
-                },
-            )
-        })
-        .collect()
+    cancel: &AtomicBool,
+) -> Option<BTreeMap<String, wcleaner_core::inventory_view::InventoryEntryMetadata>> {
+    let mut metadata = BTreeMap::new();
+    for entry in entries {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let details = wcleaner_windows::program_details_metadata(entry);
+        metadata.insert(
+            entry.stable_id.clone(),
+            wcleaner_core::inventory_view::InventoryEntryMetadata {
+                display_icon: details.display_icon,
+                install_date: details.install_date,
+                website: details.url_info_about,
+                update_link: details.url_update_info,
+                help_link: details.help_link,
+            },
+        );
+    }
+    Some(metadata)
 }
 
 fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
@@ -331,7 +334,9 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     }
 
     let (entries, inventory_error) = inventory_entries();
-    let entries_metadata = inventory_entries_metadata(&entries);
+    let Some(entries_metadata) = inventory_entries_metadata(&entries, &cancel) else {
+        return DesktopLoadOutcome::Cancelled;
+    };
 
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;

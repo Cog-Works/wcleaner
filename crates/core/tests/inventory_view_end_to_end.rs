@@ -38,7 +38,7 @@ fn entry(
     }
 }
 
-fn metadata(install_date: &str) -> InventoryEntryMetadata {
+fn entry_metadata(install_date: &str) -> InventoryEntryMetadata {
     InventoryEntryMetadata {
         install_date: Some(install_date.into()),
         ..Default::default()
@@ -101,9 +101,9 @@ fn view_workflow_composes_filters_survives_refresh_and_restores_after_restart() 
     let gamma = entry("gamma-stable", "Gamma Suite", "Fabrikam", "2.0", 300);
     let baseline = vec![alpha.clone(), beta.clone(), gamma.clone()];
     let metadata = BTreeMap::from([
-        ("alpha-stable".to_string(), metadata("20240101")),
-        ("beta-stable".to_string(), metadata("20240102")),
-        ("gamma-stable".to_string(), metadata("20240103")),
+        ("alpha-stable".to_string(), entry_metadata("20240101")),
+        ("beta-stable".to_string(), entry_metadata("20240102")),
+        ("gamma-stable".to_string(), entry_metadata("20240103")),
     ]);
 
     let mut state = InventoryViewState::default();
@@ -123,6 +123,27 @@ fn view_workflow_composes_filters_survives_refresh_and_restores_after_restart() 
     let initial = project_inventory(&state, &baseline, &metadata, "", now);
     assert_eq!(visible_ids(&initial), vec!["alpha-stable", "gamma-stable"]);
     assert_eq!(group_names(&initial), vec!["Other Programs"]);
+
+    let mut recent_metadata = metadata.clone();
+    recent_metadata.insert("alpha-stable".to_string(), entry_metadata("20260107"));
+    let mut recent_state = InventoryViewState {
+        new_only: true,
+        ..Default::default()
+    };
+    recent_state.observe_inventory(&baseline, now);
+    let recent = project_inventory(&state, &baseline, &recent_metadata, "", now);
+    let alpha_row = recent
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            InventoryListRow::Entry(row) if row.entry.stable_id == "alpha-stable" => Some(row),
+            _ => None,
+        })
+        .next()
+        .unwrap();
+    assert!(alpha_row.is_new);
+    let recent = project_inventory(&recent_state, &baseline, &recent_metadata, "", now);
+    assert_eq!(visible_ids(&recent), vec!["alpha-stable"]);
 
     state.toggle_selected("alpha-stable");
     state.toggle_selected("gamma-stable");
@@ -280,6 +301,43 @@ fn view_workflow_composes_filters_survives_refresh_and_restores_after_restart() 
         Some(&(now + 60))
     );
     assert!(restarted.selected_ids.is_empty());
+}
+
+#[test]
+fn hidden_and_system_filters_are_independent_and_compose_with_search() {
+    let normal = entry("normal-stable", "Normal Tool", "Contoso", "1.0", 100);
+    let mut hidden_only = entry("hidden-stable", "Hidden Tool", "Contoso", "1.0", 100);
+    hidden_only.hidden = true;
+    let mut system_only = entry("system-stable", "System Tool", "Contoso", "1.0", 100);
+    system_only.system_component = true;
+    let entries = vec![normal, hidden_only, system_only];
+    let metadata = BTreeMap::<String, InventoryEntryMetadata>::new();
+    let mut state = InventoryViewState {
+        group_mode: InventoryGroupMode::None,
+        ..Default::default()
+    };
+
+    let projection = project_inventory(&state, &entries, &metadata, "tool", 0);
+    assert_eq!(visible_ids(&projection), vec!["normal-stable"]);
+    assert_eq!(projection.hidden_excluded, 1);
+    assert_eq!(projection.system_excluded, 1);
+
+    state.include_hidden = true;
+    let projection = project_inventory(&state, &entries, &metadata, "tool", 0);
+    assert_eq!(
+        visible_ids(&projection),
+        vec!["hidden-stable", "normal-stable"]
+    );
+
+    state.include_system = true;
+    let projection = project_inventory(&state, &entries, &metadata, "tool", 0);
+    assert_eq!(
+        visible_ids(&projection),
+        vec!["hidden-stable", "normal-stable", "system-stable"]
+    );
+
+    let projection = project_inventory(&state, &entries, &metadata, "system", 0);
+    assert_eq!(visible_ids(&projection), vec!["system-stable"]);
 }
 
 #[test]
