@@ -919,6 +919,23 @@ fn cli_inventory_list_supports_revo_compatible_help_match_and_column_aliases() {
 }
 
 #[test]
+fn cli_syntax_errors_are_machine_readable_json() {
+    let output = cli_output(&["inventory", "list", "--definitely-invalid"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stderr["error"]["class"].as_str(), Some("syntax_error"));
+    assert_eq!(stderr["error"]["exit_code"].as_u64(), Some(2));
+    assert_eq!(stderr["error"]["kind"].as_str(), Some("UnknownArgument"));
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--definitely-invalid")),
+        "unexpected syntax error: {stderr}"
+    );
+}
+
+#[test]
 fn cli_inventory_list_revo_pager_alias_pages_without_hanging_noninteractive_stdin() {
     let temp = tempfile::tempdir().unwrap();
     let setup = fixture_setup(&temp);

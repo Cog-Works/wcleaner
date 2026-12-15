@@ -4053,6 +4053,7 @@ fn escape_text(value: &str) -> String {
 }
 
 const EXIT_OPERATIONAL_FAILURE: u8 = 1;
+const EXIT_SYNTAX_ERROR: u8 = 2;
 const EXIT_APPROVAL_REQUIRED: u8 = 3;
 const EXIT_TARGET_INVALID: u8 = 4;
 const EXIT_BLOCKED_BY_STATE: u8 = 5;
@@ -4251,6 +4252,7 @@ fn emit_cli_stream_event(enabled: bool, event: &serde_json::Value) {
 
 fn cli_error_class(code: u8) -> &'static str {
     match code {
+        EXIT_SYNTAX_ERROR => "syntax_error",
         EXIT_APPROVAL_REQUIRED => "approval_required",
         EXIT_TARGET_INVALID => "target_invalid",
         EXIT_BLOCKED_BY_STATE => "blocked_by_state",
@@ -7350,31 +7352,62 @@ fn expand_junk_presets(presets: &[String]) -> anyhow::Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
+fn report_runtime_error(error: anyhow::Error) -> std::process::ExitCode {
+    let code = error
+        .downcast_ref::<CliExitError>()
+        .map(|cli_error| cli_error.code)
+        .unwrap_or(EXIT_OPERATIONAL_FAILURE);
+    let chain = error
+        .chain()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>();
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "error": {
+                "class": cli_error_class(code),
+                "exit_code": code,
+                "message": error.to_string(),
+                "chain": chain,
+            }
+        })
+    );
+    std::process::ExitCode::from(code)
+}
+
 fn main() -> std::process::ExitCode {
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+    let cli = match Cli::try_parse_from(compatibility_args()) {
+        Ok(cli) => cli,
         Err(error) => {
-            let code = error
-                .downcast_ref::<CliExitError>()
-                .map(|cli_error| cli_error.code)
-                .unwrap_or(EXIT_OPERATIONAL_FAILURE);
-            let chain = error
-                .chain()
-                .map(std::string::ToString::to_string)
-                .collect::<Vec<_>>();
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = error.print();
+                return std::process::ExitCode::SUCCESS;
+            }
+            let message = error.to_string();
             eprintln!(
                 "{}",
                 serde_json::json!({
                     "error": {
-                        "class": cli_error_class(code),
-                        "exit_code": code,
-                        "message": error.to_string(),
-                        "chain": chain,
+                        "class": cli_error_class(EXIT_SYNTAX_ERROR),
+                        "exit_code": EXIT_SYNTAX_ERROR,
+                        "kind": format!("{:?}", error.kind()),
+                        "message": message.clone(),
+                        "chain": [message],
                     }
                 })
             );
-            std::process::ExitCode::from(code)
+            return std::process::ExitCode::from(EXIT_SYNTAX_ERROR);
         }
+    };
+    match run_parsed(cli) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => report_runtime_error(error),
     }
 }
 
@@ -9002,14 +9035,6 @@ fn compatibility_args() -> Vec<std::ffi::OsString> {
         }
     }
     args
-}
-
-fn run() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-    let cli = Cli::parse_from(compatibility_args());
-    run_parsed(cli)
 }
 
 #[inline(never)]
