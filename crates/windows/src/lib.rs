@@ -7650,11 +7650,81 @@ pub struct WindowsToolProcessLaunch {
     pub detail: String,
 }
 
+// Quote one Windows argv element. Backslashes double before a closing
+// quote and before an escaped literal quote.
+fn append_tool_argument(line: &mut String, argument: &str) {
+    line.push_str(" \"");
+    let mut slashes = 0;
+    for ch in argument.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            continue;
+        }
+        let count = if ch == '"' { slashes * 2 + 1 } else { slashes };
+        line.extend(std::iter::repeat_n('\\', count));
+        line.push(ch);
+        slashes = 0;
+    }
+    line.extend(std::iter::repeat_n('\\', slashes * 2));
+    line.push('"');
+}
+
+fn start_console_tool(
+    invocation: &WindowsToolLaunchInvocation,
+    directory: Option<&str>,
+) -> std::io::Result<u32> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let mut line = format!("\"{}\"", invocation.program);
+    for argument in &invocation.arguments {
+        append_tool_argument(&mut line, argument);
+    }
+    if line.contains('\0') {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let program = wide_null(&invocation.program);
+    let mut command = wide_null(&line);
+    let directory = directory.map(wide_null);
+    // Leave STARTF_USESTDHANDLES unset so Windows supplies the new console's
+    // streams, even when the launcher itself writes JSON to a pipe.
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: all strings are terminated and live through the call. The command
+    // buffer is writable and the output handles are owned only on success.
+    unsafe {
+        if CreateProcessW(
+            program.as_ptr(),
+            command.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            std::ptr::null(),
+            directory
+                .as_ref()
+                .map_or(std::ptr::null(), |dir| dir.as_ptr()),
+            &startup,
+            &mut process,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    Ok(process.dwProcessId)
+}
+
 pub fn spawn_windows_tool_invocation(
     invocation: &WindowsToolLaunchInvocation,
 ) -> Result<WindowsToolProcessLaunch, String> {
-    let mut command = std::process::Command::new(&invocation.program);
-    command.args(&invocation.arguments);
+    let mut directory = None;
     if invocation.tool_id == "check-disk" && invocation.check_disk_volume.is_none() {
         // chkdsk without an explicit volume inspects the current volume. Anchor
         // that documented default to the resolved Windows system volume instead
@@ -7667,29 +7737,26 @@ pub fn spawn_windows_tool_invocation(
             && bytes[1] == b':'
             && matches!(bytes[2], b'\\' | b'/')
         {
-            command.current_dir(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()));
+            directory = Some(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()));
         } else {
             return Err("could not resolve Windows system volume for Check Disk".into());
         }
     }
-    if invocation.console_backed {
-        use std::os::windows::process::CommandExt;
-        use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
-        command.creation_flags(CREATE_NEW_CONSOLE.0);
+    let process_id = if invocation.console_backed {
+        start_console_tool(invocation, directory.as_deref())
     } else {
-        // Keep child output out of the launcher's JSON and avoid leaving
-        // caller pipes open for the lifetime of the external application.
         use std::process::Stdio;
-        command
+        std::process::Command::new(&invocation.program)
+            .args(&invocation.arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|child| child.id())
     }
-    let child = command
-        .spawn()
-        .map_err(|error| format!("failed to launch Windows tool: {error}"))?;
+    .map_err(|error| format!("failed to launch Windows tool: {error}"))?;
     Ok(WindowsToolProcessLaunch {
-        process_id: child.id(),
+        process_id,
         detail: "process started; external tool completion was not evaluated".into(),
     })
 }
