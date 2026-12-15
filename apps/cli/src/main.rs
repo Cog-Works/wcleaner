@@ -4952,6 +4952,39 @@ fn stage_update_package(
 
 const UPDATE_TASK_NAME: &str = "WCleanerUpdateCheck";
 
+/// Quote one argument using the Windows command-line parsing contract. Task
+/// Scheduler stores `/tr` as a command line rather than argv, so an unquoted
+/// executable beneath `C:\Program Files` would be split at the first space.
+fn quote_windows_command_argument(argument: &str) -> String {
+    if !argument.is_empty()
+        && !argument
+            .chars()
+            .any(|character| character.is_whitespace() || character == '"')
+    {
+        return argument.to_string();
+    }
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0usize;
+    for character in argument.chars() {
+        match character {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.push_str(&"\\".repeat(backslashes));
+                quoted.push(character);
+                backslashes = 0;
+            }
+        }
+    }
+    quoted.push_str(&"\\".repeat(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
 fn run_scheduled_update_check() -> anyhow::Result<serde_json::Value> {
     let settings = wcleaner_core::settings::load_settings();
     if !settings.update_checks_enabled {
@@ -5036,7 +5069,10 @@ fn manage_update_schedule(
             let exe = std::env::current_exe().map_err(|error| {
                 operational_trace_error(format!("current exe resolution failed: {error}"))
             })?;
-            let command_line = format!("{} update run-scheduled", exe.display());
+            let command_line = format!(
+                "{} update run-scheduled",
+                quote_windows_command_argument(&exe.display().to_string())
+            );
             let output = std::process::Command::new("schtasks")
                 .args([
                     "/create",
@@ -16539,5 +16575,30 @@ mod tests {
             );
         }
         assert!(!is_capture_artifact_file_name("Capture.segment-abc.etl"));
+    }
+
+    #[test]
+    fn windows_command_argument_quoting_preserves_program_files_path() {
+        let exe = r"C:\Program Files\WCleaner\wcleaner-cli.exe";
+        assert_eq!(
+            quote_windows_command_argument(exe),
+            r#""C:\Program Files\WCleaner\wcleaner-cli.exe""#
+        );
+        assert_eq!(
+            quote_windows_command_argument(r"C:\Tools\wcleaner-cli.exe"),
+            r"C:\Tools\wcleaner-cli.exe"
+        );
+    }
+
+    #[test]
+    fn windows_command_argument_quoting_escapes_quotes_and_trailing_backslash() {
+        assert_eq!(
+            quote_windows_command_argument(r#"C:\Odd Path\quote"inside\"#),
+            r#""C:\Odd Path\quote\"inside\\""#
+        );
+        assert_eq!(
+            quote_windows_command_argument(r"C:\Path With Spaces\trailing\"),
+            r#""C:\Path With Spaces\trailing\\""#
+        );
     }
 }

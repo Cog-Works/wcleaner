@@ -638,6 +638,9 @@ required:
 - `update schedule enable` registers a daily Task Scheduler entry that runs
   `update run-scheduled`, which reads manifest URL, signer thumbprint, and
   pinned key material from validated settings rather than the command line.
+  The executable path is quoted with the Windows command-line parsing contract
+  so production installs beneath `C:\Program Files` are not split at the first
+  space; regression coverage also pins quote and trailing-backslash escaping.
   Checks are disabled by default; enabling is the explicit consent record.
 - Offline use is never affected: every failure is reported, never fatal.
 
