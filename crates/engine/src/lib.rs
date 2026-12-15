@@ -815,6 +815,21 @@ fn is_app_removal_batch(plan: &OperationPlan) -> bool {
         })
 }
 
+fn can_continue_app_removal(error: &serde_json::Value) -> bool {
+    let failure = &error["store_app_error"];
+    if failure["kind"] != "store_app_deployment_failure" {
+        return false;
+    }
+    match failure["details"]["stage"].as_str() {
+        Some("deployment_start" | "deployment_result") => true,
+        // A failed join can also mean that Windows could not report the result.
+        Some("deployment_async_completion") => {
+            failure["deployment"]["final_async_status"] == "error"
+        }
+        _ => false,
+    }
+}
+
 fn run_plan_items(
     store: &mut Store,
     plan: &OperationPlan,
@@ -916,7 +931,7 @@ fn run_plan_items(
                 report.failed_items += 1;
                 // Only a known per-package deployment failure permits continuing.
                 // Transport, approval and postcondition failures still stop the queue.
-                if app_batch && kind == Some("store_app_deployment_failure") {
+                if app_batch && can_continue_app_removal(&error) {
                     continue;
                 }
                 store.update_operation_state(
