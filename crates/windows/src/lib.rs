@@ -7651,6 +7651,11 @@ pub struct WindowsToolProcessLaunch {
 // Quote one Windows argv element. Backslashes double before a closing
 // quote and before an escaped literal quote.
 fn append_tool_argument(line: &mut String, argument: &str) {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '"']) {
+        line.push(' ');
+        line.push_str(argument);
+        return;
+    }
     line.push_str(" \"");
     let mut slashes = 0;
     for ch in argument.chars() {
