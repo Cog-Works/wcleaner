@@ -69,6 +69,60 @@ if ($cliProbe.Stdout -notmatch 'WCleaner command line interface' -or $cliProbe.S
     Fail 'x86 CLI launched but did not print the expected help surface'
 }
 
+# Exercise a real read-only CLI workflow rather than stopping at process
+# loader evidence. The fixture is data-only and stays below the synthetic
+# uninstall-key namespace accepted by the desktop inventory fixture validator.
+$fixturePath = Join-Path $env:TEMP ("wcleaner-x86-inventory-" + [guid]::NewGuid().ToString('N') + '.json')
+$fixtureDocument = [pscustomobject]@{
+    schema_version = 1
+    source_records = @(
+        [pscustomobject]@{
+            source = 'uninstall_registry'
+            registry_key = 'HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Wow64Smoke'
+            registry_view = 'X64'
+            display_name = 'WCleaner WOW64 Smoke Fixture'
+            version = '1.0.0'
+            publisher = 'WCleaner Fixture Publisher'
+            install_location = 'C:\FixtureInstall'
+            uninstall_command = 'C:\FixtureInstall\uninstall.exe'
+            quiet_uninstall_command = $null
+            product_id = $null
+            owner_sid = $null
+            size_bytes = 1024
+            system_component = $false
+        }
+    )
+}
+try {
+    [System.IO.File]::WriteAllText(
+        $fixturePath,
+        ($fixtureDocument | ConvertTo-Json -Depth 8),
+        [System.Text.Encoding]::ASCII
+    )
+    $inventoryArguments = 'inventory list --format json --inventory-fixture "{0}"' -f $fixturePath
+    $inventoryProbe = Invoke-Probe $cli $inventoryArguments
+} finally {
+    Remove-Item $fixturePath -Force -ErrorAction SilentlyContinue
+}
+if ($inventoryProbe.ExitCode -ne 0) {
+    Fail "x86 CLI fixture inventory exited $($inventoryProbe.ExitCode): $($inventoryProbe.Stderr.Trim())"
+}
+try {
+    $inventoryEntries = @($inventoryProbe.Stdout | ConvertFrom-Json -ErrorAction Stop)
+} catch {
+    Fail "x86 CLI fixture inventory did not emit valid JSON: $($inventoryProbe.Stdout)"
+}
+if ($inventoryEntries.Count -ne 1) {
+    Fail "x86 CLI fixture inventory emitted $($inventoryEntries.Count) entries, expected exactly one"
+}
+$inventoryEntry = $inventoryEntries[0]
+if ($inventoryEntry.display_name -ne 'WCleaner WOW64 Smoke Fixture' -or
+    $inventoryEntry.registry_view -ne 'X64' -or
+    $inventoryEntry.install_location -ne 'C:\FixtureInstall' -or
+    [string]::IsNullOrWhiteSpace($inventoryEntry.stable_id)) {
+    Fail 'x86 CLI fixture inventory JSON did not preserve the expected fixture fields'
+}
+
 # The elevated worker is an internal typed-operation helper rather than a user
 # CLI. Its argument validator currently exits 1 with this exact usage error.
 # Reaching that validator still proves that the 32-bit binary loaded, located
@@ -82,6 +136,6 @@ if ($workerText -notmatch 'usage: wcleaner-elevated-worker --ipc SECRET_FILE') {
     Fail 'x86 elevated-worker launched but did not reach the expected argument validator'
 }
 
-Write-Host 'x86 CLI: I386 PE loaded and --help exited 0 under the x64 Windows host'
+Write-Host 'x86 CLI: I386 PE loaded; --help and a read-only fixture inventory workflow passed under the x64 Windows host'
 Write-Host 'x86 elevated worker: I386 PE loaded and reached argument validation under the x64 Windows host'
 Write-Host 'RESULT x86 WOW64 smoke validation passed'
