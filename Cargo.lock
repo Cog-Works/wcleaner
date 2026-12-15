@@ -4468,6 +4468,7 @@ dependencies = [
  "wcleaner-catalog",
  "wcleaner-catalog-matching",
  "wcleaner-core",
+ "wcleaner-diagnostics",
  "wcleaner-engine",
  "wcleaner-exporters",
  "wcleaner-help",

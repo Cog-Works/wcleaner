@@ -15,6 +15,7 @@ wcleaner-core.workspace = true
 wcleaner-engine.workspace = true
 wcleaner-junk.workspace = true
 wcleaner-exporters.workspace = true
+wcleaner-diagnostics.workspace = true
 wcleaner-help.workspace = true
 wcleaner-scanner.workspace = true
 wcleaner-storage.workspace = true
