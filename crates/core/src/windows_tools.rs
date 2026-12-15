@@ -1011,7 +1011,9 @@ pub fn custom_windows_tool_spec(tool: &CustomWindowsTool) -> WindowsToolSpec {
         completion_behavior:
             "completion belongs to the user-defined tool; WCleaner never treats process launch as completion"
                 .into(),
-        console_backed: false,
+        // Request a dedicated console for console-subsystem executables.
+        // Windows GUI applications do not attach to it.
+        console_backed: true,
         repair_capable: false,
         origin: WindowsToolOrigin::Custom,
         reference_platforms: Vec::new(),

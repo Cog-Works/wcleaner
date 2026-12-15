@@ -405,6 +405,7 @@ fn custom_tools_add_list_launch_edit_and_remove_through_real_cli() {
     );
     assert_eq!(added["status"].as_str(), Some("added"));
     assert_eq!(added["tool"]["origin"].as_str(), Some("custom"));
+    assert_eq!(added["tool"]["console_backed"], true);
     assert_eq!(added["tool"]["changes_system_state"].as_bool(), Some(false));
 
     let list = cli_json(&["tools", "list", "--match", "fixture*"], &custom_store);
