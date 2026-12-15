@@ -9,7 +9,7 @@ This is a remaining-work estimate, not a release commitment. Ranges assume the s
 
 - Parity matrix: 80 rows across 24 modules; 79 are `manual-derived-unverified` and 1 is `manual-conflict-recorded`. None may be treated as reference-verified parity evidence yet.
 - zgx accessibility/rendering: visible 10k-row inventory rendering and checked-tree keyboard/UIA evidence now pass at 96 DPI through the default GPU presentation path on the CPU/Dx12 Basic Render Driver; NVDA and keyboard-focus evidence also exist at 96 DPI. Narrator itself, controlled OS-level 100/125/150/200% DPI, mixed-monitor behavior, broader keyboard-only workflow review, real client-hardware rendering, and raster fallback remain unresolved.
-- Legacy/platform evidence: x86 CLI/worker compile and link for `i686-pc-windows-msvc`; x86 desktop is blocked by upstream zgx pointer-width errors; Win7 tier-3 targets have no pinned-toolchain prebuilt std; no Windows 7/8/8.1/Server launch matrix exists.
+- Legacy/platform evidence: x86 CLI/worker compile and link for `i686-pc-windows-msvc`, and both binaries pass I386 loader/entrypoint smoke under WOW64 on the x64 Server host; actual 32-bit OS launch/API evidence is still missing. x86 desktop is blocked by upstream zgx pointer-width errors; Win7 tier-3 targets have no pinned-toolchain prebuilt std; no Windows 7/8/8.1/Server launch matrix exists.
 - Fixture/lab evidence: deterministic synthetic fixtures exist, but a formally resettable multi-OS VM lab with snapshots, multiple users, reboots, and power-loss injection does not.
 - Capture prototype: ETW plus snapshot reconciliation is chosen as the measurement direction, with evidence for process-tree attribution, first-launch/path inference, noise filtering, pause timestamps, volume-aware normalization, and overhead measurements. Real nested installers, registry mutation recall, reboot/power loss, high-load dropped events, production cancellation, and WC-51 normalization remain incomplete.
 - Catalog infrastructure: a 56-target comparison corpus (beyond the initial 25) plus signing, offline cache, matching, benchmark, maintenance, and publishing primitives exist. There is still no licensed clean-room capture corpus, independent replay evidence, measured cleanup corpus, or real long-tail coverage.
@@ -77,7 +77,7 @@ These gaps must remain explicit in every release decision:
 - No keyboard-only end-to-end evidence for leftover review, picker actions, destructive confirmations, or recovery workflows.
 - No high-DPI layout/mixed-monitor evidence.
 - No x86 desktop build because pinned upstream `zgx-desktop` is not pointer-width clean.
-- No 32-bit OS launch evidence even though x86 CLI/worker binaries compile/link.
+- No actual 32-bit OS launch/API evidence even though x86 CLI/worker binaries compile/link and pass WOW64 loader/entrypoint smoke on the x64 host.
 - No Win7 compile evidence because prebuilt tier-3 std artifacts are unavailable for pinned Rust 1.100.1.
 - No Windows 8/8.1 or Server SKU launch/API/graphics/signing matrix.
 - No decision yet on whether unsupported legacy cells are excluded, waived, or carried by a compatibility adapter.
