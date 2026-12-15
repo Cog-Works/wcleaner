@@ -6909,10 +6909,13 @@ fn cleanup_completed_rollback_snapshot(
     let Some(root) = journal.get("rollback_snapshot").and_then(|v| v.as_str()) else {
         return false;
     };
-    // Cleanup deletes only the exact snapshot root this product generates,
-    // not merely any descendant of the namespace. Identity is evaluated on
-    // canonicalized paths because lexical comparison is trivially escaped by
-    // traversal or reparse indirection.
+    // Cleanup deletes only the exact real snapshot root this product
+    // generates, not merely any descendant of the namespace. Canonicalizing
+    // the root itself would follow a final-component junction before the
+    // comparison and could turn the check into authorization to delete the
+    // link target. Compare the canonical parent namespace plus the exact
+    // final component instead, and refuse reparse-shaped namespace or root
+    // entries outright.
     let previous_version = journal
         .get("previous_version")
         .and_then(|v| v.as_str())
@@ -6921,19 +6924,27 @@ fn cleanup_completed_rollback_snapshot(
         && previous_version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
-    let rollback_base = program_data.join("WCleaner").join("UpdateRollback");
+    let wcleaner_root = program_data.join("WCleaner");
+    let rollback_base = wcleaner_root.join("UpdateRollback");
     let expected = rollback_base.join(format!("v{previous_version}"));
+    let root_path = std::path::Path::new(root);
+    if !version_shape_valid
+        || !root_path.is_absolute()
+        || wcleaner_windows::path_is_reparse_point(&wcleaner_root)
+        || wcleaner_windows::path_is_reparse_point(&rollback_base)
+        || wcleaner_windows::path_is_reparse_point(root_path)
+        || root_path.file_name() != expected.file_name()
+    {
+        return false;
+    }
+    let Some(root_parent) = root_path.parent() else {
+        return false;
+    };
     match (
-        version_shape_valid,
-        std::fs::canonicalize(root),
-        std::fs::canonicalize(&expected),
+        std::fs::canonicalize(root_parent),
         std::fs::canonicalize(&rollback_base),
     ) {
-        (true, Ok(path), Ok(expected), Ok(base)) => {
-            path == expected
-                && path.parent() == Some(base.as_path())
-                && std::fs::remove_dir_all(&path).is_ok()
-        }
+        (Ok(parent), Ok(base)) if parent == base => std::fs::remove_dir_all(root_path).is_ok(),
         _ => false,
     }
 }
@@ -15159,5 +15170,26 @@ mod tests {
             temp.path()
         ));
         assert!(victim.is_dir());
+    }
+
+    #[test]
+    fn rollback_cleanup_refuses_reparse_snapshot_root_instead_of_deleting_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let rollback_base = temp.path().join("WCleaner").join("UpdateRollback");
+        let exact = rollback_base.join("v1.0.0");
+        let sibling_target = rollback_base.join("v9.9.9");
+        std::fs::create_dir_all(&sibling_target).unwrap();
+        std::fs::write(sibling_target.join("sentinel.txt"), "must survive").unwrap();
+        wcleaner_windows::create_junction(&exact, &sibling_target.display().to_string()).unwrap();
+        let journal = serde_json::json!({
+            "previous_version": "1.0.0",
+            "rollback_snapshot": exact.display().to_string(),
+        });
+        assert!(!cleanup_completed_rollback_snapshot(&journal, temp.path()));
+        assert_eq!(
+            std::fs::read_to_string(sibling_target.join("sentinel.txt")).unwrap(),
+            "must survive"
+        );
+        assert!(wcleaner_windows::path_is_reparse_point(&exact));
     }
 }
