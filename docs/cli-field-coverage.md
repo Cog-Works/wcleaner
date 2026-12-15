@@ -6,11 +6,11 @@ This page compares the current WCleaner CLI with the public Revo Uninstaller Pro
 
 | Manual behavior | Current WCleaner behavior | Coverage verdict |
 | --- | --- | --- |
-| Match program names with `*` and `?` wildcards | `inventory list` and `inventory export` accept repeated case-insensitive `--match` patterns. `*` and `?` are supported; backslash escapes wildcard characters. Matching covers stable ID, display name, version, publisher, install location, uninstall command, registry key, and product ID. | Implemented, broader than the manual's documented name-only matching. Exact name-only parity is not claimed. |
-| Optionally show install location (`/i`) | Install location is present as `Install Location` in TXT, HTML, SpreadsheetML XLS, and CSV exports and in JSON inventory data. There is no column-selection flag equivalent to `/i`. | Field implemented; manual-style selective column flags absent. |
-| Optionally show uninstall command (`/u`) | Uninstall command is present as `Uninstall Command` in tabular exports and in JSON inventory data. There is no column-selection flag equivalent to `/u`. | Field implemented; manual-style selective column flags absent. |
+| Match program names with `*` and `?` wildcards | `inventory list` and `inventory export` accept repeated case-insensitive `--match` patterns. `*` and `?` are supported; backslash escapes wildcard characters. Matching covers stable ID, display name, version, publisher, install location, uninstall command, registry key, and product ID. For manual-compatible name-only matching, `inventory list /m <pattern>` is translated to `--match-name` and matches only display names. | Implemented. Broad `--match` remains available as a WCleaner extension; `/m` now has the manual's name-only semantics. |
+| Optionally show install location (`/i`) | Install location is present as `Install Location` in TXT, HTML, SpreadsheetML XLS, and CSV exports and in JSON inventory data. Legacy `inventory list` output includes it when `/i` or `--install-location` is supplied. | Implemented for list output; exports always use the full field set rather than manual-style column selection. |
+| Optionally show uninstall command (`/u`) | Uninstall command is present as `Uninstall Command` in tabular exports and in JSON inventory data. Legacy `inventory list` output includes it when `/u` or `--uninstall-command` is supplied. | Implemented for list output; exports always use the full field set rather than manual-style column selection. |
 | Pause on each page (`/p`) | Non-interactive paging is implemented with `--offset` and `--limit`; there is no interactive press-a-key console pager. | Machine paging implemented; interactive `/p` behavior absent. |
-| Help through `/?` or `/help` | Clap-generated `--help` exists for the CLI and subcommands. `/?` is not a supported spelling on this Windows CLI. | Help implemented with different spelling; `/help` and `/?` compatibility absent. |
+| Help through `/?` or `/help` | Clap-generated `--help` exists for the CLI and subcommands. Top-level `/help` and `/?` are translated to `--help`. | Implemented at top level; subcommand slash-help aliases are not implemented. |
 | Export all installed programs in TXT | `inventory export --format txt --output <path>` writes all selected rows, subject to optional filters/paging. | Implemented. |
 | Export all installed programs in HTML | `inventory export --format html --output <path>` writes all selected rows. | Implemented. |
 | Export all installed programs in XLS | `inventory export --format xls --output <path>` writes SpreadsheetML XML with an `.xls`-compatible workbook shape. It is not binary BIFF `.xls` and not `.xlsx`. | Implemented with a format boundary. Real Microsoft Excel compatibility is untested. |
@@ -28,8 +28,8 @@ This page compares the current WCleaner CLI with the public Revo Uninstaller Pro
 ## Remaining gaps
 
 - No licensed reference export sample exists, so the manual's phrase "all details/properties" cannot be fully field-mapped or closed.
-- No interactive `/p` pager and no `/?`/`/help` aliases.
-- No column-selection equivalents to `/i` and `/u`; tabular exports use the full fixed field set.
+- No interactive `/p` pager.
+- `/i` and `/u` affect legacy list output; tabular exports still use the full fixed field set rather than column selection.
 - SpreadsheetML is validated as XML, but Microsoft Excel is absent on this VM, so opening behavior in real Excel is untested.
-- Wildcard matching is broader than documented Revo behavior; exact manual-compatible name-only matching has not been separately validated.
+- Broad `--match` remains a superset of documented Revo behavior; `/m` now provides validated name-only matching.
 - Prerequisite WC-52 remains open, so this comparison does not make WC-70 closure-grade.

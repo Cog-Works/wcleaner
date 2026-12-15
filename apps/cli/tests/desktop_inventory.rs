@@ -690,3 +690,105 @@ fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only
         Some("Broken App Fixture")
     );
 }
+
+#[test]
+fn cli_inventory_list_supports_revo_compatible_help_match_and_column_aliases() {
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+    let fixture_arg = fixture.display().to_string();
+
+    let default = cli_output(&["inventory", "list", "--inventory-fixture", &fixture_arg]);
+    assert!(default.status.success());
+    let default_stdout = String::from_utf8(default.stdout).unwrap();
+    let default_machine = default_stdout
+        .lines()
+        .find(|line| line.split('\t').nth(1) == Some(setup.machine_name.as_str()))
+        .expect("machine fixture row missing");
+    assert_eq!(default_machine.split('\t').count(), 4);
+
+    let columns = cli_output(&[
+        "inventory",
+        "list",
+        "/i",
+        "/u",
+        "--inventory-fixture",
+        &fixture_arg,
+    ]);
+    assert!(
+        columns.status.success(),
+        "column aliases failed: {}",
+        String::from_utf8_lossy(&columns.stderr)
+    );
+    let columns_stdout = String::from_utf8(columns.stdout).unwrap();
+    let machine = columns_stdout
+        .lines()
+        .find(|line| line.split('\t').nth(1) == Some(setup.machine_name.as_str()))
+        .expect("machine fixture row missing with aliases");
+    let fields: Vec<_> = machine.split('\t').collect();
+    assert_eq!(fields.len(), 6, "unexpected alias row: {machine}");
+    assert_eq!(fields[4], setup.machine_location);
+    assert!(
+        fields[5].contains("msiexec.exe /x"),
+        "missing uninstall command: {machine}"
+    );
+
+    let broad = cli_output(&[
+        "inventory",
+        "list",
+        "--match",
+        "msiexec*",
+        "--inventory-fixture",
+        &fixture_arg,
+    ]);
+    assert!(broad.status.success());
+    assert!(
+        !String::from_utf8(broad.stdout).unwrap().trim().is_empty(),
+        "broad --match should match uninstall-command metadata"
+    );
+
+    let name_only = cli_output(&[
+        "inventory",
+        "list",
+        "/m",
+        "msiexec*",
+        "--inventory-fixture",
+        &fixture_arg,
+    ]);
+    assert!(name_only.status.success());
+    assert!(
+        String::from_utf8(name_only.stdout)
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "/m must be name-only rather than matching uninstall metadata"
+    );
+
+    let exact_name = cli_output(&[
+        "inventory",
+        "list",
+        "/m",
+        &setup.machine_name,
+        "--inventory-fixture",
+        &fixture_arg,
+    ]);
+    assert!(exact_name.status.success());
+    let exact_stdout = String::from_utf8(exact_name.stdout).unwrap();
+    let rows: Vec<_> = exact_stdout.lines().collect();
+    assert_eq!(rows.len(), 1, "unexpected exact /m rows: {exact_stdout}");
+    assert!(rows[0].split('\t').nth(1) == Some(setup.machine_name.as_str()));
+
+    for alias in ["/help", "/?"] {
+        let help = cli_output(&[alias]);
+        assert!(
+            help.status.success(),
+            "{alias} failed: {}",
+            String::from_utf8_lossy(&help.stderr)
+        );
+        let stdout = String::from_utf8(help.stdout).unwrap();
+        assert!(
+            stdout.contains("Usage:") && stdout.contains("wcleaner-cli"),
+            "{alias} did not produce CLI help: {stdout}"
+        );
+    }
+}

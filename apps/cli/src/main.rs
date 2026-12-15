@@ -2705,6 +2705,16 @@ enum InventoryCommand {
         include_hidden: bool,
         #[arg(long = "match")]
         match_patterns: Vec<String>,
+        /// Revo-compatible name-only wildcard match. `/m` is translated to
+        /// this option for `inventory list` compatibility.
+        #[arg(long = "match-name")]
+        match_name_patterns: Vec<String>,
+        /// Include install locations in legacy tab-separated list output.
+        #[arg(long)]
+        install_location: bool,
+        /// Include uninstall commands in legacy tab-separated list output.
+        #[arg(long)]
+        uninstall_command: bool,
         #[arg(long, default_value_t = 0)]
         offset: usize,
         #[arg(long)]
@@ -3733,6 +3743,13 @@ fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -
                 .flatten()
                 .any(|value| wcleaner_exporters::wildcard_matches(pattern, value))
     })
+}
+
+fn inventory_name_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
+    patterns.is_empty()
+        || patterns
+            .iter()
+            .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &entry.display_name))
 }
 
 #[derive(Clone, ValueEnum)]
@@ -8725,11 +8742,40 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn compatibility_args() -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| {
+        let text = arg.to_string_lossy();
+        text.eq_ignore_ascii_case("/help") || text == "/?"
+    }) {
+        args[1] = "--help".into();
+    }
+    let inventory_list = args.get(1).is_some_and(|arg| arg == "inventory")
+        && args.get(2).is_some_and(|arg| arg == "list");
+    if inventory_list {
+        for arg in args.iter_mut().skip(3) {
+            let replacement = if arg.to_string_lossy().eq_ignore_ascii_case("/m") {
+                Some("--match-name")
+            } else if arg.to_string_lossy().eq_ignore_ascii_case("/i") {
+                Some("--install-location")
+            } else if arg.to_string_lossy().eq_ignore_ascii_case("/u") {
+                Some("--uninstall-command")
+            } else {
+                None
+            };
+            if let Some(replacement) = replacement {
+                *arg = replacement.into();
+            }
+        }
+    }
+    args
+}
+
 fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(compatibility_args());
     run_parsed(cli)
 }
 
@@ -10049,6 +10095,9 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 InventoryCommand::List {
                     include_hidden,
                     match_patterns,
+                    match_name_patterns,
+                    install_location,
+                    uninstall_command,
                     offset,
                     limit,
                     format,
@@ -10060,6 +10109,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 .iter()
                 .filter(|entry| include_hidden || !entry.hidden)
                 .filter(|entry| inventory_matches(entry, &match_patterns))
+                .filter(|entry| inventory_name_matches(entry, &match_name_patterns))
                 .skip(offset)
                 .take(limit.unwrap_or(usize::MAX))
                 .collect();
@@ -10093,13 +10143,19 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 }
                 None => {
                     for entry in &selected {
-                        println!(
-                            "{}\t{}\t{}\t{}",
-                            entry.stable_id,
-                            entry.display_name,
+                        let mut fields = vec![
+                            entry.stable_id.as_str(),
+                            entry.display_name.as_str(),
                             entry.version.as_deref().unwrap_or(""),
-                            entry.publisher.as_deref().unwrap_or("")
-                        );
+                            entry.publisher.as_deref().unwrap_or(""),
+                        ];
+                        if install_location {
+                            fields.push(entry.install_location.as_deref().unwrap_or(""));
+                        }
+                        if uninstall_command {
+                            fields.push(entry.uninstall_command.as_deref().unwrap_or(""));
+                        }
+                        println!("{}", fields.join("\t"));
                     }
                 }
             }
