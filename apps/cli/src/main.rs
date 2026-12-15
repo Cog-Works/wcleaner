@@ -4519,11 +4519,15 @@ fn load_or_create_journal_key() -> Result<Vec<u8>, String> {
 /// completion, so unauthenticated machine state is not acceptable even inside
 /// an ACL-restricted directory: any writer who somehow reaches the file still
 /// cannot forge valid content.
+fn update_journal_envelope_with_key(json: &str, key: &[u8]) -> String {
+    let mac = hex_encode(&hmac_sha256(key, json.as_bytes()));
+    format!("{UPDATE_JOURNAL_PROTECTION_PREFIX}{mac}\n{json}")
+}
+
 fn update_journal_envelope(json: &str) -> std::io::Result<String> {
     let key = load_or_create_journal_key()
         .map_err(|error| std::io::Error::other(format!("journal key unavailable: {error}")))?;
-    let mac = hex_encode(&hmac_sha256(&key, json.as_bytes()));
-    Ok(format!("{UPDATE_JOURNAL_PROTECTION_PREFIX}{mac}\n{json}"))
+    Ok(update_journal_envelope_with_key(json, &key))
 }
 
 fn write_update_journal(path: &std::path::Path, json: &str) -> std::io::Result<()> {
@@ -4534,8 +4538,7 @@ fn write_update_journal(path: &std::path::Path, json: &str) -> std::io::Result<(
 /// HMAC-authenticated payload written by this product — plaintext JSON
 /// included — is foreign or tampered state and must fail closed: recovery
 /// decisions and deletion targets derive from this content.
-fn read_update_journal(path: &std::path::Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+fn read_update_journal_payload(text: &str, key: &[u8]) -> Result<String, String> {
     let Some(envelope) = text.strip_prefix(UPDATE_JOURNAL_PROTECTION_PREFIX) else {
         return Err(
             "update journal is not authenticated machine state (missing protection envelope)"
@@ -4545,8 +4548,7 @@ fn read_update_journal(path: &std::path::Path) -> Result<String, String> {
     let Some((mac_hex, payload)) = envelope.split_once('\n') else {
         return Err("update journal protection envelope is malformed".into());
     };
-    let key = load_or_create_journal_key()?;
-    let expected = hmac_sha256(&key, payload.as_bytes());
+    let expected = hmac_sha256(key, payload.as_bytes());
     let Some(presented) = hex_decode(mac_hex.trim()) else {
         return Err("update journal authentication tag is invalid".into());
     };
@@ -4560,6 +4562,12 @@ fn read_update_journal(path: &std::path::Path) -> Result<String, String> {
         return Err("update journal authentication failed: content is forged or tampered".into());
     }
     Ok(payload.to_string())
+}
+
+fn read_update_journal(path: &std::path::Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let key = load_or_create_journal_key()?;
+    read_update_journal_payload(&text, &key)
 }
 
 fn apply_staged_update(
@@ -6630,6 +6638,42 @@ fn run_diagnostics_export(
     Ok(())
 }
 
+fn cleanup_completed_rollback_snapshot(
+    journal: &serde_json::Value,
+    program_data: &std::path::Path,
+) -> bool {
+    let Some(root) = journal.get("rollback_snapshot").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    // Cleanup deletes only the exact snapshot root this product generates,
+    // not merely any descendant of the namespace. Identity is evaluated on
+    // canonicalized paths because lexical comparison is trivially escaped by
+    // traversal or reparse indirection.
+    let previous_version = journal
+        .get("previous_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let version_shape_valid = !previous_version.is_empty()
+        && previous_version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    let rollback_base = program_data.join("WCleaner").join("UpdateRollback");
+    let expected = rollback_base.join(format!("v{previous_version}"));
+    match (
+        version_shape_valid,
+        std::fs::canonicalize(root),
+        std::fs::canonicalize(&expected),
+        std::fs::canonicalize(&rollback_base),
+    ) {
+        (true, Ok(path), Ok(expected), Ok(base)) => {
+            path == expected
+                && path.parent() == Some(base.as_path())
+                && std::fs::remove_dir_all(&path).is_ok()
+        }
+        _ => false,
+    }
+}
+
 fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
     match command {
         UpdateCommand::Download {
@@ -6739,56 +6783,10 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             // best-effort deliberately — a locked file must not fail an
             // otherwise-completed update — but the attempt is honest and the
             // removal targets only the journal-recorded snapshot root.
-            let snapshot_cleaned = journal
-                .get("rollback_snapshot")
-                .and_then(|v| v.as_str())
-                .map(|root| {
-                    // Cleanup deletes only the exact snapshot root this
-                    // product generates — `%PROGRAMDATA%\WCleaner\UpdateRollback\v<version>`
-                    // — not merely any descendant of the namespace: a journal
-                    // pointing at the bare UpdateRollback directory or a
-                    // sibling version's snapshot must never widen the deletion
-                    // scope. Containment and identity are evaluated on
-                    // canonicalized paths because lexical comparison is
-                    // trivially escaped by `..` components or reparse
-                    // indirection. A root that cannot canonicalize is never
-                    // deleted.
-                    // The snapshot embeds the version being replaced — the
-                    // journal's previous_version — not the completing binary's
-                    // own version, so identity must be reconstructed from the
-                    // journal and shape-validated: previous_version must be a
-                    // plain dotted version (no separators or traversal), the
-                    // canonical parent must be exactly the UpdateRollback
-                    // directory, and the final component exactly `v<version>`.
-                    let previous_version = journal
-                        .get("previous_version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let version_shape_valid = !previous_version.is_empty()
-                        && previous_version
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
-                    let rollback_base = std::env::var_os("PROGRAMDATA")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(std::env::temp_dir)
-                        .join("WCleaner")
-                        .join("UpdateRollback");
-                    let expected = rollback_base.join(format!("v{previous_version}"));
-                    match (
-                        version_shape_valid,
-                        std::fs::canonicalize(root),
-                        std::fs::canonicalize(&expected),
-                        std::fs::canonicalize(&rollback_base),
-                    ) {
-                        (true, Ok(path), Ok(expected), Ok(base)) => {
-                            path == expected
-                                && path.parent() == Some(base.as_path())
-                                && std::fs::remove_dir_all(&path).is_ok()
-                        }
-                        _ => false,
-                    }
-                })
-                .unwrap_or(false);
+            let program_data = std::env::var_os("PROGRAMDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let snapshot_cleaned = cleanup_completed_rollback_snapshot(&journal, &program_data);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -13920,5 +13918,84 @@ mod tests {
         assert_eq!(export[0].item_state_counts.get("pending"), Some(&1));
         let export = export_history(&history, true);
         assert!(export[0].items[0].target.is_some());
+    }
+
+    #[test]
+    fn update_journal_authentication_accepts_genuine_and_rejects_tampering() {
+        let key = [7u8; 32];
+        let payload = r#"{"version":"99.0.0","state":"apply_started"}"#;
+        let envelope = update_journal_envelope_with_key(payload, &key);
+        assert_eq!(
+            read_update_journal_payload(&envelope, &key).unwrap(),
+            payload
+        );
+        assert!(
+            read_update_journal_payload(payload, &key)
+                .unwrap_err()
+                .contains("not authenticated")
+        );
+        let tampered = envelope.replace("99.0.0", "98.0.0");
+        assert!(
+            read_update_journal_payload(&tampered, &key)
+                .unwrap_err()
+                .contains("forged or tampered")
+        );
+        let wrong_key = [8u8; 32];
+        assert!(
+            read_update_journal_payload(&envelope, &wrong_key)
+                .unwrap_err()
+                .contains("forged or tampered")
+        );
+    }
+
+    #[test]
+    fn rollback_cleanup_accepts_exact_snapshot_and_refuses_wider_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let rollback_base = temp.path().join("WCleaner").join("UpdateRollback");
+        let exact = rollback_base.join("v1.0.0");
+        std::fs::create_dir_all(&exact).unwrap();
+        std::fs::write(exact.join("sentinel.txt"), "snapshot").unwrap();
+        let journal = serde_json::json!({
+            "previous_version": "1.0.0",
+            "rollback_snapshot": exact.display().to_string(),
+        });
+        assert!(cleanup_completed_rollback_snapshot(&journal, temp.path()));
+        assert!(!exact.exists());
+
+        std::fs::create_dir_all(&rollback_base).unwrap();
+        let base_journal = serde_json::json!({
+            "previous_version": "1.0.0",
+            "rollback_snapshot": rollback_base.display().to_string(),
+        });
+        assert!(!cleanup_completed_rollback_snapshot(
+            &base_journal,
+            temp.path()
+        ));
+        assert!(rollback_base.is_dir());
+
+        let sibling = rollback_base.join("v9.9.9");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling_journal = serde_json::json!({
+            "previous_version": "1.0.0",
+            "rollback_snapshot": sibling.display().to_string(),
+        });
+        assert!(!cleanup_completed_rollback_snapshot(
+            &sibling_journal,
+            temp.path()
+        ));
+        assert!(sibling.is_dir());
+
+        let victim = temp.path().join("Victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let traversal = temp.path().join("WCleaner").join("..").join("Victim");
+        let traversal_journal = serde_json::json!({
+            "previous_version": "1.0.0",
+            "rollback_snapshot": traversal.display().to_string(),
+        });
+        assert!(!cleanup_completed_rollback_snapshot(
+            &traversal_journal,
+            temp.path()
+        ));
+        assert!(victim.is_dir());
     }
 }

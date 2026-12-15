@@ -10285,6 +10285,28 @@ mod registry_encoding_tests {
         let vault = temp.path().join("vault");
         ensure_protected_backup_vault(&vault).unwrap();
         assert!(vault.is_dir());
+        let sddl = WindowsSecurityMetadataIo
+            .capture_security_descriptor(&vault)
+            .unwrap();
+        assert!(
+            sddl.starts_with("O:BA"),
+            "protected vault owner must be Builtin Administrators: {sddl}"
+        );
+    }
+
+    #[test]
+    fn protected_vault_rejects_junction_preplanting() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = temp.path().join("vault-link");
+        create_junction(&link, &target.display().to_string()).unwrap();
+        assert!(path_is_reparse_point(&link));
+        let error = ensure_protected_backup_vault(&link).unwrap_err();
+        assert!(
+            error.to_string().contains("reparse"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
