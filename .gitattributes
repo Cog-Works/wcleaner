@@ -3,3 +3,4 @@
 # syntax as accidental trailing whitespace.
 docs/zgx-x86-window-long.patch text eol=lf -whitespace
 docs/zgx-x86-d3d12-stream-alignment.patch text eol=lf -whitespace
+docs/zgx-legacy-dpi-fallback.patch text eol=lf -whitespace

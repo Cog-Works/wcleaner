@@ -1,0 +1,294 @@
+--- a/crates/zgx-desktop/src/lib.rs
++++ b/crates/zgx-desktop/src/lib.rs
+@@ -76,6 +76,8 @@
+ mod clipboard;
+ mod composition;
+ mod contain;
++#[cfg(windows)]
++mod dpi_compat;
+ pub mod file_dialog;
+ /// IBus over D-Bus on X11 (`ibus::choose`), the vendored winit opening no XIM.
+ #[cfg(all(target_os = "linux", zgx_winit_patched))]
+--- a/crates/zgx-desktop/src/dpi_compat.rs
++++ b/crates/zgx-desktop/src/dpi_compat.rs
+@@ -0,0 +1,137 @@
++//! Legacy-compatible DPI helpers for Windows.
++//!
++//! `GetDpiForWindow` and `GetSystemMetricsForDpi` are available only from
++//! Windows 10 version 1607. These helpers resolve them at run time and fall
++//! back to the monitor/system DPI interfaces available on older supported
++//! Windows releases. Statically importing the newer functions would prevent
++//! the process from starting at all on those releases, even when the caller
++//! never needed per-monitor-v2 behavior.
++
++use std::sync::OnceLock;
++
++use windows::{
++    core::{s, w, HRESULT},
++    Win32::{
++        Foundation::HWND,
++        Graphics::Gdi::{
++            GetDC, GetDeviceCaps, MonitorFromWindow, ReleaseDC, HMONITOR, LOGPIXELSX,
++            MONITOR_DEFAULTTONEAREST,
++        },
++        System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
++        UI::{
++            HiDpi::{MDT_EFFECTIVE_DPI, MONITOR_DPI_TYPE},
++            WindowsAndMessaging::{GetSystemMetrics, IsProcessDPIAware, SYSTEM_METRICS_INDEX},
++        },
++    },
++};
++
++type GetDpiForWindowProc = unsafe extern "system" fn(HWND) -> u32;
++type GetDpiForMonitorProc =
++    unsafe extern "system" fn(HMONITOR, MONITOR_DPI_TYPE, *mut u32, *mut u32) -> HRESULT;
++type GetSystemMetricsForDpiProc = unsafe extern "system" fn(SYSTEM_METRICS_INDEX, u32) -> i32;
++
++fn get_dpi_for_window_proc() -> Option<GetDpiForWindowProc> {
++    static PROC: OnceLock<Option<GetDpiForWindowProc>> = OnceLock::new();
++    *PROC.get_or_init(|| {
++        // SAFETY: user32 is already loaded in a process with windows, and the
++        // export either has this documented signature or is absent.
++        unsafe {
++            let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
++            let proc = GetProcAddress(user32, s!("GetDpiForWindow"))?;
++            Some(std::mem::transmute::<
++                unsafe extern "system" fn() -> isize,
++                GetDpiForWindowProc,
++            >(proc))
++        }
++    })
++}
++
++fn get_dpi_for_monitor_proc() -> Option<GetDpiForMonitorProc> {
++    static PROC: OnceLock<Option<GetDpiForMonitorProc>> = OnceLock::new();
++    *PROC.get_or_init(|| {
++        // SAFETY: shcore is a system library; the successful load is never
++        // released, so the export remains valid for the process lifetime.
++        unsafe {
++            let shcore = LoadLibraryW(w!("shcore.dll")).ok()?;
++            let proc = GetProcAddress(shcore, s!("GetDpiForMonitor"))?;
++            Some(std::mem::transmute::<
++                unsafe extern "system" fn() -> isize,
++                GetDpiForMonitorProc,
++            >(proc))
++        }
++    })
++}
++
++fn get_system_metrics_for_dpi_proc() -> Option<GetSystemMetricsForDpiProc> {
++    static PROC: OnceLock<Option<GetSystemMetricsForDpiProc>> = OnceLock::new();
++    *PROC.get_or_init(|| {
++        // SAFETY: user32 is already loaded in a process with windows, and the
++        // export either has this documented signature or is absent.
++        unsafe {
++            let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
++            let proc = GetProcAddress(user32, s!("GetSystemMetricsForDpi"))?;
++            Some(std::mem::transmute::<
++                unsafe extern "system" fn() -> isize,
++                GetSystemMetricsForDpiProc,
++            >(proc))
++        }
++    })
++}
++
++/// The window's DPI, using the newest interface present on the running OS.
++pub(crate) fn dpi_of(hwnd: HWND) -> u32 {
++    if let Some(get_dpi_for_window) = get_dpi_for_window_proc() {
++        // SAFETY: the function pointer was resolved from user32 and `hwnd` is
++        // a window handle owned or observed by the caller.
++        return match unsafe { get_dpi_for_window(hwnd) } {
++            0 => 96,
++            dpi => dpi,
++        };
++    }
++    if let Some(get_dpi_for_monitor) = get_dpi_for_monitor_proc() {
++        // SAFETY: all output pointers reference locals; the monitor handle is
++        // only read during these calls.
++        unsafe {
++            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
++            if !monitor.is_invalid() {
++                let mut dpi_x = 0;
++                let mut dpi_y = 0;
++                if get_dpi_for_monitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
++                    && dpi_x != 0
++                {
++                    return dpi_x;
++                }
++            }
++        }
++    }
++    // Before Windows 8.1 there is no per-monitor DPI query. If the process is
++    // DPI aware, the device context reflects the system DPI; otherwise Windows
++    // scales the window and returning 96 avoids double-scaling.
++    // SAFETY: the device context is released before returning.
++    unsafe {
++        if IsProcessDPIAware().as_bool() {
++            let hdc = GetDC(Some(hwnd));
++            if !hdc.is_invalid() {
++                let dpi = GetDeviceCaps(Some(hdc), LOGPIXELSX);
++                ReleaseDC(Some(hwnd), hdc);
++                if dpi > 0 {
++                    return dpi as u32;
++                }
++            }
++        }
++    }
++    96
++}
++
++/// A system metric scaled for `dpi`, dynamically using the Windows 10 API
++/// when present and the legacy unscaled metric otherwise.
++pub(crate) fn system_metrics_for_dpi(index: SYSTEM_METRICS_INDEX, dpi: u32) -> i32 {
++    if let Some(get_system_metrics_for_dpi) = get_system_metrics_for_dpi_proc() {
++        // SAFETY: the function pointer was resolved from user32 and both
++        // arguments are plain input values.
++        return unsafe { get_system_metrics_for_dpi(index, dpi) };
++    }
++    // SAFETY: reads one system setting. This is the only metric interface
++    // available before Windows 10 version 1607.
++    unsafe { GetSystemMetrics(index) }
++}
+--- a/crates/zgx-desktop/src/native_host/dcomp.rs
++++ b/crates/zgx-desktop/src/native_host/dcomp.rs
+@@ -32,7 +32,6 @@
+         Gdi::ScreenToClient,
+     },
+     UI::{
+-        HiDpi::GetDpiForWindow,
+         Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus},
+         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+         WindowsAndMessaging::{
+@@ -69,8 +68,7 @@
+     }
+ }
+ fn scale_of(hwnd: HWND) -> f32 {
+-    // SAFETY: reads our own window's DPI.
+-    unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.
++    crate::dpi_compat::dpi_of(hwnd).max(96) as f32 / 96.
+ }
+ 
+ /// A window's composition: its device, target and the visuals zgx owns.
+--- a/crates/zgx-desktop/src/popup_window/win32.rs
++++ b/crates/zgx-desktop/src/popup_window/win32.rs
+@@ -50,7 +50,6 @@
+         },
+         System::LibraryLoader::GetModuleHandleW,
+         UI::{
+-            HiDpi::GetDpiForWindow,
+             Input::KeyboardAndMouse::{
+                 EnableWindow, GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+                 TrackMouseEvent,
+@@ -925,8 +924,7 @@
+     (origin.x, origin.y)
+ }
+ fn window_scale(hwnd: HWND) -> f32 {
+-    // SAFETY: reads our own window's DPI.
+-    unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.
++    crate::dpi_compat::dpi_of(hwnd).max(96) as f32 / 96.
+ }
+ 
+ /// Where popups may show: each monitor's work area (less the taskbar), in
+--- a/crates/zgx-desktop/src/system_colors.rs
++++ b/crates/zgx-desktop/src/system_colors.rs
+@@ -622,16 +622,12 @@
+ #[cfg(windows)]
+ fn windows_drag_threshold() -> f32 {
+     use windows::Win32::UI::{
+-        HiDpi::GetSystemMetricsForDpi,
+         WindowsAndMessaging::{SM_CXDRAG, SM_CYDRAG},
+     };
+-    // SAFETY: reads two system settings.
+-    let (x, y) = unsafe {
+-        (
+-            GetSystemMetricsForDpi(SM_CXDRAG, 96),
+-            GetSystemMetricsForDpi(SM_CYDRAG, 96),
+-        )
+-    };
++    let (x, y) = (
++        crate::dpi_compat::system_metrics_for_dpi(SM_CXDRAG, 96),
++        crate::dpi_compat::system_metrics_for_dpi(SM_CYDRAG, 96),
++    );
+     match x.max(y) {
+         pixels if pixels > 0 => pixels as f32,
+         _ => f32::NAN,
+@@ -645,16 +641,12 @@
+ #[cfg(windows)]
+ fn windows_double_click_area() -> Option<(f32, f32)> {
+     use windows::Win32::UI::{
+-        HiDpi::GetSystemMetricsForDpi,
+         WindowsAndMessaging::{SM_CXDOUBLECLK, SM_CYDOUBLECLK},
+     };
+-    // SAFETY: reads two system settings.
+-    let (x, y) = unsafe {
+-        (
+-            GetSystemMetricsForDpi(SM_CXDOUBLECLK, 96),
+-            GetSystemMetricsForDpi(SM_CYDOUBLECLK, 96),
+-        )
+-    };
++    let (x, y) = (
++        crate::dpi_compat::system_metrics_for_dpi(SM_CXDOUBLECLK, 96),
++        crate::dpi_compat::system_metrics_for_dpi(SM_CYDOUBLECLK, 96),
++    );
+     (x > 0 && y > 0).then_some((x as f32, y as f32))
+ }
+ 
+--- a/crates/zgx-desktop/src/window_chrome.rs
++++ b/crates/zgx-desktop/src/window_chrome.rs
+@@ -388,7 +388,6 @@
+         },
+         UI::{
+             Controls::MARGINS,
+-            HiDpi::GetDpiForWindow,
+             Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
+             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+             WindowsAndMessaging::{
+@@ -796,7 +795,6 @@
+                 Foundation::{HMODULE, LPARAM, WPARAM},
+                 System::LibraryLoader::EnumResourceNamesW,
+                 UI::{
+-                    HiDpi::GetSystemMetricsForDpi,
+                     WindowsAndMessaging::{
+                         DestroyIcon, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
+                         LoadImageW, RT_GROUP_ICON, SM_CXICON, SM_CXSMICON, SendMessageW,
+@@ -848,9 +846,9 @@
+                 Some(Name::Text(text)) => PCWSTR(text.as_ptr()),
+                 None => return,
+             };
+-            let dpi = GetDpiForWindow(hwnd);
++            let dpi = crate::dpi_compat::dpi_of(hwnd);
+             for (size, which) in [(SM_CXICON, ICON_BIG), (SM_CXSMICON, ICON_SMALL)] {
+-                let side = GetSystemMetricsForDpi(size, dpi);
++                let side = crate::dpi_compat::system_metrics_for_dpi(size, dpi);
+                 if let Ok(icon) = LoadImageW(
+                     Some(module.into()),
+                     name,
+@@ -1153,8 +1151,7 @@
+     }
+ 
+     fn scale(hwnd: HWND) -> f64 {
+-        // SAFETY: reads our own window's DPI.
+-        f64::from(unsafe { GetDpiForWindow(hwnd) }.max(96)) / 96.
++        f64::from(crate::dpi_compat::dpi_of(hwnd).max(96)) / 96.
+     }
+ 
+     /// What lies at screen point (`x`, `y`) of the window's client, if not
+--- a/crates/zgx-desktop/src/window_place/win32.rs
++++ b/crates/zgx-desktop/src/window_place/win32.rs
+@@ -11,7 +11,6 @@
+             REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
+         },
+         UI::{
+-            HiDpi::GetDpiForWindow,
+             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+             WindowsAndMessaging::{
+                 GetCursorPos, GetWindowPlacement, GetWindowRect, SW_HIDE, SW_SHOWMAXIMIZED,
+@@ -258,7 +257,7 @@
+         {
+             return;
+         }
+-        let scale = f64::from(GetDpiForWindow(hwnd).max(96)) / 96.;
++        let scale = f64::from(crate::dpi_compat::dpi_of(hwnd).max(96)) / 96.;
+         let left = pointer.x - (x * scale).round() as i32 - (client.x - frame.left);
+         let top = pointer.y - (y * scale).round() as i32 - (client.y - frame.top);
+         let _ = SetWindowPos(
