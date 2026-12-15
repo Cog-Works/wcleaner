@@ -1025,16 +1025,21 @@ pub(crate) fn forced_scan_targets(
 
 /// Read-only progress of the newest picker forced-removal operation:
 /// completed-or-failed items versus total, straight from the journal.
-pub(crate) fn forced_removal_progress() -> Option<(usize, usize)> {
+/// Progress of one exact operation: completed, failed, or interrupted
+/// terminal rows versus total — keyed by the operation id the executing
+/// thread published, never by recency guessing.
+pub(crate) fn forced_removal_progress(operation_id: &str) -> Option<(usize, usize)> {
     let store = wcleaner_storage::ReadOnlyStore::open_existing(desktop_history_database()).ok()?;
-    let history = store.operation_history(4).ok()?;
+    let history = store.operation_history(8).ok()?;
     let record = history
         .iter()
-        .find(|record| record.operation_id.starts_with("picker-forced-removal-"))?;
+        .find(|record| record.operation_id == operation_id)?;
     let done = record
         .items
         .iter()
-        .filter(|item| item.state == "completed" || item.state == "failed")
+        .filter(|item| {
+            item.state == "completed" || item.state == "failed" || item.state == "interrupted"
+        })
         .count();
     Some((done, record.items.len()))
 }
@@ -1047,6 +1052,7 @@ pub(crate) fn execute_journaled_forced_removal(
     entry: &InstallEntry,
     reviewed_fingerprint: &str,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    operation_id_slot: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 ) -> Result<String, String> {
     let targets = forced_scan_targets(entry, None);
     let actual_fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&targets);
@@ -1079,6 +1085,9 @@ pub(crate) fn execute_journaled_forced_removal(
         requested_by_sid: user_sid.clone(),
         created_epoch_seconds: now,
     };
+    if let Some(slot) = &operation_id_slot {
+        *slot.lock().unwrap() = Some(plan.id.clone());
+    }
     // The approval window scales with the target set through the shared
     // bounded helper: the worker revalidates expiry at execution time for
     // every item, and each item is a journaled worker roundtrip, so a large

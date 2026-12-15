@@ -597,6 +597,9 @@ fn perform_action(
             let fingerprint_worker = target_fingerprint.clone();
             let exec_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             *scan_cancel.borrow_mut() = Some(exec_cancel.clone());
+            let operation_id_slot: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
+            let operation_id_worker = operation_id_slot.clone();
             std::thread::spawn(move || {
                 let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
                 let entry = entries
@@ -608,6 +611,7 @@ fn perform_action(
                         &entry,
                         &fingerprint_worker,
                         Some(exec_cancel),
+                        Some(operation_id_worker),
                     ),
                     None => Err("Stale: install entry vanished — refused".into()),
                 };
@@ -616,6 +620,7 @@ fn perform_action(
             let state_poll = state.clone();
             let outcome_poll = outcome.clone();
             let label_progress = label.clone();
+            let operation_id_poll = operation_id_slot.clone();
             tasks.spawn(async move {
                 let mut ticks = 0u32;
                 loop {
@@ -631,7 +636,10 @@ fn perform_action(
                     // history honestly reports completed versus total.
                     ticks += 1;
                     if ticks.is_multiple_of(10) {
-                        let progress = crate::forced_removal_progress();
+                        let operation_id = operation_id_poll.lock().unwrap().clone();
+                        let progress = operation_id
+                            .as_deref()
+                            .and_then(crate::forced_removal_progress);
                         if let Some((done, total)) = progress {
                             log_action("forced_progress", &format!("{done}/{total}"));
                             let progress_label =

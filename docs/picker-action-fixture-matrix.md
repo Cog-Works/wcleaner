@@ -1,9 +1,21 @@
 # Picker action fixture matrix
 
 Consolidated validation evidence for WC-34 picker actions. Every row was
-validated live on the resettable test VM against synthetic fixtures; the
-picker writes a JSON-lines action log when `WCPICKER_LOG` names a file, so
-each outcome is machine-checkable evidence rather than a screenshot claim.
+validated live on this repository's Windows Server 2022 x64 validation
+machine against synthetic fixtures; the picker writes a JSON-lines action
+log when `WCPICKER_LOG` names a file, so each outcome is machine-checkable
+evidence rather than a screenshot claim.
+
+Build and provenance: validations ran debug-profile builds of
+`wcleaner-desktop` (x86_64-pc-windows-msvc) compiled on the validation
+machine itself, at the commits referenced in the matrix rows' accompanying
+review thread (the cancellation/progress rows at `e69406a` and later). The
+harness scripts are Python 3.13 driver scripts kept on the validation
+machine (not committed): they register the sacrificial uninstall key,
+launch the target window, inject physical input, and read the action log.
+This machine is not a resettable VM snapshot — it is the single persistent
+validation environment; fixtures are synthetic and self-cleaning by design
+rather than snapshot-restored.
 Window interaction is driven by real injected input (physical cursor
 movement, mouse events, keyboard accelerators) because pointer hit-testing
 inside the zgx content area is unreliable on this GPU-less VM; the keyboard
