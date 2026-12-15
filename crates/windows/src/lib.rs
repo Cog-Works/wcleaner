@@ -9547,6 +9547,98 @@ pub fn create_shortcut_link(
     Err("shortcut creation is only supported on Windows".into())
 }
 
+/// What a resolved shortcut points at: the target path (as written in the
+/// link, not canonicalized), its arguments, and its working directory. A
+/// picker must never resolve by shortcut NAME — identity comes only from the
+/// resolved target path matched against inventory install locations.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ResolvedShortcut {
+    pub target_path: String,
+    pub arguments: String,
+    pub working_directory: String,
+}
+
+#[cfg(windows)]
+pub fn resolve_shortcut_link(link_path: &str) -> Result<ResolvedShortcut, String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{HSTRING, Interface, PWSTR};
+
+    if !std::path::Path::new(link_path).is_file() {
+        return Err("shortcut file does not exist".into());
+    }
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|error| {
+                format!("failed to initialize COM for shortcut resolution: {error}")
+            })?;
+        let result = (|| {
+            let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|error| format!("failed to create ShellLink object: {error}"))?;
+            let persist: IPersistFile = shell_link
+                .cast()
+                .map_err(|error| format!("failed to access shortcut persistence: {error}"))?;
+            persist
+                .Load(
+                    &HSTRING::from(link_path),
+                    windows::Win32::System::Com::STGM_READ,
+                )
+                .map_err(|error| {
+                    format!("failed to load shortcut (corrupt or not a link): {error}")
+                })?;
+            let mut target_buf = [0u16; 1024];
+            let mut find_data = std::mem::zeroed();
+            shell_link
+                .GetPath(
+                    &mut target_buf,
+                    &mut find_data,
+                    windows::Win32::UI::Shell::SLGP_RAWPATH.0 as u32,
+                )
+                .map_err(|error| format!("shortcut has no filesystem target: {error}"))?;
+            let target_len = target_buf
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(target_buf.len());
+            let target_path = String::from_utf16_lossy(&target_buf[..target_len]);
+            if target_path.is_empty() {
+                return Err("shortcut target is empty (virtual or shell-item link)".into());
+            }
+            let mut args_buf = [0u16; 2048];
+            shell_link
+                .GetArguments(&mut args_buf)
+                .map_err(|error| format!("failed to read shortcut arguments: {error}"))?;
+            let args_len = args_buf
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(args_buf.len());
+            let arguments = String::from_utf16_lossy(&args_buf[..args_len]);
+            let mut wd_buf = [0u16; 1024];
+            shell_link
+                .GetWorkingDirectory(&mut wd_buf)
+                .map_err(|error| format!("failed to read shortcut working directory: {error}"))?;
+            let wd_len = wd_buf.iter().position(|c| *c == 0).unwrap_or(wd_buf.len());
+            let working_directory = String::from_utf16_lossy(&wd_buf[..wd_len]);
+            let _ = PWSTR::null();
+            Ok::<ResolvedShortcut, String>(ResolvedShortcut {
+                target_path,
+                arguments,
+                working_directory,
+            })
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn resolve_shortcut_link(_link_path: &str) -> Result<ResolvedShortcut, String> {
+    Err("shortcut resolution is only supported on Windows".into())
+}
+
 pub fn user_startup_folder() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|appdata| {
         std::path::PathBuf::from(appdata)

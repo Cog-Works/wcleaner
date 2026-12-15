@@ -2616,6 +2616,12 @@ enum UninstallCommand {
 #[derive(Subcommand)]
 enum HunterCommand {
     Windows,
+    /// Resolve a .lnk shortcut to its target and match it against inventory
+    /// install locations. Identity never comes from the shortcut name.
+    ResolveShortcut {
+        #[arg(long)]
+        path: String,
+    },
     ProcessDetails {
         #[arg(long)]
         pid: u32,
@@ -9510,6 +9516,45 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "note": "read-only plan; execution is not exposed until guided recovery and scan selection are complete"
                 }))?
             );
+        }
+        Command::Hunter {
+            command: HunterCommand::ResolveShortcut { path },
+        } => {
+            let resolved = wcleaner_windows::resolve_shortcut_link(&path)
+                .map_err(|error| target_invalid(format!("shortcut resolution failed: {error}")))?;
+            // Match the resolved target against inventory install locations
+            // using the same conservative longest-location ordering as hunter
+            // window matching; an unmatched target is a safe unresolved state,
+            // never a guess by name.
+            let inventory = wcleaner_windows::discover_desktop_installs()?;
+            let target_lower = resolved.target_path.to_lowercase().replace('/', "\\");
+            let mut matches: Vec<&wcleaner_core::InstallEntry> = inventory
+                .iter()
+                .filter(|entry| {
+                    entry.install_location.as_deref().is_some_and(|location| {
+                        let loc = location.to_lowercase().replace('/', "\\");
+                        let loc = loc.trim_end_matches('\\');
+                        target_lower.starts_with(loc) && target_lower[loc.len()..].starts_with('\\')
+                    })
+                })
+                .collect();
+            matches.sort_by_key(|entry| {
+                std::cmp::Reverse(entry.install_location.as_deref().map(str::len).unwrap_or(0))
+            });
+            matches.dedup_by_key(|entry| entry.stable_id.clone());
+            let best = matches.first();
+            print_operation_output(&serde_json::json!({
+                "shortcut": path,
+                "resolved": resolved,
+                "inventory_match": best.map(|entry| serde_json::json!({
+                    "stable_id": entry.stable_id,
+                    "display_name": entry.display_name,
+                    "install_location": entry.install_location,
+                })),
+                "ambiguous_candidates": matches.len().saturating_sub(1),
+                "resolution_state": if best.is_some() { "matched" } else { "unresolved" },
+                "note": "identity derives only from the resolved target path; shortcut display names are never used for matching",
+            }))?;
         }
         Command::Hunter {
             command: HunterCommand::Windows,
