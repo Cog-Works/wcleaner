@@ -7149,7 +7149,41 @@ pub fn is_windows_server() -> bool {
         .unwrap_or(false)
 }
 
+fn native_machine_type() -> Option<u16> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    type IsWow64Process2 = unsafe extern "system" fn(
+        windows_sys::Win32::Foundation::HANDLE,
+        *mut u16,
+        *mut u16,
+    ) -> i32;
+    // SAFETY: kernel32 stays loaded. The optional export has the documented
+    // IsWow64Process2 ABI and both output pointers remain valid for the call.
+    unsafe {
+        let kernel = GetModuleHandleW(windows_sys::w!("kernel32.dll"));
+        if kernel.is_null() {
+            return None;
+        }
+        let function = GetProcAddress(kernel, windows_sys::s!("IsWow64Process2"))?;
+        let query: IsWow64Process2 = std::mem::transmute(function);
+        let mut process = 0;
+        let mut native = 0;
+        (query(GetCurrentProcess(), &mut process, &mut native) != 0).then_some(native)
+    }
+}
+
 fn windows_os_architecture() -> String {
+    // GetNativeSystemInfo can report AMD64 to an emulated x64 process.
+    if let Some(machine) = native_machine_type() {
+        return match machine {
+            0xaa64 => "arm64".into(),
+            0x8664 => "x86_64".into(),
+            0x014c => "x86".into(),
+            0x01c4 => "arm".into(),
+            other => format!("unknown-{other}"),
+        };
+    }
+
     use windows::Win32::System::SystemInformation::{
         GetNativeSystemInfo, PROCESSOR_ARCHITECTURE_AMD64, PROCESSOR_ARCHITECTURE_ARM,
         PROCESSOR_ARCHITECTURE_ARM64, PROCESSOR_ARCHITECTURE_INTEL, SYSTEM_INFO,
