@@ -1815,6 +1815,24 @@ pub fn assess_candidate(
 /// reviewer approves. Shared by the CLI forced-cleanup workflow and the
 /// picker's journaled forced removal so a target set changed after review
 /// can never execute under the original approval.
+/// Short human-meaningful identity of one cleanup target for operator
+/// review: the concrete path or key the mutation would touch.
+pub fn cleanup_target_identity(target: &CleanupTarget) -> String {
+    match target {
+        CleanupTarget::ReviewedLeftover { source, .. } => format!("leftover: {source:?}"),
+        CleanupTarget::RegistryKey { path, .. } => format!("registry key: {path}"),
+        CleanupTarget::RegistryValue {
+            key_path,
+            value_name,
+            ..
+        } => format!("registry value: {key_path}\\{value_name}"),
+        CleanupTarget::File { path } => format!("file: {path}"),
+        CleanupTarget::Directory { path } => format!("directory: {path}"),
+        CleanupTarget::StartupEntry { name, command, .. } => format!("startup {name}: {command}"),
+        other => format!("{other:?}"),
+    }
+}
+
 pub fn cleanup_target_set_fingerprint(targets: &[CleanupTarget]) -> String {
     let mut encoded = targets
         .iter()

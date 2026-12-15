@@ -1030,6 +1030,7 @@ pub(crate) fn forced_scan_targets(
 pub(crate) fn execute_journaled_forced_removal(
     entry: &InstallEntry,
     reviewed_fingerprint: &str,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<String, String> {
     let targets = forced_scan_targets(entry, None);
     let actual_fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&targets);
@@ -1088,7 +1089,11 @@ pub(crate) fn execute_journaled_forced_removal(
         &plan,
         &approval,
         &mut executor,
-        &mut || false,
+        &mut || {
+            cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        },
         now,
     )
     .map_err(|error| error.to_string())?;
@@ -1096,6 +1101,12 @@ pub(crate) fn execute_journaled_forced_removal(
         return Err(format!(
             "forced removal incomplete: {} of {target_count} items failed; examine the operation journal",
             execution.failed_items
+        ));
+    }
+    if execution.cancelled {
+        return Err(format!(
+            "forced removal cancelled between items: {} of {target_count} completed before the stop; the journal records exactly which",
+            execution.completed_items
         ));
     }
     Ok(format!(

@@ -221,7 +221,7 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 format!("Scanning {label} in background — F cancels")
             }
             PickerState::Executing { label } => {
-                format!("Removing remnants of {label} — journaled, please wait")
+                format!("Removing remnants of {label} — journaled; F cancels between items")
             }
             PickerState::ActionOutcome { text } => text,
             PickerState::Unresolved { reason } => format!("Unresolved: {reason}"),
@@ -462,7 +462,7 @@ fn perform_action(
             // scan completes uncancelled.
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             *scan_cancel.borrow_mut() = Some(cancel.clone());
-            let outcome: SharedOutcome<(usize, String)> =
+            let outcome: SharedOutcome<(usize, String, Vec<String>)> =
                 std::sync::Arc::new(std::sync::Mutex::new(None));
             let outcome_worker = outcome.clone();
             let id_worker = id.clone();
@@ -477,7 +477,14 @@ fn perform_action(
                             return Err("cancelled".to_string());
                         }
                         let fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&targets);
-                        Ok((targets.len(), fingerprint))
+                        // Concrete bounded identities for operator review: the
+                        // first few exact targets plus the total count.
+                        let sample = targets
+                            .iter()
+                            .take(4)
+                            .map(wcleaner_core::cleanup_target_identity)
+                            .collect::<Vec<_>>();
+                        Ok((targets.len(), fingerprint, sample))
                     })
                     .unwrap_or_else(|| Err("install entry vanished".to_string()));
                 *outcome_worker.lock().unwrap() = Some(result);
@@ -498,9 +505,11 @@ fn perform_action(
                     let result = outcome_poll.lock().unwrap().clone();
                     if let Some(result) = result {
                         match result {
-                            Ok((count, fingerprint)) => {
-                                let detail =
-                                    format!("{count} approved targets fingerprint {fingerprint}");
+                            Ok((count, fingerprint, sample)) => {
+                                let detail = format!(
+                                    "{count} approved targets fingerprint {fingerprint}; first targets: {}",
+                                    sample.join(" | ")
+                                );
                                 log_action("forced_targets", &detail);
                                 log_action(
                                     "forced_scan_readonly",
@@ -531,6 +540,19 @@ fn perform_action(
             log_action("forced_scan_started", &loc);
             state.set(PickerState::Scanning { label: loc.clone() });
         }
+        ("forced", PickerState::Executing { .. }) => {
+            // Controlled interruption: cancellation is cooperative between
+            // journaled items — the engine stops before the next mutation
+            // and the journal honestly records completed versus remaining.
+            if let Some(flag) = scan_cancel.borrow().as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            scan_cancel.borrow_mut().take();
+            log_action(
+                "forced_execution_cancel_requested",
+                "user pressed F during execution",
+            );
+        }
         ("forced", PickerState::Scanning { .. }) => {
             // Cancel the in-flight scan: the scan threads observe the flag
             // between entries and the outcome is discarded — never a mutation.
@@ -558,6 +580,8 @@ fn perform_action(
             let outcome: SharedOutcome<String> = std::sync::Arc::new(std::sync::Mutex::new(None));
             let outcome_worker = outcome.clone();
             let fingerprint_worker = target_fingerprint.clone();
+            let exec_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            *scan_cancel.borrow_mut() = Some(exec_cancel.clone());
             std::thread::spawn(move || {
                 let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
                 let entry = entries
@@ -565,9 +589,11 @@ fn perform_action(
                     .find(|entry| entry.stable_id == stable_id)
                     .cloned();
                 let result = match entry {
-                    Some(entry) => {
-                        crate::execute_journaled_forced_removal(&entry, &fingerprint_worker)
-                    }
+                    Some(entry) => crate::execute_journaled_forced_removal(
+                        &entry,
+                        &fingerprint_worker,
+                        Some(exec_cancel),
+                    ),
                     None => Err("Stale: install entry vanished — refused".into()),
                 };
                 *outcome_worker.lock().unwrap() = Some(result);
@@ -778,18 +804,52 @@ fn perform_action(
                         text: "Stale: inventory entry no longer exists — refused".into(),
                     });
                 }
-                Some(entry) => match crate::execute_vendor_uninstall_entry(&entry) {
-                    Ok(message) => {
-                        log_action("uninstall_completed", &stable_id);
-                        state.set(PickerState::ActionOutcome { text: message });
-                    }
-                    Err(error) => {
-                        log_action("uninstall_failed", &format!("{stable_id}: {error}"));
-                        state.set(PickerState::ActionOutcome {
-                            text: format!("Uninstall failed: {error}"),
-                        });
-                    }
-                },
+                Some(entry) => {
+                    // The vendor uninstaller can run for minutes: execution
+                    // happens off the UI thread exactly like forced removal,
+                    // with the outcome applied when the worker finishes.
+                    let display_name = entry.display_name.clone();
+                    let outcome: SharedOutcome<String> =
+                        std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let outcome_worker = outcome.clone();
+                    std::thread::spawn(move || {
+                        let result = crate::execute_vendor_uninstall_entry(&entry);
+                        *outcome_worker.lock().unwrap() = Some(result);
+                    });
+                    let state_poll = state.clone();
+                    let outcome_poll = outcome.clone();
+                    tasks.spawn(async move {
+                        loop {
+                            zgx::timer::sleep(Duration::from_millis(150)).await;
+                            if !matches!(
+                                state_poll.with_untracked(Clone::clone),
+                                PickerState::Executing { .. }
+                            ) {
+                                return;
+                            }
+                            let result = outcome_poll.lock().unwrap().clone();
+                            if let Some(result) = result {
+                                match result {
+                                    Ok(message) => {
+                                        log_action("uninstall_completed", &message);
+                                        state_poll
+                                            .set(PickerState::ActionOutcome { text: message });
+                                    }
+                                    Err(error) => {
+                                        log_action("uninstall_failed", &error);
+                                        state_poll.set(PickerState::ActionOutcome {
+                                            text: format!("Uninstall failed: {error}"),
+                                        });
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    });
+                    state.set(PickerState::Executing {
+                        label: format!("vendor uninstall of {display_name}"),
+                    });
+                }
             }
         }
         _ => {}
