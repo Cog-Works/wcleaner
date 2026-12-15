@@ -216,26 +216,70 @@ fn write_monitored_capture_bundle(
 /// untrusted evidence.
 pub const CAPTURE_CONTROL_FILE_NAME: &str = "capture-control.request";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CaptureControlOutcome {
+    None,
+    Applied,
+    Cancelled,
+}
+
 fn process_capture_control_request(
     artifact_root: &std::path::Path,
     session: &mut CaptureSession,
-) -> Result<bool, CaptureError> {
+) -> Result<CaptureControlOutcome, CaptureError> {
     let path = artifact_root.join(CAPTURE_CONTROL_FILE_NAME);
     if !path.exists() {
-        return Ok(false);
+        return Ok(CaptureControlOutcome::None);
     }
     let request = std::fs::read_to_string(&path)?;
-    // Consume exactly one request before acting on it. A failing pause/resume
+    // Consume exactly one request before acting on it. A failing pause/resume/cancel
     // must fail the capture honestly rather than being retried into repeated
     // lifecycle mutations.
     let _ = std::fs::remove_file(&path);
     match request.trim() {
-        "pause" => session.pause().map(|_| true),
-        "resume" => session.resume().map(|_| true),
+        "pause" => session.pause().map(|_| CaptureControlOutcome::Applied),
+        "resume" => session.resume().map(|_| CaptureControlOutcome::Applied),
+        "cancel" => {
+            session.cancel_from_control_request()?;
+            Ok(CaptureControlOutcome::Cancelled)
+        }
         _ => Err(CaptureError::InvalidInput(
-            "capture control request is malformed; expected exactly pause or resume".into(),
+            "capture control request is malformed; expected exactly pause, resume, or cancel"
+                .into(),
         )),
     }
+}
+
+fn terminate_installer_process_tree(installer_pid: u32) -> Result<(), CaptureError> {
+    let output = std::process::Command::new("taskkill")
+        .args(["/PID", &installer_pid.to_string(), "/T", "/F"])
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if stderr.is_empty() { stdout } else { stderr };
+    // The installer may already have exited naturally before a post-install
+    // cancellation is consumed. That is not a cancellation failure: the kernel
+    // capture has already stopped and no further installer writes can occur in
+    // that process.
+    if output.status.code() == Some(128)
+        || detail.contains("not found")
+        || detail.contains("no running instance")
+    {
+        return Ok(());
+    }
+    Err(CaptureError::InvalidInput(format!(
+        "capture cancellation stopped kernel tracing but could not terminate the monitored installer process tree: {detail}"
+    )))
+}
+
+fn capture_cancelled_error() -> CaptureError {
+    CaptureError::Cancelled(
+        "operator requested cancellation; kernel capture was stopped, the monitored installer process tree was terminated where still running, partial artifacts were preserved, and no successful trace archive was produced"
+            .into(),
+    )
 }
 
 pub fn capture_monitored_installer(
@@ -277,7 +321,12 @@ pub fn capture_monitored_installer(
     let mut installer_exit_code = None;
     let mut installer_exit_time = None::<std::time::Instant>;
     loop {
-        process_capture_control_request(&request.artifact_root, &mut session)?;
+        if process_capture_control_request(&request.artifact_root, &mut session)?
+            == CaptureControlOutcome::Cancelled
+        {
+            terminate_installer_process_tree(installer_pid)?;
+            return Err(capture_cancelled_error());
+        }
         if installer_exit_code.is_none() {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -300,7 +349,12 @@ pub fn capture_monitored_installer(
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let installer_exit_code = installer_exit_code.flatten();
-    process_capture_control_request(&request.artifact_root, &mut session)?;
+    if process_capture_control_request(&request.artifact_root, &mut session)?
+        == CaptureControlOutcome::Cancelled
+    {
+        terminate_installer_process_tree(installer_pid)?;
+        return Err(capture_cancelled_error());
+    }
     let recording = session.stop_and_parse()?;
 
     let registry_root = if request.broad_capture {

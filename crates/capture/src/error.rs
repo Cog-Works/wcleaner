@@ -10,6 +10,8 @@ pub enum CaptureError {
     Command { command: String, stderr: String },
     #[error("capture resource limit exceeded: {0}")]
     ResourceLimit(String),
+    #[error("capture cancelled: {0}")]
+    Cancelled(String),
     #[error("capture XML could not be parsed: {0}")]
     Xml(String),
     #[error(transparent)]

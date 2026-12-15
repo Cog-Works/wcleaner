@@ -187,7 +187,7 @@ impl CaptureSession {
         self.paused = false;
     }
 
-    pub fn cancel(mut self) -> Result<(), CaptureError> {
+    fn cancel_in_place(&mut self) -> Result<(), CaptureError> {
         if let Some(watchdog) = self.resource_watchdog.take() {
             watchdog.finish();
         }
@@ -212,6 +212,14 @@ impl CaptureSession {
             ));
         }
         stop_result
+    }
+
+    pub fn cancel(mut self) -> Result<(), CaptureError> {
+        self.cancel_in_place()
+    }
+
+    pub(crate) fn cancel_from_control_request(&mut self) -> Result<(), CaptureError> {
+        self.cancel_in_place()
     }
 
     pub fn stop_and_parse(mut self) -> Result<CaptureRecording, CaptureError> {

@@ -463,9 +463,16 @@ Conversion honesty rules:
 - `--artifact-root` chooses the capture artifact directory. While a capture is
   running, `trace pause-capture --artifact-root <dir>` and
   `trace resume-capture --artifact-root <dir>` write exactly one durable
-  pause/resume request after validating the active/paused session state. The
-  capture owner consumes the request so ETL segment accounting remains exact;
-  a second pending request fails instead of overwriting the first.
+  pause/resume request after validating the active/paused session state.
+  `trace cancel-capture --artifact-root <dir>` accepts either active or paused
+  state, stops kernel capture, terminates the monitored installer process tree
+  where still running, and exits through the machine-readable cancelled class
+  rather than producing a successful trace archive. The capture owner consumes
+  one request at a time so ETL segment accounting and cancellation state remain
+  exact; a second pending request fails instead of overwriting the first.
+  Cancellation is not rollback: mutations already completed remain operator
+  recovery evidence, and brokers/services outside the monitored process tree
+  are outside the termination guarantee.
 - Installer arguments are trailing positional arguments. Put `--installer`
   last; values after it are passed directly to the installer argv without a
   shell, including hyphen-prefixed installer flags.

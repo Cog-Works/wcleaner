@@ -115,6 +115,48 @@ fn capture_control_refuses_missing_or_wrong_state_before_writing() {
 }
 
 #[test]
+fn capture_cancel_request_is_written_for_active_or_paused_states_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("artifacts");
+    std::fs::create_dir(&root).unwrap();
+
+    for status in ["active", "paused"] {
+        write_state(&root, status);
+        let output = cli_output(&[
+            "trace",
+            "cancel-capture",
+            "--artifact-root",
+            &root.display().to_string(),
+        ]);
+        assert!(
+            output.status.success(),
+            "cancel from {status} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("capture-control.request")).unwrap(),
+            "cancel"
+        );
+        std::fs::remove_file(root.join("capture-control.request")).unwrap();
+    }
+
+    write_state(&root, "finalized");
+    let finalized = cli_output(&[
+        "trace",
+        "cancel-capture",
+        "--artifact-root",
+        &root.display().to_string(),
+    ]);
+    assert!(!finalized.status.success());
+    let stderr: serde_json::Value = serde_json::from_slice(&finalized.stderr).unwrap();
+    assert_eq!(stderr["error"]["exit_code"].as_u64(), Some(5));
+    assert!(
+        !root.join("capture-control.request").exists(),
+        "terminal-state cancellation wrote a control file"
+    );
+}
+
+#[test]
 fn post_install_capture_window_is_bounded_and_broad_capture_is_accepted() {
     let broad = cli_output(&[
         "trace",

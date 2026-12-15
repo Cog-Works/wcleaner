@@ -2231,6 +2231,12 @@ enum TraceCommand {
         #[arg(long)]
         artifact_root: PathBuf,
     },
+    /// Request a running or paused monitored capture in this artifact root to cancel.
+    /// Cancellation stops kernel capture honestly; it never produces a successful trace archive.
+    CancelCapture {
+        #[arg(long)]
+        artifact_root: PathBuf,
+    },
     /// Convenience monitored-installer capture: broad process-tree capture,
     /// portable scope filtering, and a generated collision-resistant log id.
     MonitorInstaller {
@@ -2241,7 +2247,7 @@ enum TraceCommand {
         /// Override the display name. Defaults to the installer file name.
         #[arg(long)]
         display_name: Option<String>,
-        /// Use an explicit artifact root so pause-capture/resume-capture can target this run.
+        /// Use an explicit artifact root so pause/resume/cancel capture controls can target this run.
         #[arg(long)]
         artifact_root: Option<PathBuf>,
         #[arg(long)]
@@ -2272,7 +2278,7 @@ enum TraceCommand {
         log_id: String,
         #[arg(long)]
         display_name: String,
-        /// Use an explicit artifact root so pause-capture/resume-capture can target this run.
+        /// Use an explicit artifact root so pause/resume/cancel capture controls can target this run.
         #[arg(long)]
         artifact_root: Option<PathBuf>,
         /// Keep capture active this many seconds after installer exit for a first application launch (maximum 3600).
@@ -8417,12 +8423,17 @@ fn write_capture_control_request(
             state.schema_version
         )));
     }
-    let expected = match action {
-        "pause" => wcleaner_capture::CaptureSessionStatus::Active,
-        "resume" => wcleaner_capture::CaptureSessionStatus::Paused,
+    let valid_state = match action {
+        "pause" => state.status == wcleaner_capture::CaptureSessionStatus::Active,
+        "resume" => state.status == wcleaner_capture::CaptureSessionStatus::Paused,
+        "cancel" => matches!(
+            state.status,
+            wcleaner_capture::CaptureSessionStatus::Active
+                | wcleaner_capture::CaptureSessionStatus::Paused
+        ),
         _ => return Err(target_invalid("unsupported capture control action")),
     };
-    if state.status != expected {
+    if !valid_state {
         return Err(blocked_by_state(format!(
             "cannot {action} capture while session state is {:?}",
             state.status
@@ -8442,7 +8453,7 @@ fn write_capture_control_request(
         "artifact_root": artifact_root,
         "session_name": state.session_name,
         "asynchronous": true,
-        "note": "the capture owner polls this durable request while the installer runs; pause/resume is applied by that owner so ETL segment accounting remains exact",
+        "note": "the capture owner polls this durable request while the installer runs; pause/resume/cancel is applied by that owner so ETL segment accounting and cancellation state remain exact",
     }))?;
     Ok(())
 }
@@ -8515,6 +8526,12 @@ fn execute_worker_monitored_capture(
             .get("detail")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("elevated monitored capture failed without detail");
+        if detail.contains("capture cancelled:") {
+            return Err(operation_cancelled(format!(
+                "elevated monitored capture cancelled before successful completion; partial artifacts may remain in {}: {detail}",
+                spec.artifact_root
+            )));
+        }
         return Err(blocked_by_state(format!(
             "elevated monitored capture failed; artifacts may remain in {}: {detail}",
             spec.artifact_root
@@ -8716,10 +8733,17 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             post_install_capture_seconds,
         };
         wcleaner_capture::capture_monitored_installer(&capture_request).map_err(|error| {
-            blocked_by_state(format!(
-                "capture failed (journal stays interrupted for inspection if artifacts exist in {}): {error}",
-                artifact_root.display()
-            ))
+            if matches!(error, wcleaner_capture::CaptureError::Cancelled(_)) {
+                operation_cancelled(format!(
+                    "capture cancelled before successful completion; partial artifacts may remain in {} for inspection: {error}",
+                    artifact_root.display()
+                ))
+            } else {
+                blocked_by_state(format!(
+                    "capture failed (journal stays interrupted for inspection if artifacts exist in {}): {error}",
+                    artifact_root.display()
+                ))
+            }
         })?
     };
 
@@ -13821,6 +13845,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command: TraceCommand::ResumeCapture { artifact_root },
         } => {
             write_capture_control_request(&artifact_root, "resume")?;
+        }
+        Command::Trace {
+            command: TraceCommand::CancelCapture { artifact_root },
+        } => {
+            write_capture_control_request(&artifact_root, "cancel")?;
         }
         Command::Trace {
             command:
