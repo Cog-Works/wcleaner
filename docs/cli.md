@@ -245,6 +245,10 @@ file, then removing it. Safeguards and honest semantics:
 - A configurable minimum free-space margin (default 1024 MiB) is never
   crossed; the run refuses to start unless free space exceeds twice the
   margin. `--confirm-irreversible` is required (exit 3 otherwise).
+- A kernel-named mutex keyed to the normalized volume root admits only one
+  live wipe per volume across processes/sessions; concurrent runs are refused
+  before workspace recovery or mutation, and crash/power-loss release is exact
+  without stale lock-file ownership guessing.
 - Cancellation stops between chunks and the fill file is always removed —
   including error and cancellation paths (exit 6). Fill files abandoned by
   hard interruption are recovered on the next invocation (only files matching

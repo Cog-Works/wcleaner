@@ -2602,7 +2602,7 @@ pub enum SecureErasureTargetError {
 }
 
 fn normalized_drive_root(drive_root: &str) -> Result<String, String> {
-    let normalized = drive_root.trim().trim_end_matches('\\');
+    let normalized = drive_root.trim_end_matches('\\').to_ascii_lowercase();
     if normalized.len() != 2
         || !normalized.ends_with(':')
         || !normalized
@@ -2996,6 +2996,14 @@ pub struct FreeSpaceWipeOptions {
     pub allow_removable: bool,
 }
 
+fn free_space_wipe_mutex_name(drive_root: &str) -> String {
+    let normalized = drive_root.trim_end_matches('\\').to_ascii_lowercase();
+    format!(
+        "Global\\WCleanerFreeSpaceWipe-{}",
+        wcleaner_core::stable_hex_digest(normalized.as_bytes())
+    )
+}
+
 pub fn wipe_free_space_volume(
     options: &FreeSpaceWipeOptions,
     emit_progress: &mut dyn FnMut(serde_json::Value),
@@ -3026,6 +3034,21 @@ pub fn wipe_free_space_volume(
             info.free_bytes, options.min_free_bytes
         ));
     }
+    // Concurrent wipes on one volume each assume they own the full free-space
+    // margin, so together they can overfill the volume or delete one another's
+    // active fill files during stale-workspace recovery. The kernel object is
+    // process-liveness exact and disappears after crash or power loss without
+    // stale lock-file recovery ambiguity.
+    let mutex_name = free_space_wipe_mutex_name(&info.drive_root);
+    let _volume_wipe_mutex = match RecoveryMutex::try_acquire(&mutex_name)? {
+        Some(mutex) => mutex,
+        None => {
+            return Err(format!(
+                "another live free-space wipe already owns volume {}",
+                info.drive_root
+            ));
+        }
+    };
     let wipe_dir =
         std::path::PathBuf::from(format!("{}\\", info.drive_root)).join("WCleanerWipeTemp");
     std::fs::create_dir_all(&wipe_dir).map_err(|error| {
@@ -3263,6 +3286,14 @@ fn shortcut_creation_rejects_missing_target_and_bad_names() {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn free_space_wipe_volume_mutex_is_exclusive_and_released() {
+        let name = free_space_wipe_mutex_name("WCTEST0:");
+        let first = RecoveryMutex::try_acquire(&name).unwrap().unwrap();
+        assert!(RecoveryMutex::try_acquire(&name).unwrap().is_none());
+        drop(first);
+        assert!(RecoveryMutex::try_acquire(&name).unwrap().is_some());
+    }
     use super::*;
 
     #[test]
