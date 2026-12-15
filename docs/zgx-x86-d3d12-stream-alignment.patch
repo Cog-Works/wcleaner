@@ -1,0 +1,16 @@
+diff --git a/vendor/wgpu-hal/src/dx12/pipeline_desc.rs b/vendor/wgpu-hal/src/dx12/pipeline_desc.rs
+index 9fcf5661e..0abc75ee6 100644
+--- a/vendor/wgpu-hal/src/dx12/pipeline_desc.rs
++++ b/vendor/wgpu-hal/src/dx12/pipeline_desc.rs
+@@ -131,8 +131,9 @@ impl<'a> RenderPipelineStateStream<'a> {
+ 
+     /// Adds a subobject to the pipeline state stream.
+     fn add_object<T: RenderPipelineStreamObject>(&mut self, object: T) {
+-        // Ensure 8-byte alignment for the subobject start.
+-        self.align_to(8);
++        // Subobject alignment follows the host C ABI pointer alignment. This is
++        // 8 bytes on x64, but 4 bytes on 32-bit Windows targets.
++        self.align_to(align_of::<*const c_void>());
+ 
+         // Append the type tag (u32)
+         let tag: u32 = T::SUBOBJECT_TYPE.0 as u32;
