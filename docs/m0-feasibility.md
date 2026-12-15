@@ -18,7 +18,7 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build and x64-host smoke | Pass (compile/link plus WOW64 runtime smoke) | Rust 1.100.1 on Windows Server 2022 x64: x86 `cargo check` and `cargo build` pass for CLI/worker. `scripts/check_x86_wow64_smoke.ps1` verifies both outputs are I386 PE binaries, launches `wcleaner-cli.exe --help` successfully with exit 0, runs a read-only fixture-backed inventory-list workflow that emits the expected JSON entry, and confirms `wcleaner-elevated-worker.exe` reaches its argument validator with the expected usage error. `cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc` also passes under WOW64: 129 tests passed and one opt-in synthetic-process termination test remained ignored. Together these prove loader/entrypoint execution, core/domain behavior, Windows-adapter behavior, and basic CLI fixture processing under WOW64 on an x64 host; it is still not launch evidence on an actual 32-bit Windows OS. |
 | x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with two small upstream zgx patches; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
-| Win7 MSVC tier-3 targets | **Blocked toolchain** | `rustup target add x86_64-win7-windows-msvc` with pinned Rust 1.100.1 reports no prebuilt artifacts for the low-tier target. Win7 experiments require a deliberate `-Z build-std`/custom-toolchain investigation before any support claim. |
+| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop even passed the checked-tree harness when run on the current Server 2022 host. That is not Windows 7 runtime evidence: actual Win7 launch/API/graphics evidence is absent, and zgx's default D3D12 path cannot be assumed there because D3D12 is not a Windows 7 graphics platform. |
 | Legacy Windows 7/8/8.1 and Server matrix | Not yet measured | Requires resettable VM lab. No launch, runtime API, graphics, signing, or OS-SKU evidence exists yet. |
 
 
@@ -203,12 +203,55 @@ targets are blocked by its 64-bit-only script module, the vendored wgpu
 alignment repair needs upstream review and broader D3D12 coverage, and no
 actual 32-bit Windows OS launch/API/graphics/signing evidence exists.
 
+Follow-up evidence `2026-12-16.9`: Win7 custom-std compile/link feasibility
+is now measured. The pinned stable toolchain remains insufficient by itself:
+`cargo +1.100.1 ... -Zbuild-std` fails immediately because `-Z` is accepted
+only on nightly Cargo. The experiment therefore used `rustc 1.102.0-nightly
+(995a63205 2026-12-14)` / `cargo 1.102.0-nightly (7eba9fe95 2026-12-11)`
+with `rust-src`, only in temporary directories; the repository toolchain pin
+was not changed.
+
+- The nightly target spec for `x86_64-win7-windows-msvc` is still tier 3,
+  uses vendor `win7` with LLVM target `x86_64-pc-windows-msvc`, and declares
+  standard-library support for `core`, `alloc`, and `std`.
+- Minimal `-Zbuild-std` hello-world probes passed for both Win7 targets:
+  x86_64 in 12.69 s (PE machine `0x8664`, 580,096 bytes) and i686 in
+  14.55 s (PE machine `0x14c`, 537,600 bytes). Both outputs had PE OS
+  version 6.0 and console subsystem 3.
+- The complete wcleaner workspace then passed `cargo +nightly check
+  --workspace -Zbuild-std --target x86_64-win7-windows-msvc --locked` in
+  54.74 s, including zgx, zgx-desktop, wgpu, CLI, worker, and desktop.
+- `cargo +nightly build -p wcleaner-cli -p wcleaner-elevated-worker
+  -Zbuild-std --target x86_64-win7-windows-msvc --locked` passed in 33.95 s.
+  On the current Server 2022 x64 host, the resulting CLI launched `--help`
+  with exit 0 (913 stdout bytes) and the worker reached argument validation
+  with the expected usage error (exit 1, 78 stderr bytes).
+- `cargo +nightly build -p wcleaner-desktop -Zbuild-std --target
+  x86_64-win7-windows-msvc --locked` passed in 1m02s. The output was PE
+  machine `0x8664`, size 79,157,248 bytes. Run on the current Server 2022
+  host (not Windows 7), it passed the committed checked-tree keyboard/UIA/
+  painted-pixel harness: 9/9 transitions, 1120x720, 96.96% fixture
+  background, and 0.540% dark ink.
+
+Interpretation for WC-03: Win7 is no longer correct to describe as "no
+compile evidence possible". Compile and link are technically feasible with a
+nightly `-Zbuild-std` toolchain, and current-host smoke execution works.
+However this is still not a viable support claim or a small product change.
+Production use would require pinning/qualifying a nightly or custom Rust
+distribution and CI std build, then proving actual Windows 7 loader imports,
+runtime API availability, signing, installer behavior, graphics, and
+accessibility on resettable Win7 images. Graphics are a separate adapter
+problem because the default zgx GPU path is D3D12-centric and D3D12 is not a
+Windows 7 graphics platform; the experimental D3D11 path or another adapter
+would need real Win7 evidence. Compile-time success also does not prove that
+all statically imported or dynamically resolved APIs exist on Windows 7.
+
 ## Implications
 
 - Do not close WC-02 yet solely on the new rendering evidence: 10k-row virtual inventory and checked-tree keyboard rendering are now proven at 96 DPI, but the acceptance criterion still lacks Narrator-specific results and controlled OS-level 100–200%/mixed-DPI evidence.
 - Prefer a resettable Windows 10/11 client VM with a real or WARP-capable display stack for the next measurement. Record zgx renderer choice, DPI scale, frame times, memory, and whether Direct3D 12, experimental Direct3D 11, or zgx raster was required.
 - Keep the application architecture independent of renderer choice so a native adapter or zgx runtime fallback can be introduced without changing policy, inventory, recovery, or cleanup engines.
-- Do not mark x86 desktop or Win7 cells as parity. The x86 non-desktop binaries compile/link and now have WOW64 loader/entrypoint plus read-only fixture-inventory smoke evidence on an x64 host, but they still need launch and API-availability evidence on actual 32-bit Windows images. The x86 desktop prototype shows a feasible two-patch upstream repair and passing D3D12 WOW64 rendering evidence, but that prototype is not integrated, the vendored-wgpu stream-alignment repair needs upstream/broader validation, and actual 32-bit OS evidence is still missing; Win7 requires a custom std/toolchain investigation before even compile evidence is possible.
+- Do not mark x86 desktop or Win7 cells as parity. The x86 non-desktop binaries compile/link and now have WOW64 loader/entrypoint plus read-only fixture-inventory smoke evidence on an x64 host, but they still need launch and API-availability evidence on actual 32-bit Windows images. The x86 desktop prototype shows a feasible two-patch upstream repair and passing D3D12 WOW64 rendering evidence, but that prototype is not integrated, the vendored-wgpu stream-alignment repair needs upstream/broader validation, and actual 32-bit OS evidence is still missing. Win7 compile/link is now proven only as a nightly custom-std prototype; actual Win7 runtime/API/graphics/signing evidence and a production toolchain decision are still missing.
 
 ## Delivery-track estimate
 
