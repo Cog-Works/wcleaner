@@ -229,7 +229,7 @@ targeted because resolution only ever substitutes the current user.
 ## Free-space privacy wipe (WC-65 slice)
 
 `wipe free-space --drive C: --confirm-irreversible [--passes 1-3]
-[--max-fill-mb <cap>] [--min-free-mb <margin>] [--allow-removable]` overwrites
+[--max-fill-mb <cap>] [--min-free-mb <margin>] [--allow-removable] [--progress]` overwrites
 currently unallocated volume space by allocating and zero-filling a temporary
 file, then removing it. Safeguards and honest semantics:
 
@@ -246,6 +246,13 @@ file, then removing it. Safeguards and honest semantics:
   SSD/flash/copy-on-write/wear-leveled media; snapshots, shadow copies,
   backups, and journaling may retain copies; live files are never deleted —
   only unallocated space is overwritten.
+- `--progress` opts into newline-delimited JSON events on stdout:
+  `wipe_started`, `pass_started`, `pass_progress`, `pass_finished` or
+  `pass_failed`, and one final `result` event containing the normal result
+  object. The first chunk always emits progress and later progress is
+  throttled; `estimated_free_bytes` is an estimate because concurrent system
+  writes can change volume free space. Without `--progress`, stdout remains
+  the single final JSON document.
 
 Live evidence (Windows Server 2022 x64): earlier C: fixed-volume validation
 covered exit 3 without `--confirm-irreversible`, exit 4 for a nonexistent
@@ -259,13 +266,19 @@ in-flight fill file removed immediately; and a loopback mapped network drive
 was refused with exit 5 without creating the host workspace. Fill-file
 cleanup removed the temporary payload; one 4 KiB volume-free-space delta
 remained as filesystem metadata noise. Disposable virtual media, VHD files,
-network mappings, and mount state were removed after validation.
+network mappings, and mount state were removed after validation. A separate
+disposable expandable 3 GiB NTFS volume validated `--progress`: a 2 GiB
+capped pass emitted ordered `wipe_started`, `pass_started`, two machine-parseable
+`pass_progress` events, `pass_finished`, and one final `result` event with
+exactly 2,147,483,648 bytes written; Ctrl-Break emitted progress plus a
+cancelled `pass_finished` and `result`, exited 6, and left no workspace/fill
+files. The same fixture proved default stdout remains one final JSON object
+when `--progress` is absent.
 
-Remaining WC-65 boundaries: there is no streaming progress surface or
-journaled elevated-worker operation yet; physical removable media, SSD/TRIM,
-shadow-copy/snapshot interaction, true full-volume margin behavior, and hard
-power loss remain unvalidated; and overwriting unallocated space is not an
-absolute erasure claim.
+Remaining WC-65 boundaries: there is no journaled elevated-worker operation
+yet; physical removable media, SSD/TRIM, shadow-copy/snapshot interaction,
+true full-volume margin behavior, and hard power loss remain unvalidated; and
+overwriting unallocated space is not an absolute erasure claim.
 
 ## Trace library management
 

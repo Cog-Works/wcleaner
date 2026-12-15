@@ -2027,6 +2027,9 @@ enum WipeCommand {
         min_free_mb: u64,
         #[arg(long)]
         allow_removable: bool,
+        /// Stream newline-delimited JSON progress events instead of only the final JSON document.
+        #[arg(long)]
+        progress: bool,
     },
 }
 
@@ -4174,6 +4177,20 @@ fn cli_cancellation_token() -> anyhow::Result<std::sync::Arc<std::sync::atomic::
         .map_err(|_| anyhow::anyhow!("cancellation token registry is poisoned"))?
         .push(Arc::downgrade(&token));
     Ok(token)
+}
+
+fn emit_cli_stream_event(enabled: bool, event: &serde_json::Value) {
+    if !enabled {
+        return;
+    }
+    let Ok(line) = serde_json::to_string(event) else {
+        return;
+    };
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    if writeln!(stdout, "{line}").is_ok() {
+        let _ = stdout.flush();
+    }
 }
 
 fn cli_error_class(code: u8) -> &'static str {
@@ -13500,6 +13517,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     max_fill_mb,
                     min_free_mb,
                     allow_removable,
+                    progress,
                 },
         } => {
             if !confirm_irreversible {
@@ -13553,12 +13571,34 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let cancel = cli_cancellation_token()?;
             let chunk = vec![0u8; 8 * 1024 * 1024];
             let started = std::time::Instant::now();
+            emit_cli_stream_event(
+                progress,
+                &serde_json::json!({
+                    "type": "wipe_started",
+                    "drive": info.drive_root,
+                    "drive_type": info.drive_type,
+                    "passes": passes,
+                    "free_bytes": info.free_bytes,
+                    "minimum_free_bytes": margin_bytes,
+                    "recovered_stale_bytes": recovered_bytes,
+                }),
+            );
             let mut pass_reports = Vec::new();
             let mut cancelled = false;
             'passes: for pass in 1..=passes {
                 let fill_path =
                     wipe_dir.join(format!("WipeFill-{}-{pass}.tmp", std::process::id()));
+                emit_cli_stream_event(
+                    progress,
+                    &serde_json::json!({
+                        "type": "pass_started",
+                        "drive": info.drive_root,
+                        "pass": pass,
+                        "passes": passes,
+                    }),
+                );
                 let mut written = 0u64;
+                let mut last_progress = std::time::Instant::now();
                 let outcome = (|| -> Result<String, String> {
                     let mut file = std::fs::File::create(&fill_path)
                         .map_err(|error| format!("cannot create fill file: {error}"))?;
@@ -13587,6 +13627,20 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         file.write_all(&chunk[..usize::try_from(write_len).unwrap_or(chunk.len())])
                             .map_err(|error| format!("write failed: {error}"))?;
                         written += write_len;
+                        if written == write_len || last_progress.elapsed().as_millis() >= 250 {
+                            emit_cli_stream_event(
+                                progress,
+                                &serde_json::json!({
+                                    "type": "pass_progress",
+                                    "drive": info.drive_root,
+                                    "pass": pass,
+                                    "passes": passes,
+                                    "written_bytes": written,
+                                    "estimated_free_bytes": current.free_bytes.saturating_sub(write_len),
+                                }),
+                            );
+                            last_progress = std::time::Instant::now();
+                        }
                     }
                 })();
                 // The fill file is always removed, including write-error and
@@ -13595,6 +13649,17 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 let _ = std::fs::remove_file(&fill_path);
                 match outcome {
                     Ok(reason) => {
+                        emit_cli_stream_event(
+                            progress,
+                            &serde_json::json!({
+                                "type": "pass_finished",
+                                "drive": info.drive_root,
+                                "pass": pass,
+                                "passes": passes,
+                                "written_bytes": written,
+                                "stop_reason": reason,
+                            }),
+                        );
                         pass_reports.push(serde_json::json!({
                             "pass": pass,
                             "written_bytes": written,
@@ -13602,6 +13667,17 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         }));
                     }
                     Err(error) if error == "cancelled" => {
+                        emit_cli_stream_event(
+                            progress,
+                            &serde_json::json!({
+                                "type": "pass_finished",
+                                "drive": info.drive_root,
+                                "pass": pass,
+                                "passes": passes,
+                                "written_bytes": written,
+                                "stop_reason": "cancelled",
+                            }),
+                        );
                         pass_reports.push(serde_json::json!({
                             "pass": pass,
                             "written_bytes": written,
@@ -13611,9 +13687,19 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         break 'passes;
                     }
                     Err(error) => {
+                        emit_cli_stream_event(
+                            progress,
+                            &serde_json::json!({
+                                "type": "pass_failed",
+                                "drive": info.drive_root,
+                                "pass": pass,
+                                "passes": passes,
+                                "written_bytes": written,
+                                "error": error,
+                            }),
+                        );
                         return Err(anyhow::anyhow!(format!(
-                            "pass {pass} failed after {} bytes; fill file was removed: {error}",
-                            pass_reports.len()
+                            "pass {pass} failed after {written} bytes; fill file was removed: {error}"
                         )));
                     }
                 }
@@ -13633,13 +13719,22 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "interrupted runs recover temporary space on the next invocation and immediately on cancellation"
                 ],
             });
-            if cancelled {
+            if progress {
+                emit_cli_stream_event(
+                    true,
+                    &serde_json::json!({
+                        "type": "result",
+                        "result": output,
+                    }),
+                );
+            } else {
                 println!("{}", serde_json::to_string_pretty(&output)?);
+            }
+            if cancelled {
                 return Err(operation_cancelled(
                     "free-space wipe cancelled; temporary fill space was recovered",
                 ));
             }
-            println!("{}", serde_json::to_string_pretty(&output)?);
         }
         Command::SecureDelete {
             path,
