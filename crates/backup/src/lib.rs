@@ -51,6 +51,10 @@ pub enum BackupError {
     InvalidVaultPath(String),
     #[error("restore selection matched no backup entries")]
     EmptySelection,
+    #[error("source changed since backup; deletion refused: {0}")]
+    SourceChangedSinceBackup(String),
+    #[error("recycle bin fallback refused: {0}")]
+    RecycleBin(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -180,6 +184,32 @@ pub trait SecurityMetadataIo {
     fn apply_security_descriptor(&self, path: &Path, sddl: &str) -> Result<(), String>;
 }
 
+/// Null-terminated UTF-16 path for direct Win32 file calls. Absolute drive and
+/// UNC paths get a verbatim prefix so these calls are not limited to MAX_PATH,
+/// matching how `std::fs` opens long paths.
+#[cfg(windows)]
+pub fn win32_path_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = absolute.as_os_str().encode_wide().collect::<Vec<u16>>();
+    let utf16 = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+    let mut wide = if text.starts_with(&utf16(r"\\?\")) || text.starts_with(&utf16(r"\\.\")) {
+        text
+    } else if text.starts_with(&utf16(r"\\")) {
+        let mut prefixed = utf16(r"\\?\UNC\");
+        prefixed.extend_from_slice(&text[2..]);
+        prefixed
+    } else if text.len() >= 3 && text[1] == u16::from(b':') && text[2] == u16::from(b'\\') {
+        let mut prefixed = utf16(r"\\?\");
+        prefixed.extend_from_slice(&text);
+        prefixed
+    } else {
+        text
+    };
+    wide.push(0);
+    wide
+}
+
 #[cfg(windows)]
 fn filetime_from_unix_parts(
     seconds: i64,
@@ -202,7 +232,6 @@ fn filetime_from_unix_parts(
 
 #[cfg(windows)]
 fn apply_creation_time(path: &Path, timestamps: &BackupTimestamps) -> Result<(), BackupError> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -215,11 +244,7 @@ fn apply_creation_time(path: &Path, timestamps: &BackupTimestamps) -> Result<(),
         return Ok(());
     };
     let creation = filetime_from_unix_parts(seconds, nanos)?;
-    let wide = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
+    let wide = win32_path_wide(path);
     // SAFETY: `wide` is null-terminated UTF-16. The handle requests only
     // attribute writes, uses backup semantics so directories can be opened,
     // and is closed exactly once before returning.
@@ -304,6 +329,7 @@ pub fn quarantine_path_with_security(
         security_io,
     )?;
     if source.try_exists()? {
+        ensure_source_matches_backup(source, &manifest)?;
         if manifest.original_is_directory {
             fs::remove_dir_all(source)?;
         } else {
@@ -311,6 +337,144 @@ pub fn quarantine_path_with_security(
         }
     }
     Ok(manifest)
+}
+
+/// Evidence that the shell moved an item into the Recycle Bin rather than
+/// destroying it. `info_path` is the `$I` record naming `original_path`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecycleBinReceipt {
+    pub original_path: String,
+    pub recycled_path: String,
+    pub info_path: String,
+    pub size_bytes: u64,
+}
+
+pub trait RecycleBinIo {
+    /// Move `path` into the Recycle Bin and return verified evidence, or fail
+    /// before mutation when the item would be destroyed instead of recycled.
+    fn recycle(&self, path: &Path) -> Result<RecycleBinReceipt, String>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+pub enum RecoverableRemoval {
+    Vault {
+        manifest: BackupManifest,
+    },
+    RecycleBin {
+        receipt: RecycleBinReceipt,
+        vault_refusal: String,
+    },
+}
+
+/// Remove an approved file or directory recoverably. The verified vault is
+/// always tried first. Only when the vault refuses because it cannot preserve
+/// the item's metadata (alternate streams, hard links) and has not touched the
+/// source is the item handed to the Recycle Bin, which moves it in place.
+pub struct RecoverableRemovalContext<'a> {
+    pub vault: &'a Path,
+    pub operation_id: &'a str,
+    pub now_epoch_seconds: u64,
+    pub disk_space_probe: &'a dyn DiskSpaceProbe,
+    pub security_io: Option<&'a dyn SecurityMetadataIo>,
+    pub recycle_bin: Option<&'a dyn RecycleBinIo>,
+}
+
+pub fn remove_recoverably(
+    source: &Path,
+    item_key_seed: &wcleaner_core::CleanupTarget,
+    context: RecoverableRemovalContext<'_>,
+) -> Result<RecoverableRemoval, BackupError> {
+    match quarantine_path_with_security(
+        source,
+        context.vault,
+        context.operation_id,
+        item_key_seed,
+        context.now_epoch_seconds,
+        context.disk_space_probe,
+        context.security_io,
+    ) {
+        Ok(manifest) => Ok(RecoverableRemoval::Vault { manifest }),
+        Err(BackupError::UnsupportedMetadata(vault_refusal)) => {
+            let Some(recycle_bin) = context.recycle_bin else {
+                return Err(BackupError::UnsupportedMetadata(vault_refusal));
+            };
+            // Same redirect rules as the vault: never hand a linked tree to the shell.
+            let size_bytes = measured_source_bytes(source)?;
+            let receipt = recycle_bin
+                .recycle(source)
+                .map_err(BackupError::RecycleBin)?;
+            if source.try_exists()? || receipt.size_bytes != size_bytes {
+                return Err(BackupError::RecycleBin(format!(
+                    "{} was not verifiably moved to the Recycle Bin",
+                    source.display()
+                )));
+            }
+            Ok(RecoverableRemoval::RecycleBin {
+                receipt,
+                vault_refusal,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_source_matches_backup(
+    source: &Path,
+    manifest: &BackupManifest,
+) -> Result<(), BackupError> {
+    let changed = |detail: String| {
+        BackupError::SourceChangedSinceBackup(format!("{}: {detail}", source.display()))
+    };
+    let metadata = fs::symlink_metadata(source)?;
+    if is_reparse_point(&metadata) {
+        return Err(BackupError::LinkNotSupported(source.display().to_string()));
+    }
+    if metadata.is_dir() != manifest.original_is_directory {
+        return Err(changed("item type changed".into()));
+    }
+    if !metadata.is_dir() {
+        let entry = manifest
+            .entries
+            .first()
+            .ok_or(BackupError::InvalidManifest)?;
+        if metadata.len() != entry.size_bytes || Some(hash_file(source)?) != entry.sha256 {
+            return Err(changed("content differs from the verified backup".into()));
+        }
+        return Ok(());
+    }
+    let mut expected = manifest
+        .entries
+        .iter()
+        .map(|entry| (entry.relative_path.as_str(), entry))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for item in WalkDir::new(source).follow_links(false) {
+        let item = item?;
+        if item.path() == source {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(item.path())?;
+        if is_reparse_point(&metadata) {
+            return Err(BackupError::LinkNotSupported(
+                item.path().display().to_string(),
+            ));
+        }
+        let relative = relative_backup_path(source, item.path())?;
+        let Some(entry) = expected.remove(relative.as_str()) else {
+            return Err(changed(format!("{relative} appeared after the backup")));
+        };
+        if entry.is_directory != metadata.is_dir() {
+            return Err(changed(format!("{relative} changed type")));
+        }
+        if !entry.is_directory
+            && (metadata.len() != entry.size_bytes || Some(hash_file(item.path())?) != entry.sha256)
+        {
+            return Err(changed(format!(
+                "{relative} differs from the verified backup"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn backup_path(
@@ -333,7 +497,7 @@ fn backup_path(
     }
 
     let source_meta = fs::symlink_metadata(source)?;
-    if source_meta.file_type().is_symlink() {
+    if is_reparse_point(&source_meta) {
         return Err(BackupError::LinkNotSupported(source.display().to_string()));
     }
     reject_overlapping_paths(source, vault)?;
@@ -347,7 +511,54 @@ fn backup_path(
         fs::remove_dir_all(&staging)?;
     }
     fs::create_dir_all(&staging)?;
+    let staged = stage_backup(StageRequest {
+        source,
+        source_meta: &source_meta,
+        staging: &staging,
+        backup_id,
+        operation_id,
+        item_key,
+        now_epoch_seconds,
+        security_io,
+    });
+    let manifest = match staged {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
 
+    if let Some(parent) = final_root.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&staging, &final_root)?;
+
+    Ok(manifest)
+}
+
+struct StageRequest<'a> {
+    source: &'a Path,
+    source_meta: &'a fs::Metadata,
+    staging: &'a Path,
+    backup_id: String,
+    operation_id: &'a str,
+    item_key: String,
+    now_epoch_seconds: u64,
+    security_io: Option<&'a dyn SecurityMetadataIo>,
+}
+
+fn stage_backup(request: StageRequest<'_>) -> Result<BackupManifest, BackupError> {
+    let StageRequest {
+        source,
+        source_meta,
+        staging,
+        backup_id,
+        operation_id,
+        item_key,
+        now_epoch_seconds,
+        security_io,
+    } = request;
     let root_security_descriptor_sddl = capture_security_descriptor(security_io, source)?;
     let root_timestamps = BackupTimestamps::from_metadata(&fs::symlink_metadata(source)?);
     let mut entries = Vec::new();
@@ -379,13 +590,7 @@ fn backup_path(
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
     fs::write(staging.join("manifest.json"), manifest_json)?;
-    verify_backup_entries(&staging, &manifest.entries)?;
-
-    if let Some(parent) = final_root.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::rename(&staging, &final_root)?;
-
+    verify_backup_entries(staging, &manifest.entries)?;
     Ok(manifest)
 }
 
@@ -916,7 +1121,7 @@ fn backup_root(vault: &Path, backup_id: &str) -> PathBuf {
 
 fn measured_source_bytes(source: &Path) -> Result<u64, BackupError> {
     let metadata = fs::symlink_metadata(source)?;
-    if metadata.file_type().is_symlink() {
+    if is_reparse_point(&metadata) {
         return Err(BackupError::LinkNotSupported(source.display().to_string()));
     }
     if metadata.is_file() {
@@ -926,7 +1131,7 @@ fn measured_source_bytes(source: &Path) -> Result<u64, BackupError> {
     for item in WalkDir::new(source).follow_links(false) {
         let item = item?;
         let metadata = fs::symlink_metadata(item.path())?;
-        if metadata.file_type().is_symlink() {
+        if is_reparse_point(&metadata) {
             return Err(BackupError::LinkNotSupported(
                 item.path().display().to_string(),
             ));
@@ -951,20 +1156,12 @@ fn copy_directory_verified(
             continue;
         }
         let metadata = fs::symlink_metadata(item.path())?;
-        if metadata.file_type().is_symlink() {
+        if is_reparse_point(&metadata) {
             return Err(BackupError::LinkNotSupported(
                 item.path().display().to_string(),
             ));
         }
-        let relative = item
-            .path()
-            .strip_prefix(source)
-            .map_err(|_| BackupError::UnsafeBackupPath)?
-            .iter()
-            .map(|part| part.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
-        validate_relative_path(&relative)?;
+        let relative = relative_backup_path(source, item.path())?;
         if metadata.is_dir() {
             fs::create_dir_all(destination.join(&relative))?;
             entries.push(BackupEntry {
@@ -991,17 +1188,12 @@ fn copy_directory_verified(
 
 #[cfg(windows)]
 fn reject_hard_linked_file(path: &Path) -> Result<(), BackupError> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
     };
-    let wide = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
+    let wide = win32_path_wide(path);
     // SAFETY: `wide` is null-terminated UTF-16. No access is requested; sharing
     // permits normal concurrent file use, and the returned handle is closed below.
     let handle = unsafe {
@@ -1045,17 +1237,12 @@ fn reject_hard_linked_file(_path: &Path) -> Result<(), BackupError> {
 
 #[cfg(windows)]
 fn reject_alternate_streams(path: &Path) -> Result<(), BackupError> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
         WIN32_FIND_STREAM_DATA,
     };
-    let wide = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
+    let wide = win32_path_wide(path);
     let mut data = WIN32_FIND_STREAM_DATA::default();
     // SAFETY: `wide` is null-terminated UTF-16 and `data` is writable for the call.
     let handle = unsafe {
@@ -1208,6 +1395,18 @@ fn validate_relative_path(path: &str) -> Result<(), BackupError> {
         return Err(BackupError::UnsafeBackupPath);
     }
     Ok(())
+}
+
+fn relative_backup_path(root: &Path, path: &Path) -> Result<String, BackupError> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| BackupError::UnsafeBackupPath)?
+        .iter()
+        .map(|part| part.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    validate_relative_path(&relative)?;
+    Ok(relative)
 }
 
 fn reject_overlapping_paths(source: &Path, vault: &Path) -> Result<(), BackupError> {
@@ -1679,11 +1878,18 @@ mod tests {
             &target(&source),
             11,
             &AllowSpaceProbe,
-        )
-        .unwrap();
-        assert_eq!(retried.backup_id, manifest.backup_id);
-        assert_eq!(retried.created_epoch_seconds, 10);
-        assert!(!source.exists());
+        );
+        assert!(matches!(
+            retried,
+            Err(BackupError::SourceChangedSinceBackup(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "partially mutated retry state"
+        );
+        let existing = verify_backup(&vault, &manifest.backup_id).unwrap();
+        assert_eq!(existing.created_epoch_seconds, 10);
+        fs::remove_file(&source).unwrap();
         restore_backup(&vault, &manifest.backup_id, None).unwrap();
         assert_eq!(fs::read_to_string(&source).unwrap(), "original fixture");
     }
