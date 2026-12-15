@@ -4862,7 +4862,17 @@ fn apply_staged_update(
     });
     let journal_path = update_journal_path();
     if let Some(parent) = journal_path.parent() {
-        std::fs::create_dir_all(parent).ok();
+        // The machine-scoped journal is security-sensitive state: a preplanted
+        // or rewritten journal steers rollback deletion and completion. The
+        // directory must be restricted to SYSTEM and administrators before the
+        // journal is trusted, exactly like the backup vault — creation is
+        // fail-open neither here nor in the vault because a permission failure
+        // means the journal cannot be trusted either way.
+        wcleaner_windows::ensure_protected_backup_vault(parent).map_err(|error| {
+            operational_trace_error(format!(
+                "update journal directory protection failed: {error}",
+            ))
+        })?;
     }
     atomic_write_file(&journal_path, &serde_json::to_string_pretty(&journal)?).map_err(
         |error| operational_trace_error(format!("update journal write failed: {error}")),
