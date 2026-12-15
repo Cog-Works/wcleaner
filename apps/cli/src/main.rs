@@ -5048,6 +5048,7 @@ fn manage_update_schedule(
     let mut settings = wcleaner_core::settings::load_settings();
     match action {
         "enable" => {
+            let previous_settings = settings.clone();
             let url = manifest
                 .ok_or_else(|| target_invalid("schedule enable requires --manifest https url"))?;
             if !url.starts_with("https://") {
@@ -5056,18 +5057,19 @@ fn manage_update_schedule(
             let thumbprint = signer_thumbprint.ok_or_else(|| {
                 target_invalid("schedule enable requires --signer-thumbprint (40 hex chars)")
             })?;
+            // The scheduled task runs `update run-scheduled` which reads the
+            // manifest URL and signer thumbprint from validated settings, so
+            // no user-controlled content ever reaches the task command line
+            // beyond the resolved exe path. Resolve it before changing the
+            // durable consent settings.
+            let exe = std::env::current_exe().map_err(|error| {
+                operational_trace_error(format!("current exe resolution failed: {error}"))
+            })?;
             settings.update_manifest_url = url.to_string();
             settings.update_signer_thumbprint = thumbprint.to_ascii_lowercase();
             settings.update_checks_enabled = true;
             wcleaner_core::settings::save_settings(&settings).map_err(|error| {
                 operational_trace_error(format!("settings save failed: {error}"))
-            })?;
-            // The scheduled task runs `update run-scheduled` which reads the
-            // manifest URL and signer thumbprint from validated settings, so
-            // no user-controlled content ever reaches the task command line
-            // beyond the resolved exe path.
-            let exe = std::env::current_exe().map_err(|error| {
-                operational_trace_error(format!("current exe resolution failed: {error}"))
             })?;
             let command_line = format!(
                 "{} update run-scheduled",
@@ -5089,9 +5091,24 @@ fn manage_update_schedule(
                     operational_trace_error(format!("schtasks launch failed: {error}"))
                 })?;
             if !output.status.success() {
+                let rollback_note = match wcleaner_core::settings::save_settings(&previous_settings)
+                {
+                    Ok(()) => "previous settings restored".to_string(),
+                    Err(error) => format!(
+                        "settings rollback failed: {error}; inspect update settings before relying on the consent state"
+                    ),
+                };
+                let detail = {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if stderr.trim().is_empty() {
+                        String::from_utf8_lossy(&output.stdout).to_string()
+                    } else {
+                        stderr.to_string()
+                    }
+                };
                 return Err(operational_trace_error(format!(
-                    "schtasks create failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
+                    "schtasks create failed: {}; {rollback_note}",
+                    detail.trim()
                 )));
             }
             Ok(serde_json::json!({

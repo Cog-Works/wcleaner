@@ -641,7 +641,9 @@ required:
   The executable path is quoted with the Windows command-line parsing contract
   so production installs beneath `C:\Program Files` are not split at the first
   space; regression coverage also pins quote and trailing-backslash escaping.
-  Checks are disabled by default; enabling is the explicit consent record.
+  Checks are disabled by default; enabling is the explicit consent record. If
+  task registration fails after settings were staged, the prior settings are
+  restored so a missing task is never represented as enabled consent.
 - Offline use is never affected: every failure is reported, never fatal.
 
 Live evidence (Windows Server 2022 x64): correct-key signed manifests verify
