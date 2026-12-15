@@ -231,6 +231,7 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                     "u" | "U" => Some("uninstall"),
                     "d" | "D" => Some("details"),
                     "s" | "S" => Some("search"),
+                    "f" | "F" => Some("forced"),
                     _ => None,
                 };
                 if let Some(action) = action {
@@ -268,6 +269,10 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 .child({
                     let state = state.clone();
                     action_button("search", move || perform_action(&state, "search"))
+                })
+                .child({
+                    let state = state.clone();
+                    action_button("forced scan", move || perform_action(&state, "forced"))
                 }),
         )
 }
@@ -373,6 +378,67 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
                     });
                 }
             }
+        }
+        (
+            "forced",
+            PickerState::Resolved {
+                stable_id: Some(id),
+                install_location: Some(loc),
+                ..
+            },
+        ) => {
+            // Read-only forced-removal analysis, never a mutation: count the
+            // remnants a forced scan would review (install tree entries plus
+            // the registry uninstall key) and hand off to the journaled
+            // review surface. There is deliberately no shell-out and no
+            // execution path here — forced removal mutates only through the
+            // reviewed engine workflow with explicit approval.
+            let mut remnants = 0_usize;
+            let mut errors = Vec::new();
+            let root = std::path::Path::new(&loc);
+            if root.is_dir() {
+                let mut stack = vec![root.to_path_buf()];
+                while let Some(dir) = stack.pop() {
+                    match std::fs::read_dir(&dir) {
+                        Ok(entries) => {
+                            for entry in entries.flatten().take(10_000) {
+                                remnants += 1;
+                                if remnants > 50_000 {
+                                    break;
+                                }
+                                if let Ok(meta) = entry.metadata()
+                                    && meta.is_dir()
+                                {
+                                    stack.push(entry.path());
+                                }
+                            }
+                        }
+                        Err(error) => errors.push(error.to_string()),
+                    }
+                }
+            }
+            let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
+            let entry = entries.iter().find(|entry| entry.stable_id == id);
+            let registry_note = match entry.and_then(|entry| entry.registry_key.as_deref()) {
+                Some(key) => format!("registry key {key} present"),
+                None => "no registry uninstall key".to_string(),
+            };
+            let detail = format!(
+                "{remnants} filesystem remnants under {loc}; {registry_note}; review and approve forced removal in the programs module"
+            );
+            log_action("forced_scan_readonly", &detail);
+            let text = if errors.is_empty() {
+                detail.clone()
+            } else {
+                format!("{detail} (partial: {} read errors)", errors.len())
+            };
+            state.set(PickerState::ActionOutcome { text });
+        }
+        ("forced", PickerState::Resolved { .. }) => {
+            log_action("forced_scan_unmatched", "no install location");
+            state.set(PickerState::ActionOutcome {
+                text: "Forced scan needs a resolved install location".into(),
+            });
         }
         (
             "search",
