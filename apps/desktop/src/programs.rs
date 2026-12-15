@@ -78,22 +78,22 @@ fn state_button(
         })
 }
 
-fn mode_name(mode: InventoryViewMode) -> &'static str {
+fn mode_name(mode: InventoryViewMode, language: &str) -> String {
     match mode {
-        InventoryViewMode::Details => "Details",
-        InventoryViewMode::List => "List",
-        InventoryViewMode::Icons => "Icons",
+        InventoryViewMode::Details => tr(language, "programs.details"),
+        InventoryViewMode::List => tr(language, "programs.mode-list"),
+        InventoryViewMode::Icons => tr(language, "programs.mode-icons"),
     }
 }
 
-fn group_mode_name(mode: InventoryGroupMode) -> &'static str {
+fn group_mode_name(mode: InventoryGroupMode, language: &str) -> String {
     match mode {
-        InventoryGroupMode::None => "No grouping",
-        InventoryGroupMode::NewInstalls => "New programs",
-        InventoryGroupMode::Publisher => "Publisher",
-        InventoryGroupMode::Type => "Type",
-        InventoryGroupMode::AccountScope => "Account scope",
-        InventoryGroupMode::Custom => "Custom groups",
+        InventoryGroupMode::None => tr(language, "programs.group-none"),
+        InventoryGroupMode::NewInstalls => tr(language, "programs.group-new"),
+        InventoryGroupMode::Publisher => tr(language, "programs.group-publisher"),
+        InventoryGroupMode::Type => tr(language, "programs.group-type"),
+        InventoryGroupMode::AccountScope => tr(language, "programs.group-scope"),
+        InventoryGroupMode::Custom => tr(language, "programs.group-custom"),
     }
 }
 
@@ -165,11 +165,32 @@ fn column_value(column: InventoryColumn, row: &InventoryRow) -> String {
     }
 }
 
+/// Desktop-localized column labels; the core `label()` stays English
+/// because CLI export formats depend on it.
+fn column_label(column: InventoryColumn, language: &str) -> String {
+    let key = match column {
+        InventoryColumn::Name => "column.name",
+        InventoryColumn::Size => "column.size",
+        InventoryColumn::Version => "column.version",
+        InventoryColumn::Type => "column.type",
+        InventoryColumn::InstallationDate => "column.installation-date",
+        InventoryColumn::Company => "column.company",
+        InventoryColumn::Comment => "programs.comment",
+        InventoryColumn::UninstallString => "column.uninstall-string",
+        InventoryColumn::RegistryKey => "column.registry-key",
+        InventoryColumn::Website => "programs.website",
+        InventoryColumn::AccountScope => "column.scope",
+        InventoryColumn::ProductId => "column.product-id",
+    };
+    tr(language, key)
+}
+
 fn sort_header_button(
     column: InventoryColumn,
     state: &InventoryViewState,
     view_state: Signal<InventoryViewState>,
     status: Signal<String>,
+    language: &str,
 ) -> View {
     let marker = if state.sort_column == column {
         match state.sort_direction {
@@ -180,7 +201,7 @@ fn sort_header_button(
         ""
     };
     state_button(
-        format!("{}{marker}", column.label()),
+        format!("{}{marker}", column_label(column, language)),
         view_state,
         status,
         move |state| {
@@ -259,6 +280,7 @@ fn uninstall_action(
     inventory_row: &InventoryRow,
     exec: Rc<DesktopExec>,
     armed_uninstall: Signal<Option<String>>,
+    language: &str,
 ) -> View {
     let entry = inventory_row.entry.clone();
     let stable_id = entry.stable_id.clone();
@@ -270,9 +292,9 @@ fn uninstall_action(
         .py(5.)
         .child(
             text(if armed_now {
-                "Confirm uninstall"
+                tr(language, "action.confirm-uninstall")
             } else {
-                "Uninstall"
+                tr(language, "action.uninstall")
             })
             .text_size(scaled_font(13.)),
         )
@@ -319,10 +341,18 @@ fn details_panel(
         .w_full()
         .gap(3.)
         .p(8.)
-        .child(text(format!("Details — {}", entry.display_name)).text_size(scaled_font(16.)))
         .child(
             text(format!(
-                "Version {} · {} · {:?} · {:?} · {}",
+                "{} — {}",
+                tr(language, "programs.details"),
+                entry.display_name
+            ))
+            .text_size(scaled_font(16.)),
+        )
+        .child(
+            text(format!(
+                "{} {} · {} · {:?} · {:?} · {}",
+                tr(language, "programs.version"),
                 entry.version.as_deref().unwrap_or("unknown"),
                 entry.publisher.as_deref().unwrap_or("unknown publisher"),
                 entry.kind,
@@ -333,46 +363,71 @@ fn details_panel(
         )
         .child(
             text(format!(
-                "Install date {} · location {} · product {}",
+                "{} {} · {} {} · {} {}",
+                tr(language, "programs.install-date"),
                 inventory_row.install_date.as_deref().unwrap_or("unknown"),
+                tr(language, "programs.location"),
                 entry.install_location.as_deref().unwrap_or("unknown"),
+                tr(language, "programs.product"),
                 entry.product_id.as_deref().unwrap_or("unknown")
             ))
             .text_size(scaled_font(12.)),
         )
         .child(
             text(format!(
-                "Registry {} · uninstall {}",
+                "{} {} · {} {}",
+                tr(language, "programs.registry"),
                 entry.registry_key.as_deref().unwrap_or("unavailable"),
+                tr(language, "programs.uninstall-cmd"),
                 entry.uninstall_command.as_deref().unwrap_or("unavailable")
             ))
             .text_size(scaled_font(11.)),
         );
     if !inventory_row.comment.is_empty() {
-        panel = panel
-            .child(text(format!("Comment: {}", inventory_row.comment)).text_size(scaled_font(12.)));
+        panel = panel.child(
+            text(format!(
+                "{}: {}",
+                tr(language, "programs.comment"),
+                inventory_row.comment
+            ))
+            .text_size(scaled_font(12.)),
+        );
     }
     if let Some(website) = inventory_row
         .website
         .as_deref()
         .filter(|value| !value.is_empty())
     {
-        panel = panel.child(text(format!("Website: {website}")).text_size(scaled_font(12.)));
+        panel = panel.child(
+            text(format!("{}: {website}", tr(language, "programs.website")))
+                .text_size(scaled_font(12.)),
+        );
     }
     if let Some(help_link) = inventory_row
         .help_link
         .as_deref()
         .filter(|value| !value.is_empty())
     {
-        panel = panel.child(text(format!("Help link: {help_link}")).text_size(scaled_font(12.)));
+        panel = panel.child(
+            text(format!(
+                "{}: {help_link}",
+                tr(language, "programs.help-link")
+            ))
+            .text_size(scaled_font(12.)),
+        );
     }
     if let Some(update_link) = inventory_row
         .update_link
         .as_deref()
         .filter(|value| !value.is_empty())
     {
-        panel =
-            panel.child(text(format!("Update link: {update_link}")).text_size(scaled_font(12.)));
+        panel = panel.child(
+            text(format!(
+                "{}: {update_link}",
+                tr(language, "programs.update-link")
+            ))
+            .text_size(scaled_font(12.)),
+        );
     }
     let badges = entry_badges(&inventory_row);
     if !badges.is_empty() {
@@ -401,7 +456,12 @@ fn details_panel(
                 .child(text(tr(language, "programs.leftovers")).text_size(scaled_font(13.)))
                 .on_click(move || review_exec.open_review(review_entry.clone(), &review_armed)),
         );
-        actions = actions.child(uninstall_action(&inventory_row, exec, armed_uninstall));
+        actions = actions.child(uninstall_action(
+            &inventory_row,
+            exec,
+            armed_uninstall,
+            language,
+        ));
     }
     panel.child(actions)
 }
@@ -526,9 +586,9 @@ pub(super) fn inventory_list_filtered(
         InventoryViewMode::Icons,
     ] {
         let label = if state.view_mode == mode {
-            format!("{} ✓", mode_name(mode))
+            format!("{} ✓", mode_name(mode, language))
         } else {
-            mode_name(mode).to_string()
+            mode_name(mode, language)
         };
         mode_row = mode_row.child(state_button(
             label,
@@ -538,13 +598,21 @@ pub(super) fn inventory_list_filtered(
         ));
     }
     mode_row = mode_row.child(state_button(
-        format!("Group: {}", group_mode_name(state.group_mode)),
+        format!(
+            "{} {}",
+            tr(language, "programs.group"),
+            group_mode_name(state.group_mode, language)
+        ),
         view_state.clone(),
         export_status.clone(),
         move |state| state.group_mode = next_group_mode(state.group_mode),
     ));
     mode_row = mode_row.child(state_button(
-        format!("Sort: {}", state.sort_column.label()),
+        format!(
+            "{} {}",
+            tr(language, "programs.sort"),
+            column_label(state.sort_column, language)
+        ),
         view_state.clone(),
         export_status.clone(),
         move |state| state.sort_column = next_sort_column(state.sort_column),
@@ -610,9 +678,9 @@ pub(super) fn inventory_list_filtered(
     let mut filter_row = row().gap(6.).flex_wrap();
     filter_row = filter_row.child(state_button(
         if state.new_only {
-            "New only ✓"
+            format!("{} ✓", tr(language, "programs.new-only"))
         } else {
-            "New only"
+            tr(language, "programs.new-only")
         },
         view_state.clone(),
         export_status.clone(),
@@ -620,9 +688,9 @@ pub(super) fn inventory_list_filtered(
     ));
     filter_row = filter_row.child(state_button(
         if state.updates_only {
-            "Updates only ✓"
+            format!("{} ✓", tr(language, "programs.updates-only"))
         } else {
-            "Updates only"
+            tr(language, "programs.updates-only")
         },
         view_state.clone(),
         export_status.clone(),
@@ -630,9 +698,9 @@ pub(super) fn inventory_list_filtered(
     ));
     filter_row = filter_row.child(state_button(
         if state.include_hidden {
-            "Hidden shown ✓"
+            format!("{} ✓", tr(language, "programs.hidden-shown"))
         } else {
-            "Show hidden"
+            tr(language, "programs.show-hidden")
         },
         view_state.clone(),
         export_status.clone(),
@@ -640,9 +708,9 @@ pub(super) fn inventory_list_filtered(
     ));
     filter_row = filter_row.child(state_button(
         if state.include_system {
-            "System shown ✓"
+            format!("{} ✓", tr(language, "programs.system-shown"))
         } else {
-            "Show system"
+            tr(language, "programs.show-system")
         },
         view_state.clone(),
         export_status.clone(),
@@ -767,7 +835,11 @@ pub(super) fn inventory_list_filtered(
         let visible = state.visible_columns.contains(&column);
         column_row = column_row.child(
             state_button(
-                format!("{}{}", column.label(), if visible { " ✓" } else { "" }),
+                format!(
+                    "{}{}",
+                    column_label(column, language),
+                    if visible { " ✓" } else { "" }
+                ),
                 view_state.clone(),
                 export_status.clone(),
                 move |state| {
@@ -795,6 +867,7 @@ pub(super) fn inventory_list_filtered(
                 &state,
                 view_state.clone(),
                 export_status.clone(),
+                language,
             ));
         }
         page = page.child(header);

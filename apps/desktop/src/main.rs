@@ -4178,9 +4178,9 @@ fn hunter_windows_list(
                             .disabled(!single_match)
                             .child(
                                 text(if armed_now {
-                                    "Confirm uninstall"
+                                    tr(language, "action.confirm-uninstall")
                                 } else {
-                                    "Uninstall"
+                                    tr(language, "action.uninstall")
                                 })
                                 .text_size(scaled_font(13.)),
                             )
