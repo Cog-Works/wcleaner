@@ -1862,6 +1862,16 @@ fn desktop_module_from_id(id: &str) -> DesktopModule {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Renderer policy: zgx's auto selection falls back to the software
+    // raster presenter whenever no hardware adapter exists, and the raster
+    // presenter does not composite at all on the software-adapter display
+    // stacks validated so far (the window stays transparent to what is
+    // behind it), while the GPU path presents correctly even through the
+    // CPU/Dx12 Microsoft Basic Render Driver. Prefer the GPU path unless
+    // the operator overrides it; an explicit ZGX_RENDERER always wins.
+    if std::env::var_os("ZGX_RENDERER").is_none() {
+        unsafe { std::env::set_var("ZGX_RENDERER", "gpu") };
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -1925,6 +1935,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if dirty.swap(false, std::sync::atomic::Ordering::Acquire) {
                             let value = dark_atomic.load(std::sync::atomic::Ordering::Acquire);
                             poll_signal.set(value);
+                        }
+                    }
+                });
+            }
+            // zgx's built-in default theme is dark-oriented, but the shell
+            // paints light surfaces for the light and high-contrast themes:
+            // unless the zgx theme follows the app theme, body text keeps the
+            // dark theme's light glyph colour on a light background and is
+            // nearly invisible. Apply the matching built-in at startup and
+            // follow later theme changes (settings edits and, for System,
+            // OS light/dark flips) through a poller.
+            fn zgx_theme_name(theme: wcleaner_core::settings::Theme) -> &'static str {
+                match theme {
+                    wcleaner_core::settings::Theme::Dark => zgx::theme::DARK,
+                    _ => zgx::theme::LIGHT,
+                }
+            }
+            fn resolve_app_theme(
+                theme: wcleaner_core::settings::Theme,
+                system_dark: bool,
+            ) -> wcleaner_core::settings::Theme {
+                match theme {
+                    wcleaner_core::settings::Theme::System => {
+                        if system_dark {
+                            wcleaner_core::settings::Theme::Dark
+                        } else {
+                            wcleaner_core::settings::Theme::Light
+                        }
+                    }
+                    other => other,
+                }
+            }
+            let _ = cx
+                .ui
+                .theme()
+                .set(zgx_theme_name(resolve_app_theme(ui_settings.theme, system_prefers_dark())));
+            {
+                let theme_watch = theme_signal.clone();
+                let dark_watch = system_dark_signal.clone();
+                let themes = cx.ui.theme().clone();
+                cx.tasks.spawn(async move {
+                    let mut applied = String::new();
+                    loop {
+                        zgx::timer::sleep(std::time::Duration::from_millis(500)).await;
+                        let resolved = resolve_app_theme(theme_watch.get(), dark_watch.get());
+                        let name = zgx_theme_name(resolved);
+                        if name != applied && themes.set(name).is_ok() {
+                            applied = name.to_string();
                         }
                     }
                 });
@@ -2071,6 +2129,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .w_full()
                         .px(10.)
                         .py(7.)
+                        .bg(rgb(0x1b2733))
+                        .text_color(rgb(0xf4f7fa))
                         .child(
                             text(wcleaner_core::resources::tr(&language, "action.refresh"))
                                 .text_size(scaled_font(14.)),
@@ -2091,6 +2151,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .w_full()
                         .px(10.)
                         .py(7.)
+                        .bg(rgb(0x1b2733))
+                        .text_color(rgb(0xf4f7fa))
                         .child(text(tr(&language, "action.cancel-scan")).text_size(scaled_font(14.)))
                         .on_click(move || {
                             if !cancel_running.with_untracked(|running| *running) {
@@ -3116,6 +3178,8 @@ fn module_navigation(
             .w_full()
             .px(10.)
             .py(7.)
+            .bg(rgb(0x1b2733))
+            .text_color(rgb(0xf4f7fa))
             .child(text(tr(&language, "action.help")).text_size(scaled_font(13.)))
             .on_click(move || {
                 let open = help_open.get();
@@ -3125,10 +3189,15 @@ fn module_navigation(
 }
 
 fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: String) -> View {
+    // The nav rail is dark in every theme, so its chips cannot follow the
+    // zgx theme's light button tokens: style them explicitly or the white
+    // nav text is invisible on light-theme chips.
     button()
         .w_full()
         .px(10.)
         .py(7.)
+        .bg(rgb(0x1b2733))
+        .text_color(rgb(0xf4f7fa))
         .child(text(label).text_size(scaled_font(15.)))
         .on_click(move || {
             selected.set(module.clone());
