@@ -8596,8 +8596,12 @@ fn path_has_reparse_ancestor(path: &std::path::Path) -> bool {
 }
 
 fn is_capture_artifact_file_name(name: &str) -> bool {
+    // Windows artifact names share one case-insensitive namespace. A differently
+    // cased spelling is still the same file for creation/open purposes, so both
+    // collision detection and exact cleanup must use the same normalized form.
+    let normalized = name.to_ascii_lowercase();
     if matches!(
-        name,
+        normalized.as_str(),
         "capture.etl"
             | "capture.xml"
             | "capture.session-state.json"
@@ -8609,7 +8613,8 @@ fn is_capture_artifact_file_name(name: &str) -> bool {
     ) {
         return true;
     }
-    name.strip_prefix("capture.segment-")
+    normalized
+        .strip_prefix("capture.segment-")
         .and_then(|rest| rest.strip_suffix(".etl"))
         .is_some_and(|digits| {
             !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
@@ -8625,11 +8630,19 @@ fn conflicting_capture_artifact_entries(
             artifact_root.display()
         )
     })?;
-    let mut conflicts = entries
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().to_string())
-        .filter(|name| is_capture_artifact_file_name(name))
-        .collect::<Vec<_>>();
+    let mut conflicts = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "capture artifact root {} entry enumeration failed before capture",
+                artifact_root.display()
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_capture_artifact_file_name(&name) {
+            conflicts.push(name);
+        }
+    }
     conflicts.sort();
     Ok(conflicts)
 }
@@ -8646,7 +8659,15 @@ fn cleanup_successful_capture_artifacts(artifact_root: &std::path::Path) -> serd
     let mut preserved_entry_count = 0usize;
     match std::fs::read_dir(artifact_root) {
         Ok(entries) => {
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        removal_errors
+                            .push(format!("artifact root entry enumeration failed: {error}"));
+                        continue;
+                    }
+                };
                 let name = entry.file_name().to_string_lossy().to_string();
                 if !is_capture_artifact_file_name(&name) {
                     preserved_entry_count += 1;
@@ -16501,5 +16522,22 @@ mod tests {
                 "capture.segment-12.etl".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn capture_artifact_names_use_windows_case_insensitive_namespace() {
+        for name in [
+            "CAPTURE.ETL",
+            "Capture.XML",
+            "CAPTURE.SEGMENT-12.ETL",
+            "Capture-Control.Request",
+            "MONITORED-CAPTURE.JSON.TMP",
+        ] {
+            assert!(
+                is_capture_artifact_file_name(name),
+                "{name} should reserve the same Windows artifact namespace"
+            );
+        }
+        assert!(!is_capture_artifact_file_name("Capture.segment-abc.etl"));
     }
 }
