@@ -1855,6 +1855,60 @@ fn cli_inventory_list_supports_revo_compatible_help_match_and_column_aliases() {
 }
 
 #[test]
+fn cli_subcommand_slash_help_aliases_show_scoped_help() {
+    for args in [
+        vec!["inventory", "/?"],
+        vec!["inventory", "/help"],
+        vec!["inventory", "list", "/?"],
+        vec!["inventory", "list", "/help"],
+    ] {
+        let output = cli_output(&args);
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{args:?} wrote stderr");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("Usage:"),
+            "{args:?} did not produce scoped help: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn cli_inventory_match_name_value_that_looks_like_slash_help_is_not_rewritten() {
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+    let fixture_arg = fixture.display().to_string();
+
+    let output = cli_output(&[
+        "inventory",
+        "list",
+        "/m",
+        "/?",
+        "--inventory-fixture",
+        &fixture_arg,
+    ]);
+    assert!(
+        output.status.success(),
+        "slash-like match value failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !stdout.contains("Usage:"),
+        "match value was rewritten into help: {stdout}"
+    );
+    assert!(
+        stdout.trim().is_empty(),
+        "slash-like match unexpectedly matched rows: {stdout}"
+    );
+}
+
+#[test]
 fn cli_syntax_errors_are_machine_readable_json() {
     let output = cli_output(&["inventory", "list", "--definitely-invalid"]);
     assert_eq!(output.status.code(), Some(2));

@@ -10613,6 +10613,24 @@ fn revo_update_compatibility_args(args: &[std::ffi::OsString]) -> Option<Vec<std
     Some(invalid_revo_update_args(args[0].clone()))
 }
 
+fn translate_subcommand_slash_help_args(args: &mut [std::ffi::OsString]) {
+    let mut match_value_pending = false;
+    for arg in args.iter_mut().skip(2) {
+        let text = arg.to_string_lossy();
+        if match_value_pending {
+            match_value_pending = false;
+            continue;
+        }
+        if text.eq_ignore_ascii_case("/m") || text == "--match-name" {
+            match_value_pending = true;
+            continue;
+        }
+        if text.eq_ignore_ascii_case("/help") || text == "/?" {
+            *arg = "--help".into();
+        }
+    }
+}
+
 fn compatibility_args() -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(translated) = revo_export_compatibility_args(&args) {
@@ -10655,6 +10673,7 @@ fn compatibility_args() -> Vec<std::ffi::OsString> {
     }) {
         args[1] = "--help".into();
     }
+    translate_subcommand_slash_help_args(&mut args);
     let inventory_list = args.get(1).is_some_and(|arg| arg == "inventory")
         && args.get(2).is_some_and(|arg| arg == "list");
     if inventory_list {
