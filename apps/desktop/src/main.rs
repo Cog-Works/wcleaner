@@ -1062,12 +1062,17 @@ pub(crate) fn execute_journaled_forced_removal(
         requested_by_sid: user_sid.clone(),
         created_epoch_seconds: now,
     };
+    // The approval window scales with the target set: the worker revalidates
+    // expiry at execution time for every item, and each item is a journaled
+    // worker roundtrip, so a large remnant set legitimately outlives a fixed
+    // short window — validation evidence: 317 items exceeded 300 seconds and
+    // the worker correctly rejected the remainder as expired.
     let approval = wcleaner_core::Approval {
         operation_id: plan.id.clone(),
         plan_fingerprint: plan.fingerprint(),
         account_scope: plan.account_scope.clone(),
         granted_by_sid: user_sid,
-        expires_epoch_seconds: now + 300,
+        expires_epoch_seconds: now + 300 + plan.targets.len() as u64 * 10,
     };
     let mut executor =
         wcleaner_engine::ElevatedItemExecutor::connect_with_error(&plan, &approval, now)
