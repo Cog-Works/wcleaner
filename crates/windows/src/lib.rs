@@ -9890,6 +9890,24 @@ mod registry_encoding_tests {
     }
 
     #[test]
+    fn vendor_maintenance_commands_reject_missing_relative_and_interpreter_actions() {
+        let interpreter = validate_vendor_maintenance_command("cmd.exe /c echo bad").unwrap_err();
+        assert!(interpreter.contains("interpreter"), "{interpreter}");
+        let relative =
+            validate_vendor_maintenance_command(r"Vendor\uninstall.exe /change").unwrap_err();
+        assert!(relative.contains("not absolute"), "{relative}");
+        let missing = validate_vendor_maintenance_command(
+            r"C:\WCleanerDefinitelyMissing\maintenance.exe /change",
+        )
+        .unwrap_err();
+        assert!(missing.contains("does not exist"), "{missing}");
+        let valid = validate_vendor_maintenance_command(r"C:\Windows\System32\notepad.exe /change")
+            .unwrap();
+        assert_eq!(valid.program, r"C:\Windows\System32\notepad.exe");
+        assert_eq!(valid.arguments, vec!["/change"]);
+    }
+
+    #[test]
     fn vendor_resolution_can_prefer_documented_quiet_command() {
         let entry = crate::InstallEntry {
             stable_id: "fixture".into(),

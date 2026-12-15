@@ -357,6 +357,21 @@ fn details_panel(
     {
         panel = panel.child(text(format!("Website: {website}")).text_size(scaled_font(12.)));
     }
+    if let Some(help_link) = inventory_row
+        .help_link
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        panel = panel.child(text(format!("Help link: {help_link}")).text_size(scaled_font(12.)));
+    }
+    if let Some(update_link) = inventory_row
+        .update_link
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        panel =
+            panel.child(text(format!("Update link: {update_link}")).text_size(scaled_font(12.)));
+    }
     let badges = entry_badges(&inventory_row);
     if !badges.is_empty() {
         panel = panel.child(text(badges).text_size(scaled_font(12.)));
