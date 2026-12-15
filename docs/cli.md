@@ -473,6 +473,12 @@ Conversion honesty rules:
   Cancellation is not rollback: mutations already completed remain operator
   recovery evidence, and brokers/services outside the monitored process tree
   are outside the termination guarantee.
+  If the capture owner dies before finalization, `trace reconcile-capture
+  --artifact-root <dir>` reconciles the interrupted journal: it stops only the
+  journaled WCleaner-generated ETW session when still running, preserves
+  partial artifacts, and marks the capture cancelled/discard rather than
+  treating it as a complete trace. Foreign or malformed journal session names
+  fail closed without mutation.
 - Installer arguments are trailing positional arguments. Put `--installer`
   last; values after it are passed directly to the installer argv without a
   shell, including hyphen-prefixed installer flags.

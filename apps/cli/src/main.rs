@@ -2237,6 +2237,12 @@ enum TraceCommand {
         #[arg(long)]
         artifact_root: PathBuf,
     },
+    /// Reconcile a capture whose owner died before finalization. Stops only the
+    /// journaled WCleaner ETW session if still running and marks artifacts cancelled/discard.
+    ReconcileCapture {
+        #[arg(long)]
+        artifact_root: PathBuf,
+    },
     /// Convenience monitored-installer capture: broad process-tree capture,
     /// portable scope filtering, and a generated collision-resistant log id.
     MonitorInstaller {
@@ -8458,6 +8464,52 @@ fn write_capture_control_request(
     Ok(())
 }
 
+fn run_reconcile_capture(artifact_root: &std::path::Path) -> anyhow::Result<()> {
+    let artifact_root = std::fs::canonicalize(artifact_root).map_err(|error| {
+        target_invalid(format!("capture artifact root cannot be resolved: {error}"))
+    })?;
+    if !artifact_root.is_dir() {
+        return Err(target_invalid("capture artifact root is not a directory"));
+    }
+    let state_path =
+        wcleaner_capture::capture_session_state_path(&artifact_root.join("capture.etl"));
+    let initial =
+        wcleaner_capture::inspect_capture_session_state(&state_path).map_err(|error| {
+            operational_trace_error(format!("capture recovery inspection failed: {error}"))
+        })?;
+    if initial == wcleaner_capture::CaptureSessionRecovery::InterruptedRequiresReconciliation {
+        let state_bytes = std::fs::read(&state_path).map_err(|error| {
+            target_invalid(format!("capture session state is unreadable: {error}"))
+        })?;
+        let state: wcleaner_capture::CaptureSessionState = serde_json::from_slice(&state_bytes)
+            .map_err(|error| {
+                target_invalid(format!("capture session state is malformed: {error}"))
+            })?;
+        if !state.session_name.starts_with("wcleaner-") {
+            return Err(target_invalid(
+                "interrupted capture journal does not name a WCleaner-generated session; refusing to reconcile arbitrary trace names",
+            ));
+        }
+    }
+    let recovery =
+        wcleaner_capture::reconcile_interrupted_capture_session(&state_path).map_err(|error| {
+            blocked_by_state(format!(
+                "interrupted capture reconciliation failed: {error}"
+            ))
+        })?;
+    print_operation_output(&serde_json::json!({
+        "capture_reconcile": true,
+        "artifact_root": artifact_root,
+        "initial_recovery": initial,
+        "recovery": recovery,
+        "kernel_trace_stopped": initial == wcleaner_capture::CaptureSessionRecovery::InterruptedRequiresReconciliation
+            && recovery == wcleaner_capture::CaptureSessionRecovery::CancelledDiscard,
+        "artifacts_preserved": true,
+        "successful_trace_archive": false,
+    }))?;
+    Ok(())
+}
+
 fn canonical_path_for_monitoring(path: &std::path::Path, label: &str) -> anyhow::Result<PathBuf> {
     let canonical = std::fs::canonicalize(path)
         .with_context(|| format!("{label} cannot be resolved: {}", path.display()))?;
@@ -13850,6 +13902,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command: TraceCommand::CancelCapture { artifact_root },
         } => {
             write_capture_control_request(&artifact_root, "cancel")?;
+        }
+        Command::Trace {
+            command: TraceCommand::ReconcileCapture { artifact_root },
+        } => {
+            run_reconcile_capture(&artifact_root)?;
         }
         Command::Trace {
             command:

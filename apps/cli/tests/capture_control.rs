@@ -157,6 +157,85 @@ fn capture_cancel_request_is_written_for_active_or_paused_states_only() {
 }
 
 #[test]
+fn capture_reconcile_marks_interrupted_wcleaner_session_cancelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("artifacts");
+    std::fs::create_dir(&root).unwrap();
+    write_state(&root, "active");
+
+    let output = cli_output(&[
+        "trace",
+        "reconcile-capture",
+        "--artifact-root",
+        &root.display().to_string(),
+    ]);
+    assert!(
+        output.status.success(),
+        "reconcile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        stdout["initial_recovery"].as_str(),
+        Some("interrupted-requires-reconciliation")
+    );
+    assert_eq!(stdout["recovery"].as_str(), Some("cancelled-discard"));
+    assert_eq!(stdout["kernel_trace_stopped"].as_bool(), Some(true));
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("capture.session-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["status"].as_str(), Some("cancelled"));
+}
+
+#[test]
+fn capture_reconcile_refuses_non_wcleaner_or_malformed_interrupted_journals() {
+    let temp = tempfile::tempdir().unwrap();
+
+    let foreign = temp.path().join("foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    let foreign_state = serde_json::json!({
+        "schema_version": 1,
+        "session_name": "NT Kernel Logger",
+        "owner_process_id": 1,
+        "started_epoch_seconds": 1,
+        "status": "active",
+    });
+    std::fs::write(
+        foreign.join("capture.session-state.json"),
+        serde_json::to_vec_pretty(&foreign_state).unwrap(),
+    )
+    .unwrap();
+    let output = cli_output(&[
+        "trace",
+        "reconcile-capture",
+        "--artifact-root",
+        &foreign.display().to_string(),
+    ]);
+    assert!(!output.status.success());
+    let stderr: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stderr["error"]["exit_code"].as_u64(), Some(4));
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(foreign.join("capture.session-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["status"].as_str(), Some("active"));
+
+    let malformed = temp.path().join("malformed");
+    std::fs::create_dir(&malformed).unwrap();
+    std::fs::write(malformed.join("capture.session-state.json"), b"not-json").unwrap();
+    let output = cli_output(&[
+        "trace",
+        "reconcile-capture",
+        "--artifact-root",
+        &malformed.display().to_string(),
+    ]);
+    assert!(!output.status.success());
+    assert_eq!(
+        std::fs::read(malformed.join("capture.session-state.json")).unwrap(),
+        b"not-json"
+    );
+}
+
+#[test]
 fn post_install_capture_window_is_bounded_and_broad_capture_is_accepted() {
     let broad = cli_output(&[
         "trace",
