@@ -1,0 +1,105 @@
+diff --git a/crates/zgx-desktop/src/popup_window/win32.rs b/crates/zgx-desktop/src/popup_window/win32.rs
+index 7c5d3c500..e73f59787 100644
+--- a/crates/zgx-desktop/src/popup_window/win32.rs
++++ b/crates/zgx-desktop/src/popup_window/win32.rs
+@@ -94,6 +94,20 @@ const SUBCLASS_ID: usize = 0x7a67_7570; // "zgup"
+ /// MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2`).
+ const BUTTONS: usize = 0x01 | 0x02 | 0x10 | 0x20 | 0x40;
+ 
++/// A pointer-sized window value in the shape this target's bindings expect:
++/// 64-bit Windows has SetWindowLongPtrW, while 32-bit Windows aliases that
++/// name to SetWindowLongW and its parameter remains i32.
++#[cfg(target_pointer_width = "32")]
++fn window_long_ptr(value: isize) -> i32 {
++    value as i32
++}
++
++/// A pointer-sized window value in the shape this target's bindings expect.
++#[cfg(target_pointer_width = "64")]
++fn window_long_ptr(value: isize) -> isize {
++    value
++}
++
+ /// The system cursor for `cursor`, as winit's own windows pick it
+ /// (`to_windows_cursor`, which it doesn't export).
+ fn system_cursor(cursor: CursorIcon) -> PCWSTR {
+@@ -473,7 +487,11 @@ impl Panel {
+             )
+             .map_err(|e| e.to_string())?;
+             let target = Rc::new(Target::default());
+-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&target) as isize);
++            SetWindowLongPtrW(
++                hwnd,
++                GWLP_USERDATA,
++                window_long_ptr(Rc::as_ptr(&target) as isize),
++            );
+             let made = (|| {
+                 let composition = device.CreateTargetForHwnd(hwnd, true)?;
+                 let visual = device.CreateVisual()?;
+@@ -483,7 +501,7 @@ impl Panel {
+             let (composition, visual) = match made {
+                 Ok(made) => made,
+                 Err(error) => {
+-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
++                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, window_long_ptr(0));
+                     let _ = DestroyWindow(hwnd);
+                     return Err(error.to_string());
+                 }
+@@ -598,7 +616,11 @@ impl Panel {
+         }
+         // SAFETY: our window; its owner is a live window of this thread.
+         unsafe {
+-            SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, parent.0 as isize);
++            SetWindowLongPtrW(
++                self.hwnd,
++                GWLP_HWNDPARENT,
++                window_long_ptr(parent.0 as isize),
++            );
+             let _ = EnableWindow(self.hwnd, !preview);
+             let _ = SetWindowPos(
+                 self.hwnd,
+@@ -622,7 +644,7 @@ impl Panel {
+             if GetCapture() == self.hwnd {
+                 let _ = ReleaseCapture();
+             }
+-            SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, 0);
++            SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, window_long_ptr(0));
+             if self.preview.take().is_some() {
+                 let hwnd = self.hwnd.0 as isize;
+                 PREVIEWS.with(|previews| previews.borrow_mut().retain(|preview| *preview != hwnd));
+@@ -676,7 +698,7 @@ impl Drop for Panel {
+         self.renderer = None;
+         // SAFETY: our own window; its slot is cleared before it goes.
+         unsafe {
+-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
++            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, window_long_ptr(0));
+             let _ = DestroyWindow(self.hwnd);
+         }
+     }
+@@ -1503,15 +1525,23 @@ mod tests {
+             let (first, second) = (window(), window());
+             shows(first, IDC_ARROW);
+             let (a, b) = (Target::default(), Target::default());
+-            SetWindowLongPtrW(first, GWLP_USERDATA, &a as *const Target as isize);
+-            SetWindowLongPtrW(second, GWLP_USERDATA, &b as *const Target as isize);
++            SetWindowLongPtrW(
++                first,
++                GWLP_USERDATA,
++                window_long_ptr(&a as *const Target as isize),
++            );
++            SetWindowLongPtrW(
++                second,
++                GWLP_USERDATA,
++                window_long_ptr(&b as *const Target as isize),
++            );
+             shows(first, IDC_ARROW);
+             a.cursor.set(CursorIcon::Pointer);
+             b.cursor.set(CursorIcon::Text);
+             shows(first, IDC_HAND);
+             shows(second, IDC_IBEAM);
+             for hwnd in [first, second] {
+-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
++                SetWindowLongPtrW(hwnd, GWLP_USERDATA, window_long_ptr(0));
+                 let _ = DestroyWindow(hwnd);
+             }
+         }

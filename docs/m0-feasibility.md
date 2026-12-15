@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.6`
+Evidence version: `2026-12-16.7`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -17,7 +17,7 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Checked-tree keyboard and rendering | Pass at 100% DPI | `wc02_checked_tree_test.ps1`: 9/9 ordered real-keystroke transitions observed for active-descendant movement, open, child entry, End, typeahead, second open, Home, and two Space checkbox toggles; final painted capture showed the expanded tree and checked boxes. |
 | Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build and x64-host smoke | Pass (compile/link plus WOW64 runtime smoke) | Rust 1.100.1 on Windows Server 2022 x64: x86 `cargo check` and `cargo build` pass for CLI/worker. `scripts/check_x86_wow64_smoke.ps1` verifies both outputs are I386 PE binaries, launches `wcleaner-cli.exe --help` successfully with exit 0, runs a read-only fixture-backed inventory-list workflow that emits the expected JSON entry, and confirms `wcleaner-elevated-worker.exe` reaches its argument validator with the expected usage error. `cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc` also passes under WOW64: 129 tests passed and one opt-in synthetic-process termination test remained ignored. Together these prove loader/entrypoint execution, core/domain behavior, Windows-adapter behavior, and basic CLI fixture processing under WOW64 on an x64 host; it is still not launch evidence on an actual 32-bit Windows OS. |
-| x86 (`i686-pc-windows-msvc`) desktop build | **Blocked upstream** | `cargo check --workspace --target i686-pc-windows-msvc` fails inside pinned `zgx-desktop` `a8acdd7`: `popup_window/win32.rs` passes an `isize` to `SetWindowLongPtrW` at lines 476 and 601, while the 32-bit `windows` crate signature exposes `SetWindowLongW(..., i32)`. This is a pointer-width incompatibility in zgx, not evidence that x86 Windows is unsupported in general. |
+| x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with one upstream patch plus zgx's experimental D3D11 path; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch`, pointing the zgx dependencies at that patched checkout, and enabling zgx's `d3d11` feature made the full workspace `cargo check` and `cargo build -p wcleaner-desktop --target i686-pc-windows-msvc` pass. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 with `ZGX_D3D11=1`. The default D3D12 path still fails pipeline creation under WOW64, actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
 | Win7 MSVC tier-3 targets | **Blocked toolchain** | `rustup target add x86_64-win7-windows-msvc` with pinned Rust 1.100.1 reports no prebuilt artifacts for the low-tier target. Win7 experiments require a deliberate `-Z build-std`/custom-toolchain investigation before any support claim. |
 | Legacy Windows 7/8/8.1 and Server matrix | Not yet measured | Requires resettable VM lab. No launch, runtime API, graphics, signing, or OS-SKU evidence exists yet. |
 
@@ -128,12 +128,70 @@ itself has not been measured, controlled OS-level 100/125/150/200% DPI is
 unavailable on this single-display Server VM, mixed-monitor DPI is untested,
 and no second client hardware/display stack has validated renderer fallback.
 
+Follow-up evidence `2026-12-16.7`: the x86 desktop feasibility boundary is
+now measured rather than inferred. The experiment used an isolated zgx
+checkout at pinned `a8acdd7`; no wcleaner dependency pin or product source
+was changed.
+
+- Unmodified pinned zgx x86 compilation fails in exactly two production
+  type errors, both in `crates/zgx-desktop/src/popup_window/win32.rs`:
+  `SetWindowLongPtrW` receives `isize` at the user-data and owner-window
+  call sites, while 32-bit Windows aliases that API to `SetWindowLongW`
+  and expects `i32`.
+- `docs/zgx-x86-window-long.patch` is the complete compile repair used for
+  the experiment: one file, +38/-8, adding a pointer-width-cfg conversion
+  helper and wrapping all setter call sites consistently. It applies
+  cleanly with `git apply` at the pinned commit.
+- Isolated upstream checks with that patch: `cargo check -p zgx-desktop
+  --target i686-pc-windows-msvc --locked` passed in 19.14 s,
+  `cargo check -p zgx-components --target i686-pc-windows-msvc --locked`
+  passed in 8.77 s, and the x64 `zgx-desktop` regression check passed in
+  1m19s. `cargo check --tests` for x86 zgx is a separate upstream test
+  boundary because zgx's dev-dependencies compile `zgx-module`, which
+  deliberately emits `compile_error!("zgx-module reads values by their
+  64-bit layout")`; that does not affect the production zgx/zgx-desktop/
+  zgx-components path measured here.
+- A temporary local-path dependency experiment (not committed) first made
+  `cargo check --workspace --target i686-pc-windows-msvc --offline` pass
+  in 1m03s. With zgx's `d3d11` feature enabled, `cargo build -p
+  wcleaner-desktop --target i686-pc-windows-msvc --offline` passed in
+  1m31s. The final output was verified as PE machine `0x14c` (I386), size
+  69,560,320 bytes.
+- Runtime evidence is renderer-split. With zgx's default D3D12 path, the
+  x86 process starts and exposes some UIA structure, but wgpu reports
+  `Shader translation error for stage ShaderStages(VERTEX | FRAGMENT): The
+  parameter is incorrect. (0x80070057)` and every frame then panics inside
+  zgx's contained-error boundary because the `quads` render pipeline is
+  invalid. The root cause was not isolated; this is not a passing D3D12
+  path.
+- With the zgx `d3d11` feature enabled and `ZGX_D3D11=1`, the same minimal
+  one-file-pointer-width patch passed both committed harnesses under WOW64
+  on this x64 Server host. Checked tree: all 9/9 ordered keyboard
+  transitions, correct UIA expansion/selection/toggle states, 1120x720
+  painted window, 96.96% fixture background, and 0.540% dark ink. 10k
+  inventory: content palette 65.93%, nav palette 9.20%, lower-content ink
+  0.676%, 151 paced frames, 60.0 fps, maximum frame gap 16.67 ms, memory
+  92,385,280 bytes before / 94,216,192 bytes after / 106,651,648 bytes
+  peak, and virtual accessibility `size_of_set=10001`.
+
+Interpretation for WC-03: x86 desktop is no longer blocked by a broad or
+unmeasured 32-bit incompatibility. The measured product integration is
+small once dependency distribution is decided: upstream or fork the one
+zgx pointer-width patch, enable zgx's `d3d11` feature, default
+`ZGX_D3D11=1` only for 32-bit builds unless explicitly overridden, and add
+x86 desktop compile/link plus WOW64 smoke validation to CI. That is about
+0.5–1 engineer-week of implementation/CI work excluding upstream review
+latency. It is still not an x86 support claim: the D3D11 path is explicitly
+experimental upstream, D3D12 remains failing/uninvestigated on WOW64, zgx's
+own x86 test targets are blocked by its 64-bit-only script module, and no
+actual 32-bit Windows OS launch/API/graphics/signing evidence exists.
+
 ## Implications
 
 - Do not close WC-02 yet solely on the new rendering evidence: 10k-row virtual inventory and checked-tree keyboard rendering are now proven at 96 DPI, but the acceptance criterion still lacks Narrator-specific results and controlled OS-level 100–200%/mixed-DPI evidence.
 - Prefer a resettable Windows 10/11 client VM with a real or WARP-capable display stack for the next measurement. Record zgx renderer choice, DPI scale, frame times, memory, and whether Direct3D 12, experimental Direct3D 11, or zgx raster was required.
 - Keep the application architecture independent of renderer choice so a native adapter or zgx runtime fallback can be introduced without changing policy, inventory, recovery, or cleanup engines.
-- Do not mark x86 desktop or Win7 cells as parity. The x86 non-desktop binaries compile/link and now have WOW64 loader/entrypoint plus read-only fixture-inventory smoke evidence on an x64 host, but they still need launch and API-availability evidence on actual 32-bit Windows images; x86 desktop requires an upstream zgx pointer-width fix or a patched vendored dependency; Win7 requires a custom std/toolchain investigation before even compile evidence is possible.
+- Do not mark x86 desktop or Win7 cells as parity. The x86 non-desktop binaries compile/link and now have WOW64 loader/entrypoint plus read-only fixture-inventory smoke evidence on an x64 host, but they still need launch and API-availability evidence on actual 32-bit Windows images. The x86 desktop prototype shows a feasible one-file upstream repair plus experimental D3D11 adapter path under WOW64, but that prototype is not integrated, D3D12 remains broken there, and actual 32-bit OS evidence is still missing; Win7 requires a custom std/toolchain investigation before even compile evidence is possible.
 
 ## Delivery-track estimate
 

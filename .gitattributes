@@ -1,0 +1,4 @@
+# Unified-diff context lines for empty lines are a single space. Preserve the
+# upstream repair patch byte-for-byte instead of treating that required patch
+# syntax as accidental trailing whitespace.
+docs/zgx-x86-window-long.patch text eol=lf -whitespace
