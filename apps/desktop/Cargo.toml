@@ -21,5 +21,6 @@ wcleaner-trace-library.workspace = true
 wcleaner-windows.workspace = true
 serde_json.workspace = true
 zgx.workspace = true
+zgx-components.workspace = true
 zgx-desktop.workspace = true
 tracing-subscriber.workspace = true

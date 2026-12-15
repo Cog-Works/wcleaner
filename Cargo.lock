@@ -4476,6 +4476,7 @@ dependencies = [
  "wcleaner-trace-library",
  "wcleaner-windows",
  "zgx",
+ "zgx-components",
  "zgx-desktop",
 ]
 
@@ -5609,6 +5610,14 @@ dependencies = [
  "percent-encoding",
  "windows-sys 0.60.2",
  "x11rb",
+]
+
+[[package]]
+name = "zgx-components"
+version = "0.3.0"
+source = "git+https://github.com/zeronsh/zgx?rev=a8acdd717cf6ab8dbc9510875bda1fe337113c69#a8acdd717cf6ab8dbc9510875bda1fe337113c69"
+dependencies = [
+ "zgx",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod fixture_tree;
 mod leftovers;
 mod programs;
 
@@ -1784,6 +1785,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let review_query = query.clone();
             let review_armed = armed_uninstall.clone();
             let inventory_view_for_key = content_inventory_view.clone();
+            if std::env::args().any(|arg| arg == "--fixture-tree") {
+                cx.render(fixture_tree::fixture_tree_component());
+                return;
+            }
             let view = cx.render(
                 row()
                     .w_full()
