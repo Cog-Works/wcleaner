@@ -13893,20 +13893,31 @@ mod tests {
             state: "failed".into(),
             created_epoch_seconds: 1,
             updated_epoch_seconds: 2,
-            items: vec![wcleaner_storage::OperationItemRecord {
-                item_key: "item".into(),
-                state: "failed".into(),
-                target_json: r#"{"File":{"path":"C:\\secret"}}"#.into(),
-                payload_json: "{}".into(),
-                updated_epoch_seconds: 2,
-            }],
+            items: vec![
+                wcleaner_storage::OperationItemRecord {
+                    item_key: "item".into(),
+                    state: "failed".into(),
+                    target_json: r#"{"File":{"path":"C:\\secret"}}"#.into(),
+                    payload_json: "{}".into(),
+                    updated_epoch_seconds: 2,
+                },
+                wcleaner_storage::OperationItemRecord {
+                    item_key: "pending-item".into(),
+                    state: "pending".into(),
+                    target_json: r#"{"File":{"path":"C:\\pending"}}"#.into(),
+                    payload_json: "{}".into(),
+                    updated_epoch_seconds: 2,
+                },
+            ],
         }];
         let export = export_history(&history, false);
         assert!(export[0].items[0].target.is_none());
-        assert_eq!(export[0].total_items, 1);
+        assert!(export[0].items[1].target.is_none());
+        assert_eq!(export[0].total_items, 2);
         assert_eq!(export[0].failed_items, 1);
-        assert_eq!(export[0].unfinished_items, 0);
+        assert_eq!(export[0].unfinished_items, 1);
         assert_eq!(export[0].item_state_counts.get("failed"), Some(&1));
+        assert_eq!(export[0].item_state_counts.get("pending"), Some(&1));
         let export = export_history(&history, true);
         assert!(export[0].items[0].target.is_some());
     }

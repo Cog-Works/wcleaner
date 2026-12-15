@@ -1117,7 +1117,10 @@ mod tests {
     fn history_includes_item_states_after_restart() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("history.db");
-        let plan = plan("op-history");
+        let mut plan = plan("op-history");
+        plan.targets.push(CleanupTarget::File {
+            path: r"C:\Program Files\Fixture\pending.dll".into(),
+        });
         {
             let mut store = Store::open(&path).unwrap();
             store
@@ -1137,8 +1140,10 @@ mod tests {
         let history = store.operation_history(10).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].operation_id, "op-history");
+        assert_eq!(history[0].items.len(), 2);
         assert_eq!(history[0].items[0].state, "failed");
         assert!(history[0].items[0].payload_json.contains("fixture failure"));
+        assert_eq!(history[0].items[1].state, "pending");
     }
 
     #[test]
