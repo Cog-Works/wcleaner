@@ -3997,7 +3997,76 @@ fn capture_registry_key_sddl(key: &Key) -> Result<String, String> {
     Ok(value)
 }
 
-fn apply_registry_key_sddl(key: &Key, sddl: &str) -> Result<(), String> {
+struct OwnedRegistryHkey(windows_sys::Win32::System::Registry::HKEY);
+
+impl Drop for OwnedRegistryHkey {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned HKEY returned by RegOpenKeyExW or
+            // RegCreateKeyExW and closed once on drop.
+            unsafe {
+                let _ = windows_sys::Win32::System::Registry::RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn registry_view_sam_flags(view: &RegistryView) -> u32 {
+    match view {
+        RegistryView::X64 => windows_sys::Win32::System::Registry::KEY_WOW64_64KEY,
+        RegistryView::X86 => windows_sys::Win32::System::Registry::KEY_WOW64_32KEY,
+    }
+}
+
+fn open_registry_path_for_security(
+    view: &RegistryView,
+    key_path: &str,
+) -> Result<OwnedRegistryHkey, String> {
+    let (root, relative) = registry_root_parts(key_path)?;
+    let relative_wide = registry_wide(&relative);
+    let view_flags = registry_view_sam_flags(view);
+    let full_access = windows_sys::Win32::Storage::FileSystem::WRITE_DAC
+        | windows_sys::Win32::Storage::FileSystem::WRITE_OWNER
+        | view_flags;
+    let mut handle: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
+    // SAFETY: `root.as_raw()` is a predefined HKEY, `relative_wide` is a
+    // null-terminated UTF-16 subkey path, and `handle` receives the opened key.
+    let status = unsafe {
+        windows_sys::Win32::System::Registry::RegOpenKeyExW(
+            root.as_raw(),
+            relative_wide.as_ptr(),
+            0,
+            full_access,
+            &mut handle,
+        )
+    };
+    if status == 0 {
+        return Ok(OwnedRegistryHkey(handle));
+    }
+    if status == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED {
+        let dacl_access = windows_sys::Win32::Storage::FileSystem::WRITE_DAC | view_flags;
+        // SAFETY: Same preconditions as above, requesting DACL-only write access.
+        let fallback_status = unsafe {
+            windows_sys::Win32::System::Registry::RegOpenKeyExW(
+                root.as_raw(),
+                relative_wide.as_ptr(),
+                0,
+                dacl_access,
+                &mut handle,
+            )
+        };
+        if fallback_status == 0 {
+            return Ok(OwnedRegistryHkey(handle));
+        }
+        return Err(std::io::Error::from_raw_os_error(fallback_status as i32).to_string());
+    }
+    Err(std::io::Error::from_raw_os_error(status as i32).to_string())
+}
+
+fn apply_registry_key_sddl_raw(
+    raw_key: windows_sys::Win32::System::Registry::HKEY,
+    sddl: &str,
+) -> Result<(), String> {
     use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_REGISTRY_KEY, SetSecurityInfo,
@@ -4056,11 +4125,11 @@ fn apply_registry_key_sddl(key: &Key, sddl: &str) -> Result<(), String> {
     } else {
         None
     };
-    // SAFETY: `key.as_raw()` is a live open HKEY handle and component pointers
+    // SAFETY: `raw_key` is a live open HKEY handle and component pointers
     // borrow `descriptor` until after SetSecurityInfo returns.
     let result = unsafe {
         SetSecurityInfo(
-            HANDLE(key.as_raw()),
+            HANDLE(raw_key),
             SE_REGISTRY_KEY,
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             Some(owner),
@@ -4078,7 +4147,7 @@ fn apply_registry_key_sddl(key: &Key, sddl: &str) -> Result<(), String> {
         // SeRestorePrivilege/WRITE_OWNER for owner reassignment.
         let dacl_only = unsafe {
             SetSecurityInfo(
-                HANDLE(key.as_raw()),
+                HANDLE(raw_key),
                 SE_REGISTRY_KEY,
                 DACL_SECURITY_INFORMATION,
                 None,
@@ -4101,12 +4170,16 @@ fn apply_registry_key_sddl(key: &Key, sddl: &str) -> Result<(), String> {
     final_result
 }
 
+fn apply_registry_key_sddl(key: &Key, sddl: &str) -> Result<(), String> {
+    apply_registry_key_sddl_raw(key.as_raw(), sddl)
+}
+
 fn apply_registry_snapshot_security(
     snapshot: &wcleaner_backup::registry::RegistryKeySnapshot,
 ) -> Result<(), String> {
     if let Some(sddl) = &snapshot.security_descriptor_sddl {
-        let key = open_registry_path_write(&snapshot.view, &snapshot.key_path)?;
-        apply_registry_key_sddl(&key, sddl)?;
+        let key = open_registry_path_for_security(&snapshot.view, &snapshot.key_path)?;
+        apply_registry_key_sddl_raw(key.0, sddl)?;
     }
     for child in snapshot.subkeys.values() {
         apply_registry_snapshot_security(child)?;
