@@ -526,6 +526,15 @@ pub enum PrivilegedOperation {
         operation_id: OperationId,
         backup_id: String,
     },
+    BackupRegistryHives {
+        operation_id: OperationId,
+        hives: Vec<String>,
+    },
+    RehearseRegistryHiveRecovery {
+        operation_id: OperationId,
+        backup_id: String,
+        rehearsal_root: String,
+    },
     QuarantineFile {
         operation_id: OperationId,
         path: String,
@@ -701,6 +710,8 @@ impl PrivilegedOperation {
             | Self::CreateRestorePoint { operation_id }
             | Self::BackupRegistryKey { operation_id, .. }
             | Self::RestoreRegistryKey { operation_id, .. }
+            | Self::BackupRegistryHives { operation_id, .. }
+            | Self::RehearseRegistryHiveRecovery { operation_id, .. }
             | Self::QuarantineFile { operation_id, .. }
             | Self::RestoreQuarantinedFile { operation_id, .. }
             | Self::DeleteRegistryKey { operation_id, .. }
@@ -1470,6 +1481,8 @@ pub fn validate_privileged_request(
         }
         PrivilegedOperation::CreateRestorePoint { .. }
         | PrivilegedOperation::RestoreRegistryKey { .. }
+        | PrivilegedOperation::BackupRegistryHives { .. }
+        | PrivilegedOperation::RehearseRegistryHiveRecovery { .. }
         | PrivilegedOperation::RestoreQuarantinedFile { .. }
         | PrivilegedOperation::DeleteApprovedTargets { .. } => {}
     }

@@ -3151,6 +3151,10 @@ impl wcleaner_backup::registry::RegistryBackupIo for WindowsRegistryBackupIo {
         sha256_hex(format!("{machine_guid}|{computer_name}").as_bytes())
     }
 
+    fn account_identity(&self) -> Option<String> {
+        Some(windows_account_identity())
+    }
+
     fn snapshot_key(
         &self,
         view: &RegistryView,
@@ -3187,7 +3191,9 @@ impl wcleaner_backup::registry::RegistryBackupIo for WindowsRegistryBackupIo {
         }
         let key = create_registry_key_transacted(root, &relative, access, &transaction)?;
         write_registry_snapshot(&key, snapshot, access, &transaction)?;
-        transaction.commit().map_err(|error| error.to_string())
+        transaction.commit().map_err(|error| error.to_string())?;
+        apply_registry_snapshot_security(snapshot)?;
+        Ok(())
     }
 
     fn restore_selected_values(
@@ -3918,9 +3924,388 @@ fn snapshot_registry_key_recursive(
     Ok(wcleaner_backup::registry::RegistryKeySnapshot {
         key_path: key_path.into(),
         view: view.clone(),
+        security_descriptor_sddl: capture_registry_key_sddl(key).ok(),
         values,
         subkeys,
     })
+}
+
+fn windows_account_identity() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "unknown-user".into());
+    match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.trim().is_empty() => format!("{domain}\\{user}"),
+        _ => user,
+    }
+}
+
+fn capture_registry_key_sddl(key: &Key) -> Result<String, String> {
+    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_REGISTRY_KEY,
+    };
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR,
+    };
+    use windows::core::PWSTR;
+
+    let security_information =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    // SAFETY: `key.as_raw()` is a live open HKEY handle and `descriptor` is a
+    // valid output pointer for a LocalAlloc security descriptor freed below.
+    let result = unsafe {
+        GetSecurityInfo(
+            HANDLE(key.as_raw()),
+            SE_REGISTRY_KEY,
+            security_information,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        )
+    };
+    if result.0 != 0 {
+        return Err(std::io::Error::from_raw_os_error(result.0 as i32).to_string());
+    }
+    let mut sddl = PWSTR(std::ptr::null_mut());
+    // SAFETY: `descriptor` is valid until freed below; `sddl` receives a
+    // LocalAlloc UTF-16 string freed after conversion.
+    let conversion = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            1,
+            security_information,
+            &mut sddl,
+            None,
+        )
+    };
+    if let Err(error) = conversion {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        return Err(error.to_string());
+    }
+    // SAFETY: `sddl` points to a null-terminated UTF-16 string allocated by
+    // ConvertSecurityDescriptorToStringSecurityDescriptorW.
+    let value = unsafe { sddl.to_string() }.map_err(|error| error.to_string())?;
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sddl.0.cast())));
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+    }
+    Ok(value)
+}
+
+fn apply_registry_key_sddl(key: &Key, sddl: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_REGISTRY_KEY, SetSecurityInfo,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows::core::{BOOL, PCWSTR};
+
+    let sddl_wide = registry_wide(sddl);
+    let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    // SAFETY: `sddl_wide` is null-terminated UTF-16 and `descriptor` receives a
+    // LocalAlloc allocation freed after SetSecurityInfo finishes.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+
+    let mut owner = PSID(std::ptr::null_mut());
+    let mut owner_defaulted = BOOL(0);
+    let mut group = PSID(std::ptr::null_mut());
+    let mut group_defaulted = BOOL(0);
+    let mut dacl_present = BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = BOOL(0);
+    // SAFETY: `descriptor` is valid and all component pointers borrow it until
+    // LocalFree below.
+    let component_result = unsafe {
+        GetSecurityDescriptorOwner(descriptor, &mut owner, &mut owner_defaulted)
+            .and_then(|_| GetSecurityDescriptorGroup(descriptor, &mut group, &mut group_defaulted))
+            .and_then(|_| {
+                GetSecurityDescriptorDacl(
+                    descriptor,
+                    &mut dacl_present,
+                    &mut dacl,
+                    &mut dacl_defaulted,
+                )
+            })
+    };
+    if let Err(error) = component_result {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        return Err(error.to_string());
+    }
+
+    let dacl_opt = if dacl_present.0 != 0 {
+        Some(dacl.cast_const())
+    } else {
+        None
+    };
+    // SAFETY: `key.as_raw()` is a live open HKEY handle and component pointers
+    // borrow `descriptor` until after SetSecurityInfo returns.
+    let result = unsafe {
+        SetSecurityInfo(
+            HANDLE(key.as_raw()),
+            SE_REGISTRY_KEY,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(owner),
+            Some(group),
+            dacl_opt,
+            None,
+        )
+    };
+    let final_result = if result.0 == 0 {
+        Ok(())
+    } else if result.0 == windows_sys::Win32::Foundation::ERROR_INVALID_OWNER
+        || result.0 == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED
+    {
+        // SAFETY: Fall back to applying DACL-only when the caller lacks
+        // SeRestorePrivilege/WRITE_OWNER for owner reassignment.
+        let dacl_only = unsafe {
+            SetSecurityInfo(
+                HANDLE(key.as_raw()),
+                SE_REGISTRY_KEY,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                dacl_opt,
+                None,
+            )
+        };
+        if dacl_only.0 == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(dacl_only.0 as i32).to_string())
+        }
+    } else {
+        Err(std::io::Error::from_raw_os_error(result.0 as i32).to_string())
+    };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+    }
+    final_result
+}
+
+fn apply_registry_snapshot_security(
+    snapshot: &wcleaner_backup::registry::RegistryKeySnapshot,
+) -> Result<(), String> {
+    if let Some(sddl) = &snapshot.security_descriptor_sddl {
+        let key = open_registry_path_write(&snapshot.view, &snapshot.key_path)?;
+        apply_registry_key_sddl(&key, sddl)?;
+    }
+    for child in snapshot.subkeys.values() {
+        apply_registry_snapshot_security(child)?;
+    }
+    Ok(())
+}
+
+fn enable_process_privilege(privilege_name: windows::core::PCWSTR) -> Result<(), String> {
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID,
+    };
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+
+    let mut token = HANDLE::default();
+    // SAFETY: Current process pseudo-handle is valid; `token` is closed before
+    // returning.
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+
+    let mut luid = LUID::default();
+    // SAFETY: `privilege_name` is a static null-terminated UTF-16 constant and
+    // `luid` is a valid output pointer.
+    let lookup = unsafe { LookupPrivilegeValueW(None, privilege_name, &mut luid) };
+    if let Err(error) = lookup {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        return Err(error.to_string());
+    }
+
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: `token` is a valid process token handle and `privileges` points
+    // to a single initialized TOKEN_PRIVILEGES entry.
+    let adjust = unsafe { AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None) };
+    let last_error = unsafe { GetLastError() };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    adjust.map_err(|error| error.to_string())?;
+    if last_error == ERROR_NOT_ALL_ASSIGNED {
+        return Err(
+            "required registry backup/restore privilege is not assigned to this token".into(),
+        );
+    }
+    Ok(())
+}
+
+fn open_hive_key_for_export(view: &RegistryView, key_path: &str) -> Result<Key, String> {
+    let normalized = key_path.trim().replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let (root, relative) = if lower == "hkcu" || lower == "hkey_current_user" {
+        (CURRENT_USER, "")
+    } else if lower == "hklm" || lower == "hkey_local_machine" {
+        (LOCAL_MACHINE, "")
+    } else if lower == "hku" || lower == "hkey_users" {
+        (windows_registry::USERS, "")
+    } else if let Some(rel) = lower
+        .strip_prefix("hklm\\")
+        .or_else(|| lower.strip_prefix("hkey_local_machine\\"))
+    {
+        (LOCAL_MACHINE, &normalized[normalized.len() - rel.len()..])
+    } else if let Some(rel) = lower
+        .strip_prefix("hkcu\\")
+        .or_else(|| lower.strip_prefix("hkey_current_user\\"))
+    {
+        (CURRENT_USER, &normalized[normalized.len() - rel.len()..])
+    } else if let Some(rel) = lower
+        .strip_prefix("hku\\")
+        .or_else(|| lower.strip_prefix("hkey_users\\"))
+    {
+        (
+            windows_registry::USERS,
+            &normalized[normalized.len() - rel.len()..],
+        )
+    } else {
+        return Err(format!("unsupported registry hive path: {key_path}"));
+    };
+    let mut options = root.options();
+    options.read();
+    match view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    options.open(relative).map_err(|error| error.to_string())
+}
+
+#[derive(Default)]
+pub struct WindowsRegistryHiveIo;
+
+impl wcleaner_backup::registry::RegistryHiveIo for WindowsRegistryHiveIo {
+    fn machine_fingerprint(&self) -> String {
+        use wcleaner_backup::registry::RegistryBackupIo as _;
+        WindowsRegistryBackupIo::default().machine_fingerprint()
+    }
+
+    fn account_identity(&self) -> String {
+        windows_account_identity()
+    }
+
+    fn export_hive(
+        &self,
+        target: &wcleaner_backup::registry::RegistryHiveTarget,
+        destination_file: &std::path::Path,
+    ) -> Result<wcleaner_backup::registry::ExportedRegistryHive, String> {
+        enable_process_privilege(windows::Win32::Security::SE_BACKUP_NAME)?;
+        let key = open_hive_key_for_export(&target.view, &target.source_key_path)?;
+        let sddl = capture_registry_key_sddl(&key).ok();
+        let dest_wide = registry_wide(&destination_file.to_string_lossy());
+        // SAFETY: `key.as_raw()` is an open HKEY handle, `dest_wide` is a
+        // null-terminated UTF-16 path outliving the call, and security
+        // attributes are null (default).
+        let status = unsafe {
+            windows_sys::Win32::System::Registry::RegSaveKeyExW(
+                key.as_raw(),
+                dest_wide.as_ptr(),
+                std::ptr::null(),
+                windows_sys::Win32::System::Registry::REG_LATEST_FORMAT,
+            )
+        };
+        if status != 0 {
+            return Err(format!(
+                "RegSaveKeyExW failed for {}: {}",
+                target.source_key_path,
+                std::io::Error::from_raw_os_error(status as i32)
+            ));
+        }
+        Ok(wcleaner_backup::registry::ExportedRegistryHive {
+            format: wcleaner_backup::registry::RegistryHiveFormat::WindowsRegf,
+            security_descriptor_sddl: sddl,
+        })
+    }
+
+    fn restore_hive_to_disposable_target(
+        &mut self,
+        artifact: &wcleaner_backup::registry::RegistryHiveArtifact,
+        hive_file: &std::path::Path,
+        rehearsal_key_path: &str,
+    ) -> Result<wcleaner_backup::registry::RegistryHiveRehearsalItem, String> {
+        wcleaner_backup::registry::validate_rehearsal_root(rehearsal_key_path)
+            .map_err(|error| error.to_string())?;
+        enable_process_privilege(windows::Win32::Security::SE_RESTORE_NAME)?;
+        let (root, relative) = registry_root_parts(rehearsal_key_path)?;
+        let mut options = root.options();
+        options.read().write().create();
+        match artifact.view {
+            RegistryView::X64 => options.wow64_64(),
+            RegistryView::X86 => options.wow64_32(),
+        };
+        let key = options.open(&relative).map_err(|error| error.to_string())?;
+        let hive_wide = registry_wide(&hive_file.to_string_lossy());
+        // SAFETY: `key.as_raw()` is an open writable disposable HKEY handle and
+        // `hive_wide` is a null-terminated UTF-16 path outliving the call.
+        let status = unsafe {
+            windows_sys::Win32::System::Registry::RegRestoreKeyW(
+                key.as_raw(),
+                hive_wide.as_ptr(),
+                windows_sys::Win32::System::Registry::REG_FORCE_RESTORE as u32,
+            )
+        };
+        if status != 0 {
+            return Err(format!(
+                "RegRestoreKeyW failed for {}: {}",
+                rehearsal_key_path,
+                std::io::Error::from_raw_os_error(status as i32)
+            ));
+        }
+        let permissions_restored = if let Some(sddl) = &artifact.security_descriptor_sddl {
+            apply_registry_key_sddl(&key, sddl).is_ok()
+        } else {
+            false
+        };
+        let restored_value_count = key.values().map(|iter| iter.count()).unwrap_or(0);
+        let restored_subkey_count = key.keys().map(|iter| iter.count()).unwrap_or(0);
+        Ok(wcleaner_backup::registry::RegistryHiveRehearsalItem {
+            hive_name: artifact.hive_name.clone(),
+            rehearsal_key_path: rehearsal_key_path.into(),
+            view: artifact.view.clone(),
+            verified: true,
+            restored_value_count,
+            restored_subkey_count,
+            permissions_restored,
+            detail: "restored hive into disposable rehearsal key with RegRestoreKeyW".into(),
+        })
+    }
 }
 
 fn registry_value_snapshot(

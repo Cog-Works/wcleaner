@@ -6,7 +6,7 @@ Implemented:
 - File backups support selective restore by vault-relative path. A subset can be restored first and disjoint remainder later; unknown selections fail before any restore output is created. `backup restore-file --preview` verifies the backup and reports destination, selected entry/file/byte counts, and all current conflicts without copying or changing either side.
 - Existing root directories are accepted only for explicit selective directory restores. Existing root files and nested target files/links conflict before any selected payload is copied, are never replaced, and all detected file conflicts are returned together through the CLI's structured target/error output rather than stopping at the first conflict.
 - Manual purge is typed by validated backup ID and requires explicit CLI confirmation.
-- CLI surface: `backup list-files`, `backup list-registry`, `backup storage-info`, `backup operation-details`, `backup recovery-help`, `backup verify-file`, `backup verify-registry`, `backup restore-file`, `backup restore-registry`, `backup purge-file`, `backup purge-registry`, and `backup purge-older-than`.
+- CLI surface: `backup list-files`, `backup list-registry`, `backup list-hives`, `backup create-hives`, `backup storage-info`, `backup operation-details`, `backup recovery-help`, `backup verify-file`, `backup verify-registry`, `backup verify-hives`, `backup rehearse-hives`, `backup restore-file`, `backup restore-registry`, `backup purge-file`, `backup purge-registry`, `backup purge-hives`, and `backup purge-older-than`.
 - Registry restoration continues to verify snapshot hash, machine identity, and typed values before mutation.
 
 Explicit gaps:
