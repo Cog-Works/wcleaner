@@ -869,17 +869,47 @@ fn resolve_exact_store_apps(
     Ok(selected)
 }
 
+#[derive(Debug)]
+struct AppRemovalSelection {
+    entry: wcleaner_windows::StoreAppEntry,
+    skip_reason: Option<String>,
+}
+
 fn resolve_removable_store_apps(
     entries: &[wcleaner_windows::StoreAppEntry],
     package_full_names: &[String],
-) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
-    let selected = resolve_exact_store_apps(entries, package_full_names)?;
-    // Keep single-package rejection and validate dependency closure only over
-    // executable identities. Skips remain installed for dependent checks.
-    let (removable, mut skipped): (Vec<_>, Vec<_>) = selected.into_iter().partition(|entry| {
-        package_full_names.len() == 1
-            || wcleaner_windows::validate_store_app_removable(entry).is_ok()
-    });
+) -> anyhow::Result<Vec<AppRemovalSelection>> {
+    let mut removable = resolve_exact_store_apps(entries, package_full_names)?;
+    let mut skipped = Vec::new();
+    if removable.len() > 1 {
+        // If a protected app stays installed, its dependencies must stay too.
+        // Propagate that constraint before checking the executable batch.
+        let mut required_by = std::collections::BTreeMap::new();
+        loop {
+            let before = removable.len();
+            removable.retain(|entry| {
+                let reason = wcleaner_windows::validate_store_app_removable(entry)
+                    .err()
+                    .or_else(|| {
+                        required_by
+                            .get(&entry.package_full_name)
+                            .map(|name| format!("required by skipped package {name}"))
+                    });
+                let Some(reason) = reason else { return true };
+                for dependency in &entry.dependencies {
+                    required_by.insert(dependency.clone(), entry.package_full_name.clone());
+                }
+                skipped.push(AppRemovalSelection {
+                    entry: entry.clone(),
+                    skip_reason: Some(reason),
+                });
+                false
+            });
+            if removable.len() == before {
+                break;
+            }
+        }
+    }
     let ordered = wcleaner_windows::order_store_app_removal_batch(entries, &removable)
         .map_err(|error| target_invalid(format!("invalid package removal batch: {error}")))?;
     let approved_batch = ordered
@@ -888,17 +918,21 @@ fn resolve_removable_store_apps(
         .collect::<Vec<_>>();
     wcleaner_windows::validate_store_app_removal_batch_closure(entries, &approved_batch)
         .map_err(|error| target_invalid(format!("invalid package removal batch: {error}")))?;
-    skipped.extend(ordered);
+    skipped.extend(ordered.into_iter().map(|entry| AppRemovalSelection {
+        entry,
+        skip_reason: None,
+    }));
     Ok(skipped)
 }
 
-fn store_app_batch_target(entry: &wcleaner_windows::StoreAppEntry) -> wcleaner_core::CleanupTarget {
-    match wcleaner_windows::validate_store_app_removable(entry) {
-        Ok(()) => wcleaner_windows::store_app_cleanup_target(entry),
-        Err(reason) => wcleaner_core::CleanupTarget::StoreAppPackageSkipped {
+fn store_app_batch_target(selection: &AppRemovalSelection) -> wcleaner_core::CleanupTarget {
+    let entry = &selection.entry;
+    match &selection.skip_reason {
+        None => wcleaner_windows::store_app_cleanup_target(entry),
+        Some(reason) => wcleaner_core::CleanupTarget::StoreAppPackageSkipped {
             package_full_name: entry.package_full_name.clone(),
             expected_identity_sha256: wcleaner_windows::store_app_identity_sha256(entry),
-            reason,
+            reason: reason.clone(),
         },
     }
 }
@@ -10396,14 +10430,14 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         "confirm_all_users_required": all_users,
                         "deprovision_confirmation_offered": false,
                     },
-                    "packages": selected.iter().map(|entry| serde_json::json!({
+                    "packages": selected.iter().map(|AppRemovalSelection {entry, skip_reason}| serde_json::json!({
                         "name": entry.name,
                         "package_full_name": entry.package_full_name,
                         "publisher": entry.publisher,
                         "version": entry.version,
                         "install_location": entry.install_location,
                         "identity_sha256": wcleaner_windows::store_app_identity_sha256(entry),
-                        "skip_reason": wcleaner_windows::validate_store_app_removable(entry).err(),
+                        "skip_reason": skip_reason,
                         "dependencies": entry.dependencies,
                         "current_user_registration": store_app_registration_evidence(&inventory, entry)["current_user_registration"],
                         "registration": store_app_registration_evidence(&inventory, entry),
@@ -10614,7 +10648,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 let scan_cancel = cli_cancellation_token()?;
                 let roots = selected
                     .iter()
-                    .filter_map(|entry| {
+                    .filter_map(|selection| {
+                        let entry = &selection.entry;
                         entry.install_location.as_ref().map(|path| {
                             wcleaner_scanner::FileScanRoot::owned_install_path(
                                 path,

@@ -1218,3 +1218,37 @@ fn verify_interrupted_batch(database: &Path, id: &str, history: &serde_json::Val
         json!({"skipped":1,"completed":2,"failed":1})
     );
 }
+
+#[test]
+fn protected_dependent_keeps_its_dependency_without_blocking_independent_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("history.db");
+    let mut document = operation_fixture(temp.path(), "success", "success");
+    let mut protected = package(SYSTEM_APP, "ProtectedSystem_fixturepub");
+    protected["system_app"] = json!(true);
+    protected["dependencies"] = json!([UNRELATED_APP]);
+    document["accounts"][0]["registrations"]
+        .as_array_mut()
+        .unwrap()
+        .push(protected);
+    let fixture = write_fixture(&temp, "dependent.json", &document);
+    let args = mutation_args(
+        "remove",
+        &fixture,
+        &database,
+        &[UNRELATED_APP, SYSTEM_APP, SHARED_APP],
+    );
+    let output = cli_json(&args);
+    assert_eq!(output["skipped_items"], 2);
+    assert_eq!(output["removal"]["completed_items"], 1);
+    let completed = output["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["state"] == "completed")
+        .unwrap();
+    assert_eq!(
+        completed["payload"]["result"]["approved_batch_package_full_names"],
+        json!([SHARED_APP])
+    );
+}
