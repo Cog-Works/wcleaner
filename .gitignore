@@ -8,3 +8,5 @@ installer/bin/
 installer/*.msi
 installer/*.wixpdb
 installer/*.stamped.wxs
+__pycache__/
+*.py[cod]
