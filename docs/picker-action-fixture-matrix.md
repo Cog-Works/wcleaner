@@ -10,9 +10,11 @@ Build and provenance: validations ran debug-profile builds of
 `wcleaner-desktop` (x86_64-pc-windows-msvc) compiled on the validation
 machine itself, at the commits referenced in the matrix rows' accompanying
 review thread (the cancellation/progress rows at `e69406a` and later). The
-harness scripts are Python 3.13 driver scripts kept on the validation
-machine (not committed): they register the sacrificial uninstall key,
-launch the target window, inject physical input, and read the action log.
+harness scripts are Python 3.13 driver scripts committed in this
+repository under `validation/picker/` (see its README for fixture setup,
+validation hooks, and cleanup): they register the sacrificial uninstall
+key, launch the target window, inject physical input, and read the action
+log.
 This machine is not a resettable VM snapshot — it is the single persistent
 validation environment; fixtures are synthetic and self-cleaning by design
 rather than snapshot-restored.
@@ -41,7 +43,7 @@ accelerators exercise the same shared action handlers as the buttons.
 | Vendor uninstall (U, two-step) | First U arms, second U confirms | Runs the journaled approval-stamped engine path off the UI thread; stale entries refused | Execution state shown while worker runs; journaled operation recorded; stale identity refused before any launch |
 | Forced removal scan (F, first step) | Press F on resolved entry | Scan runs on a background thread, UI stays responsive, no mutation before confirm | Fixture byte-identical after arm-only; arm text carries exact count, target-set fingerprint, and concrete bounded target identities (first targets enumerated) |
 | Scan cancellation (F during scan) | Press F again mid-scan | Scan cancelled cooperatively; outcome discarded; nothing mutates | On a 26,656-file scan surface: cancel evidence logged, scan never armed, all files intact |
-| Forced execution (F confirm) | Press F on armed state | Rescan revalidates the exact target-set fingerprint before any mutation; execution runs off-thread through the approval-stamped journaled engine | 317/317 remnants removed including the registry key; operation journaled `completed`; per-item checkpoints present |
+| Forced execution (F confirm) | Press F on armed state | Rescan revalidates the exact target-set fingerprint before any mutation; execution runs off-thread through the approval-stamped journaled engine | 317/317 remnants removed including the registry key; operation journaled `completed`; per-item checkpoints present. Negative controls: fixture intact after arm-only scan; unrelated sentinel file and registry key survive the full run (validated on the small-fixture completion run, operation `picker-forced-removal-8937012b089eefda` journaled `completed`) |
 | Execution progress | Observe executing state during a large run | Progress reflects journaled item checkpoints, not faked UI state | State reports completed-of-total read from the operation journal |
 | Execution cancellation (F during execution) | Press F mid-execution | Cancellation propagates cooperatively; engine stops at the next item boundary; journal records partial/cancelled, never success | Cancel evidence logged; operation journaled `cancelled` with 70 completed / 2452 pending honestly itemized on a 2522-target run |
 | Approval expiry enforcement | Large execution exceeding a fixed 300s window | Worker revalidates approval per item at execution time | Items after expiry correctly rejected as expired (stop-at-first-failure journaled); approval window now scales bounded via `approval_expiration_epoch_seconds` |
