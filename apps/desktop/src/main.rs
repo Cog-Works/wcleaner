@@ -1649,6 +1649,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let palette = palette_for(ui_settings.theme);
             let theme_signal = cx.ui.signal(ui_settings.theme);
             let language: Rc<str> = Rc::from(ui_settings.language.as_str());
+            // The picker's in-app search jump launches the shell with the
+            // resolved product name pre-filled in the programs module.
+            let search_seed = std::env::args()
+                .skip_while(|arg| arg != "--programs-search")
+                .nth(1);
             // Validation hook: WCDESKTOP_START_MODULE overrides the start
             // module so harnesses can open surfaces that have no keyboard
             // shortcut (settings is beyond the ctrl+digit range).
@@ -1657,9 +1662,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(id) => desktop_module_from_id(id),
                 None => desktop_module_from_id(&ui_settings.start_module),
             };
+            let initial_module = if search_seed.is_some() {
+                DesktopModule::Programs
+            } else {
+                initial_module
+            };
             let module = cx.ui.signal(initial_module);
 
-            let query = cx.ui.signal(String::new());
+            let query = cx.ui.signal(search_seed.clone().unwrap_or_default());
 
             let desktop_data = cx.ui.signal(DesktopData::empty());
 
@@ -2035,7 +2045,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     tr(&language, "nav.operation-history"),
                                     query.clone(),
                                     &status,
-                                    operation_history_list(data.operation_history.clone(), &search),
+                                    operation_history_list(
+                                        data.operation_history.clone(),
+                                        &search,
+                                        &language,
+                                    ),
                                 &language
 ),
 
@@ -4334,6 +4348,8 @@ fn operation_history_list(
     entries: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
 
     search: &str,
+
+    language: &str,
 ) -> View {
     let filtered = entries
         .iter()
@@ -4392,14 +4408,27 @@ fn operation_history_list(
                             ))
                             .text_size(scaled_font(12.)),
                         )
-                        .child(text(format!("states: {state_summary}")).text_size(scaled_font(11.)))
-                        .child(text(format!("items: {item_preview}")).text_size(scaled_font(11.))),
+                        .child(
+                            text(format!(
+                                "{} {state_summary}",
+                                tr(language, "history.states")
+                            ))
+                            .text_size(scaled_font(11.)),
+                        )
+                        .child(
+                            text(format!("{} {item_preview}", tr(language, "history.items")))
+                                .text_size(scaled_font(11.)),
+                        ),
                 )
                 .child(text(entry.state).w(120.).text_size(scaled_font(12.)))
                 .child(
-                    text(format!("updated {}", entry.updated_epoch_seconds))
-                        .w(150.)
-                        .text_size(scaled_font(12.)),
+                    text(format!(
+                        "{} {}",
+                        tr(language, "history.updated"),
+                        entry.updated_epoch_seconds
+                    ))
+                    .w(150.)
+                    .text_size(scaled_font(12.)),
                 )
         })
         .collect::<Vec<_>>();

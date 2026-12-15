@@ -230,6 +230,7 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                     "c" | "C" => Some("close"),
                     "u" | "U" => Some("uninstall"),
                     "d" | "D" => Some("details"),
+                    "s" | "S" => Some("search"),
                     _ => None,
                 };
                 if let Some(action) = action {
@@ -263,6 +264,10 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 .child({
                     let state = state.clone();
                     action_button("details", move || perform_action(&state, "details"))
+                })
+                .child({
+                    let state = state.clone();
+                    action_button("search", move || perform_action(&state, "search"))
                 }),
         )
 }
@@ -365,6 +370,48 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
                     log_action("close_stale_refused", &format!("pid {process_id}: {error}"));
                     state.set(PickerState::ActionOutcome {
                         text: format!("Refused: {error}"),
+                    });
+                }
+            }
+        }
+        (
+            "search",
+            PickerState::Resolved {
+                ref title,
+                ref matched,
+                ..
+            },
+        ) => {
+            // In-app inventory search jump, per the offline-first posture:
+            // opens the main shell's programs module pre-filtered to the
+            // resolved product name. Never a web search and never any
+            // automatic network use.
+            let exe = std::env::current_exe().map_err(|e| e.to_string());
+            match exe {
+                Ok(exe) => {
+                    let spawned = std::process::Command::new(exe)
+                        .arg("--programs-search")
+                        .arg(matched.as_deref().unwrap_or(title))
+                        .spawn();
+                    match spawned {
+                        Ok(_) => {
+                            log_action("search_jump", matched.as_deref().unwrap_or(title));
+                            state.set(PickerState::ActionOutcome {
+                                text: format!("Inventory search opened for {title}"),
+                            });
+                        }
+                        Err(error) => {
+                            log_action("search_error", &error.to_string());
+                            state.set(PickerState::ActionOutcome {
+                                text: format!("Search jump failed: {error}"),
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    log_action("search_error", &error);
+                    state.set(PickerState::ActionOutcome {
+                        text: format!("Search jump failed: {error}"),
                     });
                 }
             }
