@@ -78,6 +78,8 @@ The same machine-readable failure classification now applies to secure erasure, 
 
 `history export --format html|xls` produces escaped spreadsheet/HTML tables using the same formula and HTML escaping as inventory export.
 
+`tools list|inspect|launch|matrix` implements the Windows Tools launcher contract. List/search and dry-run are read-only. Actual launches require explicit `--confirm-state-change` for state-changing invocations, are journaled as process-start evidence in the selected history database, and report `repair_completed: false` by design. Elevated catalog tools are brokered only as typed built-in IDs through the authenticated worker; custom user-defined tools are validated through `tools add|edit|remove`, never use the elevated worker, and are rejected when their manifests request or auto-acquire elevation. `tools matrix` is non-mutating unless explicit `--probe`/`--probe-all` launch evidence is requested. Check Disk accepts only typed read-only or explicit drive-letter `/f` or `/r` modes rather than free-form flags.
+
 `autoruns service-set-start-type --name <service> --start-type automatic|manual|disabled --approve` changes a non-protected service start type through the typed elevated worker with original-state capture and post-change verification.
 
 `autoruns task-set-enabled --path <path> --name <name> --enable|--disable --approve` enables or disables a non-protected scheduled task through the typed elevated worker with original-state capture and post-change verification.

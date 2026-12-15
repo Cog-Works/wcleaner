@@ -30,6 +30,7 @@ WCleaner separates discovery, preview, approval, execution, and recovery. GUI an
 | Windows app reset/removal | Supported deployment APIs unelevated when possible | Narrow deployment operation only if required | Yes, with current/all-user scope and data-loss warning | Package state and history journal |
 | Autorun add/enable/disable/remove | Standard user for current-user locations only | Narrow typed location operation only if required | Yes | Original value/state snapshot |
 | Junk/history cleanup | Never directly in UI when protected locations are involved | Typed approved target batch only | Yes, category/item selection | Recoverable removal unless user separately enters irreversible workflow |
+| Windows Tools launch | Standard user for tools that do not require elevation | Typed built-in tool ID/options only, re-resolved from the catalog in the worker | Yes for state-changing invocations; UAC consent is separate | Process-start journaled; external tool completion is not recovery or repair evidence |
 | Permanent deletion/free-space privacy cleanup | Never as part of routine cleanup | Dedicated typed irreversible operation only | Distinct explicit confirmation after target/media review | Not recoverable by design; interruption temporary-space recovery still required |
 | Catalog download/cache/update | Standard user | No | No for download; yes before applying a log to cleanup | Signature, revocation and last-known-good validation |
 | Settings import/export | Standard user | No | Import validation prompt | Imported settings cannot carry prior destructive consent |
@@ -63,6 +64,8 @@ Worker requests must fail closed when:
 ## Untrusted data rules
 
 Inventory display names, publisher metadata, install paths, catalog records, browser-extension metadata, and imported trace logs are data. They are never concatenated into shell commands or interpreted as executable instructions. Vendor uninstall commands are launched only through parsed executable/argument representations after ownership and trust checks; maintenance operations supported by Windows Installer use product identity rather than arbitrary command mutation.
+
+Windows Tools uses the same rule with a narrower boundary: privileged requests contain only a validated built-in tool ID plus typed Check Disk volume/mode options. The worker rejects custom tool IDs, reloads the fixed executable/baseline arguments from its own catalog copy, and cannot receive an elevated executable path or free-form argument list. User-defined tools are never sent to the elevated worker; WCleaner validates them as current-user process launches and rejects executables whose application manifests request or auto-acquire elevation. Check Disk repair is limited to explicit drive-letter volumes and the documented `/f` or `/r` mode selected by the typed enum; launch records are process-start evidence, not repair completion.
 
 ## Cancellation and restart
 

@@ -367,16 +367,18 @@
       "topic_id": "windows-tools",
       "module": "windows-tools",
       "title": "Windows Tools",
-      "summary": "Search and launch Windows administrative tools while understanding launch versus completion.",
+      "summary": "Search built-in and custom Windows administrative tools, review side effects, and distinguish process launch from repair completion.",
       "document": "docs/help/windows-tools.md",
       "keywords": [
         "windows tools",
         "launcher",
         "administrative tools",
-        "state changing"
+        "state changing",
+        "elevation",
+        "custom tools"
       ],
       "destructive": true,
-      "requires_elevation": false,
+      "requires_elevation": true,
       "cli_command": "wcleaner-cli tools list"
     },
     {

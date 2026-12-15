@@ -1,6 +1,7 @@
 pub mod browser;
 pub mod hunter;
 pub mod traced;
+pub mod windows_tools;
 
 use serde::Serialize;
 use thiserror::Error;
@@ -126,6 +127,43 @@ impl ElevatedItemExecutor {
             Ok(response)
         } else {
             Err(format!("restore point creation failed: {response}"))
+        }
+    }
+
+    pub fn launch_windows_tool(
+        &mut self,
+        spec: &wcleaner_core::windows_tools::WindowsToolLaunchSpec,
+    ) -> Result<serde_json::Value, String> {
+        if !self.plan.targets.iter().any(|target| {
+            matches!(
+                target,
+                CleanupTarget::WindowsToolLaunch {
+                    spec: approved_spec
+                } if approved_spec == spec
+            )
+        }) {
+            return Err(
+                "Windows tool launch plan does not contain the requested typed tool target".into(),
+            );
+        }
+        let request = PrivilegedRequest {
+            plan: self.plan.clone(),
+            approval: self.approval.clone(),
+            operation: PrivilegedOperation::LaunchWindowsTool {
+                operation_id: self.plan.id.clone(),
+                spec: spec.clone(),
+            },
+            executing_user_sid: self.plan.requested_by_sid.clone(),
+            now_epoch_seconds: self.now_epoch_seconds,
+        };
+        let response = self
+            .session
+            .send_request(&request)
+            .map_err(|error| error.to_string())?;
+        if response.get("status").and_then(serde_json::Value::as_str) == Some("completed") {
+            Ok(response)
+        } else {
+            Err(format!("Windows tool launch failed: {response}"))
         }
     }
 
@@ -678,6 +716,9 @@ fn privileged_delete_operation_for_target(
             expected_executable_path: executable_path.clone(),
             expected_creation_filetime: *creation_filetime,
         }),
+        CleanupTarget::WindowsToolLaunch { .. } => {
+            Err("Windows tool launches require the typed launcher orchestration".into())
+        }
         CleanupTarget::MonitoredInstallerCapture { .. } => {
             Err("monitored installer capture requires the typed capture operation".into())
         }

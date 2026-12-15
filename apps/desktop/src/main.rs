@@ -102,6 +102,8 @@ struct DesktopData {
 
     tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>,
 
+    tools_error: Option<String>,
+
     autoruns: Rc<Vec<wcleaner_windows::StartupEntry>>,
 
     services: Rc<Vec<wcleaner_windows::ServiceEntry>>,
@@ -140,6 +142,8 @@ impl DesktopData {
 
             tools: Rc::new(Vec::new()),
 
+            tools_error: None,
+
             autoruns: Rc::new(Vec::new()),
 
             services: Rc::new(Vec::new()),
@@ -169,6 +173,8 @@ struct DesktopDataLoad {
     entries: Vec<InstallEntry>,
 
     tools: Vec<wcleaner_windows::WindowsToolStatus>,
+
+    tools_error: Option<String>,
 
     autoruns: Vec<wcleaner_windows::StartupEntry>,
 
@@ -297,7 +303,7 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         return DesktopLoadOutcome::Cancelled;
     }
 
-    let tools = wcleaner_windows::windows_tools_status();
+    let (tools, tools_error) = wcleaner_windows::windows_tools_status_or_builtin();
 
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
@@ -362,6 +368,8 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     DesktopLoadOutcome::Loaded(Box::new(DesktopDataLoad {
         tools,
 
+        tools_error,
+
         autoruns,
 
         services,
@@ -396,6 +404,8 @@ impl DesktopData {
             entries: Rc::new(loaded.entries),
 
             tools: Rc::new(loaded.tools),
+
+            tools_error: loaded.tools_error,
 
             autoruns: Rc::new(loaded.autoruns),
 
@@ -1387,6 +1397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let smoke = std::env::args().any(|arg| arg == "--smoke-test");
 
             let offset = cx.ui.signal(0.);
+            let tools_offset = cx.ui.signal(0.);
 
             let ui_settings = wcleaner_core::settings::load_settings();
             let hidden_modules: Rc<Vec<String>> = Rc::new(ui_settings.hidden_modules.clone());
@@ -1513,6 +1524,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             if let Some(token) = cancel_button_state.borrow().as_ref() {
                                 token.store(true, Ordering::Release);
+                            } else {
+                                // Process launches have no inventory scan to cancel.
+                                return;
                             }
 
                             cancel_running.set(false);
@@ -1773,7 +1787,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     "Windows tools",
                                     query.clone(),
                                     &status,
-                                    windows_tools_list(data.tools.clone(), &search),
+                                    windows_tools_list(
+                                        tools_offset.clone(),
+                                        data.tools.clone(),
+                                        data.tools_error.clone(),
+                                        &search,
+                                        content_exec.clone(),
+                                    ),
                                 ),
 
                                 DesktopModule::Autoruns => module_shell(
@@ -3308,23 +3328,83 @@ fn backup_list(
         .children_vec(rows)
 }
 
-fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, search: &str) -> View {
+// A process start has no inventory refresh phase. Keep its outcome visible
+// and release the busy signal even when the worker or queue fails.
+fn spawn_tool_launch(
+    exec: &DesktopExec,
+    in_progress: String,
+    operation: impl FnOnce() -> Result<String, String> + Send + 'static,
+) {
+    if exec.running.with_untracked(|running| *running) {
+        return;
+    }
+    let job = match exec.pool.spawn(operation) {
+        Ok(job) => job,
+        Err(error) => {
+            exec.status
+                .set(format!("Could not queue Windows tool launch: {error}"));
+            return;
+        }
+    };
+    exec.running.set(true);
+    exec.status.set(in_progress);
+    let status = exec.status.clone();
+    let running = exec.running.clone();
+    exec.tasks.spawn(async move {
+        let message = match job.await {
+            Ok(Ok(message) | Err(message)) => message,
+            Err(error) => format!("Windows tool launch failed: {error}"),
+        };
+        running.set(false);
+        status.set(message);
+    });
+}
+
+fn windows_tools_list(
+    offset: Signal<f32>,
+    tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>,
+    tools_error: Option<String>,
+    search: &str,
+    exec: Option<Rc<DesktopExec>>,
+) -> View {
     let filtered = tools
         .iter()
         .filter(|tool| {
             search.is_empty()
                 || tool.spec.name.to_lowercase().contains(search)
-                || tool.spec.id.contains(search)
+                || tool.spec.id.to_lowercase().contains(search)
         })
         .cloned()
         .collect::<Vec<_>>();
-
+    let tool_count = filtered.len();
+    let launch_controls_enabled = exec.is_some();
     let mut rows = Vec::new();
 
-    for tool in filtered {
-        let launch_id = tool.spec.id;
+    if let Some(error) = tools_error {
+        rows.push(
+            row()
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .child(
+                    text(format!(
+                        "custom Windows tools could not be loaded; built-in tools remain available: {error}"
+                    ))
+                    .text_size(scaled_font(12.)),
+                ),
+        );
+    }
 
+    for tool in filtered {
         let can_launch = tool.available;
+        let launch_spec =
+            wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool(tool.spec.id.clone());
+        let needs_confirmation =
+            wcleaner_core::windows_tools::resolve_windows_tool_launch(&tool.spec, &launch_spec)
+                .map(|invocation| invocation.confirmation_required)
+                .unwrap_or(tool.spec.changes_system_state);
+        let exec_for_click = exec.clone();
+        let tool_for_click = tool.clone();
 
         rows.push(
             row()
@@ -3337,11 +3417,42 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
                     column()
                         .w_full()
                         .gap(2.)
-                        .child(text(tool.spec.name).text_size(scaled_font(15.)))
+                        .child(text(tool.spec.name.clone()).text_size(scaled_font(15.)))
+                        .child(
+                            text(format!(
+                                "{}{} · {}",
+                                if tool.spec.origin
+                                    == wcleaner_core::windows_tools::WindowsToolOrigin::Custom
+                                {
+                                    "custom · "
+                                } else {
+                                    ""
+                                },
+                                if tool.spec.requires_elevation {
+                                    "elevation expected · "
+                                } else {
+                                    ""
+                                },
+                                tool.availability_detail
+                            ))
+                            .text_size(scaled_font(12.)),
+                        )
                         .child(
                             text(format!(
                                 "{} · {}",
-                                tool.availability_detail, tool.spec.side_effect
+                                tool.spec.side_effect, tool.spec.completion_behavior
+                            ))
+                            .text_size(scaled_font(12.)),
+                        )
+                        .child(
+                            text(format!(
+                                "{}{}",
+                                tool.spec.help_summary,
+                                tool.spec
+                                    .manual_section
+                                    .as_deref()
+                                    .map(|section| format!(" · manual section {section}"))
+                                    .unwrap_or_default()
                             ))
                             .text_size(scaled_font(12.)),
                         ),
@@ -3350,9 +3461,9 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
                     button()
                         .px(10.)
                         .py(5.)
-                        .disabled(!can_launch)
+                        .disabled(!can_launch || !launch_controls_enabled)
                         .child(text(if can_launch {
-                            if tool.spec.changes_system_state {
+                            if needs_confirmation {
                                 "Confirm + Launch"
                             } else {
                                 "Launch"
@@ -3361,7 +3472,77 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
                             "Unavailable"
                         }))
                         .on_click(move || {
-                            let _ = wcleaner_windows::confirm_and_launch_windows_tool(launch_id);
+                            let Some(exec) = exec_for_click.clone() else {
+                                return;
+                            };
+                            let tool = tool_for_click.clone();
+                            let launch_spec = launch_spec.clone();
+                            if needs_confirmation
+                                && !wcleaner_windows::confirm_windows_tool_state_change(
+                                    &tool.spec.name,
+                                    &tool.spec.side_effect,
+                                )
+                            {
+                                exec.status.set(format!(
+                                    "{} launch cancelled before any process started",
+                                    tool.spec.name
+                                ));
+                                return;
+                            }
+                            spawn_tool_launch(
+                                &exec,
+                                format!("Launching {}...", tool.spec.name),
+                                move || {
+                                    wcleaner_engine::windows_tools::validate_windows_tool_launch(
+                                        &launch_spec,
+                                        needs_confirmation,
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                    let mut store = wcleaner_storage::Store::open(
+                                        desktop_history_database(),
+                                    )
+                                    .map_err(|error| {
+                                        format!(
+                                            "Windows tool launch history unavailable; no process started: {error}"
+                                        )
+                                    })?;
+                                    wcleaner_engine::windows_tools::launch_windows_tool(
+                                        &launch_spec,
+                                        &tool,
+                                        needs_confirmation,
+                                        Some(&mut store),
+                                    )
+                                    .map(|outcome| {
+                                        let process = outcome
+                                            .process_id
+                                            .map(|process_id| format!("pid {process_id}"))
+                                            .unwrap_or_else(|| {
+                                                "process id unavailable".into()
+                                            });
+                                        let elevation = if outcome.elevation_brokered {
+                                            "through the authenticated elevated helper"
+                                        } else {
+                                            "directly"
+                                        };
+                                        let history = if let Some(error) = outcome.history_error {
+                                            format!("; history recording degraded: {error}")
+                                        } else {
+                                            "; journaled as process-start evidence".into()
+                                        };
+                                        let inventory_warning = outcome
+                                            .inventory_warning
+                                            .map(|warning| format!("; {warning}"))
+                                            .unwrap_or_default();
+                                        format!(
+                                            "{} process started ({process}, {elevation}){history}{inventory_warning}; launch only - completion/repair not evaluated",
+                                            tool.spec.name
+                                        )
+                                    })
+                                    .map_err(|error| {
+                                        format!("{} launch failed: {error}", tool.spec.name)
+                                    })
+                                },
+                            );
                         }),
                 ),
         );
@@ -3371,8 +3552,16 @@ fn windows_tools_list(tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>, searc
         .w_full()
         .h_full()
         .gap(6.)
-        .child(text(format!("{} tools", rows.len())))
-        .children_vec(rows)
+        .child(text(format!(
+            "{tool_count} tools shown; launch is never repair completion"
+        )))
+        .child(
+            scroll(offset)
+                .w_full()
+                .h_full()
+                .scrollbar(true)
+                .children_vec(rows),
+        )
 }
 
 fn autoruns_list(

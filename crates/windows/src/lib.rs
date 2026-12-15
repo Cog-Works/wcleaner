@@ -7114,278 +7114,13 @@ fn json_bool(value: &serde_json::Value, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
-pub struct WindowsToolSpec {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub program: &'static str,
-    pub arguments: &'static [&'static str],
-    pub requires_elevation: bool,
-    pub changes_system_state: bool,
-    pub server_unavailable: bool,
-    pub side_effect: &'static str,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
-pub struct WindowsToolStatus {
-    #[serde(flatten)]
-    pub spec: WindowsToolSpec,
-    pub available: bool,
-    pub availability_detail: String,
-}
+pub use wcleaner_core::windows_tools::{
+    WindowsToolLaunchInvocation, WindowsToolLaunchSpec, WindowsToolProbeRecord, WindowsToolSpec,
+    WindowsToolStatus,
+};
 
 pub fn windows_tools_catalog() -> Vec<WindowsToolSpec> {
-    vec![
-        WindowsToolSpec {
-            id: "system-restore",
-            name: "System Restore",
-            program: r"C:\Windows\System32\rstrui.exe",
-            arguments: &[],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: true,
-            side_effect: "opens restore point management; launch does not restore anything",
-        },
-        WindowsToolSpec {
-            id: "network-information",
-            name: "Network Information",
-            program: r"C:\Windows\System32\ipconfig.exe",
-            arguments: &["/all"],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "read-only network inventory",
-        },
-        WindowsToolSpec {
-            id: "security-center",
-            name: "Security Center",
-            program: r"C:\Windows\explorer.exe",
-            arguments: &["windowsdefender:"],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: true,
-            side_effect: "opens Windows Security",
-        },
-        WindowsToolSpec {
-            id: "system-properties",
-            name: "System Properties",
-            program: r"C:\Windows\System32\SystemPropertiesAdvanced.exe",
-            arguments: &[],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "opens system properties",
-        },
-        WindowsToolSpec {
-            id: "system-information",
-            name: "System Information",
-            program: r"C:\Windows\System32\msinfo32.exe",
-            arguments: &[],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "read-only system inventory",
-        },
-        WindowsToolSpec {
-            id: "netstat",
-            name: "TCP/IP Netstat Command",
-            program: r"C:\Windows\System32\netstat.exe",
-            arguments: &["-ano"],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "read-only network socket inventory",
-        },
-        WindowsToolSpec {
-            id: "on-screen-keyboard",
-            name: "On-Screen Keyboard",
-            program: r"C:\Windows\System32\osk.exe",
-            arguments: &[],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "opens accessibility keyboard",
-        },
-        WindowsToolSpec {
-            id: "disk-defragmenter",
-            name: "Disk Defragmenter",
-            program: r"C:\Windows\System32\dfrgui.exe",
-            arguments: &[],
-            requires_elevation: true,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "opens optimizer; launch does not optimize drives",
-        },
-        WindowsToolSpec {
-            id: "services",
-            name: "Services",
-            program: r"C:\Windows\System32\mmc.exe",
-            arguments: &[r"C:\Windows\System32\services.msc"],
-            requires_elevation: true,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "opens services console; launch does not change services",
-        },
-        WindowsToolSpec {
-            id: "shared-folders",
-            name: "Shared Folders",
-            program: r"C:\Windows\System32\mmc.exe",
-            arguments: &[r"C:\Windows\System32\fsmgmt.msc"],
-            requires_elevation: true,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "opens shared folders console",
-        },
-        WindowsToolSpec {
-            id: "group-policy",
-            name: "Group Policy",
-            program: r"C:\Windows\System32\mmc.exe",
-            arguments: &[r"C:\Windows\System32\gpedit.msc"],
-            requires_elevation: true,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "opens policy editor; launch does not change policy",
-        },
-        WindowsToolSpec {
-            id: "windows-components",
-            name: "Add/Remove Windows Components",
-            program: r"C:\Windows\System32\control.exe",
-            arguments: &["appwiz.cpl"],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: true,
-            side_effect: "opens installed programs/features control panel",
-        },
-        WindowsToolSpec {
-            id: "malicious-software-removal",
-            name: "Microsoft Windows Malicious Software Removal Tool",
-            program: r"C:\Windows\System32\mrt.exe",
-            arguments: &[],
-            requires_elevation: true,
-            changes_system_state: true,
-            server_unavailable: false,
-            side_effect: "scan/removal choices are made in the tool after launch",
-        },
-        WindowsToolSpec {
-            id: "backup-restore",
-            name: "Windows Backup and Restore",
-            program: r"C:\Windows\System32\control.exe",
-            arguments: &["/name", "Microsoft.BackupAndRestore"],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: true,
-            side_effect: "opens backup settings; launch does not back up or restore",
-        },
-        WindowsToolSpec {
-            id: "task-scheduler",
-            name: "Task Scheduler",
-            program: r"C:\Windows\System32\mmc.exe",
-            arguments: &[r"C:\Windows\System32\taskschd.msc"],
-            requires_elevation: true,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "opens task scheduler; launch does not change tasks",
-        },
-        WindowsToolSpec {
-            id: "check-disk",
-            name: "Check Disk",
-            program: r"C:\Windows\System32\chkdsk.exe",
-            arguments: &[],
-            requires_elevation: true,
-            changes_system_state: true,
-            server_unavailable: false,
-            side_effect: "command-line disk checking requires explicit volume/options in the tool console",
-        },
-        WindowsToolSpec {
-            id: "system-file-checker",
-            name: "System File Checker",
-            program: r"C:\Windows\System32\sfc.exe",
-            arguments: &["/scannow"],
-            requires_elevation: true,
-            changes_system_state: true,
-            server_unavailable: false,
-            side_effect: "starts system file verification and may repair operating-system files",
-        },
-        WindowsToolSpec {
-            id: "disk-cleanup",
-            name: "Disk Cleanup",
-            program: r"C:\Windows\System32\cleanmgr.exe",
-            arguments: &[],
-            requires_elevation: false,
-            changes_system_state: true,
-            server_unavailable: false,
-            side_effect: "cleanup choices are made in the tool after launch",
-        },
-        WindowsToolSpec {
-            id: "resource-monitor",
-            name: "Resource Monitor",
-            program: r"C:\Windows\System32\resmon.exe",
-            arguments: &[],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "read-only resource monitoring",
-        },
-        WindowsToolSpec {
-            id: "dism-restore-health",
-            name: "Deployment Image Servicing and Management",
-            program: r"C:\Windows\System32\dism.exe",
-            arguments: &["/online", "/cleanup-image", "/restorehealth"],
-            requires_elevation: true,
-            changes_system_state: true,
-            server_unavailable: false,
-            side_effect: "starts image repair; launch is not proof of completed repair",
-        },
-        WindowsToolSpec {
-            id: "flush-dns",
-            name: "Flush DNS cache",
-            program: r"C:\Windows\System32\ipconfig.exe",
-            arguments: &["/flushdns"],
-            requires_elevation: false,
-            changes_system_state: true,
-            server_unavailable: false,
-            side_effect: "clears the local DNS resolver cache",
-        },
-        WindowsToolSpec {
-            id: "directx-diagnostic",
-            name: "DirectX info and diagnostic",
-            program: r"C:\Windows\System32\dxdiag.exe",
-            arguments: &[],
-            requires_elevation: false,
-            changes_system_state: false,
-            server_unavailable: false,
-            side_effect: "read-only DirectX diagnostics",
-        },
-    ]
-}
-
-pub fn windows_tools_status() -> Vec<WindowsToolStatus> {
-    let server = is_windows_server();
-    windows_tools_catalog()
-        .into_iter()
-        .map(|spec| {
-            let exists = std::path::Path::new(spec.program).is_file()
-                && spec.arguments.iter().all(|argument| {
-                    !argument.ends_with(".msc") && !argument.ends_with(".cpl")
-                        || (!argument.contains('\\') && !argument.contains(':'))
-                        || std::path::Path::new(argument).is_file()
-                });
-            let edition_blocked = server && spec.server_unavailable;
-            let available = exists && !edition_blocked;
-            let availability_detail = if edition_blocked {
-                "not available in the reference matrix for Windows Server".into()
-            } else if !exists {
-                "executable or management console file was not found".into()
-            } else {
-                "available".into()
-            };
-            WindowsToolStatus {
-                spec,
-                available,
-                availability_detail,
-            }
-        })
-        .collect()
+    wcleaner_core::windows_tools::builtin_windows_tools_catalog()
 }
 
 pub fn windows_product_name() -> Option<String> {
@@ -7395,101 +7130,726 @@ pub fn windows_product_name() -> Option<String> {
         .ok()
 }
 
-fn is_windows_server() -> bool {
-    windows_product_name()
-        .map(|name| name.to_ascii_lowercase().contains("server"))
+pub fn windows_product_type() -> Option<String> {
+    LOCAL_MACHINE
+        .open(r"SYSTEM\CurrentControlSet\Control\ProductOptions")
+        .and_then(|key| key.get_string("ProductType"))
+        .ok()
+}
+
+pub fn is_windows_server() -> bool {
+    windows_product_type()
+        .map(|product_type| {
+            matches!(
+                product_type.to_ascii_lowercase().as_str(),
+                "servernt" | "lanmannt"
+            )
+        })
+        .or_else(|| windows_product_name().map(|name| name.to_ascii_lowercase().contains("server")))
         .unwrap_or(false)
 }
 
-pub fn windows_tools_platform_matrix() -> serde_json::Value {
-    let tools = windows_tools_status();
-    let tool_count = tools.len();
-    let available = tools.iter().filter(|tool| tool.available).count();
-    let requires_elevation = tools
-        .iter()
-        .filter(|tool| tool.spec.requires_elevation)
-        .count();
-    let state_changing = tools
-        .iter()
-        .filter(|tool| tool.spec.changes_system_state)
-        .count();
-    let generated_epoch_seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
-    let tool_rows = tools
-        .into_iter()
-        .map(|status| {
-            let mut row = serde_json::to_value(&status).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(object) = row.as_object_mut() {
-                object.insert(
-                    "platform_result".into(),
-                    serde_json::json!(if status.available {
-                        "available_not_launched"
-                    } else {
-                        "disabled_unavailable"
-                    }),
-                );
-                object.insert("launch_result".into(), serde_json::json!("not_attempted"));
-                object.insert("repair_result".into(), serde_json::json!("not_evaluated"));
-            }
-            row
-        })
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "schema_version": 1,
-        "generated_epoch_seconds": generated_epoch_seconds,
-        "platform": {
-            "product_name": windows_product_name(),
-            "build_number": os_build_number(),
-            "architecture": std::env::consts::ARCH,
-            "server": is_windows_server(),
-        },
-        "summary": {
-            "tool_count": tool_count,
-            "available": available,
-            "unavailable": tool_count - available,
-            "requires_elevation": requires_elevation,
-            "state_changing": state_changing,
-            "launch_probes_attempted": 0,
-            "repair_completions": 0,
-        },
-        "semantics": {
-            "matrix_scope": "availability and configuration probe only; generating this matrix launches no tools",
-            "disabled_tools": "rows with available=false must be disabled in product UI rather than hidden or launched",
-            "launch_vs_completion": "a successful process launch is only process start evidence and is never proof that scan, cleanup, repair, or restoration completed"
-        },
-        "tools": tool_rows,
+fn native_machine_type() -> Option<u16> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    type IsWow64Process2 = unsafe extern "system" fn(
+        windows_sys::Win32::Foundation::HANDLE,
+        *mut u16,
+        *mut u16,
+    ) -> i32;
+    // SAFETY: kernel32 stays loaded. The optional export has the documented
+    // IsWow64Process2 ABI and both output pointers remain valid for the call.
+    unsafe {
+        let kernel = GetModuleHandleW(windows_sys::w!("kernel32.dll"));
+        if kernel.is_null() {
+            return None;
+        }
+        let function = GetProcAddress(kernel, windows_sys::s!("IsWow64Process2"))?;
+        let query: IsWow64Process2 = std::mem::transmute(function);
+        let mut process = 0;
+        let mut native = 0;
+        (query(GetCurrentProcess(), &mut process, &mut native) != 0).then_some(native)
+    }
+}
+
+fn windows_os_architecture() -> String {
+    // GetNativeSystemInfo can report AMD64 to an emulated x64 process.
+    if let Some(machine) = native_machine_type() {
+        return match machine {
+            0xaa64 => "arm64".into(),
+            0x8664 => "x86_64".into(),
+            0x014c => "x86".into(),
+            0x01c4 => "arm".into(),
+            other => format!("unknown-{other}"),
+        };
+    }
+
+    use windows::Win32::System::SystemInformation::{
+        GetNativeSystemInfo, PROCESSOR_ARCHITECTURE_AMD64, PROCESSOR_ARCHITECTURE_ARM,
+        PROCESSOR_ARCHITECTURE_ARM64, PROCESSOR_ARCHITECTURE_INTEL, SYSTEM_INFO,
+    };
+
+    let mut info = SYSTEM_INFO::default();
+    // SAFETY: `info` is a valid, exclusively owned output struct for the duration
+    // of the call; GetNativeSystemInfo fully initializes the processor fields.
+    unsafe { GetNativeSystemInfo(&mut info as *mut SYSTEM_INFO) };
+    // SAFETY: after GetNativeSystemInfo returns, the active union member is the
+    // architecture/reserved pair documented for SYSTEM_INFO.
+    let architecture = unsafe { info.Anonymous.Anonymous }.wProcessorArchitecture;
+    if architecture == PROCESSOR_ARCHITECTURE_AMD64 {
+        "x86_64".into()
+    } else if architecture == PROCESSOR_ARCHITECTURE_INTEL {
+        "x86".into()
+    } else if architecture == PROCESSOR_ARCHITECTURE_ARM64 {
+        "arm64".into()
+    } else if architecture == PROCESSOR_ARCHITECTURE_ARM {
+        "arm".into()
+    } else {
+        format!("unknown-{}", architecture.0)
+    }
+}
+
+pub fn windows_tools_host_platform() -> wcleaner_core::windows_tools::WindowsToolsHostPlatform {
+    let version = os_version();
+    wcleaner_core::windows_tools::WindowsToolsHostPlatform {
+        product_name: windows_product_name(),
+        major_version: version.map(|version| version.major),
+        minor_version: version.map(|version| version.minor),
+        build_number: version.map(|version| version.build),
+        // Native operating-system image architecture, not the architecture of
+        // a possible WOW64 process. The reference matrix depends on this
+        // distinction for x86 versus x64 evidence.
+        architecture: windows_os_architecture(),
+        process_architecture: std::env::consts::ARCH.into(),
+        server: is_windows_server(),
+    }
+}
+
+fn system_windows_directory() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut buffer = vec![0u16; 1024];
+    // SAFETY: `buffer` is a valid writable UTF-16 buffer whose length is passed
+    // exactly. On success the API returns the number of characters excluding NUL.
+    let mut length = unsafe { GetSystemWindowsDirectoryW(Some(buffer.as_mut_slice())) } as usize;
+    if length >= buffer.len() {
+        buffer.resize(length + 1, 0);
+        // SAFETY: the resized buffer is valid for exactly its passed length.
+        length = unsafe { GetSystemWindowsDirectoryW(Some(buffer.as_mut_slice())) } as usize;
+    }
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    buffer.truncate(length);
+    String::from_utf16(&buffer)
+        .ok()
+        .map(std::path::PathBuf::from)
+}
+
+fn system_tools_directory() -> Option<std::path::PathBuf> {
+    let windows_directory = system_windows_directory()?;
+    // A 32-bit process on 64-bit Windows is redirected away from System32.
+    // Sysnative is the documented virtual view of the native 64-bit System32
+    // directory from exactly that WOW64 case; outside it, use System32.
+    let wow64_on_x64 = std::env::consts::ARCH == "x86" && windows_os_architecture() == "x86_64";
+    Some(windows_directory.join(if wow64_on_x64 {
+        "Sysnative"
+    } else {
+        "System32"
+    }))
+}
+
+fn replace_builtin_system32_directory(
+    normalized: &str,
+    replacement: &std::path::Path,
+) -> Option<String> {
+    let lower = normalized.to_ascii_lowercase();
+    let system32_prefix = r"c:\windows\system32\";
+    if !lower.starts_with(system32_prefix) {
+        return None;
+    }
+    let suffix = normalized.get(system32_prefix.len()..)?;
+    Some(replacement.join(suffix).display().to_string())
+}
+
+fn localize_builtin_windows_program_path(path: &str) -> String {
+    let normalized = path.replace('/', "\\");
+    if let Some(tools_directory) = system_tools_directory()
+        && let Some(localized) = replace_builtin_system32_directory(&normalized, &tools_directory)
+    {
+        return localized;
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let windows_prefix = r"c:\windows\";
+    if lower.starts_with(windows_prefix) {
+        let Some(windows_directory) = system_windows_directory() else {
+            return path.to_string();
+        };
+        let Some(suffix) = normalized.get(windows_prefix.len()..) else {
+            return path.to_string();
+        };
+        return windows_directory.join(suffix).display().to_string();
+    }
+    path.to_string()
+}
+
+fn localize_builtin_windows_child_argument_path(path: &str) -> String {
+    let normalized = path.replace('/', "\\");
+    if let Some(windows_directory) = system_windows_directory() {
+        // `Sysnative` is a virtual alias interpreted by the WOW64 launcher
+        // process, not by the native child after it starts. Passing it inside
+        // an .msc/.cpl argument would make a native mmc.exe/control.exe look
+        // for a directory that does not exist in its own view. Keep child-visible
+        // paths anchored to the physical native System32 directory even when
+        // the executable itself had to be resolved through Sysnative.
+        let physical_system32 = windows_directory.join("System32");
+        if let Some(localized) = replace_builtin_system32_directory(&normalized, &physical_system32)
+        {
+            return localized;
+        }
+        let lower = normalized.to_ascii_lowercase();
+        let windows_prefix = r"c:\windows\";
+        if lower.starts_with(windows_prefix) {
+            let Some(suffix) = normalized.get(windows_prefix.len()..) else {
+                return path.to_string();
+            };
+            return windows_directory.join(suffix).display().to_string();
+        }
+    }
+    path.to_string()
+}
+
+fn localize_builtin_windows_tool_spec(mut spec: WindowsToolSpec) -> WindowsToolSpec {
+    if spec.origin == wcleaner_core::windows_tools::WindowsToolOrigin::Builtin {
+        spec.program = localize_builtin_windows_program_path(&spec.program);
+        spec.arguments = spec
+            .arguments
+            .iter()
+            .map(|argument| localize_builtin_windows_child_argument_path(argument))
+            .collect();
+    }
+    spec
+}
+
+fn system32_aware_file_exists(path: &std::path::Path) -> bool {
+    let wow64_on_x64 = std::env::consts::ARCH == "x86" && windows_os_architecture() == "x86_64";
+    if wow64_on_x64
+        && let Some(windows_directory) = system_windows_directory()
+        && let Some(tools_directory) = system_tools_directory()
+    {
+        let physical_system32 = windows_directory.join("System32");
+        let physical_prefix = format!(
+            "{}\\",
+            physical_system32.display().to_string().replace('/', "\\")
+        )
+        .to_ascii_lowercase();
+        let normalized = path.display().to_string().replace('/', "\\");
+        if normalized
+            .to_ascii_lowercase()
+            .starts_with(&physical_prefix)
+            && let Some(suffix) = normalized.get(physical_prefix.len()..)
+        {
+            return tools_directory.join(suffix).is_file();
+        }
+    }
+    path.is_file()
+}
+
+fn windows_tool_files_exist(spec: &WindowsToolSpec) -> bool {
+    if spec.origin == wcleaner_core::windows_tools::WindowsToolOrigin::Custom {
+        return std::path::Path::new(&spec.program).is_file();
+    }
+    if system_windows_directory().is_none() {
+        return false;
+    }
+    if !system32_aware_file_exists(std::path::Path::new(&spec.program)) {
+        return false;
+    }
+    spec.arguments.iter().all(|argument| {
+        let lower = argument.to_ascii_lowercase();
+        let management_file = lower.ends_with(".msc") || lower.ends_with(".cpl");
+        if !management_file {
+            return true;
+        }
+        let path = std::path::Path::new(argument);
+        if path.is_absolute() {
+            return system32_aware_file_exists(path);
+        }
+        system_tools_directory()
+            .map(|tools_directory| tools_directory.join(argument).is_file())
+            .unwrap_or(false)
     })
 }
 
-pub fn confirm_and_launch_windows_tool(id: &str) -> Result<WindowsToolStatus, String> {
-    let status = windows_tools_status()
+struct WindowsLibraryDataHandle {
+    module: windows_sys::Win32::Foundation::HMODULE,
+}
+
+impl Drop for WindowsLibraryDataHandle {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            // SAFETY: `module` is an owned handle returned by LoadLibraryExW
+            // and is closed exactly once here.
+            unsafe {
+                windows_sys::Win32::Foundation::FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+fn embedded_executable_manifest(program: &str) -> Result<Option<Vec<u8>>, String> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        FindResourceW, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        LoadLibraryExW, LoadResource, LockResource, SizeofResource,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CREATEPROCESS_MANIFEST_RESOURCE_ID, RT_MANIFEST,
+    };
+
+    let program_wide = registry_wide(program);
+    // SAFETY: `program_wide` is a valid null-terminated UTF-16 buffer for the
+    // duration of the call. Exclusive image-resource loading maps the file for
+    // resource reads without running executable code, DllMain, or dependent
+    // modules from the inspected program.
+    let module = unsafe {
+        LoadLibraryExW(
+            program_wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        )
+    };
+    if module.is_null() {
+        // SAFETY: called immediately after the failed LoadLibraryExW before
+        // another Windows API call can overwrite the thread error state.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return Err(std::io::Error::from_raw_os_error(error as i32).to_string());
+    }
+    let module = WindowsLibraryDataHandle { module };
+    let resource_name = CREATEPROCESS_MANIFEST_RESOURCE_ID as u16 as windows_sys::core::PCWSTR;
+    // SAFETY: the module handle is valid and both resource identifiers are
+    // integer resources encoded in the documented MAKEINTRESOURCE form.
+    let resource = unsafe { FindResourceW(module.module, resource_name, RT_MANIFEST) };
+    if resource.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: the module and resource handles are valid for these calls. The
+    // returned resource memory remains valid until the module handle is freed,
+    // and it is copied before `module` is dropped.
+    unsafe {
+        let size = SizeofResource(module.module, resource);
+        let data = LoadResource(module.module, resource);
+        if size == 0 || data.is_null() {
+            return Err("embedded application manifest resource could not be loaded".into());
+        }
+        if size > 1024 * 1024 {
+            return Err(
+                "embedded application manifest resource exceeds the 1 MiB validation limit".into(),
+            );
+        }
+        let pointer = LockResource(data);
+        if pointer.is_null() {
+            return Err("embedded application manifest resource could not be locked".into());
+        }
+        let bytes = std::slice::from_raw_parts(pointer.cast::<u8>(), size as usize).to_vec();
+        Ok(Some(bytes))
+    }
+}
+
+fn xml_local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+fn manifest_text_requests_elevation(manifest: &str) -> Result<bool, String> {
+    let manifest = manifest
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches('\0');
+    let document = roxmltree::Document::parse(manifest)
+        .map_err(|error| format!("application manifest is not valid XML: {error}"))?;
+    for node in document.descendants().filter(roxmltree::Node::is_element) {
+        match xml_local_name(node.tag_name().name()) {
+            "requestedExecutionLevel" => {
+                let level = node.attribute("level").unwrap_or_default();
+                if level.eq_ignore_ascii_case("requireAdministrator")
+                    || level.eq_ignore_ascii_case("highestAvailable")
+                {
+                    return Ok(true);
+                }
+            }
+            "autoElevate"
+                if node
+                    .text()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("true") =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn executable_manifest_requests_elevation(program: &str) -> Result<bool, String> {
+    let mut manifests = Vec::new();
+    if let Some(embedded) = embedded_executable_manifest(program)? {
+        manifests.push(
+            String::from_utf8(embedded)
+                .map_err(|error| format!("embedded application manifest is not UTF-8: {error}"))?,
+        );
+    }
+    let external = std::path::PathBuf::from(format!("{program}.manifest"));
+    if external.is_file() {
+        use std::io::Read;
+        let file = std::fs::File::open(&external).map_err(|error| {
+            format!(
+                "failed to open external application manifest {}: {error}",
+                external.display()
+            )
+        })?;
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                format!(
+                    "failed to read external application manifest {}: {error}",
+                    external.display()
+                )
+            })?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(format!(
+                "external application manifest {} exceeds the 1 MiB validation limit",
+                external.display()
+            ));
+        }
+        let external_text = String::from_utf8(bytes).map_err(|error| {
+            format!(
+                "external application manifest {} is not UTF-8: {error}",
+                external.display()
+            )
+        })?;
+        manifests.push(external_text);
+    }
+    for manifest in &manifests {
+        if manifest_text_requests_elevation(manifest)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns the reason a custom executable cannot be used as an unelevated
+/// custom tool. Missing executables are handled separately as availability
+/// evidence because users may define a tool before installing its target.
+pub fn custom_windows_tool_elevation_rejection(program: &str) -> Option<String> {
+    if !std::path::Path::new(program).is_file() {
+        return None;
+    }
+    match executable_manifest_requests_elevation(program) {
+        Ok(true) => Some(
+            "custom tool executable requests or auto-acquires elevation; custom tools are limited to unelevated invocations"
+                .into(),
+        ),
+        Ok(false) => None,
+        Err(error) => Some(format!(
+            "custom tool executable manifest could not be validated for elevation behavior: {error}"
+        )),
+    }
+}
+
+fn windows_tool_status_for_spec(
+    spec: WindowsToolSpec,
+    host: &wcleaner_core::windows_tools::WindowsToolsHostPlatform,
+) -> WindowsToolStatus {
+    let spec = localize_builtin_windows_tool_spec(spec);
+    let files_exist = windows_tool_files_exist(&spec);
+    let mut status = wcleaner_core::windows_tools::evaluate_windows_tool(&spec, host, files_exist);
+    if status.spec.origin == wcleaner_core::windows_tools::WindowsToolOrigin::Custom
+        && files_exist
+        && let Some(rejection) = custom_windows_tool_elevation_rejection(&status.spec.program)
+    {
+        status.available = false;
+        status.availability_detail = rejection;
+    }
+    status
+}
+
+pub fn builtin_windows_tools_status() -> Vec<WindowsToolStatus> {
+    let host = windows_tools_host_platform();
+    windows_tools_catalog()
         .into_iter()
-        .find(|status| status.spec.id == id)
+        .map(|spec| windows_tool_status_for_spec(spec, &host))
+        .collect()
+}
+
+/// Strict status inventory: all 22 built-in tools plus valid custom tools.
+/// A malformed custom-tool store is an error rather than silently hiding user
+/// configuration or guessing its contents.
+pub fn windows_tools_status() -> Result<Vec<WindowsToolStatus>, String> {
+    let host = windows_tools_host_platform();
+    let mut specs = windows_tools_catalog();
+    if let Some(path) = wcleaner_core::windows_tools::custom_windows_tools_path() {
+        let custom = wcleaner_core::windows_tools::load_custom_windows_tools(&path)?;
+        specs.extend(
+            custom
+                .iter()
+                .map(wcleaner_core::windows_tools::custom_windows_tool_spec),
+        );
+    }
+    Ok(specs
+        .into_iter()
+        .map(|spec| windows_tool_status_for_spec(spec, &host))
+        .collect())
+}
+
+/// Desktop-facing degradation path: built-ins remain usable if the optional
+/// custom-tool store is malformed, and the error is surfaced separately.
+pub fn windows_tools_status_or_builtin() -> (Vec<WindowsToolStatus>, Option<String>) {
+    match windows_tools_status() {
+        Ok(tools) => (tools, None),
+        Err(error) => (builtin_windows_tools_status(), Some(error)),
+    }
+}
+
+pub fn resolve_windows_tool_launch(
+    launch_spec: &WindowsToolLaunchSpec,
+) -> Result<(WindowsToolStatus, WindowsToolLaunchInvocation), String> {
+    let launch_spec =
+        wcleaner_core::windows_tools::normalize_windows_tool_launch_spec(launch_spec)?;
+    let tools = windows_tools_status()?;
+    resolve_windows_tool_launch_in(&tools, &launch_spec)
+}
+
+pub fn resolve_builtin_windows_tool_launch(
+    launch_spec: &WindowsToolLaunchSpec,
+) -> Result<(WindowsToolStatus, WindowsToolLaunchInvocation), String> {
+    let launch_spec =
+        wcleaner_core::windows_tools::normalize_windows_tool_launch_spec(launch_spec)?;
+    let tools = builtin_windows_tools_status();
+    resolve_windows_tool_launch_in(&tools, &launch_spec)
+}
+
+fn resolve_windows_tool_launch_in(
+    tools: &[WindowsToolStatus],
+    launch_spec: &WindowsToolLaunchSpec,
+) -> Result<(WindowsToolStatus, WindowsToolLaunchInvocation), String> {
+    let status = tools
+        .iter()
+        .find(|status| status.spec.id == launch_spec.tool_id)
+        .cloned()
         .ok_or_else(|| "unknown Windows tool id".to_string())?;
+    let invocation =
+        wcleaner_core::windows_tools::resolve_windows_tool_launch(&status.spec, launch_spec)?;
+    Ok((status, invocation))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct WindowsToolProcessLaunch {
+    pub process_id: u32,
+    pub detail: String,
+}
+
+// Quote one Windows argv element. Backslashes double before a closing
+// quote and before an escaped literal quote.
+fn append_tool_argument(line: &mut String, argument: &str) {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '"']) {
+        line.push(' ');
+        line.push_str(argument);
+        return;
+    }
+    line.push_str(" \"");
+    let mut slashes = 0;
+    for ch in argument.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            continue;
+        }
+        let count = if ch == '"' { slashes * 2 + 1 } else { slashes };
+        line.extend(std::iter::repeat_n('\\', count));
+        line.push(ch);
+        slashes = 0;
+    }
+    line.extend(std::iter::repeat_n('\\', slashes * 2));
+    line.push('"');
+}
+
+fn start_console_tool(
+    invocation: &WindowsToolLaunchInvocation,
+    directory: Option<&str>,
+) -> std::io::Result<u32> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let mut line = format!("\"{}\"", invocation.program);
+    for argument in &invocation.arguments {
+        append_tool_argument(&mut line, argument);
+    }
+    if line.contains('\0') {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let program = wide_null(&invocation.program);
+    let mut command = wide_null(&line);
+    let directory = directory.map(wide_null);
+    // Leave STARTF_USESTDHANDLES unset so Windows supplies the new console's
+    // streams, even when the launcher itself writes JSON to a pipe.
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: all strings are terminated and live through the call. The command
+    // buffer is writable and the output handles are owned only on success.
+    unsafe {
+        if CreateProcessW(
+            program.as_ptr(),
+            command.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            std::ptr::null(),
+            directory
+                .as_ref()
+                .map_or(std::ptr::null(), |dir| dir.as_ptr()),
+            &startup,
+            &mut process,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    Ok(process.dwProcessId)
+}
+
+pub fn spawn_windows_tool_invocation(
+    invocation: &WindowsToolLaunchInvocation,
+) -> Result<WindowsToolProcessLaunch, String> {
+    let mut directory = None;
+    if invocation.tool_id == "check-disk" && invocation.check_disk_volume.is_none() {
+        // chkdsk without an explicit volume inspects the current volume. Anchor
+        // that documented default to the resolved Windows system volume instead
+        // of leaking whichever working directory the caller or elevated worker
+        // happened to have. Use the volume root rather than the System32 or
+        // virtual Sysnative directory itself.
+        let bytes = invocation.program.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+        {
+            directory = Some(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()));
+        } else {
+            return Err("could not resolve Windows system volume for Check Disk".into());
+        }
+    }
+    let process_id = if invocation.console_backed {
+        start_console_tool(invocation, directory.as_deref())
+    } else {
+        use std::process::Stdio;
+        std::process::Command::new(&invocation.program)
+            .args(&invocation.arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|child| child.id())
+    }
+    .map_err(|error| format!("failed to launch Windows tool: {error}"))?;
+    Ok(WindowsToolProcessLaunch {
+        process_id,
+        detail: "process started; external tool completion was not evaluated".into(),
+    })
+}
+
+fn repair_result_for_invocation(invocation: &WindowsToolLaunchInvocation) -> &'static str {
+    if invocation.repair_capable {
+        "not_evaluated_launch_is_not_repair_completion"
+    } else {
+        "not_applicable_no_repair_semantics"
+    }
+}
+
+/// Worker-side execution for the typed privileged operation. The request
+/// carries only a tool id and typed Check Disk options; the executable path
+/// and baseline arguments are reloaded from the built-in catalog here. Custom
+/// tools are deliberately rejected so this can never become an elevated
+/// arbitrary-command service.
+pub fn launch_windows_tool_from_privileged_spec(
+    launch_spec: &WindowsToolLaunchSpec,
+) -> Result<serde_json::Value, String> {
+    let (status, invocation) = resolve_builtin_windows_tool_launch(launch_spec)?;
+    if !invocation.requires_elevation {
+        return Err(
+            "typed elevated Windows tool launch is limited to catalog tools marked as requiring elevation"
+                .into(),
+        );
+    }
     if !status.available {
         return Err(status.availability_detail);
     }
-    if !status.spec.changes_system_state {
-        return launch_windows_tool(id);
-    }
+    let process = spawn_windows_tool_invocation(&invocation)?;
+    Ok(serde_json::json!({
+        "windows_tool_launch": {
+            "tool_id": invocation.tool_id,
+            "process_id": process.process_id,
+            "launch_result": "process_start_succeeded",
+            "elevation_brokered": true,
+            "repair_completed": false,
+            "repair_result": repair_result_for_invocation(&invocation),
+            "detail": process.detail,
+            "completion_behavior": invocation.completion_behavior,
+            "note": "process launch only; scan, cleanup, repair, restoration, and completion are separate"
+        }
+    }))
+}
 
+fn windows_tools_epoch_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+pub fn windows_tools_platform_matrix() -> Result<serde_json::Value, String> {
+    Ok(windows_tools_platform_matrix_with_probe_records(
+        &windows_tools_status()?,
+        &[],
+    ))
+}
+
+pub fn windows_tools_platform_matrix_with_probe_records(
+    tools: &[WindowsToolStatus],
+    probe_records: &[WindowsToolProbeRecord],
+) -> serde_json::Value {
+    wcleaner_core::windows_tools::build_windows_tools_platform_matrix(
+        &windows_tools_host_platform(),
+        tools,
+        probe_records,
+        windows_tools_epoch_seconds(),
+    )
+}
+
+/// Modal confirmation used by the interactive desktop before launching a
+/// state-changing tool. Returns false when the user declines. This function
+/// never launches anything itself.
+pub fn confirm_windows_tool_state_change(name: &str, side_effect: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
     };
     let message = format!(
-        "{} can change system state.
+        "{name} can change system state.
 
-Side effect: {}
+Side effect: {side_effect}
 
-Launch only starts the Windows tool; it does not mean a repair completed. Continue?",
-        status.spec.name, status.spec.side_effect
+Launch only starts the Windows tool; it does not mean a repair completed. Continue?"
     )
     .encode_utf16()
     .chain(std::iter::once(0))
     .collect::<Vec<_>>();
-    let caption = format!("WCleaner - {}", status.spec.name)
+    let caption = format!("WCleaner - {name}")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
@@ -7503,42 +7863,7 @@ Launch only starts the Windows tool; it does not mean a repair completed. Contin
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     };
-    if response != IDYES {
-        return Err("state-changing tool launch cancelled".into());
-    }
-    launch_windows_tool(id)
-}
-
-pub fn launch_windows_tool(id: &str) -> Result<WindowsToolStatus, String> {
-    let status = windows_tools_status()
-        .into_iter()
-        .find(|status| status.spec.id == id)
-        .ok_or_else(|| "unknown Windows tool id".to_string())?;
-    if !status.available {
-        return Err(status.availability_detail);
-    }
-    let mut command = std::process::Command::new(status.spec.program);
-    command.args(status.spec.arguments);
-    if windows_tool_uses_console(status.spec.program) {
-        use std::os::windows::process::CommandExt;
-        use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
-        command.creation_flags(CREATE_NEW_CONSOLE.0);
-    }
-    command
-        .spawn()
-        .map_err(|error| format!("failed to launch Windows tool: {error}"))?;
-    Ok(status)
-}
-
-fn windows_tool_uses_console(program: &str) -> bool {
-    matches!(
-        std::path::Path::new(program)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("ipconfig.exe" | "netstat.exe" | "chkdsk.exe" | "sfc.exe" | "dism.exe")
-    )
+    response == IDYES
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -8515,7 +8840,10 @@ mod registry_encoding_tests {
     fn windows_tools_catalog_has_reference_twenty_two_and_unique_ids() {
         let tools = windows_tools_catalog();
         assert_eq!(tools.len(), 22);
-        let mut ids = tools.iter().map(|tool| tool.id).collect::<Vec<_>>();
+        let mut ids = tools
+            .iter()
+            .map(|tool| tool.id.as_str())
+            .collect::<Vec<_>>();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), 22);
@@ -8525,12 +8853,20 @@ mod registry_encoding_tests {
 
     #[test]
     fn windows_tools_platform_matrix_records_every_tool_without_launching() {
-        let matrix = windows_tools_platform_matrix();
+        // Use only the fixed built-in inventory here. The production matrix
+        // command intentionally includes validated custom tools, but this test
+        // must not depend on the developer machine's optional user store.
+        let matrix = wcleaner_core::windows_tools::build_windows_tools_platform_matrix(
+            &windows_tools_host_platform(),
+            &builtin_windows_tools_status(),
+            &[],
+            1,
+        );
         assert_eq!(
             matrix
                 .get("schema_version")
                 .and_then(serde_json::Value::as_u64),
-            Some(1)
+            Some(2)
         );
         let tools = matrix
             .get("tools")
@@ -8538,13 +8874,14 @@ mod registry_encoding_tests {
             .expect("matrix tools array");
         assert_eq!(tools.len(), 22);
         assert!(tools.iter().all(|tool| {
-            tool.get("launch_result")
+            matches!(
+                tool.get("launch_result")
+                    .and_then(serde_json::Value::as_str),
+                Some("not_attempted" | "not_attempted_disabled_unavailable")
+            ) && tool
+                .get("repair_result")
                 .and_then(serde_json::Value::as_str)
-                == Some("not_attempted")
-                && tool
-                    .get("repair_result")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("not_evaluated")
+                .is_some_and(|result| result != "completed" && !result.is_empty())
                 && tool
                     .get("platform_result")
                     .and_then(serde_json::Value::as_str)
@@ -8916,15 +9253,31 @@ mod registry_encoding_tests {
 
     #[test]
     fn console_windows_tools_get_a_visible_console() {
-        assert!(windows_tool_uses_console(
-            r"C:\Windows\System32\ipconfig.exe"
-        ));
-        assert!(windows_tool_uses_console(
-            r"C:\Windows\System32\netstat.exe"
-        ));
-        assert!(!windows_tool_uses_console(
-            r"C:\Windows\System32\msinfo32.exe"
-        ));
+        let tools = windows_tools_catalog();
+        for id in [
+            "network-information",
+            "netstat",
+            "check-disk",
+            "system-file-checker",
+            "dism-restore-health",
+            "flush-dns",
+        ] {
+            assert!(
+                tools
+                    .iter()
+                    .find(|tool| tool.id == id)
+                    .unwrap()
+                    .console_backed,
+                "{id} must be console-backed"
+            );
+        }
+        assert!(
+            !tools
+                .iter()
+                .find(|tool| tool.id == "system-information")
+                .unwrap()
+                .console_backed
+        );
     }
 
     #[test]
@@ -9342,7 +9695,10 @@ name"
     fn windows_tool_catalog_ids_are_unique_and_side_effects_are_explicit() {
         let tools = windows_tools_catalog();
         assert_eq!(tools.len(), 22);
-        let mut ids = tools.iter().map(|tool| tool.id).collect::<Vec<_>>();
+        let mut ids = tools
+            .iter()
+            .map(|tool| tool.id.as_str())
+            .collect::<Vec<_>>();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), tools.len());

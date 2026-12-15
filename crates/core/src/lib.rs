@@ -1,6 +1,7 @@
 pub mod resources;
 pub mod settings;
 pub mod update;
+pub mod windows_tools;
 use serde::{Deserialize, Serialize};
 
 pub type OperationId = String;
@@ -94,6 +95,7 @@ pub enum Module {
     OfficeHistory,
     WindowsHistory,
     PermanentErasure,
+    WindowsTools,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -325,6 +327,9 @@ pub enum CleanupTarget {
         process_id: u32,
         executable_path: String,
         creation_filetime: u64,
+    },
+    WindowsToolLaunch {
+        spec: windows_tools::WindowsToolLaunchSpec,
     },
     MonitoredInstallerCapture {
         spec: MonitoredInstallerCaptureSpec,
@@ -567,6 +572,10 @@ pub enum PrivilegedOperation {
         expected_executable_path: String,
         expected_creation_filetime: u64,
     },
+    LaunchWindowsTool {
+        operation_id: OperationId,
+        spec: windows_tools::WindowsToolLaunchSpec,
+    },
     RunMonitoredInstallerCapture {
         operation_id: OperationId,
         spec: MonitoredInstallerCaptureSpec,
@@ -619,6 +628,7 @@ impl PrivilegedOperation {
             | Self::RemoveInstallListing { operation_id, .. }
             | Self::RenameInstallListing { operation_id, .. }
             | Self::CleanBrowserProfileCategory { operation_id, .. }
+            | Self::LaunchWindowsTool { operation_id, .. }
             | Self::SecurelyDeletePath { operation_id, .. }
             | Self::TerminateProcess { operation_id, .. }
             | Self::RunMonitoredInstallerCapture { operation_id, .. }
@@ -1309,6 +1319,32 @@ pub fn validate_privileged_request(
                         ..
                     }
                         if approved_stable_id == stable_id
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::LaunchWindowsTool { spec, .. } => {
+            let catalog_tool = windows_tools::builtin_windows_tools_catalog()
+                .into_iter()
+                .find(|tool| tool.id == spec.tool_id);
+            if request.plan.module != Module::WindowsTools
+                || request.plan.account_scope != AccountScope::Machine
+                || request.plan.targets.len() != 1
+                || !spec.has_valid_shape()
+                || catalog_tool
+                    .as_ref()
+                    .is_none_or(|tool| !tool.requires_elevation)
+            {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::WindowsToolLaunch {
+                        spec: approved_spec
+                    } if approved_spec == spec
                 )
             });
             if !approved {
