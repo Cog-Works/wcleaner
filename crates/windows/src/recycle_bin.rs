@@ -194,9 +194,11 @@ fn ensure_recycle_bin_accepts(volume_root: &Path, size_bytes: u64) -> Result<(),
     let capacity_mib = policy
         .get_u32("MaxCapacity")
         .map_err(|_| "Recycle Bin capacity is unknown".to_string())?;
-    if size_bytes >= u64::from(capacity_mib).saturating_mul(1024 * 1024) {
+    let used_bytes = u64::try_from(info.i64Size).unwrap_or(u64::MAX);
+    if size_bytes.saturating_add(used_bytes) >= u64::from(capacity_mib).saturating_mul(1024 * 1024)
+    {
         return Err(format!(
-            "item ({size_bytes} bytes) does not fit the Recycle Bin ({capacity_mib} MiB)"
+            "item ({size_bytes} bytes) does not fit the free Recycle Bin space ({used_bytes} bytes used of {capacity_mib} MiB); recycling would evict older items"
         ));
     }
     Ok(())
