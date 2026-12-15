@@ -8588,6 +8588,101 @@ fn canonical_path_for_monitoring(path: &std::path::Path, label: &str) -> anyhow:
     Ok(PathBuf::from(stripped))
 }
 
+fn path_has_reparse_ancestor(path: &std::path::Path) -> bool {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    absolute
+        .ancestors()
+        .any(wcleaner_windows::path_is_reparse_point)
+}
+
+fn is_capture_artifact_file_name(name: &str) -> bool {
+    if matches!(
+        name,
+        "capture.etl"
+            | "capture.xml"
+            | "capture.session-state.json"
+            | "capture.session-state.json.lock"
+            | "capture.providers.txt"
+            | "capture-control.request"
+            | "monitored-capture.json"
+            | "monitored-capture.json.tmp"
+    ) {
+        return true;
+    }
+    name.strip_prefix("capture.segment-")
+        .and_then(|rest| rest.strip_suffix(".etl"))
+        .is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn conflicting_capture_artifact_entries(artifact_root: &std::path::Path) -> Vec<String> {
+    let mut conflicts = std::fs::read_dir(artifact_root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .filter(|name| is_capture_artifact_file_name(name))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    conflicts.sort();
+    conflicts
+}
+
+/// Remove only the exact artifacts WCleaner is known to create after a
+/// successful capture has been normalized into the immutable trace library.
+/// Never recursively delete the operator-selected root: installers or users
+/// can place unrelated files there, and artifact-shaped directories are
+/// evidence rather than disposable payload.
+fn cleanup_successful_capture_artifacts(artifact_root: &std::path::Path) -> serde_json::Value {
+    let mut removed_files = 0usize;
+    let mut removal_errors = Vec::new();
+    let mut preserved_entries = Vec::new();
+    let mut preserved_entry_count = 0usize;
+    match std::fs::read_dir(artifact_root) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !is_capture_artifact_file_name(&name) {
+                    preserved_entry_count += 1;
+                    if preserved_entries.len() < 20 {
+                        preserved_entries.push(name);
+                    }
+                    continue;
+                }
+                let path = entry.path();
+                let is_directory = entry
+                    .file_type()
+                    .map(|file_type| file_type.is_dir())
+                    .unwrap_or(true);
+                if is_directory {
+                    preserved_entry_count += 1;
+                    if preserved_entries.len() < 20 {
+                        preserved_entries.push(format!("{name}\\"));
+                    }
+                    continue;
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => removed_files += 1,
+                    Err(error) => removal_errors.push(format!("{name}: {error}")),
+                }
+            }
+        }
+        Err(error) => removal_errors.push(format!("artifact root enumeration failed: {error}")),
+    }
+    let root_removed = removal_errors.is_empty() && std::fs::remove_dir(artifact_root).is_ok();
+    serde_json::json!({
+        "removed_files": removed_files,
+        "root_removed": root_removed,
+        "complete": removal_errors.is_empty(),
+        "errors": removal_errors,
+        "preserved_entry_count": preserved_entry_count,
+        "preserved_entries_sample": preserved_entries,
+        "recursive_delete_used": false,
+    })
+}
+
 fn execute_worker_monitored_capture(
     spec: wcleaner_core::MonitoredInstallerCaptureSpec,
 ) -> anyhow::Result<wcleaner_capture::MonitoredInstallerCaptureBundle> {
@@ -8801,6 +8896,12 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
     let artifact_root = artifact_root_override.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("wc-capture-{}-{unique}", std::process::id()))
     });
+    if path_has_reparse_ancestor(&artifact_root) {
+        return Err(target_invalid(format!(
+            "capture artifact root {} or one of its ancestors is a reparse point; choose a real local directory",
+            artifact_root.display()
+        )));
+    }
     std::fs::create_dir_all(&artifact_root).with_context(|| {
         format!(
             "failed to create capture artifact root {}",
@@ -8808,6 +8909,13 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
         )
     })?;
     let artifact_root = canonical_path_for_monitoring(&artifact_root, "capture artifact root")?;
+    let artifact_conflicts = conflicting_capture_artifact_entries(&artifact_root);
+    if !artifact_conflicts.is_empty() {
+        return Err(target_invalid(format!(
+            "capture artifact root already contains artifact-reserved entries {}; choose a fresh directory or reconcile/remove prior capture artifacts explicitly",
+            artifact_conflicts.join(", ")
+        )));
+    }
     let session_name = format!("wcleaner-{}-{unique}", std::process::id());
     let exclusions = wcleaner_capture::CaptureRecordExclusions {
         file_roots: exclude_file_root.clone(),
@@ -8939,7 +9047,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
     let summary = library
         .install_log(&log)
         .map_err(|error| operational_trace_error(format!("trace log install failed: {error}")))?;
-    let _ = std::fs::remove_dir_all(&artifact_root);
+    let artifact_cleanup = cleanup_successful_capture_artifacts(&artifact_root);
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -8955,6 +9063,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             "hashed_file_records": hashed_records,
             "skipped_unscoped_records": skipped_unscoped,
             "conversion_notes": conversion_notes,
+            "artifact_cleanup": artifact_cleanup,
             "installer_exit_code": bundle.installer_exit_code,
             "post_install_capture_seconds": post_install_capture_seconds,
             "elevated_worker": use_worker,
@@ -16313,5 +16422,80 @@ mod tests {
             "must survive"
         );
         assert!(wcleaner_windows::path_is_reparse_point(&exact));
+    }
+
+    #[test]
+    fn capture_artifact_cleanup_removes_only_exact_files_and_preserves_unrelated_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("artifacts");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [
+            "capture.etl",
+            "capture.segment-1.etl",
+            "capture.xml",
+            "capture.session-state.json",
+            "capture.session-state.json.lock",
+            "capture.providers.txt",
+            "capture-control.request",
+            "monitored-capture.json",
+            "monitored-capture.json.tmp",
+        ] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        std::fs::write(root.join("operator-notes.txt"), "must survive").unwrap();
+        std::fs::write(
+            root.join("capture.segment-abc.etl"),
+            "not a product segment",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("capture.segment-2.etl")).unwrap();
+
+        let cleanup = cleanup_successful_capture_artifacts(&root);
+        assert_eq!(cleanup["removed_files"].as_u64(), Some(9));
+        assert_eq!(cleanup["recursive_delete_used"].as_bool(), Some(false));
+        assert_eq!(cleanup["root_removed"].as_bool(), Some(false));
+        assert_eq!(cleanup["preserved_entry_count"].as_u64(), Some(3));
+        assert_eq!(
+            std::fs::read_to_string(root.join("operator-notes.txt")).unwrap(),
+            "must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("capture.segment-abc.etl")).unwrap(),
+            "not a product segment"
+        );
+        assert!(root.join("capture.segment-2.etl").is_dir());
+        assert!(!root.join("capture.etl").exists());
+        assert!(!root.join("capture.segment-1.etl").exists());
+        assert!(!root.join("monitored-capture.json").exists());
+    }
+
+    #[test]
+    fn capture_artifact_root_reparse_detection_covers_junctions_before_canonicalization() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("real-artifacts");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = temp.path().join("artifact-link");
+        wcleaner_windows::create_junction(&link, &target.display().to_string()).unwrap();
+        assert!(path_has_reparse_ancestor(&link));
+        assert!(path_has_reparse_ancestor(&link.join("not-yet-created")));
+        assert!(!path_has_reparse_ancestor(&target));
+    }
+
+    #[test]
+    fn capture_artifact_conflicts_include_reserved_names_but_not_unrelated_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("artifacts");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("capture-control.request"), "operator file").unwrap();
+        std::fs::write(root.join("capture.segment-12.etl"), "old artifact").unwrap();
+        std::fs::write(root.join("operator-notes.txt"), "unrelated").unwrap();
+        std::fs::write(root.join("capture.segment-abc.etl"), "unrelated").unwrap();
+        assert_eq!(
+            conflicting_capture_artifact_entries(&root),
+            vec![
+                "capture-control.request".to_string(),
+                "capture.segment-12.etl".to_string()
+            ]
+        );
     }
 }
