@@ -412,7 +412,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn registry_backup_root(vault: &Path, backup_id: &str) -> PathBuf {
+pub(super) fn registry_backup_root(vault: &Path, backup_id: &str) -> PathBuf {
     vault.join("registry-backups").join(backup_id)
 }
 

@@ -174,6 +174,24 @@ pub struct Recovery<'a> {
     pub registry: &'a dyn RegistryBackupIo,
 }
 
+// Flush both published files, including on reuse after a previous failure.
+fn flush_backup(root: &Path, payload: &str) -> Result<(), String> {
+    for name in [payload, "manifest.json"] {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(name))
+            .and_then(|file| file.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    for directory in root.ancestors().take(2) {
+        fs::File::open(directory)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 impl Recovery<'_> {
     pub fn apply(
         &self,
@@ -216,6 +234,10 @@ impl Recovery<'_> {
         {
             return Err("registry backup differs from approval".into());
         }
+        flush_backup(
+            &crate::registry::registry_backup_root(self.vault, &manifest.backup_id),
+            "snapshot.json",
+        )?;
         if !revalidate()? || !delete_registry(source)? {
             return Ok(stale());
         }
@@ -264,6 +286,10 @@ impl Recovery<'_> {
             Err(error) if is_lock(&error) => return Ok(Outcome::Locked),
             Err(error) => return Err(error.to_string()),
         };
+        flush_backup(
+            &super::backup_root(self.vault, &manifest.backup_id),
+            "content",
+        )?;
         if !revalidate()? {
             return Ok(stale());
         }
