@@ -1479,10 +1479,23 @@ pub fn validate_privileged_request(
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
         }
+        PrivilegedOperation::RehearseRegistryHiveRecovery { rehearsal_root, .. } => {
+            let trimmed_root = rehearsal_root.trim();
+            let approved = !trimmed_root.is_empty()
+                && request.plan.targets.iter().any(|target| {
+                    matches!(
+                        target,
+                        CleanupTarget::RegistryKey { path, .. }
+                            if path.trim().eq_ignore_ascii_case(trimmed_root)
+                    )
+                });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
         PrivilegedOperation::CreateRestorePoint { .. }
         | PrivilegedOperation::RestoreRegistryKey { .. }
         | PrivilegedOperation::BackupRegistryHives { .. }
-        | PrivilegedOperation::RehearseRegistryHiveRecovery { .. }
         | PrivilegedOperation::RestoreQuarantinedFile { .. }
         | PrivilegedOperation::DeleteApprovedTargets { .. } => {}
     }
