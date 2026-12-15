@@ -229,6 +229,7 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                     "l" | "L" => Some("open"),
                     "c" | "C" => Some("close"),
                     "u" | "U" => Some("uninstall"),
+                    "d" | "D" => Some("details"),
                     _ => None,
                 };
                 if let Some(action) = action {
@@ -258,6 +259,10 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 .child({
                     let state = state.clone();
                     action_button("uninstall", move || perform_action(&state, "uninstall"))
+                })
+                .child({
+                    let state = state.clone();
+                    action_button("details", move || perform_action(&state, "details"))
                 }),
         )
 }
@@ -277,7 +282,8 @@ fn log_action(event: &str, detail: &str) {
 }
 
 /// The picker actions, shared by the buttons and the keyboard accelerators
-/// (L = open location, C = confirmed close, U = confirmed uninstall).
+/// (L = open location, C = confirmed close, U = confirmed uninstall,
+/// D = read-only process details).
 /// Keyboard invocation exists because the picker is a tool window: every
 /// action stays reachable even where pointer hit-testing is unreliable.
 fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
@@ -359,6 +365,54 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
                     log_action("close_stale_refused", &format!("pid {process_id}: {error}"));
                     state.set(PickerState::ActionOutcome {
                         text: format!("Refused: {error}"),
+                    });
+                }
+            }
+        }
+        (
+            "details",
+            PickerState::Resolved {
+                process_id,
+                ref title,
+                ..
+            },
+        ) => {
+            // Read-only process details straight from the live system — no
+            // arming step because nothing is mutated.
+            match wcleaner_windows::process_details(process_id) {
+                Ok(Some(details)) => {
+                    let summary = format!(
+                        "pid {} · {} · user {} · working set {} · cmd {}",
+                        details.process_id,
+                        details.executable_path.as_deref().unwrap_or("unknown path"),
+                        details.user.as_deref().unwrap_or("unknown"),
+                        details
+                            .working_set_bytes
+                            .map(|bytes| format!("{} MB", bytes / (1024 * 1024)))
+                            .unwrap_or_else(|| "unknown".into()),
+                        details
+                            .command_line
+                            .as_deref()
+                            .unwrap_or("unavailable")
+                            .chars()
+                            .take(80)
+                            .collect::<String>(),
+                    );
+                    log_action("process_details", &summary);
+                    state.set(PickerState::ActionOutcome {
+                        text: format!("{title}: {summary}"),
+                    });
+                }
+                Ok(None) => {
+                    log_action("process_details_stale", &format!("pid {process_id}"));
+                    state.set(PickerState::ActionOutcome {
+                        text: "Process already exited — no details".into(),
+                    });
+                }
+                Err(error) => {
+                    log_action("process_details_error", &error);
+                    state.set(PickerState::ActionOutcome {
+                        text: format!("Details unavailable: {error}"),
                     });
                 }
             }
