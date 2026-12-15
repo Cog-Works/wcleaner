@@ -2509,6 +2509,12 @@ enum UninstallCommand {
         )]
         allow_restore_point_unavailable: bool,
     },
+    /// Request a pause of any running vendor batch at the next item boundary.
+    /// The in-flight uninstaller always finishes; not-yet-started items stay
+    /// pending for resume-vendor-batch.
+    PauseBatch,
+    /// Clear a batch pause request so resumed batches run to completion.
+    ClearBatchPause,
     PlanVendorBatch {
         #[arg(long, required = true)]
         stable_id: Vec<String>,
@@ -7454,6 +7460,18 @@ fn vendor_operation_item_outcomes(
         .collect())
 }
 
+fn batch_pause_flag_path() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("WCleaner")
+        .join("batch-pause.requested")
+}
+
+fn batch_pause_requested() -> bool {
+    batch_pause_flag_path().exists()
+}
+
 #[derive(Clone, Copy)]
 struct VendorBatchOptions {
     forced_msi: bool,
@@ -7536,12 +7554,13 @@ fn execute_vendor_uninstall_batch(
     } else {
         wcleaner_engine::RestorePointFallbackPolicy::RequireVerifiedNew
     };
-    let execution = wcleaner_engine::execute_vendor_uninstall_with_restore_preflight(
+    let execution = wcleaner_engine::execute_vendor_uninstall_with_restore_preflight_pausable(
         &mut store,
         &plan,
         &approval,
         &mut executor,
         &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+        &mut batch_pause_requested,
         now,
         wcleaner_engine::VendorUninstallExecutionOptions {
             mode,
@@ -8814,6 +8833,36 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }))?;
         }
         Command::Uninstall {
+            command: UninstallCommand::PauseBatch,
+        } => {
+            let flag = batch_pause_flag_path();
+            if let Some(parent) = flag.parent() {
+                std::fs::create_dir_all(parent).ok();
+            }
+            std::fs::write(
+                &flag,
+                "pause requested
+",
+            )?;
+            print_operation_output(&serde_json::json!({
+                "pause_requested": true,
+                "flag": flag.display().to_string(),
+                "note": "running vendor batches stop at the next item boundary; in-flight uninstallers are never interrupted; resume with uninstall resume-vendor-batch",
+            }))?;
+        }
+        Command::Uninstall {
+            command: UninstallCommand::ClearBatchPause,
+        } => {
+            let flag = batch_pause_flag_path();
+            let existed = flag.exists();
+            if existed {
+                std::fs::remove_file(&flag)?;
+            }
+            print_operation_output(&serde_json::json!({
+                "pause_cleared": existed,
+            }))?;
+        }
+        Command::Uninstall {
             command:
                 UninstallCommand::ResumeVendorBatch {
                     operation_id,
@@ -8827,6 +8876,13 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 return Err(approval_required(
                     "vendor batch resume requires --approve after reviewing the operation state",
                 ));
+            }
+            // Resuming is explicit intent to continue the queue: a stale pause
+            // request must not silently re-pause the very batch the operator
+            // just approved to run.
+            let flag = batch_pause_flag_path();
+            if flag.exists() {
+                std::fs::remove_file(&flag).ok();
             }
             let _ = allow_restore_point_unavailable;
             let user_sid = wcleaner_windows::current_user_sid()

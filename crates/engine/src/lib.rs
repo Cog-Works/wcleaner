@@ -550,6 +550,36 @@ pub fn execute_vendor_uninstall_with_restore_preflight(
     now_epoch_seconds: u64,
     options: VendorUninstallExecutionOptions,
 ) -> Result<VendorUninstallWithRestorePointReport, EngineError> {
+    execute_vendor_uninstall_with_restore_preflight_pausable(
+        store,
+        plan,
+        approval,
+        executor,
+        should_cancel,
+        &mut || false,
+        now_epoch_seconds,
+        options,
+    )
+}
+
+/// Pausable variant: `should_pause` is evaluated before each batch item
+/// starts. A pause request never interrupts an in-flight vendor uninstaller —
+/// it stops the batch at the next item boundary by transitioning the operation
+/// to interrupted-with-pause-reason, leaving every not-yet-started item
+/// pending so `resume_vendor_uninstall_operation` continues exactly those.
+/// That is the durable-queue pause contract: skip is per-item failure
+/// continuation, pause is boundary stop, retry is explicit failed-item reset.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_vendor_uninstall_with_restore_preflight_pausable(
+    store: &mut Store,
+    plan: &OperationPlan,
+    approval: &Approval,
+    executor: &mut dyn VendorRestorePointExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    should_pause: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+    options: VendorUninstallExecutionOptions,
+) -> Result<VendorUninstallWithRestorePointReport, EngineError> {
     let _cleanup_guard = store.lock_cleanup()?;
     approval
         .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
@@ -630,12 +660,13 @@ pub fn execute_vendor_uninstall_with_restore_preflight(
         )?;
         return Err(EngineError::RestorePointUnavailable(preflight.detail));
     }
-    let vendor = execute_vendor_uninstall_stage_with_mode(
+    let vendor = execute_vendor_uninstall_stage_with_mode_pausable(
         store,
         plan,
         approval,
         executor,
         should_cancel,
+        should_pause,
         now_epoch_seconds,
         VendorStageOptions {
             mode: options.mode,
@@ -744,6 +775,29 @@ fn execute_vendor_uninstall_stage_with_mode(
     now_epoch_seconds: u64,
     stage_options: VendorStageOptions,
 ) -> Result<ExecutionReport, EngineError> {
+    execute_vendor_uninstall_stage_with_mode_pausable(
+        store,
+        plan,
+        approval,
+        executor,
+        should_cancel,
+        &mut || false,
+        now_epoch_seconds,
+        stage_options,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_vendor_uninstall_stage_with_mode_pausable(
+    store: &mut Store,
+    plan: &OperationPlan,
+    approval: &Approval,
+    executor: &mut dyn VendorUninstallExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    should_pause: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+    stage_options: VendorStageOptions,
+) -> Result<ExecutionReport, EngineError> {
     let _cleanup_guard = if stage_options.lock_cleanup {
         store.lock_cleanup()?
     } else {
@@ -781,6 +835,22 @@ fn execute_vendor_uninstall_stage_with_mode(
                 now_epoch_seconds + 1,
             )?;
             report.cancelled = true;
+            return Ok(report);
+        }
+        if should_pause() {
+            // Pause is a boundary stop, never a mid-item interruption: the
+            // in-flight item finished above, and every not-yet-started item
+            // stays pending. The operation moves to interrupted so the
+            // standard resume path — which validates exactly the pending-only
+            // invariant — continues the queue later. This is deliberately
+            // indistinguishable-durable from any other interruption: a pause
+            // that cannot survive a crash would not be a queue pause at all.
+            store.update_operation_state(
+                &plan.id,
+                OperationState::Interrupted,
+                &serde_json::json!({"reason":"paused at batch item boundary by user request"}),
+                now_epoch_seconds + 1,
+            )?;
             return Ok(report);
         }
         store.record_item_checkpoint(
