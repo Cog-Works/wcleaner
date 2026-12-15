@@ -149,6 +149,26 @@ enum WindowsAppsCommand {
     List {
         #[arg(long = "match")]
         match_patterns: Vec<String>,
+        #[arg(long, hide = true)]
+        inventory_fixture: Option<PathBuf>,
+    },
+    Inventory {
+        #[arg(long = "user-sid")]
+        user_sids: Vec<String>,
+        #[arg(long)]
+        all_users: bool,
+        #[arg(long)]
+        include_provisioned: bool,
+        #[arg(long, hide = true)]
+        inventory_fixture: Option<PathBuf>,
+    },
+    CompareAccounts {
+        #[arg(long)]
+        left_user_sid: String,
+        #[arg(long)]
+        right_user_sid: String,
+        #[arg(long, hide = true)]
+        inventory_fixture: Option<PathBuf>,
     },
     Export {
         #[arg(long = "match")]
@@ -161,6 +181,8 @@ enum WindowsAppsCommand {
         offset: usize,
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long, hide = true)]
+        inventory_fixture: Option<PathBuf>,
     },
     PlanReset {
         #[arg(long, required = true)]
@@ -169,6 +191,8 @@ enum WindowsAppsCommand {
     PlanRemove {
         #[arg(long, required = true)]
         package_full_name: Vec<String>,
+        #[arg(long, hide = true)]
+        inventory_fixture: Option<PathBuf>,
     },
     Reset {
         #[arg(long, required = true)]
@@ -2909,11 +2933,38 @@ fn office_history_targets(
     }
 }
 
+fn load_store_app_inventory_for_cli(
+    inventory_fixture: Option<&PathBuf>,
+    query: &wcleaner_windows::StoreAppInventoryQuery,
+) -> anyhow::Result<wcleaner_windows::StoreAppInventory> {
+    if let Some(path) = inventory_fixture {
+        return wcleaner_windows::load_store_app_inventory_fixture(path).map_err(|error| {
+            target_invalid(format!(
+                "invalid store app inventory fixture {}: {error}",
+                path.display()
+            ))
+        });
+    }
+    wcleaner_windows::discover_store_app_inventory(query).map_err(|error| anyhow::anyhow!(error))
+}
+
+fn load_store_app_entries_for_cli(
+    inventory_fixture: Option<&PathBuf>,
+) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
+    let inventory = load_store_app_inventory_for_cli(
+        inventory_fixture,
+        &wcleaner_windows::StoreAppInventoryQuery::current_user(),
+    )?;
+    wcleaner_windows::current_user_store_app_entries(&inventory)
+        .map_err(|error| anyhow::anyhow!(error))
+}
+
 fn store_app_matches(entry: &wcleaner_windows::StoreAppEntry, patterns: &[String]) -> bool {
     patterns.is_empty()
         || patterns.iter().any(|pattern| {
             wcleaner_exporters::wildcard_matches(pattern, &entry.name)
                 || wcleaner_exporters::wildcard_matches(pattern, &entry.package_full_name)
+                || wcleaner_exporters::wildcard_matches(pattern, &entry.package_family_name)
                 || wcleaner_exporters::wildcard_matches(pattern, &entry.publisher)
                 || entry
                     .install_location
@@ -2936,10 +2987,23 @@ fn store_app_export_row(entry: &wcleaner_windows::StoreAppEntry) -> Vec<String> 
         entry.system_app.to_string(),
         entry.signature_kind.to_string(),
         entry.dependencies.join(";"),
+        entry.package_family_name.clone(),
+        entry.architecture.clone(),
+        entry.publisher_id.clone(),
+        entry.resource_id.clone(),
+        entry.bundle.to_string(),
+        entry.optional.to_string(),
+        entry.development_mode.to_string(),
+        entry
+            .status_ok
+            .map(|status| status.to_string())
+            .unwrap_or_default(),
+        entry.status_details.join(";"),
+        entry.non_removable_known.to_string(),
     ]
 }
 
-const STORE_APP_EXPORT_HEADERS: [&str; 12] = [
+const STORE_APP_EXPORT_HEADERS: [&str; 22] = [
     "Identity SHA256",
     "Name",
     "Package Full Name",
@@ -2952,6 +3016,16 @@ const STORE_APP_EXPORT_HEADERS: [&str; 12] = [
     "System App",
     "Signature Kind",
     "Dependencies",
+    "Package Family Name",
+    "Architecture",
+    "Publisher Id",
+    "Resource Id",
+    "Bundle",
+    "Optional",
+    "Development Mode",
+    "Status OK",
+    "Status Details",
+    "Non Removable Evidence",
 ];
 
 fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
@@ -8974,10 +9048,13 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Command::WindowsApps {
-            command: WindowsAppsCommand::List { match_patterns },
+            command:
+                WindowsAppsCommand::List {
+                    match_patterns,
+                    inventory_fixture,
+                },
         } => {
-            let entries = wcleaner_windows::discover_store_apps()
-                .map_err(|error| anyhow::anyhow!(error))?
+            let entries = load_store_app_entries_for_cli(inventory_fixture.as_ref())?
                 .into_iter()
                 .filter(|entry| store_app_matches(entry, &match_patterns))
                 .collect::<Vec<_>>();
@@ -8991,10 +9068,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     output,
                     offset,
                     limit,
+                    inventory_fixture,
                 },
         } => {
-            let entries = wcleaner_windows::discover_store_apps()
-                .map_err(|error| anyhow::anyhow!(error))?
+            let entries = load_store_app_entries_for_cli(inventory_fixture.as_ref())?
                 .into_iter()
                 .filter(|entry| store_app_matches(entry, &match_patterns))
                 .skip(offset)
@@ -9033,10 +9110,62 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 .with_context(|| format!("failed to write {}", output.display()))?;
         }
         Command::WindowsApps {
+            command:
+                WindowsAppsCommand::Inventory {
+                    user_sids,
+                    all_users,
+                    include_provisioned,
+                    inventory_fixture,
+                },
+        } => {
+            for sid in &user_sids {
+                if !wcleaner_windows::is_valid_store_app_user_sid(sid) {
+                    return Err(target_invalid(format!(
+                        "invalid user security id for package inventory: {sid}"
+                    )));
+                }
+            }
+            let query = wcleaner_windows::StoreAppInventoryQuery {
+                user_sids,
+                all_users,
+                include_provisioned,
+            };
+            let inventory = load_store_app_inventory_for_cli(inventory_fixture.as_ref(), &query)?;
+            println!("{}", serde_json::to_string_pretty(&inventory)?);
+        }
+        Command::WindowsApps {
+            command:
+                WindowsAppsCommand::CompareAccounts {
+                    left_user_sid,
+                    right_user_sid,
+                    inventory_fixture,
+                },
+        } => {
+            for sid in [&left_user_sid, &right_user_sid] {
+                if !wcleaner_windows::is_valid_store_app_user_sid(sid) {
+                    return Err(target_invalid(format!(
+                        "invalid user security id for account comparison: {sid}"
+                    )));
+                }
+            }
+            let query = wcleaner_windows::StoreAppInventoryQuery {
+                user_sids: vec![left_user_sid.clone(), right_user_sid.clone()],
+                all_users: false,
+                include_provisioned: false,
+            };
+            let inventory = load_store_app_inventory_for_cli(inventory_fixture.as_ref(), &query)?;
+            let comparison = wcleaner_windows::compare_store_app_account_registrations(
+                &inventory,
+                &left_user_sid,
+                &right_user_sid,
+            )
+            .map_err(blocked_by_state)?;
+            println!("{}", serde_json::to_string_pretty(&comparison)?);
+        }
+        Command::WindowsApps {
             command: WindowsAppsCommand::PlanReset { package_full_name },
         } => {
-            let entries =
-                wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
+            let entries = load_store_app_entries_for_cli(None)?;
             let selected = resolve_resettable_store_apps(&entries, &package_full_name)?;
             let reset_available = wcleaner_windows::reset_appx_package_available();
             println!(
@@ -9065,10 +9194,13 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Command::WindowsApps {
-            command: WindowsAppsCommand::PlanRemove { package_full_name },
+            command:
+                WindowsAppsCommand::PlanRemove {
+                    package_full_name,
+                    inventory_fixture,
+                },
         } => {
-            let entries =
-                wcleaner_windows::discover_store_apps().map_err(|error| anyhow::anyhow!(error))?;
+            let entries = load_store_app_entries_for_cli(inventory_fixture.as_ref())?;
             let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
             println!(
                 "{}",
@@ -11620,6 +11752,16 @@ mod tests {
             system_app: false,
             signature_kind: 0,
             dependencies: vec![],
+            package_family_name: "FixtureFamily_abc".into(),
+            architecture: "x64".into(),
+            publisher_id: "abc".into(),
+            resource_id: String::new(),
+            bundle: false,
+            optional: false,
+            development_mode: false,
+            status_ok: Some(true),
+            status_details: Vec::new(),
+            non_removable_known: true,
         };
         let mut dependent = dependency.clone();
         dependent.name = "Dependent".into();
@@ -11656,6 +11798,16 @@ mod tests {
             system_app: false,
             signature_kind: 0,
             dependencies: vec![],
+            package_family_name: "FixtureFamily_abc".into(),
+            architecture: "x64".into(),
+            publisher_id: "abc".into(),
+            resource_id: String::new(),
+            bundle: false,
+            optional: false,
+            development_mode: false,
+            status_ok: Some(true),
+            status_details: Vec::new(),
+            non_removable_known: true,
         };
         let error = resolve_removable_store_apps(
             std::slice::from_ref(&entry),
