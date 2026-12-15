@@ -83,7 +83,7 @@ pub fn picker_component() -> View {
 fn picker_view(cx: &mut zgx::compose::Context) -> View {
     let runtime = cx.runtime();
     let state = runtime.signal(PickerState::Idle);
-    let language = wcleaner_core::settings::load_settings().language;
+    let language: std::rc::Rc<str> = wcleaner_core::settings::load_settings().language.into();
     let picker_tasks = cx.tasks();
     let scan_cancel: ScanCancel = std::rc::Rc::new(std::cell::RefCell::new(None));
 
@@ -189,52 +189,69 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
 
     let status_text = {
         let state = state.clone();
-        move || match state.get() {
-            PickerState::Idle => "Hold the crosshair and drag onto a window. Escape closes.".into(),
-            PickerState::Dragging => "Dragging… release over the target window".into(),
-            PickerState::Resolved {
-                title,
-                process_path,
-                matched,
-                ambiguous,
-                ..
-            } => {
-                let path =
-                    process_path.unwrap_or_else(|| "(path unknown — protected or elevated)".into());
-                match matched {
-                    Some(name) if ambiguous => {
-                        format!("{title}\n{path}\nMatches: {name} (+ more — ambiguous)")
+        let language_outer = language.clone();
+        move || {
+            let language = language_outer.clone();
+            match state.get() {
+                PickerState::Idle => wcleaner_core::resources::tr(&language, "picker.idle-hint"),
+                PickerState::Dragging => {
+                    wcleaner_core::resources::tr(&language, "picker.status-dragging")
+                }
+                PickerState::Resolved {
+                    title,
+                    process_path,
+                    matched,
+                    ambiguous,
+                    ..
+                } => {
+                    let path = process_path.unwrap_or_else(|| {
+                        wcleaner_core::resources::tr(language.as_ref(), "picker.path-unknown")
+                    });
+                    match matched {
+                        Some(name) if ambiguous => wcleaner_core::resources::trf(
+                            &language,
+                            "picker.matches-ambiguous",
+                            &[&title, &path, &name],
+                        ),
+                        Some(name) => wcleaner_core::resources::trf(
+                            &language,
+                            "picker.matches",
+                            &[&title, &path, &name],
+                        ),
+                        None => format!(
+                            "{title}\n{path}\nNo installed product matches — safe unresolved state"
+                        ),
                     }
-                    Some(name) => format!("{title}\n{path}\nMatches: {name}"),
-                    None => format!(
-                        "{title}\n{path}\nNo installed product matches — safe unresolved state"
-                    ),
+                }
+                PickerState::CloseArmed { label, .. } => {
+                    wcleaner_core::resources::trf(&language, "picker.confirm-close", &[&label])
+                }
+                PickerState::UninstallArmed { label, .. } => {
+                    wcleaner_core::resources::trf(&language, "picker.confirm-uninstall", &[&label])
+                }
+                PickerState::ForcedArmed {
+                    label,
+                    remnant_summary,
+                    ..
+                } => wcleaner_core::resources::trf(
+                    &language,
+                    "picker.confirm-forced",
+                    &[&label, &remnant_summary],
+                ),
+                PickerState::Scanning { label } => {
+                    wcleaner_core::resources::trf(&language, "picker.scanning", &[&label])
+                }
+                PickerState::Executing { label } => {
+                    wcleaner_core::resources::trf(&language, "picker.executing", &[&label])
+                }
+                PickerState::Cancelling { label } => {
+                    wcleaner_core::resources::trf(&language, "picker.cancelling", &[&label])
+                }
+                PickerState::ActionOutcome { text } => text,
+                PickerState::Unresolved { reason } => {
+                    wcleaner_core::resources::trf(&language, "picker.unresolved", &[&reason])
                 }
             }
-            PickerState::CloseArmed { label, .. } => {
-                format!("Press C again to confirm terminating {label}")
-            }
-            PickerState::UninstallArmed { label, .. } => {
-                format!("Press U again to confirm uninstalling {label}")
-            }
-            PickerState::ForcedArmed {
-                label,
-                remnant_summary,
-                ..
-            } => {
-                format!("Press F again to confirm forced removal of {label} ({remnant_summary})")
-            }
-            PickerState::Scanning { label } => {
-                format!("Scanning {label} in background — F cancels")
-            }
-            PickerState::Executing { label } => {
-                format!("Removing remnants of {label} — journaled; F cancels between items")
-            }
-            PickerState::Cancelling { label } => {
-                format!("Cancelling {label} after the current item — journaled partial outcome")
-            }
-            PickerState::ActionOutcome { text } => text,
-            PickerState::Unresolved { reason } => format!("Unresolved: {reason}"),
         }
     };
 

@@ -136,6 +136,56 @@ const EN: &[(&str, &str)] = &[
     ("picker.search", "search"),
     ("picker.forced-scan", "forced scan"),
     ("picker.autoruns", "startup"),
+    ("picker.status-drag", "Drag the crosshair onto a window"),
+    ("picker.status-dragging", "Release over the target window"),
+    (
+        "picker.no-match",
+        "{}
+{}
+No installed product matches — safe unresolved state",
+    ),
+    (
+        "picker.matches",
+        "{}
+{}
+Matches: {}",
+    ),
+    (
+        "picker.matches-ambiguous",
+        "{}
+{}
+Matches: {} (+ more — ambiguous)",
+    ),
+    (
+        "picker.path-unknown",
+        "(path unknown — protected or elevated)",
+    ),
+    (
+        "picker.confirm-close",
+        "Press C again to confirm terminating {}",
+    ),
+    (
+        "picker.confirm-uninstall",
+        "Press U again to confirm uninstalling {}",
+    ),
+    (
+        "picker.confirm-forced",
+        "Press F again to confirm forced removal of {} ({})",
+    ),
+    ("picker.scanning", "Scanning {} in background — F cancels"),
+    (
+        "picker.executing",
+        "Removing remnants of {} — journaled; F cancels between items",
+    ),
+    (
+        "picker.cancelling",
+        "Cancelling {} after the current item — journaled partial outcome",
+    ),
+    ("picker.unresolved", "Unresolved: {}"),
+    (
+        "picker.idle-hint",
+        "Drag the crosshair onto a window; Escape closes",
+    ),
 ];
 
 /// German overlay demonstrating the multi-language mechanism; partial by
@@ -291,6 +341,59 @@ const DE: &[(&str, &str)] = &[
     ("picker.search", "Suchen"),
     ("picker.forced-scan", "Erzwungener Scan"),
     ("picker.autoruns", "Autostart"),
+    ("picker.status-drag", "Fadenkreuz auf ein Fenster ziehen"),
+    ("picker.status-dragging", "Über dem Zielfenster loslassen"),
+    (
+        "picker.no-match",
+        "{}
+{}
+Kein installiertes Produkt gefunden — sicherer unaufgelöster Zustand",
+    ),
+    (
+        "picker.matches",
+        "{}
+{}
+Treffer: {}",
+    ),
+    (
+        "picker.matches-ambiguous",
+        "{}
+{}
+Treffer: {} (+ weitere — mehrdeutig)",
+    ),
+    (
+        "picker.path-unknown",
+        "(Pfad unbekannt — geschützt oder erhöht)",
+    ),
+    (
+        "picker.confirm-close",
+        "Zum Bestätigen der Beendigung von {} erneut C drücken",
+    ),
+    (
+        "picker.confirm-uninstall",
+        "Zum Bestätigen der Deinstallation von {} erneut U drücken",
+    ),
+    (
+        "picker.confirm-forced",
+        "Zum Bestätigen der erzwungenen Entfernung von {} erneut F drücken ({})",
+    ),
+    (
+        "picker.scanning",
+        "{} wird im Hintergrund gescannt — F bricht ab",
+    ),
+    (
+        "picker.executing",
+        "Überreste von {} werden entfernt — journaliert; F bricht zwischen Elementen ab",
+    ),
+    (
+        "picker.cancelling",
+        "Abbruch von {} nach dem aktuellen Element — journaliertes Teilergebnis",
+    ),
+    ("picker.unresolved", "Unaufgelöst: {}"),
+    (
+        "picker.idle-hint",
+        "Fadenkreuz auf ein Fenster ziehen; Escape schließt",
+    ),
 ];
 
 /// Look up `key` for `language`, falling back to English for unknown
