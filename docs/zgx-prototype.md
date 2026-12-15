@@ -25,10 +25,10 @@ Programs view now includes an explicit `Export HTML` action using the shared inv
 
 ## Leftover review
 
-In Programs, choose **Leftovers** on an installed program or filter the list and press **F2** for the first match. This starts a read-only preview. A successful Programs vendor uninstall also starts review from the original registration while Programs remains open. Cancelling review cannot undo a vendor uninstall.
+In Programs, choose **Leftovers** on an installed program or filter the list and press **F2** for the first match. This starts a read-only preview. The success callback retains the original registration, but the existing Programs vendor path passes an install entry to a generic executor that rejects it. Use the direct review action until vendor orchestration is connected. Cancelling review cannot undo a vendor uninstall.
 
 - **F3** switches between registry and file trees. **Ctrl+Up/Down** inspects items and **Ctrl+Page Up/Page Down** scrolls through evidence and scan notices.
-- **F7** toggles one eligible item. **F8** selects eligible items in the current tree and **F9** deselects that tree. Folders, registry branches and shared value parents provide context only. An owned leaf key includes its values.
+- **F7** toggles one eligible item. **F8** selects eligible items in the current tree and **F9** deselects that tree. Folders, registry branches and shared value parents provide context only. An owned leaf key includes its values. Shared startup matches without high-confidence product identity remain review-only. Size totals count logical bytes per file path, including hard links.
 - **F4** switches between the narrower scan and all profile locations. Machine scans use the install location. Current-user scans include default profile locations. Registry roots always follow the install registration. All profiles does not load additional registry hives.
 - **F6** cycles Safe, Moderate and Advanced. Excluding the inspected path or key applies to this review and rescans. Scope, intensity and exclusion changes clear selections and approval.
 - **F10** opens the selected-target summary or returns to inspection. **Ctrl+Enter** on the summary approves the exact plan for 15 minutes. Changing selection revokes approval. **Esc** cancels, discarding results and consent. Review does not launch a worker, write a journal or perform cleanup.
