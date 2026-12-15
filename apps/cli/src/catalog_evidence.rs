@@ -19,7 +19,9 @@ fn candidate_summary(candidate: &wcleaner_catalog_matching::CatalogCandidate) ->
     })
 }
 
-fn match_summary(report: &wcleaner_catalog_matching::CatalogMatchReport) -> serde_json::Value {
+pub(crate) fn match_summary(
+    report: &wcleaner_catalog_matching::CatalogMatchReport,
+) -> serde_json::Value {
     use wcleaner_catalog_matching::CatalogMatchOutcome;
     let (outcome, candidates, nearest) = match &report.outcome {
         CatalogMatchOutcome::Exact { candidate } => {

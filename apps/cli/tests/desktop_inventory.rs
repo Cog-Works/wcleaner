@@ -2185,3 +2185,79 @@ fn cli_forced_scan_catalog_match_is_advisory_bounded_and_conservative() {
         "advisory planner evidence embedded the trace payload instead of a bounded summary"
     );
 }
+
+#[test]
+fn cli_catalog_search_reports_bounded_candidates_and_dimension_explanations() {
+    let temp = tempfile::tempdir().unwrap();
+    let localappdata = temp.path().join("catalog-search-localappdata");
+    std::fs::create_dir_all(&localappdata).unwrap();
+    install_catalog_match_fixture(&localappdata);
+
+    let exact = cli_json_with_localappdata(
+        &[
+            "catalog",
+            "search",
+            "--name",
+            "Contoso Widget",
+            "--version",
+            "1.0",
+            "--locale",
+            "en-US",
+            "--architecture",
+            "x64",
+            "--product-id",
+            "contoso-widget",
+        ],
+        &localappdata,
+    );
+    assert_eq!(exact["outcome"].as_str(), Some("exact"));
+    assert_eq!(
+        exact["execution_authorized"].as_bool(),
+        Some(false),
+        "catalog search must remain advisory rather than replay authority: {exact}"
+    );
+    let candidates = exact["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0]["record_id"].as_str(),
+        Some("contoso-widget-1-0-0-en-us-x64")
+    );
+    assert!(
+        !exact.to_string().contains("trace-contoso-widget"),
+        "catalog search embedded the normalized trace payload instead of a bounded summary"
+    );
+
+    let mismatched = cli_json_with_localappdata(
+        &[
+            "catalog",
+            "search",
+            "--name",
+            "Contoso Widget",
+            "--version",
+            "2.0",
+            "--locale",
+            "en-US",
+            "--architecture",
+            "x64",
+            "--product-id",
+            "contoso-widget",
+        ],
+        &localappdata,
+    );
+    assert_eq!(mismatched["outcome"].as_str(), Some("mismatched"));
+    assert_eq!(
+        mismatched["recommendation"].as_str(),
+        Some("ReviewMismatchedRecords")
+    );
+    let candidates = mismatched["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert!(
+        candidates[0]["mismatches"]
+            .as_array()
+            .is_some_and(|mismatches| mismatches.iter().any(|mismatch| {
+                mismatch["Version"]["installed"].as_str() == Some("2.0")
+                    && mismatch["Version"]["catalog"].as_str() == Some("1.0")
+            })),
+        "version mismatch was not explained with both values: {mismatched}"
+    );
+}

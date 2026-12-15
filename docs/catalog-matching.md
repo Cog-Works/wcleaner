@@ -17,6 +17,13 @@ WC-56 adds `wcleaner-catalog-matching`, a local-only matcher over the validated 
 - Cache integrity issues are carried into match reports as explanations.
 - The cache now retains validated revoked records separately from active records so the matcher can explain revoked logs instead of silently treating them as absent.
 
+
+## Product CLI surface
+
+`wcleaner-cli catalog search` performs the same offline match against the validated signed cache. It accepts exact display `--name` plus optional `--version`, `--locale`, `--architecture`, and `--product-id` filters/evidence. Output is machine-readable and bounded: record IDs, product/display identity, version, locale, architecture, score, exact-identity state, mismatch dimensions with both installed and catalog values, missing dimensions, freshness, cache issues, explanations, candidates, nearest no-match candidate, and the signed index version. Normalized trace payloads are never embedded, `execution_authorized` is always false, and a missing/invalid trust store or cache fails closed rather than fabricating matches.
+
+Regression evidence uses a locally signed synthetic cache fixture and proves exact candidate reporting plus a version mismatch explaining both installed `2.0` and catalog `1.0`; no trace payload crosses the CLI boundary.
+
 ## Safety rules
 
 - No inventory upload or network dependency exists in this crate.
@@ -27,6 +34,6 @@ WC-56 adds `wcleaner-catalog-matching`, a local-only matcher over the validated 
 
 ## Current gaps
 
-- The matcher is not yet consumed by the CLI, desktop planner, forced-removal flow, or traced-uninstall flow.
+- Desktop planner surfacing remains partial, and forced-removal/traced-uninstall flows do not yet consume catalog matches beyond read-only registered-install scan evidence.
 - False-positive/false-negative rates have not been benchmarked against a real catalog corpus because no production catalog records exist yet.
 - Remote/static catalog transport and update scheduling are outside this crate; it expects an already validated `CachedCatalog`.

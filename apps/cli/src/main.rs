@@ -415,6 +415,14 @@ enum CatalogCommand {
         #[arg(long)]
         version: Option<String>,
 
+        /// Optional installed locale such as en-US.
+        #[arg(long)]
+        locale: Option<String>,
+
+        /// Optional installed product identifier.
+        #[arg(long)]
+        product_id: Option<String>,
+
         /// Optional architecture token: x64, x86, arm64.
         #[arg(long)]
         architecture: Option<String>,
@@ -7296,6 +7304,8 @@ fn run_catalog_command(command: CatalogCommand) -> anyhow::Result<()> {
         CatalogCommand::Search {
             name,
             version,
+            locale,
+            product_id,
             architecture,
         } => {
             let trust_path = catalog_trust_store_path();
@@ -7330,23 +7340,28 @@ fn run_catalog_command(command: CatalogCommand) -> anyhow::Result<()> {
                 None => None,
             };
             let query = wcleaner_catalog_matching::InstalledProgramQuery {
-                product_id: None,
+                product_id,
                 display_name: name.clone(),
                 version,
-                locale: None,
+                locale,
                 architecture: arch,
             };
             let report = matcher.match_program(&query);
+            let summary = catalog_evidence::match_summary(&report);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "query": name,
-                    "outcome": report.outcome,
+                    "query": query,
+                    "outcome": summary["outcome"],
                     "recommendation": report.recommendation,
                     "freshness": report.freshness,
+                    "candidates": summary["candidates"],
+                    "nearest": summary["nearest"],
                     "cache_issues": report.cache_issues,
                     "explanations": report.explanations,
                     "catalog_index_version": cached.index_version,
+                    "read_only": true,
+                    "execution_authorized": false,
                 }))?
             );
         }
