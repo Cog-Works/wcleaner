@@ -45,6 +45,14 @@ enum PickerState {
         stable_id: String,
         label: String,
     },
+    /// A forced removal was armed after the read-only remnant scan: the
+    /// next invocation confirms and executes through the journaled engine.
+    ForcedArmed {
+        stable_id: String,
+        label: String,
+        remnant_summary: String,
+        target_fingerprint: String,
+    },
     ActionOutcome {
         text: String,
     },
@@ -190,6 +198,13 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
             }
             PickerState::UninstallArmed { label, .. } => {
                 format!("Press U again to confirm uninstalling {label}")
+            }
+            PickerState::ForcedArmed {
+                label,
+                remnant_summary,
+                ..
+            } => {
+                format!("Press F again to confirm forced removal of {label} ({remnant_summary})")
             }
             PickerState::ActionOutcome { text } => text,
             PickerState::Unresolved { reason } => format!("Unresolved: {reason}"),
@@ -423,16 +438,73 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
                 Some(key) => format!("registry key {key} present"),
                 None => "no registry uninstall key".to_string(),
             };
-            let detail = format!(
-                "{remnants} filesystem remnants under {loc}; {registry_note}; review and approve forced removal in the programs module"
-            );
+            let detail = format!("{remnants} filesystem remnants under {loc}; {registry_note}");
             log_action("forced_scan_readonly", &detail);
-            let text = if errors.is_empty() {
+            let summary = if errors.is_empty() {
                 detail.clone()
             } else {
                 format!("{detail} (partial: {} read errors)", errors.len())
             };
-            state.set(PickerState::ActionOutcome { text });
+            let entries2 = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
+            let scan_targets = entries2
+                .iter()
+                .find(|entry| entry.stable_id == id)
+                .map(crate::forced_scan_targets)
+                .unwrap_or_default();
+            let fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&scan_targets);
+            log_action(
+                "forced_targets",
+                &format!("{} targets fingerprint {fingerprint}", scan_targets.len()),
+            );
+            state.set(PickerState::ForcedArmed {
+                stable_id: id,
+                label: loc.clone(),
+                remnant_summary: format!(
+                    "{summary}; {} approved targets fingerprint {}",
+                    scan_targets.len(),
+                    fingerprint
+                ),
+                target_fingerprint: fingerprint,
+            });
+        }
+        (
+            "forced",
+            PickerState::ForcedArmed {
+                stable_id,
+                target_fingerprint,
+                ..
+            },
+        ) => {
+            // The confirmed execution: scan-derived automatic cleanup
+            // candidates execute through the shared journaled engine with an
+            // approval-stamped plan, exactly as the CLI forced cleanup does.
+            let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
+            let entry = entries
+                .iter()
+                .find(|entry| entry.stable_id == stable_id)
+                .cloned();
+            match entry {
+                Some(entry) => {
+                    match crate::execute_journaled_forced_removal(&entry, &target_fingerprint) {
+                        Ok(detail) => {
+                            log_action("forced_confirm", &detail);
+                            state.set(PickerState::ActionOutcome { text: detail });
+                        }
+                        Err(error) => {
+                            log_action("forced_error", &error);
+                            state.set(PickerState::ActionOutcome {
+                                text: format!("Forced removal: {error}"),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    log_action("forced_stale_refused", &stable_id);
+                    state.set(PickerState::ActionOutcome {
+                        text: "Stale: install entry vanished — refused".into(),
+                    });
+                }
+            }
         }
         ("forced", PickerState::Resolved { .. }) => {
             log_action("forced_scan_unmatched", "no install location");

@@ -1749,6 +1749,26 @@ pub fn assess_candidate(
     }
 }
 
+/// Canonical fingerprint of a cleanup target set: the exact contract a
+/// reviewer approves. Shared by the CLI forced-cleanup workflow and the
+/// picker's journaled forced removal so a target set changed after review
+/// can never execute under the original approval.
+pub fn cleanup_target_set_fingerprint(targets: &[CleanupTarget]) -> String {
+    let mut encoded = targets
+        .iter()
+        .map(|target| serde_json::to_string(target).unwrap_or_default())
+        .collect::<Vec<_>>();
+    encoded.sort();
+    approval_fingerprint(
+        encoded
+            .join(
+                "
+",
+            )
+            .as_bytes(),
+    )
+}
+
 pub fn approval_fingerprint(bytes: &[u8]) -> String {
     let mut hasher = sha2::Sha256::default();
     sha2::Digest::update(&mut hasher, bytes);

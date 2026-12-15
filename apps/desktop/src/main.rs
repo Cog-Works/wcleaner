@@ -983,6 +983,115 @@ pub(crate) fn execute_journaled_process_termination(
     Ok(format!("process {process_id} termination journaled"))
 }
 
+/// Journaled, approval-stamped forced removal for a resolved install:
+/// scans the install's file and registry roots read-only, selects the
+/// automatic cleanup candidates exactly as the CLI forced-scan workflow
+/// does, and executes them through the same shared engine path with a
+/// typed plan recorded in the operation journal. Never a shell-out.
+pub(crate) fn forced_scan_targets(entry: &InstallEntry) -> Vec<wcleaner_core::CleanupTarget> {
+    let file_roots = wcleaner_windows::file_scan_roots_for_install(entry);
+    let registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
+    let intensity = wcleaner_core::ScanIntensity::Safe;
+    let file_report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
+        roots: file_roots,
+        intensity: intensity.clone(),
+        custom_exclusions: Vec::new(),
+        max_depth: 64,
+        max_entries: 200_000,
+        cancel_after_entries: None,
+        cancel_requested: None,
+    });
+    let registry_report = if registry_roots.is_empty() {
+        wcleaner_scanner::RegistryScanReport::default()
+    } else {
+        wcleaner_scanner::scan_registry_roots(
+            &wcleaner_windows::WindowsRegistryProvider,
+            &wcleaner_scanner::RegistryScanOptions {
+                roots: registry_roots,
+                intensity: intensity.clone(),
+                custom_exclusions: Vec::new(),
+                max_depth: 64,
+                max_entries: 200_000,
+                cancel_after_entries: None,
+                cancel_requested: None,
+            },
+        )
+    };
+    wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report)
+}
+
+/// Confirmed execution of a previously reviewed forced-removal target set:
+/// rescans and refuses unless the target set fingerprint still matches the
+/// reviewed one exactly — remnants changed after review can never execute
+/// under the original confirmation.
+pub(crate) fn execute_journaled_forced_removal(
+    entry: &InstallEntry,
+    reviewed_fingerprint: &str,
+) -> Result<String, String> {
+    let targets = forced_scan_targets(entry);
+    let actual_fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&targets);
+    if actual_fingerprint != reviewed_fingerprint {
+        return Err(format!(
+            "target set changed since review; rescan before confirming (reviewed {reviewed_fingerprint}, current {actual_fingerprint})"
+        ));
+    }
+    if targets.is_empty() {
+        return Err("no automatic cleanup candidates — nothing safe to remove".into());
+    }
+    let user_sid = wcleaner_windows::current_user_sid()
+        .ok_or_else(|| "current user SID unavailable".to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let target_count = targets.len();
+    let plan = wcleaner_core::OperationPlan {
+        id: format!(
+            "picker-forced-removal-{}",
+            wcleaner_core::stable_hex_digest(
+                format!("{}|{now}|{user_sid}", entry.stable_id).as_bytes()
+            )
+        ),
+        module: wcleaner_core::Module::ForcedRemoval,
+        account_scope: entry.account_scope.clone(),
+        scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+        targets,
+        requested_by_sid: user_sid.clone(),
+        created_epoch_seconds: now,
+    };
+    let approval = wcleaner_core::Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope: plan.account_scope.clone(),
+        granted_by_sid: user_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let mut executor =
+        wcleaner_engine::ElevatedItemExecutor::connect_with_error(&plan, &approval, now)
+            .map_err(|error| error.to_string())?;
+    let mut store = wcleaner_storage::Store::open(desktop_history_database())
+        .map_err(|error| error.to_string())?;
+    let execution = wcleaner_engine::execute_plan(
+        &mut store,
+        &plan,
+        &approval,
+        &mut executor,
+        &mut || false,
+        now,
+    )
+    .map_err(|error| error.to_string())?;
+    if execution.failed_items > 0 {
+        return Err(format!(
+            "forced removal incomplete: {} of {target_count} items failed; examine the operation journal",
+            execution.failed_items
+        ));
+    }
+    Ok(format!(
+        "forced removal completed: {target_count} remnants removed for {}",
+        entry.display_name
+    ))
+}
+
 fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String> {
     if entry.uninstall_command.is_none() && entry.quiet_uninstall_command.is_none() {
         return Err("entry has no uninstall command; use forced removal analysis instead".into());
