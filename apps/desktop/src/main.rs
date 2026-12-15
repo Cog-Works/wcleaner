@@ -2333,6 +2333,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         data.tools_error.clone(),
                                         &search,
                                         content_exec.clone(),
+                                        &language,
                                     ),
                                 &language
 ),
@@ -2820,9 +2821,9 @@ fn browser_privacy_list(
                             .disabled(entry.browser_running || entry.entries == 0)
                             .child(
                                 text(if armed_now {
-                                    "Confirm cleanup"
+                                    tr(language, "browser.confirm-cleanup")
                                 } else {
-                                    "Clean"
+                                    tr(language, "browser.clean")
                                 })
                                 .text_size(scaled_font(13.)),
                             )
@@ -3160,9 +3161,13 @@ fn settings_view(
                         .and_then(|document| wcleaner_core::settings::parse_settings(&document))
                         .and_then(|settings| wcleaner_core::settings::save_settings(&settings));
                     match result {
-                        Ok(()) => import_status.set(
-                            "Settings imported and validated; takes effect on next launch".into(),
-                        ),
+                        Ok(()) => {
+                            let language = wcleaner_core::settings::load_settings().language;
+                            import_status.set(wcleaner_core::resources::tr(
+                                &language,
+                                "settings.import-success",
+                            ))
+                        }
                         Err(error) => import_status.set(import_refused_template.replacen(
                             "{}",
                             &error.to_string(),
@@ -3232,9 +3237,9 @@ fn settings_view(
                 .py(4.)
                 .child(
                     text(if compact {
-                        "Picker: compact"
+                        tr(&language, "picker.compact-label")
                     } else {
-                        "Picker: normal"
+                        tr(&language, "picker.normal-label")
                     })
                     .text_size(scaled_font(11.)),
                 )
@@ -3242,9 +3247,13 @@ fn settings_view(
                     let mut settings = wcleaner_core::settings::load_settings();
                     settings.picker_compact = !compact;
                     match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => status.set(
-                            "Picker appearance updated; applies to the next picker launch".into(),
-                        ),
+                        Ok(()) => {
+                            let language = wcleaner_core::settings::load_settings().language;
+                            status.set(wcleaner_core::resources::tr(
+                                &language,
+                                "picker.appearance-updated",
+                            ))
+                        }
                         Err(error) => {
                             let language = wcleaner_core::settings::load_settings().language;
                             status.set(wcleaner_core::resources::trf(
@@ -3446,9 +3455,9 @@ fn browser_extensions_list(
                         .py(5.)
                         .child(
                             text(if armed_now {
-                                "Confirm removal"
+                                tr(language, "storeapps.confirm-removal")
                             } else {
-                                "Remove"
+                                tr(language, "storeapps.remove")
                             })
                             .text_size(scaled_font(13.)),
                         )
@@ -3918,6 +3927,7 @@ fn windows_tools_list(
     tools_error: Option<String>,
     search: &str,
     exec: Option<Rc<DesktopExec>>,
+    language: &str,
 ) -> View {
     let filtered = tools
         .iter()
@@ -3957,6 +3967,10 @@ fn windows_tools_list(
                 .unwrap_or(tool.spec.changes_system_state);
         let exec_for_click = exec.clone();
         let tool_for_click = tool.clone();
+        let cancelled_text =
+            wcleaner_core::resources::trf(language, "tools.launch-cancelled", &[&tool.spec.name]);
+        let launching_text =
+            wcleaner_core::resources::trf(language, "tools.launching", &[&tool.spec.name]);
 
         rows.push(
             row()
@@ -4016,12 +4030,12 @@ fn windows_tools_list(
                         .disabled(!can_launch || !launch_controls_enabled)
                         .child(text(if can_launch {
                             if needs_confirmation {
-                                "Confirm + Launch"
+                                tr(language, "tools.confirm-launch")
                             } else {
-                                "Launch"
+                                tr(language, "tools.launch")
                             }
                         } else {
-                            "Unavailable"
+                            tr(language, "tools.unavailable")
                         }))
                         .on_click(move || {
                             let Some(exec) = exec_for_click.clone() else {
@@ -4035,15 +4049,12 @@ fn windows_tools_list(
                                     &tool.spec.side_effect,
                                 )
                             {
-                                exec.status.set(format!(
-                                    "{} launch cancelled before any process started",
-                                    tool.spec.name
-                                ));
+                                exec.status.set(cancelled_text.clone());
                                 return;
                             }
                             spawn_tool_launch(
                                 &exec,
-                                format!("Launching {}...", tool.spec.name),
+                                launching_text.clone(),
                                 move || {
                                     wcleaner_engine::windows_tools::validate_windows_tool_launch(
                                         &launch_spec,
@@ -4520,7 +4531,7 @@ fn hunter_windows_list(
                             text(
                                 entry
                                     .process_path
-                                    .unwrap_or_else(|| "process path unavailable".into()),
+                                    .unwrap_or_else(|| tr(language, "picker.path-unknown")),
                             )
                             .text_size(scaled_font(12.)),
                         ),
@@ -4528,9 +4539,9 @@ fn hunter_windows_list(
                 .child(
                     text(if matches.is_empty() {
                         if entry.ambiguous {
-                            "Ambiguous".to_string()
+                            tr(language, "picker.ambiguous")
                         } else {
-                            "No inventory match".to_string()
+                            tr(language, "picker.no-inventory-match")
                         }
                     } else {
                         matches
