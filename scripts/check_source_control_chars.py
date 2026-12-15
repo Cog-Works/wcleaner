@@ -3,10 +3,18 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_PARTS = {".git", "target", ".devin-files"}
+# installer/bin holds build-output executables copied by installer/build.ps1;
+# like target/, it is generated binary content, not source.
+SKIP_PATHS = {Path("installer") / "bin"}
+SKIP_SUFFIXES = {".wixpdb", ".msi", ".wixlib"}
 ALLOWED = {9, 10, 13}
 failures = []
 for path in ROOT.rglob("*"):
     if not path.is_file() or SKIP_PARTS.intersection(path.parts):
+        continue
+    if any(path.relative_to(ROOT).is_relative_to(skip) for skip in SKIP_PATHS):
+        continue
+    if path.suffix.lower() in SKIP_SUFFIXES:
         continue
     try:
         data = path.read_bytes()

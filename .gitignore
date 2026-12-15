@@ -8,4 +8,3 @@ installer/bin/
 installer/*.msi
 installer/*.wixpdb
 installer/*.stamped.wxs
-installer/bin/
