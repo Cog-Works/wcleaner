@@ -1,4 +1,4 @@
-# WC-72 accessibility validation: non-visual UI Automation evidence.
+﻿# WC-72 accessibility validation: non-visual UI Automation evidence.
 # The zgx shell exposes its AccessKit semantics through Windows UIA, so this
 # harness validates keyboard navigation and the accessibility tree without
 # depending on GPU painting at all:

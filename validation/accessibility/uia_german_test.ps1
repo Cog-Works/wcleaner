@@ -1,4 +1,4 @@
-# WC-72 localization validation: German rendering through the live UIA tree.
+﻿# WC-72 localization validation: German rendering through the live UIA tree.
 # The smoke harness could never deliver runtime localization evidence on this
 # machine (GPU-less, paint-unreliable), but the accessibility tree is
 # paint-independent: flipping the persisted language to German, relaunching,

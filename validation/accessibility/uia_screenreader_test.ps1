@@ -1,4 +1,4 @@
-# WC-72 accessibility validation: real screen-reader transaction.
+﻿# WC-72 accessibility validation: real screen-reader transaction.
 # NVDA 2024.4 portable runs with debug logging; the harness launches the
 # shell, gives it genuine input focus, injects Tab keystrokes, and requires
 # NVDA's speech log to narrate the WCleaner window and its navigation

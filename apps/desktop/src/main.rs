@@ -3285,7 +3285,7 @@ fn settings_view(
         .child(row().gap(6.).children_vec(io_rows))
         .child(text(tr(language, "settings.start-module")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(module_rows))
-        .child({
+        .child(row().gap(6.).child({
             let status = status.clone();
             let compact = current.picker_compact;
             button()
@@ -3320,7 +3320,7 @@ fn settings_view(
                         }
                     };
                 })
-        })
+        }))
         .child(text(tr(language, "settings.visibility")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(visibility_rows))
         .child(text(tr(language, "settings.note")).text_size(scaled_font(12.)))

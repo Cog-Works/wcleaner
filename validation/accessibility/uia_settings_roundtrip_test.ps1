@@ -1,4 +1,4 @@
-# WC-72 validation: settings round-trip driven through the desktop UI.
+﻿# WC-72 validation: settings round-trip driven through the desktop UI.
 # Invokes the Settings nav button, then the Deutsch/English language
 # buttons via UIA InvokePattern, requiring settings.json on disk to reflect
 # each change — proving the end-to-end path from accessible control through

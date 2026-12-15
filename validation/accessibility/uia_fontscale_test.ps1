@@ -1,4 +1,4 @@
-# WC-72 accessibility validation: font scaling has real layout effect.
+﻿# WC-72 accessibility validation: font scaling has real layout effect.
 # UIA bounding rectangles are paint-independent layout evidence: the same
 # nav button must be measurably taller/wider at font_scale 2.0 than at 1.0.
 # Exit 0 = pass. Restores settings afterwards.

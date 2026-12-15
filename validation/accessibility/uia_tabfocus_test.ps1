@@ -1,4 +1,4 @@
-# WC-72 accessibility validation: Tab focus order within a dense module.
+﻿# WC-72 accessibility validation: Tab focus order within a dense module.
 # Injects physical-focus click then Tab keystrokes, reading the system-wide
 # UIA focused element after each one: focus must move through the app's own
 # interactive controls in a changing sequence rather than staying stuck.
