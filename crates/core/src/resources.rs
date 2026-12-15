@@ -870,6 +870,21 @@ mod tests {
     }
 
     #[test]
+    fn english_and_german_tables_have_identical_key_sets() {
+        // A key present in one overlay but missing in the other silently
+        // falls back or leaks English in one language only; parity must fail
+        // the build rather than drift.
+        let en: std::collections::BTreeSet<_> = EN.iter().map(|(key, _)| *key).collect();
+        let de: std::collections::BTreeSet<_> = DE.iter().map(|(key, _)| *key).collect();
+        let missing_de: Vec<_> = en.difference(&de).collect();
+        let missing_en: Vec<_> = de.difference(&en).collect();
+        assert!(
+            missing_de.is_empty() && missing_en.is_empty(),
+            "resource key parity drift: missing in DE {missing_de:?}, missing in EN {missing_en:?}"
+        );
+    }
+
+    #[test]
     fn german_overlay_covers_every_module_title_key() {
         // The desktop renders every module title and nav label through these
         // keys; the overlay must cover all of them for the language selector
