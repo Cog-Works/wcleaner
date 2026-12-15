@@ -1611,11 +1611,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     if std::env::args().any(|arg| arg == "--picker") {
+        let compact = wcleaner_core::settings::load_settings().picker_compact;
         Application::new()
             .window(WindowOptions {
                 title: "WCleaner Picker".into(),
-                width: 300.,
-                height: 330.,
+                width: if compact { 240. } else { 300. },
+                height: if compact { 270. } else { 330. },
                 decorations: true,
                 level: zgx_desktop::WindowLevel::AlwaysOnTop,
                 ..Default::default()
@@ -2925,6 +2926,31 @@ fn settings_view(
         .child(row().gap(6.).children_vec(io_rows))
         .child(text(tr(language, "settings.start-module")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(module_rows))
+        .child({
+            let status = status.clone();
+            let compact = current.picker_compact;
+            button()
+                .px(8.)
+                .py(4.)
+                .child(
+                    text(if compact {
+                        "Picker: compact"
+                    } else {
+                        "Picker: normal"
+                    })
+                    .text_size(scaled_font(11.)),
+                )
+                .on_click(move || {
+                    let mut settings = wcleaner_core::settings::load_settings();
+                    settings.picker_compact = !compact;
+                    match wcleaner_core::settings::save_settings(&settings) {
+                        Ok(()) => status.set(
+                            "Picker appearance updated; applies to the next picker launch".into(),
+                        ),
+                        Err(error) => status.set(format!("Could not save settings: {error}")),
+                    };
+                })
+        })
         .child(text(tr(language, "settings.visibility")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(visibility_rows))
         .child(text(tr(language, "settings.note")).text_size(scaled_font(12.)))

@@ -44,6 +44,12 @@ pub struct UiSettings {
     #[serde(default = "default_start_module")]
     pub start_module: String,
 
+    /// Compact picker chrome: a smaller floating picker window with reduced
+    /// padding for users who keep it resident. Purely cosmetic; it never
+    /// changes what the picker can resolve or invoke.
+    #[serde(default)]
+    pub picker_compact: bool,
+
     /// Persisted for forward compatibility with a tray-capable shell. zgx has
     /// no tray API today, so this flag is intentionally unwired: it never
     /// changes behavior, and it can never reduce or bypass a destructive
@@ -107,6 +113,7 @@ impl Default for UiSettings {
             language: default_language(),
             start_module: default_start_module(),
             minimize_to_tray: false,
+            picker_compact: false,
             update_checks_enabled: false,
             update_manifest_url: String::new(),
             update_signer_thumbprint: String::new(),
