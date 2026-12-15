@@ -6,7 +6,7 @@ u = ctypes.windll.user32
 UN = r'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 EXE = r'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe'
 LOG = r'C:\WC20Lab\pickerlog.jsonl'
-FIX = r'C:\WC20Lab\SacrificialApp'
+FIX = r'C:\WC20Lab\SmallFixture'
 PYW = FIX + r'\python\pythonw.exe'
 
 # Negative controls: an unrelated file and registry key that share neither the
@@ -27,7 +27,7 @@ winreg.SetValueEx(key, 'InstallLocation', 0, winreg.REG_SZ, FIX)
 key.Close()
 
 script = FIX + r'\targetwin.py'
-open(script, 'w').write('import tkinter\nt = tkinter.Tk()\nt.title("WCTargetWindow")\nt.geometry("400x300+500+300")\nt.mainloop()\n')
+open(script, 'w').write('import ctypes\nctypes.windll.user32.MessageBoxW(0, "fixture target", "WCTargetWindow", 0)\n')
 target = subprocess.Popen([PYW, script])
 time.sleep(3)
 
@@ -157,7 +157,8 @@ while time.time() < deadline:
     if any(e.get('action') in ('forced_confirm', 'forced_error') for e in live):
         break
     time.sleep(2)
-entries = live if live else entries
+if live:
+    entries = live
 fixture_gone = not os.path.exists(FIX + r'\python\pythonw.exe')
 
 print('resolved:', resolved)
@@ -189,6 +190,9 @@ print('journaled operation:', rows)
 
 picker.terminate()
 target.terminate()
-winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UN + r'\WCSacrificial')
+try:
+    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UN + r'\WCSacrificial')
+except OSError:
+    pass  # the journaled removal itself deletes this key as a target
 ok = resolved and scan and targets and fixture_present_after_arm and confirm and rows and sentinel_file_ok and sentinel_reg_ok
 print('RESULT forced removal journaled execution validated:', bool(ok))
