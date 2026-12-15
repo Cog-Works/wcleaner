@@ -750,6 +750,19 @@ fn unknown_tool_is_typed_target_invalid_and_matrix_probe_is_recorded() {
             &database_text,
             "--database",
             &database_text,
+        ],
+        &custom_store,
+    );
+    assert_eq!(exit, 4);
+    assert!(!database.exists());
+    let (exit, _) = cli_error(
+        &[
+            "tools",
+            "matrix",
+            "--output",
+            &database_text,
+            "--database",
+            &database_text,
             "--probe",
             "system-restore",
         ],

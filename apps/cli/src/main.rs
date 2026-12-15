@@ -7840,13 +7840,23 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
             // New inventory exports can be created without resolving a share's
             // restricted ancestors. Commit without replacement in that case.
             let create_only = probe_tool_ids.is_empty() && !output.try_exists()?;
-            if !create_only
-                && matrix_path_identity(&output)?
-                    .to_string_lossy()
-                    .to_uppercase()
-                    == matrix_path_identity(&database)?
-                        .to_string_lossy()
-                        .to_uppercase()
+            let identities = matrix_path_identity(&output).and_then(|destination| {
+                matrix_path_identity(&database).map(|history| (destination, history))
+            });
+            let (destination, history) = match identities {
+                Ok(paths) => paths,
+                Err(error)
+                    if create_only && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    (
+                        std::path::absolute(&output)?,
+                        std::path::absolute(&database)?,
+                    )
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if destination.to_string_lossy().to_uppercase()
+                == history.to_string_lossy().to_uppercase()
             {
                 return Err(target_invalid(
                     "matrix output must differ from the history database",
