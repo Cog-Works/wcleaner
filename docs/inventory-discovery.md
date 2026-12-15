@@ -18,7 +18,7 @@ Desktop inventory combines the Windows uninstall registry and Windows Installer 
 - Non-MSI registry identity includes the registry path, display name, and registry view.
 - Registry and MSI records for the same product and owner merge into one inventory row; complementary metadata is preserved rather than discarded.
 - `registry_view` is the architecture evidence captured for registry-backed entries (`X64` or `X86`). MSI-only records leave that evidence absent rather than guessing a product architecture that `MsiEnumProductsExW`/`MsiGetProductInfoExW` do not expose.
-- The x64 and x86 HKLM uninstall branches are separate architecture-specific registry branches and never merge with each other merely because their logical key suffixes or display metadata match. The same HKCU registration observed through both views is duplicate evidence and may merge.
+- The x64 and x86 HKLM uninstall branches are separate architecture-specific registry branches and never merge with each other merely because their logical key suffixes or display metadata match. Shared MSI product identity is stronger evidence and may merge those registrations; the same HKCU registration observed through both views is duplicate evidence and may merge.
 - Side-by-side versions remain separate.
 - The same product in different user SIDs remains separate.
 - Hidden/system-component flags are preserved and never used as deletion evidence by themselves.
@@ -27,7 +27,7 @@ Desktop inventory combines the Windows uninstall registry and Windows Installer 
 
 For hermetic end-to-end tests, `inventory list` and `inventory export` accept a hidden `--inventory-fixture <path>` option. The schema-one JSON document contains pre-merge `source_records` tagged as `uninstall_registry` or `msi_product`; it is test data, not a production inventory-import format. The loader bounds the input, validates source-specific shape, converts records through the same conversion and merge pipeline used by live discovery, and produces deterministic sorted entries. Fixture mode performs no host registry or Windows Installer enumeration and never executes registered uninstall, repair, or maintenance command strings.
 
-`apps/cli/tests/desktop_inventory.rs` materializes the WC-04 synthetic lab in a temporary directory and drives the real CLI against that fixture. Coverage includes machine-scope registry/MSI duplicate merging with complementary metadata, duplicate cross-view HKCU registration merging, distinct x86/x64 HKLM registrations, separate per-user installs of one MSI product, side-by-side versions, hidden/system-component capture and filtering, export count/content, fixture immutability, maintenance-command non-execution, and rejection of an unsupported schema before host inventory is read.
+`apps/cli/tests/desktop_inventory.rs` materializes the WC-04 synthetic lab in a temporary directory and drives the real CLI against that fixture. Coverage includes machine-scope registry/MSI duplicate merging with complementary metadata, product-identical cross-view HKLM duplicate merging, duplicate cross-view HKCU registration merging, distinct x86/x64 HKLM registrations without shared product identity, separate per-user installs of one MSI product, side-by-side versions, hidden/system-component capture and filtering, export count/content, fixture immutability, maintenance-command non-execution, and rejection of an unsupported schema before host inventory is read.
 
 ## Program details metadata
 

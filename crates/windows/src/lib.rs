@@ -1392,8 +1392,8 @@ fn same_install_record(left: &InstallEntry, right: &InstallEntry) -> bool {
     // Distinct uninstall keys are separate installations even when their
     // display metadata is identical. The HKLM registry views are separate
     // redirected branches, so cross-view HKLM observations are architecture
-    // evidence rather than duplicates; only shared HKCU registrations may
-    // merge across views.
+    // evidence rather than duplicates unless strong MSI product identity
+    // matches; shared HKCU registrations may also merge across views.
     let distinct_keys = matches!(
         (&left.registry_key, &right.registry_key),
         (Some(left_key), Some(right_key)) if !left_key.eq_ignore_ascii_case(right_key)
@@ -1401,6 +1401,10 @@ fn same_install_record(left: &InstallEntry, right: &InstallEntry) -> bool {
     if distinct_keys {
         return false;
     }
+    let same_product = match (&left.product_id, &right.product_id) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
+    };
     let cross_view_machine_registrations = matches!(
         (
             &left.registry_key,
@@ -1411,13 +1415,9 @@ fn same_install_record(left: &InstallEntry, right: &InstallEntry) -> bool {
         (Some(_), Some(_), Some(left_view), Some(right_view)) if left_view != right_view
     ) && left.account_scope == AccountScope::Machine
         && right.account_scope == AccountScope::Machine;
-    if cross_view_machine_registrations {
+    if cross_view_machine_registrations && !same_product {
         return false;
     }
-    let same_product = match (&left.product_id, &right.product_id) {
-        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-        _ => false,
-    };
     if same_product {
         return left.owner_sid == right.owner_sid && left.account_scope == right.account_scope;
     }
