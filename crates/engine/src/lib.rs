@@ -104,7 +104,7 @@ impl ElevatedItemExecutor {
         approval: &Approval,
         now_epoch_seconds: u64,
     ) -> Result<Self, wcleaner_windows::ElevatedIpcError> {
-        let session = wcleaner_windows::launch_authenticated_worker_session(&plan.id)?;
+        let session = wcleaner_windows::launch_authenticated_worker_session(plan)?;
         Ok(Self {
             session,
             plan: plan.clone(),

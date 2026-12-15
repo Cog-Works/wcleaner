@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+#[path = "support/ipc.rs"]
+mod ipc;
 use wcleaner_core::{
     AccountScope, Approval, CleanupTarget, Module, OperationPlan, PrivilegedOperation,
     PrivilegedRequest, ScanIntensity::Safe,
@@ -19,8 +19,8 @@ fn store_app_request(scope: AccountScope, operation_all_users: bool) -> Privileg
             package_full_name: PACKAGE.into(),
             expected_identity_sha256: "identity".into(),
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     PrivilegedRequest {
         approval: Approval {
@@ -28,7 +28,7 @@ fn store_app_request(scope: AccountScope, operation_all_users: bool) -> Privileg
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::RemoveStoreAppPackage {
             operation_id: plan.id.clone(),
@@ -37,26 +37,13 @@ fn store_app_request(scope: AccountScope, operation_all_users: bool) -> Privileg
             all_users: operation_all_users,
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     }
 }
 
 fn worker_output(input: &str, vault: &std::path::Path) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"))
-        .env("WCLEANER_BACKUP_VAULT", vault)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    String::from_utf8(output.stdout).unwrap()
+    ipc::worker_output(input, vault, &[])
 }
 
 fn assert_scope_mismatch_rejected(scope: AccountScope, operation_all_users: bool) {
@@ -84,12 +71,17 @@ fn worker_rejects_current_user_operation_inside_all_user_approval() {
 #[test]
 fn worker_rejects_all_user_removal_when_helper_user_differs_before_deployment() {
     let temp = tempfile::tempdir().unwrap();
-    let request = store_app_request(AccountScope::AllUsers, true);
+    let mut request = store_app_request(AccountScope::AllUsers, true);
+    let wrong_sid = "S-1-5-21-1000000001-1000000002-1000000003-9999".to_string();
+    request.plan.requested_by_sid = wrong_sid.clone();
+    request.approval.granted_by_sid = wrong_sid.clone();
+    request.executing_user_sid = wrong_sid;
+    request.approval.plan_fingerprint = request.plan.fingerprint();
     let input = serde_json::to_string(&request).unwrap() + "\n";
     let output = worker_output(&input, &temp.path().join("vault"));
-    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(output.contains(r#""status":"rejected""#), "{output}");
     assert!(
-        output.contains("requires the elevated helper to run as the same user"),
+        output.contains("outside this authenticated session") || output.contains("WrongUser"),
         "all-user removal must not run under a different approval-context user: {output}"
     );
 }
@@ -104,8 +96,8 @@ fn store_app_reset_request(scope: AccountScope) -> PrivilegedRequest {
             package_full_name: PACKAGE.into(),
             expected_identity_sha256: "identity".into(),
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     PrivilegedRequest {
         approval: Approval {
@@ -113,7 +105,7 @@ fn store_app_reset_request(scope: AccountScope) -> PrivilegedRequest {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::ResetStoreAppPackage {
             operation_id: plan.id.clone(),
@@ -121,7 +113,7 @@ fn store_app_reset_request(scope: AccountScope) -> PrivilegedRequest {
             expected_identity_sha256: "identity".into(),
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     }
 }

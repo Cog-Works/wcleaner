@@ -1882,11 +1882,37 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
     }
 }
 
-fn response_for_line(line: &str, bound_operation_id: Option<&str>) -> serde_json::Value {
+struct IpcSessionBinding {
+    operation_id: String,
+    plan_fingerprint: String,
+    requesting_user_sid: String,
+}
+
+fn validate_worker_execution_context(request: &PrivilegedRequest) -> Result<(), String> {
+    let worker_sid = wcleaner_windows::current_user_sid()
+        .ok_or_else(|| "worker user SID unavailable at execution".to_string())?;
+    if worker_sid != request.executing_user_sid {
+        return Err("worker user SID does not match the executing user in the request".into());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    request
+        .approval
+        .validate(&request.plan, &worker_sid, now)
+        .map_err(|error| format!("execution-time approval validation failed: {error:?}"))
+}
+
+fn response_for_line(line: &str, binding: &IpcSessionBinding) -> serde_json::Value {
     match serde_json::from_str::<PrivilegedRequest>(line) {
         Ok(request) => {
-            if bound_operation_id
-                .is_some_and(|operation_id| operation_id != request.operation.operation_id())
+            if binding.operation_id != request.operation.operation_id()
+                || binding.operation_id != request.plan.id
+                || binding.plan_fingerprint != request.approval.plan_fingerprint
+                || binding.plan_fingerprint != request.plan.fingerprint()
+                || binding.requesting_user_sid != request.executing_user_sid
+                || binding.requesting_user_sid != request.plan.requested_by_sid
             {
                 return serde_json::json!({
                     "status": "rejected",
@@ -1894,24 +1920,13 @@ fn response_for_line(line: &str, bound_operation_id: Option<&str>) -> serde_json
                 });
             }
             match validate_privileged_request(&request) {
-                Ok(())
-                    if bound_operation_id.is_none()
-                        && matches!(
-                            request.operation,
-                            PrivilegedOperation::LaunchWindowsTool { .. }
-                                | PrivilegedOperation::ApplyReviewedLeftover { .. }
-                        ) =>
-                {
-                    serde_json::json!({
+                Ok(()) => match validate_worker_execution_context(&request) {
+                    Ok(()) => execute_typed_operation(&request),
+                    Err(error) => serde_json::json!({
                         "status": "rejected",
-                        "detail": if matches!(request.operation, PrivilegedOperation::ApplyReviewedLeftover { .. }) {
-                            "Reviewed cleanup requires authenticated IPC"
-                        } else {
-                            "Windows tool launches require authenticated IPC"
-                        }
-                    })
-                }
-                Ok(()) => execute_typed_operation(&request),
+                        "detail": format!("privileged request failed execution-time validation: {error}")
+                    }),
+                },
                 Err(error) => serde_json::json!({
                     "status": "rejected",
                     "detail": format!("privileged request failed validation: {error:?}")
@@ -1923,23 +1938,6 @@ fn response_for_line(line: &str, bound_operation_id: Option<&str>) -> serde_json
             "detail": format!("invalid typed privileged request: {error}")
         }),
     }
-}
-
-fn serve_stdio() -> anyhow::Result<()> {
-    // The worker intentionally accepts only typed operations. There is no
-    // shell command, script path, or argument-list representation here.
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let response = response_for_line(&line, None);
-        writeln!(stdout, "{response}").context("failed to write worker response")?;
-        stdout.flush()?;
-    }
-    Ok(())
 }
 
 fn serve_authenticated_ipc(secret_path: &std::path::Path) -> anyhow::Result<()> {
@@ -1992,15 +1990,20 @@ fn serve_authenticated_ipc(secret_path: &std::path::Path) -> anyhow::Result<()> 
     reader
         .read_line(&mut hello_line)
         .context("failed to read IPC session hello")?;
-    let hello = serde_json::from_str::<PrivilegedSessionHello>(&hello_line);
-    let authenticated = match hello {
-        Ok(hello) => {
-            hello.protocol_version == PRIVILEGED_IPC_PROTOCOL_VERSION
-                && !hello.operation_id.is_empty()
-                && hello.session_secret == expected_secret
-        }
-        Err(_) => false,
-    };
+    let hello = serde_json::from_str::<PrivilegedSessionHello>(&hello_line).ok();
+    let worker_user_sid = wcleaner_windows::current_user_sid();
+    let authenticated = hello.as_ref().is_some_and(|hello| {
+        hello.protocol_version == PRIVILEGED_IPC_PROTOCOL_VERSION
+            && !hello.operation_id.is_empty()
+            && hello.plan_fingerprint.len() == 64
+            && hello
+                .plan_fingerprint
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+            && !hello.requesting_user_sid.is_empty()
+            && worker_user_sid.as_deref() == Some(hello.requesting_user_sid.as_str())
+            && hello.session_secret == expected_secret
+    });
     if !authenticated {
         writeln!(
             writer,
@@ -2010,9 +2013,12 @@ fn serve_authenticated_ipc(secret_path: &std::path::Path) -> anyhow::Result<()> 
         writer.flush()?;
         anyhow::bail!("IPC session authentication failed");
     }
-    let operation_id = serde_json::from_str::<PrivilegedSessionHello>(&hello_line)
-        .map(|hello| hello.operation_id)
-        .unwrap_or_default();
+    let hello = hello.expect("authenticated hello was present");
+    let binding = IpcSessionBinding {
+        operation_id: hello.operation_id,
+        plan_fingerprint: hello.plan_fingerprint,
+        requesting_user_sid: hello.requesting_user_sid,
+    };
     writeln!(writer, "{}", serde_json::json!({"status":"ready"}))?;
     writer.flush()?;
     let _ = std::fs::remove_file(secret_path);
@@ -2022,7 +2028,7 @@ fn serve_authenticated_ipc(secret_path: &std::path::Path) -> anyhow::Result<()> 
         if line.trim().is_empty() {
             continue;
         }
-        let response = response_for_line(&line, Some(&operation_id));
+        let response = response_for_line(&line, &binding);
         writeln!(writer, "{response}")?;
         writer.flush()?;
     }
@@ -2048,10 +2054,7 @@ fn main() -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("backup vault override initialized twice"))?;
         return serve_authenticated_ipc(std::path::Path::new(&args[2]));
     }
-    if args.len() == 1 {
-        return serve_stdio();
-    }
-    anyhow::bail!("usage: wcleaner-elevated-worker [--ipc SECRET_FILE [--vault VAULT_PATH]]");
+    anyhow::bail!("usage: wcleaner-elevated-worker --ipc SECRET_FILE [--vault VAULT_PATH]");
 }
 
 /// Row-level Firefox history cleanup inside places.sqlite, with the approved
