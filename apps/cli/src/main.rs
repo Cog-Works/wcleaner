@@ -2644,6 +2644,8 @@ enum InventoryCommand {
         /// Machine-readable output format; omit for legacy tab-separated rows.
         #[arg(long, value_enum)]
         format: Option<InventoryOutputFormat>,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
     Export {
         #[arg(long)]
@@ -2658,6 +2660,8 @@ enum InventoryCommand {
         offset: usize,
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
 }
 
@@ -3530,6 +3534,20 @@ fn office_history_targets(
             "unsupported Office history category: {category}"
         ))),
     }
+}
+
+fn load_desktop_install_entries_for_cli(
+    inventory_fixture: Option<&PathBuf>,
+) -> anyhow::Result<Vec<wcleaner_core::InstallEntry>> {
+    if let Some(path) = inventory_fixture {
+        return wcleaner_windows::load_desktop_install_discovery_fixture(path).map_err(|error| {
+            target_invalid(format!(
+                "invalid desktop install discovery fixture {}: {error}",
+                path.display()
+            ))
+        });
+    }
+    wcleaner_windows::discover_desktop_installs().map_err(|error| anyhow::anyhow!(error))
 }
 
 fn load_store_app_inventory_for_cli(
@@ -9317,9 +9335,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     offset,
                     limit,
                     format,
+                    inventory_fixture,
                 },
         } => {
-            let entries = wcleaner_windows::discover_desktop_installs()?;
+            let entries = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?;
             let selected: Vec<_> = entries
                 .iter()
                 .filter(|entry| include_hidden || !entry.hidden)
@@ -9377,9 +9396,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     match_patterns,
                     offset,
                     limit,
+                    inventory_fixture,
                 },
         } => {
-            let entries = wcleaner_windows::discover_desktop_installs()?
+            let entries = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?
                 .into_iter()
                 .filter(|entry| include_hidden || !entry.hidden)
                 .filter(|entry| inventory_matches(entry, &match_patterns))

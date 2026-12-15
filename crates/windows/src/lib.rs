@@ -34,6 +34,60 @@ pub use store_app_operations::*;
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
+pub const DESKTOP_INSTALL_DISCOVERY_FIXTURE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MsiInstallContext {
+    Machine,
+    UserManaged,
+    UserUnmanaged,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum DesktopInstallSourceRecord {
+    UninstallRegistry {
+        registry_key: String,
+        registry_view: RegistryView,
+        display_name: String,
+        version: Option<String>,
+        publisher: Option<String>,
+        install_location: Option<String>,
+        uninstall_command: Option<String>,
+        quiet_uninstall_command: Option<String>,
+        product_id: Option<String>,
+        owner_sid: Option<String>,
+        size_bytes: Option<u64>,
+        #[serde(default)]
+        system_component: bool,
+    },
+    MsiProduct {
+        product_id: String,
+        context: MsiInstallContext,
+        owner_sid: Option<String>,
+        display_name: String,
+        version: Option<String>,
+        publisher: Option<String>,
+        install_location: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DesktopInstallDiscoveryFixture {
+    pub schema_version: u32,
+    pub source_records: Vec<DesktopInstallSourceRecord>,
+}
+
+impl DesktopInstallDiscoveryFixture {
+    pub fn new(source_records: Vec<DesktopInstallSourceRecord>) -> Self {
+        Self {
+            schema_version: DESKTOP_INSTALL_DISCOVERY_FIXTURE_SCHEMA_VERSION,
+            source_records,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum WindowsAdapterError {
     #[error(transparent)]
@@ -573,20 +627,319 @@ pub fn discover_desktop_installs() -> Result<Vec<InstallEntry>, WindowsAdapterEr
         }
     }
     scan_msi_products(&mut entries);
-    dedupe_entries(&mut entries);
-    entries.sort_by(|left, right| {
-        left.display_name
-            .to_lowercase()
-            .cmp(&right.display_name.to_lowercase())
-            .then_with(|| left.version.cmp(&right.version))
-    });
-    Ok(entries)
+    Ok(finalize_desktop_install_entries(entries))
 }
 
 #[derive(Clone, Copy, Debug)]
 enum RegistryRoot {
     CurrentUser,
     LocalMachine,
+}
+
+fn optional_source_text(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_product_id(value: String) -> String {
+    if is_product_guid(&value) {
+        value.to_ascii_uppercase()
+    } else {
+        value
+    }
+}
+
+fn is_product_guid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate().take(37).skip(1) {
+        if matches!(index, 9 | 14 | 19 | 24) {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn uninstall_registry_key_parts(registry_key: &str) -> Result<(RegistryRoot, String), String> {
+    let normalized = registry_key.replace('/', "\\");
+    for (root_name, root) in [
+        ("HKCU", RegistryRoot::CurrentUser),
+        ("HKEY_CURRENT_USER", RegistryRoot::CurrentUser),
+        ("HKLM", RegistryRoot::LocalMachine),
+        ("HKEY_LOCAL_MACHINE", RegistryRoot::LocalMachine),
+    ] {
+        let prefix = format!(r"{root_name}\{UNINSTALL_KEY}");
+        let Some(prefix_part) = normalized.get(..prefix.len()) else {
+            continue;
+        };
+        if !prefix_part.eq_ignore_ascii_case(&prefix) {
+            continue;
+        }
+        let Some(remainder) = normalized.get(prefix.len()..) else {
+            continue;
+        };
+        let Some(child_name) = remainder.strip_prefix('\\') else {
+            continue;
+        };
+        if child_name.is_empty() || child_name.contains('\\') {
+            return Err(format!(
+                "uninstall registry key must name one direct child key: {registry_key}"
+            ));
+        }
+        return Ok((root, child_name.to_string()));
+    }
+    Err(format!(
+        "uninstall registry key must stay below HKCU/HKLM\\\\{UNINSTALL_KEY}: {registry_key}"
+    ))
+}
+
+fn required_display_name(value: &str) -> Result<String, String> {
+    let display_name = value.trim();
+    if display_name.is_empty() {
+        Err("display name must not be empty".into())
+    } else {
+        Ok(display_name.to_string())
+    }
+}
+
+struct UninstallRegistrySourceRecordView<'a> {
+    registry_key: &'a str,
+    registry_view: &'a RegistryView,
+    display_name: &'a str,
+    version: &'a Option<String>,
+    publisher: &'a Option<String>,
+    install_location: &'a Option<String>,
+    uninstall_command: &'a Option<String>,
+    quiet_uninstall_command: &'a Option<String>,
+    product_id: &'a Option<String>,
+    owner_sid: &'a Option<String>,
+    size_bytes: Option<u64>,
+    system_component: bool,
+}
+
+fn install_entry_from_uninstall_registry_record(
+    record: UninstallRegistrySourceRecordView<'_>,
+) -> Result<InstallEntry, String> {
+    let display_name = required_display_name(record.display_name)?;
+    let (root, child_name) = uninstall_registry_key_parts(record.registry_key)?;
+    let root_name = match root {
+        RegistryRoot::CurrentUser => "HKCU",
+        RegistryRoot::LocalMachine => "HKLM",
+    };
+    let registry_key = format!(r"{root_name}\{UNINSTALL_KEY}\{child_name}");
+    let product_id = if child_name.starts_with('{') && child_name.ends_with('}') {
+        Some(normalize_product_id(child_name))
+    } else {
+        optional_source_text(record.product_id).map(normalize_product_id)
+    };
+    let install_location = optional_source_text(record.install_location);
+    let uninstall_command = optional_source_text(record.uninstall_command);
+    let kind = if product_id.is_some()
+        || uninstall_command
+            .as_deref()
+            .is_some_and(|command| command.to_ascii_lowercase().contains("msiexec"))
+    {
+        InstallKind::Msi
+    } else if uninstall_command.is_some() {
+        InstallKind::Exe
+    } else {
+        InstallKind::Unknown
+    };
+    let scope = match root {
+        RegistryRoot::CurrentUser => AccountScope::CurrentUser,
+        RegistryRoot::LocalMachine => AccountScope::Machine,
+    };
+    let owner_sid = optional_source_text(record.owner_sid);
+    if scope == AccountScope::Machine && owner_sid.is_some() {
+        return Err(format!(
+            "machine uninstall registry record cannot carry a user SID: {registry_key}"
+        ));
+    }
+    let owner_sid = match root {
+        RegistryRoot::CurrentUser => owner_sid,
+        RegistryRoot::LocalMachine => None,
+    };
+    let stable_id = stable_install_id(
+        product_id.as_deref(),
+        owner_sid.as_deref(),
+        &scope,
+        &format!(
+            "{}|{}|{:?}",
+            registry_key, display_name, record.registry_view
+        ),
+    );
+    Ok(InstallEntry {
+        stable_id,
+        display_name,
+        version: optional_source_text(record.version),
+        publisher: optional_source_text(record.publisher),
+        install_location,
+        uninstall_command,
+        quiet_uninstall_command: optional_source_text(record.quiet_uninstall_command),
+        registry_key: Some(registry_key),
+        product_id,
+        owner_sid,
+        registry_view: Some(record.registry_view.clone()),
+        account_scope: scope,
+        kind,
+        size_bytes: record.size_bytes,
+        system_component: record.system_component,
+        hidden: record.system_component,
+    })
+}
+
+fn install_entry_from_msi_product_record(
+    product_id: &str,
+    context: MsiInstallContext,
+    owner_sid: &Option<String>,
+    display_name: &str,
+    version: &Option<String>,
+    publisher: &Option<String>,
+    install_location: &Option<String>,
+) -> Result<InstallEntry, String> {
+    let display_name = required_display_name(display_name)?;
+    let product_id = product_id.trim();
+    if !is_product_guid(product_id) {
+        return Err(format!("MSI product ID is not a braced GUID: {product_id}"));
+    }
+    let product_id = normalize_product_id(product_id.to_string());
+    let owner_sid =
+        optional_source_text(owner_sid).filter(|sid| !sid.eq_ignore_ascii_case("s-1-1-0"));
+    if context == MsiInstallContext::Machine && owner_sid.is_some() {
+        return Err(format!(
+            "machine MSI product cannot carry a user SID: {product_id}"
+        ));
+    }
+    let scope = if context == MsiInstallContext::Machine {
+        AccountScope::Machine
+    } else {
+        AccountScope::CurrentUser
+    };
+    let stable_id = stable_install_id(
+        Some(&product_id),
+        owner_sid.as_deref(),
+        &scope,
+        &format!("msi|{}|{}", product_id, display_name),
+    );
+    Ok(InstallEntry {
+        stable_id,
+        display_name,
+        version: optional_source_text(version),
+        publisher: optional_source_text(publisher),
+        install_location: optional_source_text(install_location),
+        uninstall_command: Some(format!("msiexec.exe /x{product_id}")),
+        quiet_uninstall_command: Some(format!("msiexec.exe /qn /x{product_id}")),
+        registry_key: None,
+        product_id: Some(product_id),
+        owner_sid,
+        registry_view: None,
+        account_scope: scope,
+        kind: InstallKind::Msi,
+        size_bytes: None,
+        system_component: false,
+        hidden: false,
+    })
+}
+
+pub fn install_entry_from_source_record(
+    record: &DesktopInstallSourceRecord,
+) -> Result<InstallEntry, String> {
+    match record {
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key,
+            registry_view,
+            display_name,
+            version,
+            publisher,
+            install_location,
+            uninstall_command,
+            quiet_uninstall_command,
+            product_id,
+            owner_sid,
+            size_bytes,
+            system_component,
+        } => install_entry_from_uninstall_registry_record(UninstallRegistrySourceRecordView {
+            registry_key,
+            registry_view,
+            display_name,
+            version,
+            publisher,
+            install_location,
+            uninstall_command,
+            quiet_uninstall_command,
+            product_id,
+            owner_sid,
+            size_bytes: *size_bytes,
+            system_component: *system_component,
+        }),
+        DesktopInstallSourceRecord::MsiProduct {
+            product_id,
+            context,
+            owner_sid,
+            display_name,
+            version,
+            publisher,
+            install_location,
+        } => install_entry_from_msi_product_record(
+            product_id,
+            *context,
+            owner_sid,
+            display_name,
+            version,
+            publisher,
+            install_location,
+        ),
+    }
+}
+
+pub fn load_desktop_install_discovery_fixture(
+    path: &std::path::Path,
+) -> Result<Vec<InstallEntry>, String> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        format!(
+            "failed to read desktop install discovery fixture {}: {error}",
+            path.display()
+        )
+    })?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(format!(
+            "desktop install discovery fixture {} exceeds the 4 MiB fixture limit",
+            path.display()
+        ));
+    }
+    let document: DesktopInstallDiscoveryFixture = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid desktop install discovery fixture JSON: {error}"))?;
+    if document.schema_version != DESKTOP_INSTALL_DISCOVERY_FIXTURE_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported desktop install discovery fixture schema {}; expected {}",
+            document.schema_version, DESKTOP_INSTALL_DISCOVERY_FIXTURE_SCHEMA_VERSION
+        ));
+    }
+    if document.source_records.len() > 4096 {
+        return Err(format!(
+            "desktop install discovery fixture has {} source records; the limit is 4096",
+            document.source_records.len()
+        ));
+    }
+    let entries = document
+        .source_records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            install_entry_from_source_record(record)
+                .map_err(|error| format!("source record {index}: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(finalize_desktop_install_entries(entries))
 }
 
 fn scan_uninstall_view(
@@ -632,12 +985,6 @@ fn read_entry(
     if display_name.is_empty() {
         return None;
     }
-    let system_component = key.get_u32("SystemComponent").ok() == Some(1);
-    let hidden = system_component;
-    let scope = match root {
-        RegistryRoot::CurrentUser => AccountScope::CurrentUser,
-        RegistryRoot::LocalMachine => AccountScope::Machine,
-    };
     let registry_path = format!(
         "{}\\{}\\{}",
         match root {
@@ -654,50 +1001,28 @@ fn read_entry(
             .ok()
             .filter(|value| !value.is_empty())
     };
-    let install_location = optional_string(key, "InstallLocation");
-    let uninstall_command = optional_string(key, "UninstallString");
-    let kind = if product_id.is_some()
-        || uninstall_command
-            .as_deref()
-            .is_some_and(|command| command.to_ascii_lowercase().contains("msiexec"))
-    {
-        InstallKind::Msi
-    } else if uninstall_command.is_some() {
-        InstallKind::Exe
-    } else {
-        InstallKind::Unknown
-    };
     let owner_sid = match root {
         RegistryRoot::CurrentUser => current_user_sid.map(str::to_string),
         RegistryRoot::LocalMachine => None,
     };
-    let stable_id = stable_install_id(
-        product_id.as_deref(),
-        owner_sid.as_deref(),
-        &scope,
-        &format!("{}|{}|{:?}", registry_path, display_name, view),
-    );
-    Some(InstallEntry {
-        stable_id,
+    let record = DesktopInstallSourceRecord::UninstallRegistry {
+        registry_key: registry_path,
+        registry_view: view,
         display_name,
         version: optional_string(key, "DisplayVersion"),
         publisher: optional_string(key, "Publisher"),
-        install_location,
-        uninstall_command,
+        install_location: optional_string(key, "InstallLocation"),
+        uninstall_command: optional_string(key, "UninstallString"),
         quiet_uninstall_command: optional_string(key, "QuietUninstallString"),
-        registry_key: Some(registry_path),
         product_id,
         owner_sid,
-        registry_view: Some(view),
-        account_scope: scope,
-        kind,
         size_bytes: key
             .get_u32("EstimatedSize")
             .ok()
             .map(|kb| u64::from(kb) * 1024),
-        system_component,
-        hidden,
-    })
+        system_component: key.get_u32("SystemComponent").ok() == Some(1),
+    };
+    install_entry_from_source_record(&record).ok()
 }
 
 fn stable_install_id(
@@ -799,48 +1124,35 @@ fn read_msi_entry(
     if display_name.trim().is_empty() {
         return None;
     }
-    let scope = if context == MSIINSTALLCONTEXT_MACHINE {
-        AccountScope::Machine
+    let install_context = if context == MSIINSTALLCONTEXT_MACHINE {
+        MsiInstallContext::Machine
+    } else if context == MSIINSTALLCONTEXT_USERMANAGED {
+        MsiInstallContext::UserManaged
+    } else if context == MSIINSTALLCONTEXT_USERUNMANAGED {
+        MsiInstallContext::UserUnmanaged
     } else {
-        AccountScope::CurrentUser
+        return None;
     };
-    let version = msi_property(
-        product,
-        owner_pcwstr,
-        context,
-        INSTALLPROPERTY_VERSIONSTRING,
-    );
-    let publisher = msi_property(product, owner_pcwstr, context, INSTALLPROPERTY_PUBLISHER);
-    let install_location = msi_property(
-        product,
-        owner_pcwstr,
-        context,
-        INSTALLPROPERTY_INSTALLLOCATION,
-    );
-    let stable_id = stable_install_id(
-        Some(&product_id),
-        owner_sid.as_deref(),
-        &scope,
-        &format!("msi|{}|{}", product_id, display_name),
-    );
-    Some(InstallEntry {
-        stable_id,
-        display_name: display_name.trim().to_string(),
-        version,
-        publisher,
-        install_location,
-        uninstall_command: Some(format!("msiexec.exe /x{product_id}")),
-        quiet_uninstall_command: Some(format!("msiexec.exe /qn /x{product_id}")),
-        registry_key: None,
-        product_id: Some(product_id),
+    let record = DesktopInstallSourceRecord::MsiProduct {
+        product_id,
+        context: install_context,
         owner_sid,
-        registry_view: None,
-        account_scope: scope,
-        kind: InstallKind::Msi,
-        size_bytes: None,
-        system_component: false,
-        hidden: false,
-    })
+        display_name,
+        version: msi_property(
+            product,
+            owner_pcwstr,
+            context,
+            INSTALLPROPERTY_VERSIONSTRING,
+        ),
+        publisher: msi_property(product, owner_pcwstr, context, INSTALLPROPERTY_PUBLISHER),
+        install_location: msi_property(
+            product,
+            owner_pcwstr,
+            context,
+            INSTALLPROPERTY_INSTALLLOCATION,
+        ),
+    };
+    install_entry_from_source_record(&record).ok()
 }
 
 fn msi_property(
@@ -1049,6 +1361,18 @@ pub fn program_details_metadata(entry: &InstallEntry) -> ProgramDetailsMetadata 
     metadata
 }
 
+pub fn finalize_desktop_install_entries(mut entries: Vec<InstallEntry>) -> Vec<InstallEntry> {
+    dedupe_entries(&mut entries);
+    entries.sort_by(|left, right| {
+        left.display_name
+            .to_lowercase()
+            .cmp(&right.display_name.to_lowercase())
+            .then_with(|| left.version.cmp(&right.version))
+            .then_with(|| left.stable_id.cmp(&right.stable_id))
+    });
+    entries
+}
+
 fn dedupe_entries(entries: &mut Vec<InstallEntry>) {
     let mut unique = Vec::<InstallEntry>::new();
     for entry in entries.drain(..) {
@@ -1065,25 +1389,35 @@ fn dedupe_entries(entries: &mut Vec<InstallEntry>) {
 }
 
 fn same_install_record(left: &InstallEntry, right: &InstallEntry) -> bool {
-    // Distinct uninstall keys in the same registry view are separate
-    // installations even when their display metadata is identical. Merging is
-    // only for the same registration observed across views or enumeration
-    // sources (for example the 32-bit and 64-bit HKLM uninstall views).
-    let same_view = matches!(
-        (&left.registry_view, &right.registry_view),
-        (Some(left_view), Some(right_view)) if left_view == right_view
-    );
+    // Distinct uninstall keys are separate installations even when their
+    // display metadata is identical. The HKLM registry views are separate
+    // redirected branches, so cross-view HKLM observations are architecture
+    // evidence rather than duplicates unless strong MSI product identity
+    // matches; shared HKCU registrations may also merge across views.
     let distinct_keys = matches!(
         (&left.registry_key, &right.registry_key),
         (Some(left_key), Some(right_key)) if !left_key.eq_ignore_ascii_case(right_key)
     );
-    if same_view && distinct_keys {
+    if distinct_keys {
         return false;
     }
     let same_product = match (&left.product_id, &right.product_id) {
         (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
         _ => false,
     };
+    let cross_view_machine_registrations = matches!(
+        (
+            &left.registry_key,
+            &right.registry_key,
+            &left.registry_view,
+            &right.registry_view
+        ),
+        (Some(_), Some(_), Some(left_view), Some(right_view)) if left_view != right_view
+    ) && left.account_scope == AccountScope::Machine
+        && right.account_scope == AccountScope::Machine;
+    if cross_view_machine_registrations && !same_product {
+        return false;
+    }
     if same_product {
         return left.owner_sid == right.owner_sid && left.account_scope == right.account_scope;
     }
