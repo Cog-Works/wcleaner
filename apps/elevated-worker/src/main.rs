@@ -308,11 +308,63 @@ fn run_monitored_installer_capture(
     }))
 }
 
+fn apply_reviewed_leftover(
+    request: &PrivilegedRequest,
+    index: usize,
+    vault: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    use wcleaner_backup::reviewed::{Outcome, Recovery};
+    let target = request.plan.targets.get(index).ok_or("unapproved item")?;
+    let sid = wcleaner_windows::current_user_sid().ok_or("user unavailable")?;
+    let validate = || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        request
+            .approval
+            .validate(&request.plan, &sid, now)
+            .map_err(|e| format!("invalid approval: {e:?}"))?;
+        Ok::<_, String>(now)
+    };
+    let now = validate()?;
+    let owned = || {
+        wcleaner_windows::discover_desktop_installs().is_ok_and(|entries| {
+            wcleaner_core::reviewed_owner_matches(&request.plan, target, &entries)
+        })
+    };
+    let outcome = if owned() {
+        Recovery {
+            vault,
+            operation_id: &request.plan.id,
+            now,
+            space: &WorkerDiskSpaceProbe,
+            security: Some(&wcleaner_windows::WindowsSecurityMetadataIo),
+            registry: &wcleaner_windows::WindowsRegistryBackupIo::default(),
+        }
+        .apply(
+            target,
+            || {
+                let still_owned = owned();
+                validate()?;
+                Ok(still_owned)
+            },
+            wcleaner_windows::delete_reviewed_registry_leaf,
+        )?
+    } else {
+        Outcome::Skipped {
+            reason: "ownership changed or ambiguous".into(),
+        }
+    };
+    serde_json::to_value(outcome).map_err(|e| e.to_string())
+}
+
 fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
     let vault = backup_vault_path();
     let needs_vault = matches!(
         request.operation,
-        PrivilegedOperation::BackupRegistryKey { .. }
+        PrivilegedOperation::ApplyReviewedLeftover { .. }
+            | PrivilegedOperation::BackupRegistryKey { .. }
             | PrivilegedOperation::RestoreRegistryKey { .. }
             | PrivilegedOperation::QuarantineFile { .. }
             | PrivilegedOperation::RestoreQuarantinedFile { .. }
@@ -337,6 +389,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
     }
     let security_io = wcleaner_windows::WindowsSecurityMetadataIo;
     let result = match &request.operation {
+        PrivilegedOperation::ApplyReviewedLeftover { index, .. } => {
+            apply_reviewed_leftover(request, *index, &vault)
+        }
         PrivilegedOperation::CreateRestorePoint { operation_id } => {
             wcleaner_windows::create_uninstall_restore_point(&format!(
                 "WCleaner operation {operation_id}"
@@ -521,7 +576,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 .plan
                 .targets
                 .iter()
-                .any(|target| matches!(target, CleanupTarget::InstallEntry { .. }))
+                .any(|target| matches!(target,
+                    CleanupTarget::InstallEntry { .. } | CleanupTarget::ReviewedLeftover { .. }
+                ))
             {
                 return serde_json::json!({
                     "status": "failed",
@@ -782,7 +839,8 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     CleanupTarget::StoreAppPackageReset { .. } => {
                         Err("store app package resets require the typed reset operation".into())
                     }
-                    CleanupTarget::InstallEntry { .. } => unreachable!(),
+                    CleanupTarget::ReviewedLeftover { .. }
+                    | CleanupTarget::InstallEntry { .. } => unreachable!(),
                 };
                 match item {
                     Ok(item) => results.push(item),
@@ -1820,11 +1878,16 @@ fn response_for_line(line: &str, bound_operation_id: Option<&str>) -> serde_json
                         && matches!(
                             request.operation,
                             PrivilegedOperation::LaunchWindowsTool { .. }
+                                | PrivilegedOperation::ApplyReviewedLeftover { .. }
                         ) =>
                 {
                     serde_json::json!({
                         "status": "rejected",
-                        "detail": "Windows tool launches require authenticated IPC"
+                        "detail": if matches!(request.operation, PrivilegedOperation::ApplyReviewedLeftover { .. }) {
+                            "Reviewed cleanup requires authenticated IPC"
+                        } else {
+                            "Windows tool launches require authenticated IPC"
+                        }
                     })
                 }
                 Ok(()) => execute_typed_operation(&request),

@@ -16,6 +16,7 @@ members = [
     "apps/desktop",
     "apps/elevated-worker",
     "crates/core",
+    "crates/cleanup",
     "crates/fixtures",
     "crates/help",
     "crates/junk",
@@ -43,6 +44,7 @@ wcleaner-catalog = { path = "crates/catalog" }
 wcleaner-catalog-matching = { path = "crates/catalog-matching" }
 wcleaner-catalog-pipeline = { path = "crates/catalog-pipeline" }
 wcleaner-catalog-transport = { path = "crates/catalog-transport" }
+wcleaner-cleanup = { path = "crates/cleanup" }
 wcleaner-core = { path = "crates/core" }
 wcleaner-diagnostics = { path = "crates/diagnostics" }
 wcleaner-help = { path = "crates/help" }

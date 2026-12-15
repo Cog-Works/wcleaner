@@ -74,6 +74,67 @@ pub fn install_entry_identity_hash(entry: &InstallEntry) -> String {
     )
 }
 
+/// Require an exclusive live registration, even for items selected in Advanced mode.
+/// Display-name matches in profile folders and shared Run keys are insufficient.
+pub fn reviewed_owner_matches(
+    plan: &OperationPlan,
+    target: &CleanupTarget,
+    entries: &[InstallEntry],
+) -> bool {
+    let CleanupTarget::ReviewedLeftover {
+        owner_sha256,
+        source,
+    } = target
+    else {
+        return false;
+    };
+    let mut owners = entries.iter().filter(|entry| {
+        let (path, root) = match source {
+            ReviewedSource::File { path, .. } => (path, entry.install_location.as_deref()),
+            ReviewedSource::RegistryKey { path, view, .. }
+                if *view == entry.registry_view.clone().unwrap_or(RegistryView::X64) =>
+            {
+                (path, entry.registry_key.as_deref())
+            }
+            _ => return false,
+        };
+        let Some(root) = root else { return false };
+        let root = normalize_path(root);
+        let path = normalize_path(path);
+        !root.is_empty() && (path == root || path.starts_with(&(root + "\\")))
+    });
+    let Some(entry) = owners.next() else {
+        return false;
+    };
+    if owners.next().is_some()
+        || entry.system_component
+        || entry.hidden
+        || entry
+            .owner_sid
+            .as_ref()
+            .is_some_and(|sid| sid != &plan.requested_by_sid)
+        || (plan.account_scope != AccountScope::AllUsers
+            && plan.account_scope != entry.account_scope)
+        || install_entry_identity_hash(entry) != *owner_sha256
+    {
+        return false;
+    }
+    match source {
+        ReviewedSource::File { path, .. } => {
+            let root = normalize_path(entry.install_location.as_deref().unwrap_or_default());
+            // User-writable uninstall records cannot establish ownership for
+            // elevated file removal outside the registration itself.
+            entry.account_scope == AccountScope::Machine
+                && root.split('\\').count() >= 3
+                && !path.split('\\').any(|part| matches!(part, "." | ".."))
+                && evaluate_path(path, &[]) == PathDisposition::Candidate
+        }
+        ReviewedSource::RegistryKey { path, .. } => {
+            evaluate_path(path, &[]) == PathDisposition::Candidate
+        }
+    }
+}
+
 pub fn install_entry_cleanup_target(entry: &InstallEntry) -> CleanupTarget {
     CleanupTarget::InstallEntry {
         stable_id: entry.stable_id.clone(),
@@ -211,7 +272,25 @@ pub fn sha256_file_hex(path: &std::path::Path) -> Option<String> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ReviewedSource {
+    File {
+        path: String,
+        file_id: String,
+        sha256: String,
+    },
+    RegistryKey {
+        path: String,
+        view: RegistryView,
+        sha256: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CleanupTarget {
+    ReviewedLeftover {
+        owner_sha256: String,
+        source: ReviewedSource,
+    },
     RegistryKey {
         path: String,
         view: RegistryView,
@@ -428,6 +507,10 @@ pub const PRIVILEGED_IPC_PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PrivilegedOperation {
+    ApplyReviewedLeftover {
+        operation_id: OperationId,
+        index: usize,
+    },
     CreateRestorePoint {
         operation_id: OperationId,
     },
@@ -611,7 +694,8 @@ pub enum PrivilegedOperation {
 impl PrivilegedOperation {
     pub fn operation_id(&self) -> &str {
         match self {
-            Self::CreateRestorePoint { operation_id }
+            Self::ApplyReviewedLeftover { operation_id, .. }
+            | Self::CreateRestorePoint { operation_id }
             | Self::BackupRegistryKey { operation_id, .. }
             | Self::RestoreRegistryKey { operation_id, .. }
             | Self::QuarantineFile { operation_id, .. }
@@ -678,6 +762,16 @@ pub fn validate_privileged_request(
         return Err(PrivilegedRequestError::OperationMismatch);
     }
     match &request.operation {
+        PrivilegedOperation::ApplyReviewedLeftover { index, .. } => {
+            if request.plan.module != Module::DesktopUninstall
+                || !matches!(
+                    request.plan.targets.get(*index),
+                    Some(CleanupTarget::ReviewedLeftover { .. })
+                )
+            {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
         PrivilegedOperation::BackupRegistryKey { key_path, view, .. } => {
             let approved = request.plan.targets.iter().any(|target| {
                 matches!(

@@ -109,6 +109,53 @@ impl ElevatedItemExecutor {
         })
     }
 
+    pub fn run_reviewed_cleanup(
+        &mut self,
+        store: &mut Store,
+        resume: bool,
+        cancelled: impl FnMut() -> bool,
+        mut progress: impl FnMut(usize),
+    ) -> Result<wcleaner_cleanup::Report, String> {
+        let sid = wcleaner_windows::current_user_sid().ok_or("current user unavailable")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let execution = wcleaner_cleanup::Execution {
+            plan: &self.plan,
+            approval: &self.approval,
+            user_sid: &sid,
+            now,
+            boot: wcleaner_windows::approximate_boot_time_epoch_seconds(),
+        };
+        execution
+            .run(store, resume, cancelled, |index| {
+                progress(index + 1);
+                let request = PrivilegedRequest {
+                    plan: self.plan.clone(),
+                    approval: self.approval.clone(),
+                    executing_user_sid: sid.clone(),
+                    now_epoch_seconds: now,
+                    operation: PrivilegedOperation::ApplyReviewedLeftover {
+                        operation_id: self.plan.id.clone(),
+                        index,
+                    },
+                };
+                let Ok(response) = self.session.send_request(&request) else {
+                    return Ok(wcleaner_backup::reviewed::Outcome::Interrupted);
+                };
+                if response["status"] != "completed" {
+                    return Err(response["detail"]
+                        .as_str()
+                        .unwrap_or("worker refused cleanup")
+                        .into());
+                }
+                Ok(serde_json::from_value(response["result"].clone())
+                    .unwrap_or(wcleaner_backup::reviewed::Outcome::Interrupted))
+            })
+            .map_err(|e| e.to_string())
+    }
+
     pub fn create_restore_point(&mut self) -> Result<serde_json::Value, String> {
         let request = PrivilegedRequest {
             plan: self.plan.clone(),
@@ -481,6 +528,9 @@ fn privileged_delete_operation_for_target(
     store_app_all_users: bool,
 ) -> Result<PrivilegedOperation, String> {
     match target {
+        CleanupTarget::ReviewedLeftover { .. } => {
+            Err("reviewed leftovers require checkpointed cleanup".into())
+        }
         CleanupTarget::File { path } | CleanupTarget::Directory { path } => {
             Ok(PrivilegedOperation::QuarantineFile {
                 operation_id: operation_id.into(),
@@ -1341,6 +1391,7 @@ pub fn reconcile_startup(
     store: &mut Store,
     now_epoch_seconds: u64,
 ) -> Result<Vec<StartupRecovery>, StorageError> {
+    let _guard = store.lock_cleanup()?;
     let mut recovered = Vec::new();
     for (operation_id, operation_state) in store.unfinished_operations()? {
         let mut interrupted_items = 0usize;
@@ -1349,11 +1400,19 @@ pub fn reconcile_startup(
                 continue;
             }
             let target: CleanupTarget = serde_json::from_str(&item.target_json)?;
+            let mut payload =
+                serde_json::json!({"reason":"process restarted while item was in progress"});
+            if matches!(target, CleanupTarget::ReviewedLeftover { .. }) {
+                payload["backup_id"] = serde_json::json!(wcleaner_backup::reviewed::backup_id(
+                    &operation_id,
+                    &target
+                )?);
+            }
             store.record_item_checkpoint(
                 &operation_id,
                 &target,
                 OperationItemState::Interrupted,
-                &serde_json::json!({"reason":"process restarted while item was in progress"}),
+                &payload,
                 now_epoch_seconds,
             )?;
             interrupted_items += 1;

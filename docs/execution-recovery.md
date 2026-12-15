@@ -39,3 +39,9 @@ CLI resume now wires Ctrl-C into interrupted-operation recovery, so cancellation
 Vendor batch restart resume now has a typed path: after boot-time validation, `recover resume` executes only install-entry targets with no completed checkpoint. Items left `in_progress` or `failed` still fail closed for manual review because their vendor outcome is unknown. New vendor operations record whether they were normal or forced-MSI in checkpoints and operation IDs; legacy operations without that evidence still fail closed. Unit evidence covers a two-entry batch where the first entry requests reboot and resume executes only the second entry. Real reboot sequencing remains disposable-VM evidence.
 
 `backup recovery-help` provides read-only recovery orientation: unfinished operation IDs/states, active backup IDs protected from purge, and exact guidance to review `recover plan` before approved resume. Missing history databases are not created.
+
+## Reviewed leftovers
+
+Desktop approval binds each eligible file or registry leaf to its preview and owner. The worker requires one matching live installation, checks identity again after verified backup and skips ambiguous or changed items. Shared values and items without a verifiable identity stay out of the plan. Restoring a backup cannot reverse a vendor uninstall.
+
+A sharing violation pauses the batch at the locked file. After restarting, inspect `recover plan --operation-id <id>` and use `recover resume --operation-id <id> --approve` for one retry. A second lock or backup failure stops the operation. Cancellation stops after the active item. After crash reconciliation, resume skips completed and skipped items and flags uncertain in-flight outcomes as skipped for manual inspection of the vault.

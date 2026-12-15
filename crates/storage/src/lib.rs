@@ -7,6 +7,8 @@ const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("cleanup or reconciliation already active: {0}")]
+    CleanupLock(String),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
@@ -308,6 +310,23 @@ pub struct Store {
 }
 
 impl Store {
+    /// Hold across the entire batch, including external worker calls. The OS
+    /// releases the lock on process exit. In-memory stores are connection-local.
+    pub fn lock_cleanup(&self) -> Result<Option<std::fs::File>, StorageError> {
+        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(format!("{path}.cleanup.lock"))
+            .map_err(|e| StorageError::CleanupLock(e.to_string()))?;
+        file.try_lock()
+            .map_err(|e| StorageError::CleanupLock(e.to_string()))?;
+        Ok(Some(file))
+    }
+
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, StorageError> {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
@@ -531,13 +550,31 @@ impl Store {
         payload: &serde_json::Value,
         now_epoch_seconds: u64,
     ) -> Result<(), StorageError> {
+        self.transition_operation(operation_id, None, state, payload, now_epoch_seconds)
+    }
+
+    /// Compare and transition in the same transaction so two recovery clients
+    /// cannot both claim the same interrupted operation.
+    pub fn transition_operation(
+        &mut self,
+        operation_id: &str,
+        expected: Option<(&str, u64)>,
+        state: OperationState,
+        payload: &serde_json::Value,
+        now_epoch_seconds: u64,
+    ) -> Result<(), StorageError> {
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
-            "UPDATE operations SET state = ?2, updated_epoch_seconds = ?3 WHERE id = ?1",
+            "UPDATE operations SET state = ?2, updated_epoch_seconds = ?3 WHERE id = ?1
+             AND (?4 IS NULL OR (state = ?4 AND ?5 = (
+                 SELECT count(*) FROM journal_entries WHERE operation_id = ?1
+             )))",
             params![
                 operation_id,
                 state.as_str(),
                 i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX),
+                expected.map(|(state, _)| state),
+                expected.map(|(_, length)| length as i64),
             ],
         )?;
         if changed == 0 {

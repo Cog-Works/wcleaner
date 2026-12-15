@@ -12545,6 +12545,21 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             };
             let mut executor = connect_elevated_executor(&plan, &approval, now)?;
             let cancellation = cli_cancellation_token()?;
+            if plan
+                .targets
+                .iter()
+                .any(|t| matches!(t, wcleaner_core::CleanupTarget::ReviewedLeftover { .. }))
+            {
+                let report = executor
+                    .run_reviewed_cleanup(
+                        &mut store,
+                        true,
+                        || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                        |_| {},
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                return print_operation_output(&report);
+            }
             let vendor_batch = plan
                 .targets
                 .iter()

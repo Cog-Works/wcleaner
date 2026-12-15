@@ -127,6 +127,7 @@ impl Review {
         if files.truncated || registry.truncated {
             self.notices
                 .push("Entry limit reached. Results are incomplete.".into());
+            return;
         }
 
         let mut unavailable = HashSet::new();
@@ -247,6 +248,33 @@ impl Review {
         }
     }
 
+    /// Bind identity during the background scan, before any selection or consent.
+    pub fn capture_identities(
+        &mut self,
+        owner_sha256: &str,
+        mut capture: impl FnMut(&CleanupTarget) -> Result<wcleaner_core::ReviewedSource, String>,
+    ) {
+        self.approved = None;
+        for item in self.files.iter_mut().chain(&mut self.registry) {
+            item.selected = false;
+            let Some(target) = item.target.take() else {
+                continue;
+            };
+            match capture(&target) {
+                Ok(source) => {
+                    item.target = Some(CleanupTarget::ReviewedLeftover {
+                        owner_sha256: owner_sha256.into(),
+                        source,
+                    })
+                }
+                Err(error) => {
+                    item.context = "Identity unavailable · skipped";
+                    self.notices.push(format!("{}: {error}", item.path));
+                }
+            }
+        }
+    }
+
     pub fn notices(&self) -> &[String] {
         &self.notices
     }
@@ -277,7 +305,7 @@ impl Review {
 
     pub fn approve(&mut self, operation_id: String, sid: String, now: u64) {
         self.approved = None;
-        let targets: Vec<_> = self
+        let mut targets: Vec<_> = self
             .registry
             .iter()
             .chain(&self.files)
@@ -287,6 +315,16 @@ impl Review {
         if targets.is_empty() || sid.is_empty() || operation_id.is_empty() {
             return;
         }
+        // Keep the product registration available until file ownership checks finish.
+        targets.sort_by_key(|target| {
+            !matches!(
+                target,
+                CleanupTarget::ReviewedLeftover {
+                    source: wcleaner_core::ReviewedSource::File { .. },
+                    ..
+                }
+            )
+        });
         let plan = OperationPlan {
             id: operation_id,
             module: Module::DesktopUninstall,
