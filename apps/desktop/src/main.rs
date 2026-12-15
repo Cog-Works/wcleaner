@@ -2,6 +2,7 @@
 
 mod fixture_tree;
 mod leftovers;
+mod picker;
 mod programs;
 
 use std::{
@@ -1545,6 +1546,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+
+    if std::env::args().any(|arg| arg == "--picker") {
+        Application::new()
+            .window(WindowOptions {
+                title: "WCleaner Picker".into(),
+                width: 260.,
+                height: 180.,
+                decorations: true,
+                level: zgx_desktop::WindowLevel::AlwaysOnTop,
+                ..Default::default()
+            })
+            .run(move |cx| {
+                cx.render(picker::picker_component());
+            })?;
+        return Ok(());
+    }
 
     Application::new()
         .window(WindowOptions {

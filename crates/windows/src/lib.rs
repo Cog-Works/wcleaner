@@ -2225,6 +2225,82 @@ fn hunter_matches_for_path(
     matches
 }
 
+/// Resolve the visible window at physical screen point `(x, y)` to its process
+/// and any matching installed product, using exactly the hunter identity
+/// rules: the process executable path matches inventory install locations,
+/// never the window title. `exclude_hwnd` skips the picker's own window so a
+/// crosshair drop never resolves to the picker itself. Elevated or protected
+/// process paths come back unknown rather than guessed — a safe unresolved
+/// state is always honest.
+pub fn resolve_window_at_point(
+    x: i32,
+    y: i32,
+    exclude_hwnd: isize,
+    entries: &[InstallEntry],
+) -> Option<HunterWindowIdentity> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
+
+    // SAFETY: WindowFromPoint is a pure query; the returned HWND is used only
+    // for further queries within this synchronous call.
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hwnd.is_null() || hwnd as isize == exclude_hwnd {
+        return None;
+    }
+    let mut process_id = 0u32;
+    // SAFETY: process_id is a live stack out-parameter for the synchronous call.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut process_id);
+    }
+    if process_id == 0 {
+        return None;
+    }
+    let mut title_buffer = vec![0u16; 512];
+    let copied = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+            hwnd,
+            title_buffer.as_mut_ptr(),
+            title_buffer.len() as i32,
+        )
+    };
+    let title = if copied > 0 {
+        String::from_utf16_lossy(&title_buffer[..copied as usize])
+    } else {
+        String::new()
+    };
+    let process_path = hunter_process_path(process_id);
+    let install_matches = process_path
+        .as_deref()
+        .map(|path| hunter_matches_for_path(path, entries))
+        .unwrap_or_default();
+    let ambiguous = install_matches.len() > 1;
+    Some(HunterWindowIdentity {
+        hwnd: hwnd as isize,
+        title,
+        process_id,
+        process_path,
+        install_matches,
+        ambiguous,
+    })
+}
+
+/// The physical cursor position and whether the left button is held, for the
+/// picker's drag tracking. Polling is deliberate: the drag crosses windows
+/// the picker does not own, so capture-based delivery cannot follow it.
+pub fn cursor_position_and_button() -> (i32, i32, bool) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: both are pure queries writing only the stack point.
+    unsafe {
+        GetCursorPos(&mut point);
+        let held = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0; // VK_LBUTTON
+        (point.x, point.y, held)
+    }
+}
+
 pub fn enumerate_hunter_window_identities(entries: &[InstallEntry]) -> Vec<HunterWindowIdentity> {
     let mut raw_windows: Vec<RawHunterWindow> = Vec::new();
     // SAFETY: the vector is live for the entire synchronous enumeration, and the
