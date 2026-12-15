@@ -2482,7 +2482,48 @@ fn process_snapshot_error_is_end(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32)
 }
 
+#[cfg(feature = "test-process-enumeration-override")]
+pub const TEST_RUNNING_PROCESSES_ENV: &str = "WCLEANER_TEST_RUNNING_PROCESSES";
+
+#[cfg(feature = "test-process-enumeration-override")]
+fn parse_test_running_processes(value: &str) -> Result<Vec<RunningProcess>, String> {
+    value
+        .split(';')
+        .filter(|entry| !entry.trim().is_empty())
+        .map(|entry| {
+            let (process_id, executable_name) = entry.split_once(':').ok_or_else(|| {
+                format!("test running-process entry must use pid:executable_name: {entry}")
+            })?;
+            let process_id = process_id.trim().parse::<u32>().map_err(|error| {
+                format!("test running-process pid is invalid in {entry}: {error}")
+            })?;
+            let executable_name = executable_name.trim();
+            if executable_name.is_empty() {
+                return Err(format!(
+                    "test running-process executable name is empty in {entry}"
+                ));
+            }
+            Ok(RunningProcess {
+                process_id,
+                executable_name: executable_name.into(),
+                executable_path: None,
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "test-process-enumeration-override")]
+fn test_running_processes_override() -> Option<Result<Vec<RunningProcess>, String>> {
+    let value = std::env::var_os(TEST_RUNNING_PROCESSES_ENV)?;
+    Some(parse_test_running_processes(&value.to_string_lossy()))
+}
+
 pub fn try_enumerate_running_processes() -> Result<Vec<RunningProcess>, String> {
+    #[cfg(feature = "test-process-enumeration-override")]
+    if let Some(processes) = test_running_processes_override() {
+        return processes;
+    }
+
     use windows_sys::Win32::System::Diagnostics::ToolHelp;
     // SAFETY: the snapshot handle is either invalid and rejected before use or
     // owned by this function and closed exactly once on every return path. The

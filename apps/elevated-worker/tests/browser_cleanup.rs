@@ -9,19 +9,41 @@ use wcleaner_core::{
     PrivilegedRequest, ScanIntensity,
 };
 
+const NO_RUNNING_PROCESSES: &str = ";";
+
 fn run_worker(
     request: &PrivilegedRequest,
     vault: &Path,
     local_app_data: &Path,
     roaming_app_data: &Path,
 ) -> (serde_json::Value, String) {
+    run_worker_with_running_processes(
+        request,
+        vault,
+        local_app_data,
+        roaming_app_data,
+        NO_RUNNING_PROCESSES,
+    )
+}
+
+fn run_worker_with_running_processes(
+    request: &PrivilegedRequest,
+    vault: &Path,
+    local_app_data: &Path,
+    roaming_app_data: &Path,
+    running_processes: &str,
+) -> (serde_json::Value, String) {
     let input = serde_json::to_string(request).unwrap() + "\n";
     let stdout = ipc::worker_output(
         &input,
         vault,
         &[
-            ("LOCALAPPDATA", local_app_data),
-            ("APPDATA", roaming_app_data),
+            ("LOCALAPPDATA", local_app_data.as_os_str()),
+            ("APPDATA", roaming_app_data.as_os_str()),
+            (
+                wcleaner_windows::TEST_RUNNING_PROCESSES_ENV,
+                std::ffi::OsStr::new(running_processes),
+            ),
         ],
     );
     let first_line = stdout
@@ -518,6 +540,62 @@ fn firefox_cache_cleanup_uses_parallel_local_cache_only() {
         std::fs::read(profile.join("logins.json")).unwrap(),
         b"logins-negative-control"
     );
+}
+
+#[test]
+fn firefox_history_cleanup_is_blocked_when_simulated_browser_is_running() {
+    let (_temp, local, roaming, vault) = fixture_roots();
+    let profile = roaming
+        .join("Mozilla")
+        .join("Firefox")
+        .join("Profiles")
+        .join("running-browser.default");
+    std::fs::create_dir_all(&profile).unwrap();
+    let places = profile.join("places.sqlite");
+    write_firefox_places(&places);
+    std::fs::write(profile.join("cookies.sqlite"), b"cookies-negative-control").unwrap();
+    std::fs::write(profile.join("logins.json"), b"logins-negative-control").unwrap();
+    let places_before = std::fs::read(&places).unwrap();
+
+    let request = browser_request(
+        "op-firefox-running-browser-fixture",
+        "Firefox",
+        "running-browser.default",
+        &profile,
+        "history",
+        vec![places.display().to_string()],
+    );
+    let (response, stderr) =
+        run_worker_with_running_processes(&request, &vault, &local, &roaming, "424242:firefox.exe");
+    assert_eq!(
+        response["status"].as_str(),
+        Some("failed"),
+        "response: {response}; stderr: {stderr}"
+    );
+    assert!(
+        response["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("browser cleanup is blocked while browser processes are running: [424242]"),
+        "response: {response}"
+    );
+    assert_eq!(std::fs::read(&places).unwrap(), places_before);
+    assert_eq!(
+        count_rows(&places, "SELECT count(*) FROM moz_historyvisits"),
+        3
+    );
+    assert_eq!(count_rows(&places, "SELECT count(*) FROM moz_places"), 3);
+    assert_eq!(
+        std::fs::read(profile.join("cookies.sqlite")).unwrap(),
+        b"cookies-negative-control"
+    );
+    assert_eq!(
+        std::fs::read(profile.join("logins.json")).unwrap(),
+        b"logins-negative-control"
+    );
+    let (copies, corrupt) = wcleaner_backup::list_file_copy_backups(&vault).unwrap();
+    assert!(copies.is_empty(), "{copies:?}");
+    assert!(corrupt.is_empty(), "{corrupt:?}");
 }
 
 #[test]

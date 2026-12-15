@@ -26,4 +26,5 @@ windows = { version = "0.62.2", features = [
 tempfile.workspace = true
 wcleaner-engine.workspace = true
 wcleaner-storage.workspace = true
+wcleaner-windows = { workspace = true, features = ["test-process-enumeration-override"] }
 windows-registry = "0.101.0"
