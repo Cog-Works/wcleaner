@@ -93,7 +93,19 @@ function Measure-ModuleOverflow([string]$lang, [string[]]$modules) {
             if (-not $verticallyVisible) { continue }
             if ($br.Right -gt ($winRect.Right + 4)) {
                 $overflow++
-                Write-Host ('    overflow [' + $lang + '/' + $mod + ']: "' + $b.Current.Name + '" right=' + [int]$br.Right + ' winright=' + [int]$winRect.Right + ' size=' + [int]$br.Width + 'x' + [int]$br.Height + ' top=' + [int]$br.Top)
+                Write-Host ('    overflow-right [' + $lang + '/' + $mod + ']: "' + $b.Current.Name + '" right=' + [int]$br.Right + ' winright=' + [int]$winRect.Right + ' size=' + [int]$br.Width + 'x' + [int]$br.Height + ' top=' + [int]$br.Top)
+            }
+            # left-edge clipping is the same defect mirrored: a control that
+            # starts left of the content area is partially inaccessible
+            if ($br.Left -lt ($winRect.Left - 4)) {
+                $overflow++
+                Write-Host ('    overflow-left [' + $lang + '/' + $mod + ']: "' + $b.Current.Name + '" left=' + [int]$br.Left + ' winleft=' + [int]$winRect.Left + ' size=' + [int]$br.Width + 'x' + [int]$br.Height + ' top=' + [int]$br.Top)
+            }
+            # collapsed in-viewport controls (near-zero width or height)
+            # indicate text/layout being squeezed away rather than clipped
+            if ($br.Width -lt 12 -or $br.Height -lt 10) {
+                $overflow++
+                Write-Host ('    collapsed [' + $lang + '/' + $mod + ']: "' + $b.Current.Name + '" size=' + [int]$br.Width + 'x' + [int]$br.Height + ' top=' + [int]$br.Top)
             }
         }
         $result[$mod] = $overflow

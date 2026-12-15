@@ -1,3 +1,11 @@
+## Binary freshness requirement
+
+Every harness drives `target/debug/wcleaner-desktop.exe` directly. `cargo test`
+and `cargo check` do not refresh that binary — always run
+`cargo build -p wcleaner-desktop` before any harness run or the measurements
+describe a stale build (this caused a false overflow reproduction during
+independent review).
+
 # Accessibility validation harnesses (WC-72)
 
 Paint-independent accessibility evidence for the zgx desktop shell. The
