@@ -4127,6 +4127,15 @@ fn elevated_connect_failure(error: wcleaner_windows::ElevatedIpcError) -> anyhow
         wcleaner_windows::ElevatedIpcError::Launch(
             wcleaner_windows::ElevatedLaunchError::Cancelled,
         ) => operation_cancelled("elevated helper launch was cancelled; no operation started"),
+        wcleaner_windows::ElevatedIpcError::Launch(
+            wcleaner_windows::ElevatedLaunchError::WorkerMissing(path),
+        ) => blocked_by_state(format!(
+            "elevated worker executable is missing at {}; reinstall or repair WCleaner before retrying",
+            path.display()
+        )),
+        wcleaner_windows::ElevatedIpcError::Timeout => blocked_by_state(
+            "timed out waiting for elevated worker IPC; no operation outcome was reported",
+        ),
         error => anyhow::Error::msg(error.to_string()),
     }
 }
@@ -14739,6 +14748,25 @@ mod tests {
         ));
         let cli_error = error.downcast_ref::<CliExitError>().unwrap();
         assert_eq!(cli_error.code, EXIT_CANCELLED);
+    }
+
+    #[test]
+    fn missing_or_timed_out_elevation_maps_to_blocked_state_exit() {
+        let missing = elevated_connect_failure(wcleaner_windows::ElevatedIpcError::Launch(
+            wcleaner_windows::ElevatedLaunchError::WorkerMissing(PathBuf::from(
+                r"C:\Fixture\missing-worker.exe",
+            )),
+        ));
+        assert_eq!(
+            missing.downcast_ref::<CliExitError>().unwrap().code,
+            EXIT_BLOCKED_BY_STATE
+        );
+
+        let timeout = elevated_connect_failure(wcleaner_windows::ElevatedIpcError::Timeout);
+        assert_eq!(
+            timeout.downcast_ref::<CliExitError>().unwrap().code,
+            EXIT_BLOCKED_BY_STATE
+        );
     }
 
     #[test]
