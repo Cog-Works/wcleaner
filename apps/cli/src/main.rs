@@ -7574,6 +7574,22 @@ fn custom_windows_tools_store_path() -> anyhow::Result<PathBuf> {
 type CustomWindowsToolsResult =
     anyhow::Result<Vec<wcleaner_core::windows_tools::CustomWindowsTool>>;
 
+fn lock_custom_windows_tools() -> anyhow::Result<std::fs::File> {
+    // A separate lock survives atomic replacement of the JSON document.
+    let path = custom_windows_tools_store_path()?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_added_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 fn load_custom_windows_tools_strict() -> CustomWindowsToolsResult {
     let path = custom_windows_tools_store_path()?;
     wcleaner_core::windows_tools::load_custom_windows_tools(&path)
@@ -7995,6 +8011,7 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
             {
                 return Err(target_invalid(rejection));
             }
+            let _lock = lock_custom_windows_tools()?;
             let mut tools = load_custom_windows_tools_strict()?;
             tools.push(tool.clone());
             wcleaner_core::windows_tools::validate_custom_windows_tool_set(&tools)
@@ -8020,6 +8037,7 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
             mark_state_changing,
             description,
         } => {
+            let _lock = lock_custom_windows_tools()?;
             let mut tools = load_custom_windows_tools_strict()?;
             let Some(index) = tools.iter().position(|tool| tool.id == id) else {
                 return Err(target_invalid("unknown custom Windows tool id"));
@@ -8069,6 +8087,7 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
                     "removing a custom Windows tool definition requires --confirm",
                 ));
             }
+            let _lock = lock_custom_windows_tools()?;
             let mut tools = load_custom_windows_tools_strict()?;
             let original_len = tools.len();
             tools.retain(|tool| tool.id != id);
