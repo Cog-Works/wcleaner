@@ -6786,6 +6786,54 @@ pub fn system_prefers_dark_theme() -> bool {
     status.is_ok() && data == 0
 }
 
+/// Watch the per-user personalization key for OS light/dark theme changes.
+/// Runs indefinitely on the calling thread: opens the key, waits for change
+/// notifications, and re-reads the preference into `dark` after each one,
+/// setting `dirty` so a UI poller can apply it. Best-effort cosmetic watching:
+/// if the key cannot be opened or the wait fails, the thread simply stops,
+/// leaving the last known preference in place.
+pub fn watch_system_theme_changes(
+    dark: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RegNotifyChangeKeyValue,
+        RegOpenKeyExW,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+    unsafe {
+        let mut key = std::mem::zeroed();
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_NOTIFY, &mut key) != 0 {
+            return;
+        }
+        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        if event.is_null() {
+            windows_sys::Win32::System::Registry::RegCloseKey(key);
+            return;
+        }
+        loop {
+            if RegNotifyChangeKeyValue(key, 1, REG_NOTIFY_CHANGE_LAST_SET, event, 1) != 0 {
+                break;
+            }
+            if WaitForSingleObject(event, INFINITE) != 0 {
+                break;
+            }
+            dark.store(
+                system_prefers_dark_theme(),
+                std::sync::atomic::Ordering::Release,
+            );
+            dirty.store(true, std::sync::atomic::Ordering::Release);
+        }
+        windows_sys::Win32::Foundation::CloseHandle(event);
+        windows_sys::Win32::System::Registry::RegCloseKey(key);
+    }
+}
+
 /// Write a machine-scope WCleaner registry marker, creating the product key
 /// when necessary. This is intentionally limited to small ASCII provenance
 /// markers; it is not a general registry-write surface. HKLM ACLs are owned

@@ -1737,6 +1737,25 @@ fn system_prefers_dark() -> bool {
     wcleaner_windows::system_prefers_dark_theme()
 }
 
+/// Resolve the configured theme against a live system light/dark preference
+/// so OS theme changes retheme the shell without a restart when the user
+/// follows the system.
+fn resolve_live_theme(
+    theme: wcleaner_core::settings::Theme,
+    system_dark: bool,
+) -> wcleaner_core::settings::Theme {
+    match theme {
+        wcleaner_core::settings::Theme::System => {
+            if system_dark {
+                wcleaner_core::settings::Theme::Dark
+            } else {
+                wcleaner_core::settings::Theme::Light
+            }
+        }
+        other => other,
+    }
+}
+
 fn palette_for(theme: wcleaner_core::settings::Theme) -> ShellPalette {
     let theme = match theme {
         wcleaner_core::settings::Theme::System => {
@@ -1837,6 +1856,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             set_font_scale(ui_settings.font_scale);
             let palette = palette_for(ui_settings.theme);
             let theme_signal = cx.ui.signal(ui_settings.theme);
+            // Live OS light/dark tracking: a background thread watches the
+            // personalization key; a UI poller applies changes to the signal
+            // so reactive palette closures re-resolve while following system.
+            let system_dark_signal = cx.ui.signal(system_prefers_dark());
+            {
+                let dark_atomic = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    system_prefers_dark(),
+                ));
+                let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let watch_dark = dark_atomic.clone();
+                let watch_dirty = dirty.clone();
+                std::thread::spawn(move || {
+                    wcleaner_windows::watch_system_theme_changes(watch_dark, watch_dirty)
+                });
+                let poll_signal = system_dark_signal.clone();
+                cx.tasks.spawn(async move {
+                    loop {
+                        zgx::timer::sleep(std::time::Duration::from_millis(500)).await;
+                        if dirty.swap(false, std::sync::atomic::Ordering::Acquire) {
+                            let value = dark_atomic.load(std::sync::atomic::Ordering::Acquire);
+                            poll_signal.set(value);
+                        }
+                    }
+                });
+            }
             let language: Rc<str> = Rc::from(ui_settings.language.as_str());
             // The picker's in-app search jump launches the shell with the
             // resolved product name pre-filled in the programs module.
@@ -2118,6 +2162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let review_armed = armed_uninstall.clone();
             let inventory_view_for_key = content_inventory_view.clone();
             let theme_key = theme_signal.clone();
+            let system_dark_key = system_dark_signal.clone();
             if std::env::args().any(|arg| arg == "--fixture-tree") {
                 cx.render(fixture_tree::fixture_tree_component());
                 return;
@@ -2129,8 +2174,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .bg(rgb(palette.content_bg))
                     .reactive_style({
                         let theme = theme_signal.clone();
+                        let system_dark = system_dark_signal.clone();
                         move || {
-                            Styles::new().bg(rgb(palette_for(theme.get()).content_bg))
+                            Styles::new().bg(rgb(
+                                palette_for(resolve_live_theme(theme.get(), system_dark.get()))
+                                    .content_bg,
+                            ))
                         }
                     })
                     .keymap(keymap)
@@ -2175,6 +2224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         language.clone(),
                         hidden_modules.clone(),
                         theme_signal.clone(),
+                        system_dark_signal.clone(),
                     ))
                     .child(switch(
                         move || {
@@ -2188,14 +2238,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     review_revision.get(),
                                 ),
                                 inventory_view_for_key.get(),
-                                theme_key.get(),
+                                (theme_key.get(), system_dark_key.get()),
                             )
                         },
-                        move |((selected, search, data, status, settings_status_text, _), _, live_theme), _cx| {
+                        move |((selected, search, data, status, settings_status_text, _), _, (live_theme, live_system_dark)), _cx| {
                             // Recomputed inside the reactive closure so a live
                             // theme change rethemes every content surface, not
                             // just the chrome.
-                            let palette = palette_for(live_theme);
+                            let palette =
+                                palette_for(resolve_live_theme(live_theme, live_system_dark));
                             if let Some(exec) = &content_exec {
                                 if selected != DesktopModule::Programs {
                                     exec.review.close();
@@ -2887,6 +2938,8 @@ fn module_navigation(
     hidden_modules: Rc<Vec<String>>,
 
     theme: Signal<wcleaner_core::settings::Theme>,
+
+    system_dark: Signal<bool>,
 ) -> View {
     use wcleaner_core::resources::tr;
     // (module, settings-id, resource key) in canonical tab order. Hidden
@@ -2928,7 +2981,7 @@ fn module_navigation(
         .bg(rgb(palette.nav_bg))
         .text_color(rgb(palette.nav_text))
         .reactive_style(move || {
-            let palette = palette_for(theme.get());
+            let palette = palette_for(resolve_live_theme(theme.get(), system_dark.get()));
             Styles::new()
                 .bg(rgb(palette.nav_bg))
                 .text_color(rgb(palette.nav_text))
