@@ -357,6 +357,7 @@ pub struct VendorUninstallExecutionOptions {
 struct VendorStageOptions {
     mode: VendorUninstallMode,
     record_operation: bool,
+    lock_cleanup: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -541,6 +542,7 @@ pub fn execute_vendor_uninstall_with_restore_preflight(
     now_epoch_seconds: u64,
     options: VendorUninstallExecutionOptions,
 ) -> Result<VendorUninstallWithRestorePointReport, EngineError> {
+    let _cleanup_guard = store.lock_cleanup()?;
     approval
         .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
@@ -630,6 +632,7 @@ pub fn execute_vendor_uninstall_with_restore_preflight(
         VendorStageOptions {
             mode: options.mode,
             record_operation: false,
+            lock_cleanup: false,
         },
     )?;
     Ok(VendorUninstallWithRestorePointReport {
@@ -673,6 +676,7 @@ pub fn execute_vendor_uninstall_stage(
         VendorStageOptions {
             mode: VendorUninstallMode::Interactive,
             record_operation: true,
+            lock_cleanup: true,
         },
     )
 }
@@ -695,6 +699,7 @@ pub fn execute_vendor_uninstall_stage_preferring_quiet(
         VendorStageOptions {
             mode: VendorUninstallMode::PreferQuiet,
             record_operation: true,
+            lock_cleanup: true,
         },
     )
 }
@@ -717,6 +722,7 @@ pub fn execute_forced_msi_uninstall_stage(
         VendorStageOptions {
             mode: VendorUninstallMode::ForcedMsi,
             record_operation: true,
+            lock_cleanup: true,
         },
     )
 }
@@ -730,7 +736,11 @@ fn execute_vendor_uninstall_stage_with_mode(
     now_epoch_seconds: u64,
     stage_options: VendorStageOptions,
 ) -> Result<ExecutionReport, EngineError> {
-    let _cleanup_guard = store.lock_cleanup()?;
+    let _cleanup_guard = if stage_options.lock_cleanup {
+        store.lock_cleanup()?
+    } else {
+        None
+    };
     approval
         .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
