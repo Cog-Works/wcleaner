@@ -9944,10 +9944,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     Ok(())
                 }
             }
+            let targets = wcleaner_backup::registry::resolve_registry_hive_targets(&hive)?;
             let vault = resolve_backup_vault(vault)?;
             wcleaner_windows::ensure_protected_backup_vault(&vault)
                 .map_err(|error| anyhow::anyhow!("backup vault protection failed: {error}"))?;
-            let targets = wcleaner_backup::registry::resolve_registry_hive_targets(&hive)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
