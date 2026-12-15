@@ -1391,6 +1391,7 @@ pub fn reconcile_startup(
     store: &mut Store,
     now_epoch_seconds: u64,
 ) -> Result<Vec<StartupRecovery>, StorageError> {
+    let _guard = store.lock_cleanup()?;
     let mut recovered = Vec::new();
     for (operation_id, operation_state) in store.unfinished_operations()? {
         let mut interrupted_items = 0usize;

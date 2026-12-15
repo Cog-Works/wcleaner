@@ -56,6 +56,7 @@ impl Execution<'_> {
         {
             return Err(Error::Invalid("expected reviewed leftovers"));
         }
+        let _guard = store.lock_cleanup()?;
         let mut previous = HashMap::new();
         if resume {
             let journal_len = store.journal_len(&plan.id)?;

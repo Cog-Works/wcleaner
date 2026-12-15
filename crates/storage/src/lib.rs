@@ -7,6 +7,8 @@ const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("cleanup or reconciliation already active: {0}")]
+    CleanupLock(String),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
@@ -308,6 +310,23 @@ pub struct Store {
 }
 
 impl Store {
+    /// Hold across the entire batch, including external worker calls. The OS
+    /// releases the lock on process exit. In-memory stores are connection-local.
+    pub fn lock_cleanup(&self) -> Result<Option<std::fs::File>, StorageError> {
+        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(format!("{path}.cleanup.lock"))
+            .map_err(|e| StorageError::CleanupLock(e.to_string()))?;
+        file.try_lock()
+            .map_err(|e| StorageError::CleanupLock(e.to_string()))?;
+        Ok(Some(file))
+    }
+
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, StorageError> {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
