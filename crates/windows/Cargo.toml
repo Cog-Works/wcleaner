@@ -13,6 +13,7 @@ wcleaner-core.workspace = true
 serde.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
+roxmltree.workspace = true
 wcleaner-scanner.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

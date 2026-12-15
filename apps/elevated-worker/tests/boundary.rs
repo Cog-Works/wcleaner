@@ -34,6 +34,37 @@ fn valid_request(path: &std::path::Path) -> PrivilegedRequest {
     }
 }
 
+fn windows_tool_request(
+    target_spec: wcleaner_core::windows_tools::WindowsToolLaunchSpec,
+    operation_spec: wcleaner_core::windows_tools::WindowsToolLaunchSpec,
+) -> PrivilegedRequest {
+    let plan = OperationPlan {
+        id: "op-windows-tool-launch".into(),
+        module: Module::WindowsTools,
+        account_scope: AccountScope::Machine,
+        scan_intensity: None,
+        targets: vec![CleanupTarget::WindowsToolLaunch { spec: target_spec }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: 10,
+    };
+    PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        },
+        operation: PrivilegedOperation::LaunchWindowsTool {
+            operation_id: plan.id.clone(),
+            spec: operation_spec,
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: 20,
+        plan,
+    }
+}
+
 fn missing_registry_request() -> PrivilegedRequest {
     let plan = OperationPlan {
         id: "op-missing-registry".into(),
@@ -97,6 +128,55 @@ fn worker_rejects_shell_command_shapes() {
         &temp.path().join("vault"),
     );
     assert!(output.contains(r#""status":"rejected""#), "{output}");
+}
+
+#[test]
+fn worker_rejects_custom_windows_tool_ids_for_elevated_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool("fixture-tool");
+    let request = windows_tool_request(spec.clone(), spec);
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"rejected""#), "{output}");
+    assert!(output.contains("TargetOutsidePlan"), "{output}");
+}
+
+#[test]
+fn worker_requires_exactly_approved_windows_tool_options() {
+    let temp = tempfile::tempdir().unwrap();
+    let approved = wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool("check-disk");
+    let mut requested = approved.clone();
+    requested.check_disk_volume = Some("D:".into());
+    requested.check_disk_mode = wcleaner_core::windows_tools::CheckDiskMode::Repair;
+    let request = windows_tool_request(approved, requested);
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"rejected""#), "{output}");
+    assert!(output.contains("TargetOutsidePlan"), "{output}");
+}
+
+#[test]
+fn worker_rejects_invalid_windows_tool_option_shape_even_when_identical_to_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut spec = wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool("check-disk");
+    spec.check_disk_volume = Some(r"D:\mount-point".into());
+    spec.check_disk_mode = wcleaner_core::windows_tools::CheckDiskMode::Repair;
+    let request = windows_tool_request(spec.clone(), spec);
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"rejected""#), "{output}");
+    assert!(output.contains("TargetOutsidePlan"), "{output}");
+}
+
+#[test]
+fn worker_rejects_unelevated_catalog_tools_in_typed_elevated_operation() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool("network-information");
+    let request = windows_tool_request(spec.clone(), spec);
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"rejected""#), "{output}");
+    assert!(output.contains("TargetOutsidePlan"), "{output}");
 }
 
 #[test]

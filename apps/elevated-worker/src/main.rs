@@ -767,6 +767,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::SecureErasure { .. } => {
                         Err("startup entries require typed startup state operations".into())
                     }
+                    CleanupTarget::WindowsToolLaunch { .. } => {
+                        Err("Windows tool launches require the typed launcher operation".into())
+                    }
                     CleanupTarget::ProcessTermination { .. } => {
                         Err("process termination requires the typed termination operation".into())
                     }
@@ -1687,6 +1690,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "firefox_extension_removal": execution
             }))
         })(),
+        PrivilegedOperation::LaunchWindowsTool { spec, .. } => {
+            wcleaner_windows::launch_windows_tool_from_privileged_spec(spec)
+        }
         PrivilegedOperation::RunMonitoredInstallerCapture { spec, .. } => {
             run_monitored_installer_capture(spec)
         }

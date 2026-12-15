@@ -598,21 +598,122 @@ enum SettingsCommand {
     Import { path: String },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum CheckDiskModeArg {
+    /// chkdsk without /f or /r; reports volume status without repairing it.
+    ReadOnly,
+    /// chkdsk <volume> /f; requires an explicit drive letter and state-change confirmation.
+    Repair,
+    /// chkdsk <volume> /r; includes repair and scans for bad sectors.
+    #[value(name = "repair-scan-bad-sectors")]
+    RepairScanBadSectors,
+}
+
+impl From<CheckDiskModeArg> for wcleaner_core::windows_tools::CheckDiskMode {
+    fn from(value: CheckDiskModeArg) -> Self {
+        match value {
+            CheckDiskModeArg::ReadOnly => Self::ReadOnly,
+            CheckDiskModeArg::Repair => Self::Repair,
+            CheckDiskModeArg::RepairScanBadSectors => Self::RepairScanBadSectors,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ToolsCommand {
+    /// Write the schema-versioned reference platform matrix. No tool is
+    /// launched unless --probe/--probe-all explicitly requests launch evidence.
     Matrix {
         #[arg(long)]
         output: PathBuf,
+        /// Probe-launch one selected reference tool id while generating the
+        /// matrix. Repeatable. State-changing probes still require confirmation.
+        #[arg(long = "probe")]
+        probe_tool_ids: Vec<String>,
+        /// Probe every reference tool. This is intended for disposable evidence
+        /// VMs because it opens interactive tools and, with confirmation, repair tools.
+        #[arg(long, conflicts_with = "probe_tool_ids")]
+        probe_all: bool,
+        #[arg(long)]
+        confirm_state_change: bool,
+        /// History database used to journal explicitly requested probe launches.
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+        /// Optional Check Disk drive letter (for example C:) used only when probing/launching check-disk.
+        #[arg(long)]
+        check_disk_volume: Option<String>,
+        #[arg(long, value_enum, default_value_t = CheckDiskModeArg::ReadOnly)]
+        check_disk_mode: CheckDiskModeArg,
     },
     List {
         #[arg(long = "match")]
         match_patterns: Vec<String>,
+    },
+    /// Show the complete catalog, help, availability, and launch semantics for one tool.
+    Inspect {
+        #[arg(long)]
+        id: String,
     },
     Launch {
         #[arg(long)]
         id: String,
         #[arg(long)]
         confirm_state_change: bool,
+        /// Validate and print the exact typed launch plan without starting a process.
+        #[arg(long)]
+        dry_run: bool,
+        /// History database used to journal process-start evidence before launch.
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
+        /// Optional Check Disk drive letter (for example C:). Repair modes require it.
+        #[arg(long)]
+        check_disk_volume: Option<String>,
+        #[arg(long, value_enum, default_value_t = CheckDiskModeArg::ReadOnly)]
+        check_disk_mode: CheckDiskModeArg,
+    },
+    /// Add a validated user-defined unelevated tool. The program must be an absolute .exe path.
+    Add {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        program: String,
+        /// One argument; repeat for multiple arguments. No shell parsing or expansion is used.
+        #[arg(long = "arg")]
+        arguments: Vec<String>,
+        /// Mark the custom tool read-only. Without this flag it is treated as state-changing.
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Edit a user-defined tool. Ids are stable and cannot be edited.
+    Edit {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        program: Option<String>,
+        /// Replace all arguments when at least one --arg is supplied.
+        #[arg(long = "arg", conflicts_with = "clear_args")]
+        arguments: Vec<String>,
+        #[arg(long)]
+        clear_args: bool,
+        #[arg(long, conflicts_with = "mark_state_changing")]
+        mark_read_only: bool,
+        #[arg(long)]
+        mark_state_changing: bool,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Remove a user-defined tool definition. This does not uninstall or alter the target program.
+    Remove {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -7453,6 +7554,521 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn tool_launch_spec(
+    id: String,
+    check_disk_volume: Option<String>,
+    check_disk_mode: CheckDiskModeArg,
+) -> wcleaner_core::windows_tools::WindowsToolLaunchSpec {
+    wcleaner_core::windows_tools::WindowsToolLaunchSpec {
+        tool_id: id,
+        check_disk_volume,
+        check_disk_mode: check_disk_mode.into(),
+    }
+}
+
+fn custom_windows_tools_store_path() -> anyhow::Result<PathBuf> {
+    wcleaner_core::windows_tools::custom_windows_tools_path()
+        .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is unavailable for the custom tools store"))
+}
+
+type CustomWindowsToolsResult =
+    anyhow::Result<Vec<wcleaner_core::windows_tools::CustomWindowsTool>>;
+
+fn load_custom_windows_tools_strict() -> CustomWindowsToolsResult {
+    let path = custom_windows_tools_store_path()?;
+    wcleaner_core::windows_tools::load_custom_windows_tools(&path)
+        .map_err(|error| anyhow::anyhow!(error))
+}
+
+fn save_custom_windows_tools_strict(
+    tools: &[wcleaner_core::windows_tools::CustomWindowsTool],
+) -> anyhow::Result<PathBuf> {
+    let path = custom_windows_tools_store_path()?;
+    wcleaner_core::windows_tools::save_custom_windows_tools(&path, tools)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    Ok(path)
+}
+
+fn map_windows_tool_launch_error(
+    error: wcleaner_engine::windows_tools::WindowsToolLaunchError,
+) -> anyhow::Error {
+    use wcleaner_engine::windows_tools::WindowsToolLaunchError;
+    match error {
+        WindowsToolLaunchError::UnknownId => target_invalid("unknown Windows tool id"),
+        WindowsToolLaunchError::InvalidOptions(message) => target_invalid(message),
+        WindowsToolLaunchError::Unavailable(message) => blocked_by_state(message),
+        WindowsToolLaunchError::ConfirmationRequired(message) => approval_required(message),
+        WindowsToolLaunchError::ElevatedIpc(wcleaner_windows::ElevatedIpcError::Launch(
+            wcleaner_windows::ElevatedLaunchError::Cancelled,
+        )) => operation_cancelled("elevated helper launch was cancelled; no Windows tool started"),
+        other => anyhow::anyhow!(other.to_string()),
+    }
+}
+
+fn repair_result_for_probe(
+    invocation: &wcleaner_core::windows_tools::WindowsToolLaunchInvocation,
+) -> String {
+    if invocation.repair_capable {
+        "not_evaluated_launch_is_not_repair_completion".into()
+    } else {
+        "not_applicable_no_repair_semantics".into()
+    }
+}
+
+fn probe_windows_tools_for_matrix(
+    probe_tool_ids: Vec<String>,
+    confirm_state_change: bool,
+    check_disk_volume: Option<String>,
+    check_disk_mode: CheckDiskModeArg,
+    database: &std::path::Path,
+) -> anyhow::Result<Vec<wcleaner_core::windows_tools::WindowsToolProbeRecord>> {
+    let mut unique_ids = Vec::new();
+    for id in probe_tool_ids {
+        if !unique_ids.contains(&id) {
+            unique_ids.push(id);
+        }
+    }
+    // Matrix serialization is strict because it includes the custom-tool
+    // inventory. Validate that inventory before any probe starts; otherwise a
+    // malformed custom store could cause probes to run and then leave no matrix.
+    let inventory_statuses =
+        wcleaner_windows::windows_tools_status().map_err(|error| anyhow::anyhow!(error))?;
+    let builtin_ids = wcleaner_windows::windows_tools_catalog()
+        .into_iter()
+        .map(|tool| tool.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    for id in &unique_ids {
+        if !builtin_ids.contains(id) {
+            return Err(target_invalid(format!(
+                "matrix probe id {id:?} is not one of the 22 reference tools"
+            )));
+        }
+    }
+    let builtin_statuses = inventory_statuses
+        .iter()
+        .filter(|status| {
+            status.spec.origin == wcleaner_core::windows_tools::WindowsToolOrigin::Builtin
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut prepared = Vec::new();
+    for id in unique_ids {
+        let launch_spec = if id == "check-disk" {
+            tool_launch_spec(id.clone(), check_disk_volume.clone(), check_disk_mode)
+        } else {
+            tool_launch_spec(id.clone(), None, CheckDiskModeArg::ReadOnly)
+        };
+        let normalized =
+            wcleaner_core::windows_tools::normalize_windows_tool_launch_spec(&launch_spec)
+                .map_err(target_invalid)?;
+        let Some(status) = builtin_statuses
+            .iter()
+            .find(|status| status.spec.id == id)
+            .cloned()
+        else {
+            return Err(target_invalid(
+                "matrix probe id is not in the reference catalog",
+            ));
+        };
+        let invocation =
+            wcleaner_core::windows_tools::resolve_windows_tool_launch(&status.spec, &normalized)
+                .map_err(target_invalid)?;
+        prepared.push((id, normalized, status, invocation));
+    }
+
+    // Validate every requested probe before opening the history database or
+    // starting any process. An invalid later probe must not leave a partial
+    // matrix whose earlier tools already ran.
+    let mut store = wcleaner_storage::Store::open(database)?;
+    let mut records = Vec::new();
+    for (id, normalized, status, invocation) in prepared {
+        let repair_result = repair_result_for_probe(&invocation);
+        if !status.available {
+            records.push(wcleaner_core::windows_tools::WindowsToolProbeRecord {
+                tool_id: id,
+                launch_result: "skipped_unavailable".into(),
+                detail: status.availability_detail,
+                process_id: None,
+                elevation_brokered: false,
+                repair_result,
+            });
+            continue;
+        }
+        if invocation.confirmation_required && !confirm_state_change {
+            records.push(wcleaner_core::windows_tools::WindowsToolProbeRecord {
+                tool_id: id,
+                launch_result: "skipped_confirmation_required".into(),
+                detail:
+                    "probe was requested but explicit state-change confirmation was not supplied"
+                        .into(),
+                process_id: None,
+                elevation_brokered: false,
+                repair_result,
+            });
+            continue;
+        }
+        match wcleaner_engine::windows_tools::launch_windows_tool(
+            &normalized,
+            true,
+            Some(&mut store),
+        ) {
+            Ok(outcome) => records.push(wcleaner_core::windows_tools::WindowsToolProbeRecord {
+                tool_id: id,
+                launch_result: outcome.launch_result,
+                detail: outcome.detail,
+                process_id: outcome.process_id,
+                elevation_brokered: outcome.elevation_brokered,
+                repair_result: outcome.repair_result,
+            }),
+            Err(error) => {
+                let launch_result = match &error {
+                    wcleaner_engine::windows_tools::WindowsToolLaunchError::ElevatedIpc(
+                        wcleaner_windows::ElevatedIpcError::Launch(
+                            wcleaner_windows::ElevatedLaunchError::Cancelled,
+                        ),
+                    ) => "cancelled_before_process_start",
+                    wcleaner_engine::windows_tools::WindowsToolLaunchError::ElevatedIpc(_)
+                    | wcleaner_engine::windows_tools::WindowsToolLaunchError::Worker(_) => {
+                        "elevated_helper_failed"
+                    }
+                    wcleaner_engine::windows_tools::WindowsToolLaunchError::ConfirmationRequired(_) => {
+                        "skipped_confirmation_required"
+                    }
+                    wcleaner_engine::windows_tools::WindowsToolLaunchError::Unavailable(_) => {
+                        "skipped_unavailable"
+                    }
+                    wcleaner_engine::windows_tools::WindowsToolLaunchError::HistoryBeforeLaunch(_) => {
+                        "skipped_history_unavailable"
+                    }
+                    wcleaner_engine::windows_tools::WindowsToolLaunchError::Preparation(_) => {
+                        "skipped_preparation_failed"
+                    }
+                    wcleaner_engine::windows_tools::WindowsToolLaunchError::ProcessStart(_) => {
+                        "process_start_failed"
+                    }
+                    wcleaner_engine::windows_tools::WindowsToolLaunchError::Inventory(_)
+                    | wcleaner_engine::windows_tools::WindowsToolLaunchError::UnknownId
+                    | wcleaner_engine::windows_tools::WindowsToolLaunchError::InvalidOptions(_) => {
+                        "skipped_validation_failed"
+                    }
+                };
+                records.push(wcleaner_core::windows_tools::WindowsToolProbeRecord {
+                    tool_id: id,
+                    launch_result: launch_result.into(),
+                    detail: error.to_string(),
+                    process_id: None,
+                    elevation_brokered: matches!(
+                        error,
+                        wcleaner_engine::windows_tools::WindowsToolLaunchError::ElevatedIpc(_)
+                            | wcleaner_engine::windows_tools::WindowsToolLaunchError::Worker(_)
+                    ) && !matches!(
+                        error,
+                        wcleaner_engine::windows_tools::WindowsToolLaunchError::ElevatedIpc(
+                            wcleaner_windows::ElevatedIpcError::Launch(
+                                wcleaner_windows::ElevatedLaunchError::Cancelled
+                            )
+                        )
+                    ),
+                    repair_result,
+                });
+            }
+        }
+    }
+    Ok(records)
+}
+
+fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
+    match command {
+        ToolsCommand::Matrix {
+            output,
+            probe_tool_ids,
+            probe_all,
+            confirm_state_change,
+            database,
+            check_disk_volume,
+            check_disk_mode,
+        } => {
+            if output.is_dir() {
+                return Err(target_invalid(format!(
+                    "matrix output {} is a directory",
+                    output.display()
+                )));
+            }
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.is_dir()
+            {
+                return Err(target_invalid(format!(
+                    "matrix output parent {} does not exist",
+                    parent.display()
+                )));
+            }
+            let probe_tool_ids = if probe_all {
+                wcleaner_windows::windows_tools_catalog()
+                    .into_iter()
+                    .map(|tool| tool.id)
+                    .collect()
+            } else {
+                probe_tool_ids
+            };
+            let check_disk_options_requested =
+                check_disk_volume.is_some() || check_disk_mode != CheckDiskModeArg::ReadOnly;
+            if check_disk_options_requested && !probe_tool_ids.iter().any(|id| id == "check-disk") {
+                return Err(target_invalid(
+                    "matrix Check Disk volume/mode options require check-disk to be among the probed tools",
+                ));
+            }
+            let probe_records = if probe_tool_ids.is_empty() {
+                Vec::new()
+            } else {
+                probe_windows_tools_for_matrix(
+                    probe_tool_ids,
+                    confirm_state_change,
+                    check_disk_volume,
+                    check_disk_mode,
+                    &database,
+                )?
+            };
+            let matrix =
+                wcleaner_windows::windows_tools_platform_matrix_with_probe_records(probe_records)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+            atomic_write_file(
+                &output,
+                &format!(
+                    "{}
+",
+                    serde_json::to_string_pretty(&matrix)?
+                ),
+            )
+            .with_context(|| format!("failed to write {}", output.display()))?;
+            let summary = matrix
+                .get("summary")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "exported",
+                    "output": output.display().to_string(),
+                    "tool_count": summary.get("tool_count"),
+                    "available": summary.get("available"),
+                    "unavailable": summary.get("unavailable"),
+                    "launch_probe_records": summary.get("launch_probe_records"),
+                    "launch_probes_attempted": summary.get("launch_probes_attempted"),
+                    "launch_probe_successes": summary.get("launch_probe_successes"),
+                    "launch_probe_failures": summary.get("launch_probe_failures"),
+                    "repair_completions": summary.get("repair_completions"),
+                }))?
+            );
+        }
+        ToolsCommand::List { match_patterns } => {
+            let tools = wcleaner_windows::windows_tools_status()
+                .map_err(|error| anyhow::anyhow!(error))?
+                .into_iter()
+                .filter(|tool| {
+                    match_patterns.is_empty()
+                        || match_patterns.iter().any(|pattern| {
+                            wcleaner_exporters::wildcard_matches(pattern, &tool.spec.name)
+                                || wcleaner_exporters::wildcard_matches(pattern, &tool.spec.id)
+                        })
+                })
+                .collect::<Vec<_>>();
+            println!("{}", serde_json::to_string_pretty(&tools)?);
+        }
+        ToolsCommand::Inspect { id } => {
+            let status = wcleaner_windows::windows_tools_status()
+                .map_err(|error| anyhow::anyhow!(error))?
+                .into_iter()
+                .find(|tool| tool.spec.id == id)
+                .ok_or_else(|| target_invalid("unknown Windows tool id"))?;
+            let default_invocation = wcleaner_core::windows_tools::resolve_windows_tool_launch(
+                &status.spec,
+                &wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool(
+                    status.spec.id.clone(),
+                ),
+            )
+            .map_err(target_invalid)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "tool": status,
+                    "default_invocation": default_invocation,
+                    "platform": wcleaner_windows::windows_tools_host_platform(),
+                    "launch_vs_completion": "process launch is never repair, cleanup, scan, restoration, or custom-tool completion",
+                }))?
+            );
+        }
+        ToolsCommand::Launch {
+            id,
+            confirm_state_change,
+            dry_run,
+            database,
+            check_disk_volume,
+            check_disk_mode,
+        } => {
+            let launch_spec = tool_launch_spec(id, check_disk_volume, check_disk_mode);
+            if dry_run {
+                let normalized =
+                    wcleaner_core::windows_tools::normalize_windows_tool_launch_spec(&launch_spec)
+                        .map_err(target_invalid)?;
+                let tools = wcleaner_windows::windows_tools_status()
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                let status = tools
+                    .iter()
+                    .find(|tool| tool.spec.id == normalized.tool_id)
+                    .cloned()
+                    .ok_or_else(|| target_invalid("unknown Windows tool id"))?;
+                let invocation = wcleaner_core::windows_tools::resolve_windows_tool_launch(
+                    &status.spec,
+                    &normalized,
+                )
+                .map_err(target_invalid)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "dry_run": true,
+                        "tool": status,
+                        "invocation": invocation,
+                        "launch_would_be_brokered": invocation.requires_elevation
+                            && wcleaner_windows::current_process_is_elevated() != Some(true),
+                        "note": "no process was started; process launch would not prove repair or completion",
+                    }))?
+                );
+                return Ok(());
+            }
+            wcleaner_engine::windows_tools::validate_windows_tool_launch(
+                &launch_spec,
+                confirm_state_change,
+            )
+            .map_err(map_windows_tool_launch_error)?;
+            let mut store = wcleaner_storage::Store::open(&database)?;
+            let outcome = wcleaner_engine::windows_tools::launch_windows_tool(
+                &launch_spec,
+                confirm_state_change,
+                Some(&mut store),
+            )
+            .map_err(map_windows_tool_launch_error)?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        ToolsCommand::Add {
+            id,
+            name,
+            program,
+            arguments,
+            read_only,
+            description,
+        } => {
+            let tool = wcleaner_core::windows_tools::CustomWindowsTool {
+                id,
+                name,
+                program,
+                arguments,
+                changes_system_state: !read_only,
+                description: description.unwrap_or_default(),
+            };
+            wcleaner_core::windows_tools::validate_custom_windows_tool(&tool)
+                .map_err(target_invalid)?;
+            if let Some(rejection) =
+                wcleaner_windows::custom_windows_tool_elevation_rejection(&tool.program)
+            {
+                return Err(target_invalid(rejection));
+            }
+            let mut tools = load_custom_windows_tools_strict()?;
+            tools.push(tool.clone());
+            wcleaner_core::windows_tools::validate_custom_windows_tool_set(&tools)
+                .map_err(target_invalid)?;
+            let path = save_custom_windows_tools_strict(&tools)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "added",
+                    "store": path.display().to_string(),
+                    "tool": wcleaner_core::windows_tools::custom_windows_tool_spec(&tool),
+                    "note": "custom tools are not brokered through the elevated helper; WCleaner rejects detectable elevation-requesting executables but does not validate actions inside the tool"
+                }))?
+            );
+        }
+        ToolsCommand::Edit {
+            id,
+            name,
+            program,
+            arguments,
+            clear_args,
+            mark_read_only,
+            mark_state_changing,
+            description,
+        } => {
+            let mut tools = load_custom_windows_tools_strict()?;
+            let Some(index) = tools.iter().position(|tool| tool.id == id) else {
+                return Err(target_invalid("unknown custom Windows tool id"));
+            };
+            let mut updated = tools[index].clone();
+            if let Some(name) = name {
+                updated.name = name;
+            }
+            if let Some(program) = program {
+                updated.program = program;
+            }
+            if clear_args {
+                updated.arguments.clear();
+            } else if !arguments.is_empty() {
+                updated.arguments = arguments;
+            }
+            if mark_read_only {
+                updated.changes_system_state = false;
+            }
+            if mark_state_changing {
+                updated.changes_system_state = true;
+            }
+            if let Some(description) = description {
+                updated.description = description;
+            }
+            wcleaner_core::windows_tools::validate_custom_windows_tool(&updated)
+                .map_err(target_invalid)?;
+            if let Some(rejection) =
+                wcleaner_windows::custom_windows_tool_elevation_rejection(&updated.program)
+            {
+                return Err(target_invalid(rejection));
+            }
+            tools[index] = updated.clone();
+            let path = save_custom_windows_tools_strict(&tools)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "updated",
+                    "store": path.display().to_string(),
+                    "tool": wcleaner_core::windows_tools::custom_windows_tool_spec(&updated),
+                }))?
+            );
+        }
+        ToolsCommand::Remove { id, confirm } => {
+            if !confirm {
+                return Err(approval_required(
+                    "removing a custom Windows tool definition requires --confirm",
+                ));
+            }
+            let mut tools = load_custom_windows_tools_strict()?;
+            let original_len = tools.len();
+            tools.retain(|tool| tool.id != id);
+            if tools.len() == original_len {
+                return Err(target_invalid("unknown custom Windows tool id"));
+            }
+            let path = save_custom_windows_tools_strict(&tools)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "removed",
+                    "id": id,
+                    "store": path.display().to_string(),
+                    "note": "only the launcher definition was removed; the target program was not altered"
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -10590,80 +11206,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 run_diagnostics_export(&output, confirm_reviewed, &database)?;
             }
         },
-        Command::Tools {
-            command: ToolsCommand::Matrix { output },
-        } => {
-            let matrix = wcleaner_windows::windows_tools_platform_matrix();
-            std::fs::write(
-                &output,
-                format!(
-                    "{}
-",
-                    serde_json::to_string_pretty(&matrix)?
-                ),
-            )
-            .with_context(|| format!("failed to write {}", output.display()))?;
-            let summary = matrix
-                .get("summary")
-                .and_then(serde_json::Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "status": "exported",
-                    "output": output.display().to_string(),
-                    "tool_count": summary.get("tool_count"),
-                    "available": summary.get("available"),
-                    "unavailable": summary.get("unavailable"),
-                    "launch_probes_attempted": summary.get("launch_probes_attempted"),
-                    "repair_completions": summary.get("repair_completions"),
-                }))?
-            );
-        }
-        Command::Tools {
-            command: ToolsCommand::List { match_patterns },
-        } => {
-            let tools = wcleaner_windows::windows_tools_status()
-                .into_iter()
-                .filter(|tool| {
-                    match_patterns.is_empty()
-                        || match_patterns.iter().any(|pattern| {
-                            wcleaner_exporters::wildcard_matches(pattern, tool.spec.name)
-                                || wcleaner_exporters::wildcard_matches(pattern, tool.spec.id)
-                        })
-                })
-                .collect::<Vec<_>>();
-            println!("{}", serde_json::to_string_pretty(&tools)?);
-        }
-        Command::Tools {
-            command:
-                ToolsCommand::Launch {
-                    id,
-                    confirm_state_change,
-                },
-        } => {
-            let status = wcleaner_windows::windows_tools_status()
-                .into_iter()
-                .find(|tool| tool.spec.id == id)
-                .ok_or_else(|| target_invalid("unknown Windows tool id"))?;
-            if status.spec.changes_system_state && !confirm_state_change {
-                return Err(approval_required(format!(
-                    "{} can change system state; pass --confirm-state-change. {}",
-                    status.spec.name, status.spec.side_effect
-                )));
-            }
-            let launched = wcleaner_windows::launch_windows_tool(&id)
-                .map_err(|error| anyhow::anyhow!(error))?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "launched": true,
-                    "repair_completed": false,
-                    "note": "process launch only; tool completion and repair results are separate",
-                    "tool": launched
-                }))?
-            );
+        Command::Tools { command } => {
+            run_tools_command(command)?;
         }
         Command::Junk {
             command:
