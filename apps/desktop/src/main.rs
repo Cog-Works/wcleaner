@@ -65,6 +65,8 @@ struct SwitchModuleAction(DesktopModule);
 
 struct RefreshInventoryAction;
 
+struct ToggleHelpAction;
+
 #[derive(Clone)]
 
 struct JunkInventory {
@@ -2131,6 +2133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
             let digit_keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+            let help_open_action = help_open.clone();
             let mut keymap = zgx::actions::Keymap::new().bind(
                 zgx::actions::KeyBinding::new(
                     [zgx::actions::Keystroke::new(
@@ -2140,6 +2143,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     zgx::actions::Action::new(RefreshInventoryAction),
                 )
                 .expect("single-stroke F5 binding"),
+            )
+            .bind(
+                zgx::actions::KeyBinding::new(
+                    [zgx::actions::Keystroke::new(
+                        zgx::input::Key::Function(1),
+                        zgx::input::Modifiers::default(),
+                    )],
+                    zgx::actions::Action::new(ToggleHelpAction),
+                )
+                .expect("single-stroke F1 binding"),
             );
             for (index, module_kind) in modules_in_order.iter().enumerate() {
                 let Some(digit) = digit_keys.get(index) else {
@@ -2205,6 +2218,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .on_action(move |action: &SwitchModuleAction, action_cx| {
                         shortcut_module.set(action.0.clone());
                         action_cx.prevent_default();
+                        action_cx.stop_propagation();
+                    })
+                    .on_action(move |action: &ToggleHelpAction, action_cx| {
+                        let _ = action;
+                        let open = help_open_action.get();
+                        help_open_action.set(!open);
                         action_cx.stop_propagation();
                     })
                     .on_action(move |action: &RefreshInventoryAction, action_cx| {
