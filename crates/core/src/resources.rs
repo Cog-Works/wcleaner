@@ -74,6 +74,36 @@ mod tests {
     }
 
     #[test]
+    fn german_overlay_covers_every_module_title_key() {
+        // The desktop renders every module title and nav label through these
+        // keys; the overlay must cover all of them for the language selector
+        // to be meaningful rather than a demonstration.
+        for key in [
+            "nav.programs",
+            "nav.operation-history",
+            "nav.hunter",
+            "nav.windows-apps",
+            "nav.browser-extensions",
+            "nav.browser-cleaner",
+            "nav.backups",
+            "nav.junk-files",
+            "nav.windows-tools",
+            "nav.autoruns",
+            "nav.trace-logs",
+            "nav.settings",
+            "action.refresh",
+            "action.cancel-scan",
+        ] {
+            let german = tr("de", key);
+            assert_ne!(german, key, "missing German overlay for {key}");
+            assert!(
+                DE.iter().any(|(candidate, _)| *candidate == key),
+                "key {key} resolves only through the English fallback"
+            );
+        }
+    }
+
+    #[test]
     fn missing_key_falls_back_to_english() {
         assert_eq!(tr("de", "nonexistent.key"), "nonexistent.key");
     }
