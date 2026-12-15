@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-13.2`  
+Evidence version: `2026-12-16.4`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -10,11 +10,12 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Check | Result | Evidence |
 | --- | --- | --- |
 | Rust/zgx Windows x64 build | Pass | `cargo check`, tests, and release build complete locally. |
-| Desktop process startup | Partial | `wcleaner-desktop.exe` starts and remains running. |
-| Accessibility tree | Partial | The smoke inventory node is a `ScrollView` with `size_of_set=10000` and non-empty bounds in the 10k-row fixture. Narrator behavior remains untested. |
-| Visual presentation on this VM | **Blocked** | zgx reports `raster window made` and `first frame presented`, but the window remains visually blank/transparent and preserves pixels from windows behind it. This may be a VM/display-driver/DirectComposition limitation rather than application logic, but it is not evidence of rendering success. |
-| 10k-row virtual list performance | Partial structural measurement | `ZGX_RENDERER=raster ZGX_PROFILE=1 wcleaner-desktop --smoke-test --fixture-rows=10000`: 150 paced frames over 2.5 s, 60.0 fps, max frame gap 16.67 ms, working set 54.1 to 56.1 MiB. This measures scheduling/scene structure while scrolling; because visible presentation is blocked, it is not full rendering evidence. |
-| Narrator at 100–200% DPI | Not yet measured | Requires interactive Windows client VMs with controlled DPI. |
+| Desktop process startup | Pass at 100% DPI | `wcleaner-desktop.exe` starts, reaches stable geometry, presents painted content, and remains responsive in the fixture measurements below. |
+| Accessibility tree | Partial | The smoke inventory node is a `ScrollView` with `size_of_set=10001` and non-empty bounds in the 10k-row fixture. Keyboard focus/order and NVDA speech transactions pass at 96 DPI; Narrator itself and controlled OS DPI remain untested. |
+| Visual presentation on this VM | Pass through the default GPU path at 100% DPI | The default presentation path paints the shell through Microsoft Basic Render Driver (`Cpu, Dx12`). The software raster path remains transparent/unpainted on this display stack and is a documented fallback failure. |
+| 10k-row virtual list performance | Pass at 100% DPI with visible rendering | `wc02_10k_render_test.ps1`: 151 paced frames over 2.5 s, 60.0 fps, max frame gap 16.67 ms, working set 132.41 MiB before / 132.84 MiB after / 147.31 MiB peak, painted shell palette plus row ink, `size_of_set=10001`. |
+| Checked-tree keyboard and rendering | Pass at 100% DPI | `wc02_checked_tree_test.ps1`: 9/9 ordered real-keystroke transitions observed for active-descendant movement, open, child entry, End, typeahead, second open, Home, and two Space checkbox toggles; final painted capture showed the expanded tree and checked boxes. |
+| Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build | Pass (compile/link only) | Rust 1.100.1 on Windows Server 2022 x64: `cargo check -p wcleaner-cli -p wcleaner-elevated-worker --target i686-pc-windows-msvc` passed, followed by `cargo build -p wcleaner-cli -p wcleaner-elevated-worker --target i686-pc-windows-msvc` in 50.73 s. The produced binaries were not launched on a 32-bit Windows OS. |
 | x86 (`i686-pc-windows-msvc`) desktop build | **Blocked upstream** | `cargo check --workspace --target i686-pc-windows-msvc` fails inside pinned `zgx-desktop` `a8acdd7`: `popup_window/win32.rs` passes an `isize` to `SetWindowLongPtrW` at lines 476 and 601, while the 32-bit `windows` crate signature exposes `SetWindowLongW(..., i32)`. This is a pointer-width incompatibility in zgx, not evidence that x86 Windows is unsupported in general. |
 | Win7 MSVC tier-3 targets | **Blocked toolchain** | `rustup target add x86_64-win7-windows-msvc` with pinned Rust 1.100.1 reports no prebuilt artifacts for the low-tier target. Win7 experiments require a deliberate `-Z build-std`/custom-toolchain investigation before any support claim. |
@@ -53,11 +54,10 @@ against the current build and are committed in-repo:
   English through the accessibility tree persists the language change each
   way (`uia_settings_roundtrip_test.ps1`).
 
-Evidence boundaries unchanged: visible painted-pixel presentation remains
-blocked on this VM's display stack; Narrator itself, OS-level DPI scaling,
-and multi-monitor behavior still require a resettable Windows client VM;
-the harnesses measure UIA control geometry and screen-reader speech output,
-not rendered pixels.
+Evidence boundaries at that point: visible painted-pixel presentation was
+still unproven; Narrator itself, OS-level DPI scaling, and multi-monitor
+behavior still required a resettable Windows client VM. These limitations
+are partly superseded by the rendering corrections and WC-02 harnesses below.
 
 Follow-up evidence `2026-12-16.2`: pixel-level capture now makes the
 presentation defect machine-checkable rather than observational
@@ -94,9 +94,43 @@ What stands after the correction:
 - Text legibility/contrast and visual truncation quality remain open
   evidence questions, but they are now investigable in principle.
 
+Follow-up evidence `2026-12-16.4`: the missing WC-02 visible-rendering
+fixtures are now committed and passing as read-only validation harnesses:
+
+- `validation/accessibility/wc02_10k_render_test.ps1` launches the normal
+  desktop binary in `--smoke-test --fixture-rows=10000` mode with an
+  isolated settings profile and no harness-forced renderer. At system DPI
+  96 (100%) it captured the painted window only after the lower content
+  region contained row ink. Passing measurements: shell content palette
+  65.87%, navigation palette 9.20%, lower-content dark row ink 0.603%,
+  151 paced frames, 60.0 fps, maximum frame gap 16.67 ms, memory
+  138,846,208 bytes before / 139,288,576 bytes after / 154,464,256 bytes
+  peak, non-empty inventory bounds, and virtual accessibility
+  `size_of_set=10001`. The captured image visibly shows `10000 of 10000
+  entries` and multiple painted fixture rows.
+- `validation/accessibility/wc02_checked_tree_test.ps1` launches
+  `--fixture-tree`, gives the first tree row genuine input focus, and drives
+  real OS-level keystrokes. The fixture journal observed all 9 ordered
+  transitions in sequence: first-row selection, Right opening `system-tools`,
+  Right entering `tool-0`, End reaching `orphans`, `u` typeahead selecting
+  `user-apps`, Right opening `user-apps`, Home returning to `system-tools`,
+  and Space checking the System Tools and User Applications checkboxes after
+  Tab focus. Windows UIA independently exposed both parent nodes as
+  `TreeItem`/Expanded, System Tools as selected, the two exercised checkboxes
+  as ToggleState On, and the untouched Drivers checkbox as ToggleState Off.
+  The final painted capture had 96.96% opaque fixture background
+  and 0.540% dark text/control ink, visibly showing the expanded tree,
+  checked boxes, and focus rectangle.
+
+This closes the previous visible 10k-row/checked-tree evidence gap at 100%
+DPI. It does not close the WC-02 acceptance criterion by itself: Narrator
+itself has not been measured, controlled OS-level 100/125/150/200% DPI is
+unavailable on this single-display Server VM, mixed-monitor DPI is untested,
+and no second client hardware/display stack has validated renderer fallback.
+
 ## Implications
 
-- Do not close WC-02 or claim zgx rendering feasibility until a 10k-row virtual inventory and checked tree render visibly with keyboard and screen-reader evidence.
+- Do not close WC-02 yet solely on the new rendering evidence: 10k-row virtual inventory and checked-tree keyboard rendering are now proven at 96 DPI, but the acceptance criterion still lacks Narrator-specific results and controlled OS-level 100–200%/mixed-DPI evidence.
 - Prefer a resettable Windows 10/11 client VM with a real or WARP-capable display stack for the next measurement. Record zgx renderer choice, DPI scale, frame times, memory, and whether Direct3D 12, experimental Direct3D 11, or zgx raster was required.
 - Keep the application architecture independent of renderer choice so a native adapter or zgx runtime fallback can be introduced without changing policy, inventory, recovery, or cleanup engines.
 - Do not mark x86 desktop or Win7 cells as parity. The x86 non-desktop binaries compile/link, but they still need launch and API-availability evidence on actual 32-bit Windows images; x86 desktop requires an upstream zgx pointer-width fix or a patched vendored dependency; Win7 requires a custom std/toolchain investigation before even compile evidence is possible.

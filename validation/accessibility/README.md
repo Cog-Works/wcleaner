@@ -6,12 +6,14 @@ and `cargo check` do not refresh that binary — always run
 describe a stale build (this caused a false overflow reproduction during
 independent review).
 
-# Accessibility validation harnesses (WC-72)
+# Accessibility and rendering validation harnesses
 
-Paint-independent accessibility evidence for the zgx desktop shell. The
-validation machine has no GPU and unreliable painting, but the shell exposes
-its full AccessKit tree through Windows UI Automation, so every harness here
-validates behavior without depending on visual output.
+Accessibility and rendering evidence for the zgx desktop shell. The
+validation machine has no hardware GPU, but the default zgx GPU presentation
+path renders through the Microsoft Basic Render Driver (CPU/Dx12). The
+software raster presentation path does not paint on this display stack. The
+shell also exposes its full AccessKit tree through Windows UI Automation, so
+these harnesses validate both visible output and assistive-technology state.
 
 ## Harnesses
 
@@ -49,11 +51,20 @@ validates behavior without depending on visual output.
   endpoints for the desktop process after startup or during sustained
   operation. UDP captured while the process is alive.
 - `pixel_paint_test.ps1` — painted-pixel capture: screen-region capture at
-  the window rectangle must show the shell palette. Exits 2 with the
-  documented boundary on this VM: the client area never presents (window
-  rectangle shows pixels of windows behind it) in either the default or
-  the raster renderer — a display-stack limitation below renderer choice,
-  not application logic.
+  the window rectangle must show the shell palette. The default GPU path is
+  expected to pass on this VM through the CPU/Dx12 adapter; forcing the
+  raster path exits 2 for the documented raster presentation boundary.
+- `wc02_10k_render_test.ps1` — WC-02 10k-row visible-rendering evidence:
+  launches `--smoke-test --fixture-rows=10000`, captures the painted window
+  after rows load, requires shell palette and lower-content row ink, and
+  records frames/fps/max frame gap, memory, inventory bounds, current DPI,
+  and virtual accessibility `size_of_set`.
+- `wc02_checked_tree_test.ps1` — WC-02 checked-tree keyboard evidence:
+  drives `--fixture-tree` with real OS keystrokes, verifies ordered
+  active-descendant/open/Home/End/typeahead/checkbox transitions from the
+  fixture state journal, independently verifies the resulting UIA tree item
+  expansion/selection and checkbox toggle states, and captures the visibly
+  painted expanded tree and checked boxes.
 
 ## NVDA prerequisite
 

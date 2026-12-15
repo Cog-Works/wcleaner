@@ -1,0 +1,271 @@
+# WC-02 visible rendering evidence: 10k-row virtual inventory.
+# Launches the smoke-test inventory fixture through the normal desktop binary,
+# captures the painted window while rows are visible, and records frame,
+# memory, bounds, and accessibility-set evidence. Read-only: it launches only
+# the disposable fixture mode and never changes inventory, registry, or files
+# outside the chosen capture path.
+
+param(
+    [string]$Exe = 'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe',
+    [int]$Rows = 10000,
+    [string]$CapturePath = (Join-Path $env:TEMP 'wcleaner-wc02-10k-render.png')
+)
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClient
+
+function Capture-Window {
+    param(
+        [Parameter(Mandatory=$true)][System.IntPtr]$Hwnd,
+        [Parameter(Mandatory=$true)][string]$Path
+    )
+    $element = [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
+    if (-not $element) { throw 'window automation element unavailable' }
+    $rect = $element.Current.BoundingRectangle
+    $width = [int]$rect.Width
+    $height = [int]$rect.Height
+    if ($width -lt 100 -or $height -lt 100) {
+        throw "window rectangle is unusable: ${width}x${height}"
+    }
+
+    $bitmap = New-Object System.Drawing.Bitmap($width, $height)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $graphics.CopyFromScreen([int]$rect.Left, [int]$rect.Top, 0, 0, $bitmap.Size)
+
+    $histogram = @{}
+    $total = 0
+    for ($x = 0; $x -lt $width; $x += 6) {
+        for ($y = 0; $y -lt $height; $y += 6) {
+            $color = $bitmap.GetPixel($x, $y)
+            $key = $color.R.ToString('X2') + $color.G.ToString('X2') + $color.B.ToString('X2')
+            if ($histogram.ContainsKey($key)) { $histogram[$key]++ } else { $histogram[$key] = 1 }
+            $total++
+        }
+    }
+
+    $contentPct = 0.0
+    $navPct = 0.0
+    if ($histogram.ContainsKey('F4F6F8')) { $contentPct = 100.0 * $histogram['F4F6F8'] / $total }
+    if ($histogram.ContainsKey('101820')) { $navPct = 100.0 * $histogram['101820'] / $total }
+
+    # Row glyphs are sparse and anti-aliased. Measure dark ink only in the
+    # lower content region so the ever-present dark navigation rail cannot
+    # satisfy this check. An unloaded/empty inventory leaves this crop blank.
+    $x0 = [int]($width * 0.21)
+    $y0 = [int]($height * 0.68)
+    $inkTotal = 0
+    $inkDark = 0
+    for ($x = $x0; $x -lt ($width - 5); $x += 3) {
+        for ($y = $y0; $y -lt ($height - 5); $y += 3) {
+            $color = $bitmap.GetPixel($x, $y)
+            $inkTotal++
+            if ($color.R -lt 100 -and $color.G -lt 110 -and $color.B -lt 120) { $inkDark++ }
+        }
+    }
+    $inkPct = 0.0
+    if ($inkTotal -gt 0) { $inkPct = 100.0 * $inkDark / $inkTotal }
+
+    $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $graphics.Dispose()
+    $bitmap.Dispose()
+
+    return @{
+        Width = $width
+        Height = $height
+        ContentPct = $contentPct
+        NavPct = $navPct
+        InkPct = $inkPct
+    }
+}
+
+if (-not (Test-Path $Exe)) {
+    Write-Output "FAIL: desktop binary missing at $Exe; run cargo build -p wcleaner-desktop"
+    exit 1
+}
+if ($Rows -lt 1000) {
+    Write-Output 'FAIL: rows must be at least 1000 for meaningful WC-02 evidence'
+    exit 1
+}
+$captureParent = Split-Path -Parent $CapturePath
+if ($captureParent -and -not (Test-Path $captureParent)) {
+    New-Item -ItemType Directory -Path $captureParent -Force | Out-Null
+}
+
+$stdoutPath = Join-Path $env:TEMP 'wcleaner-wc02-10k-stdout.txt'
+$stderrPath = Join-Path $env:TEMP 'wcleaner-wc02-10k-stderr.txt'
+Remove-Item $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+
+$oldLocalAppData = $env:LOCALAPPDATA
+$oldRenderer = $env:ZGX_RENDERER
+$isolatedLocalAppData = Join-Path $env:TEMP ('wcleaner-wc02-localappdata-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $isolatedLocalAppData -Force | Out-Null
+
+$proc = $null
+try {
+    # Isolating LOCALAPPDATA makes the fixture independent of the operator's
+    # persisted language/theme/settings and prevents the harness from writing
+    # to the real profile. Removing ZGX_RENDERER proves the app's own default
+    # presentation path rather than a harness-forced renderer.
+    $env:LOCALAPPDATA = $isolatedLocalAppData
+    Remove-Item Env:ZGX_RENDERER -ErrorAction SilentlyContinue
+    $arguments = '--smoke-test --fixture-rows=' + $Rows
+    $proc = Start-Process $Exe -ArgumentList $arguments -PassThru `
+        -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+    $env:LOCALAPPDATA = $oldLocalAppData
+    if ($null -ne $oldRenderer) { $env:ZGX_RENDERER = $oldRenderer }
+
+    $hwnd = [System.IntPtr]::Zero
+    for ($i = 0; $i -lt 60; $i++) {
+        Start-Sleep -Milliseconds 250
+        $live = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
+        if (-not $live) { break }
+        if ($live.MainWindowHandle -ne 0) {
+            $hwnd = $live.MainWindowHandle
+            break
+        }
+    }
+    if ($hwnd -eq [System.IntPtr]::Zero) {
+        Write-Output 'FAIL: smoke-test window did not appear'
+        exit 1
+    }
+
+    # zgx briefly reports a tiny startup rectangle before the real window is
+    # laid out. Do not count those startup frames as rendering evidence.
+    $usableGeometry = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        $element = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($element) {
+            $bounds = $element.Current.BoundingRectangle
+            if ($bounds.Width -ge 500 -and $bounds.Height -ge 300) {
+                $usableGeometry = $true
+                break
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $usableGeometry) {
+        Write-Output 'FAIL: smoke-test window never reached usable geometry'
+        exit 1
+    }
+
+    $bestMetrics = $null
+    $bestTempCapture = Join-Path $env:TEMP 'wcleaner-wc02-10k-best.png'
+    Remove-Item $bestTempCapture -Force -ErrorAction SilentlyContinue
+    $attemptCapture = Join-Path $env:TEMP 'wcleaner-wc02-10k-attempt.png'
+    $visibleRows = $false
+
+    # The fixture loads asynchronously. Capture repeatedly during the smoke
+    # measurement and keep the attempt with the strongest lower-content ink;
+    # the first frame can legitimately still show the loading state.
+    for ($attempt = 0; $attempt -lt 14; $attempt++) {
+        if ($proc.HasExited) { break }
+        Start-Sleep -Milliseconds 420
+        if ($proc.HasExited) { break }
+        Remove-Item $attemptCapture -Force -ErrorAction SilentlyContinue
+        try {
+            $metrics = Capture-Window -Hwnd $hwnd -Path $attemptCapture
+        } catch {
+            continue
+        }
+        if (-not $bestMetrics -or $metrics.InkPct -gt $bestMetrics.InkPct) {
+            Copy-Item $attemptCapture $bestTempCapture -Force
+            $bestMetrics = $metrics
+        }
+        if ($metrics.InkPct -ge 0.20 -and $metrics.ContentPct -gt 20.0 -and $metrics.NavPct -gt 2.0) {
+            $visibleRows = $true
+            break
+        }
+    }
+
+    if (-not $bestMetrics) {
+        Write-Output 'FAIL: no usable window capture was produced before the smoke test exited'
+        exit 1
+    }
+    Copy-Item $bestTempCapture $CapturePath -Force
+
+    Wait-Process -Id $proc.Id -Timeout 10 -ErrorAction SilentlyContinue
+    if (-not $proc.HasExited) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        Write-Output 'FAIL: smoke test did not finish its frame measurement'
+        exit 1
+    }
+
+    $stdout = Get-Content $stdoutPath -Raw -ErrorAction SilentlyContinue
+    if (-not $stdout) { $stdout = '' }
+    $stderr = Get-Content $stderrPath -Raw -ErrorAction SilentlyContinue
+
+    $frameMatch = [regex]::Match($stdout, 'SMOKE frames=(\d+) fps=([0-9.]+) max_frame_gap_ms=([0-9.]+)')
+    $memoryMatch = [regex]::Match($stdout, 'SMOKE memory_before_bytes=(\d+) memory_after_bytes=(\d+) peak_bytes=(\d+)')
+    $sizeMatch = [regex]::Match($stdout, 'size_of_set: Some\((\d+)\)')
+    $boundsMatch = [regex]::Match($stdout, 'SMOKE inventory_bounds Rect \{ x: [^,]+, y: [^,]+, width: ([0-9.]+), height: ([0-9.]+)')
+
+    $proc.Refresh()
+    $exitCode = $null
+    if ($proc.HasExited) {
+        try { $exitCode = $proc.ExitCode } catch { $exitCode = $null }
+    }
+
+    $failures = @()
+    if ($null -ne $exitCode -and $exitCode -ne 0) { $failures += "smoke-test exit code was $exitCode" }
+    if (-not $frameMatch.Success) { $failures += 'frame measurement missing from smoke output' }
+    if (-not $memoryMatch.Success) { $failures += 'memory measurement missing from smoke output' }
+    if (-not $sizeMatch.Success) { $failures += 'virtual accessibility set size missing from smoke output' }
+    if (-not $boundsMatch.Success) { $failures += 'inventory bounds missing from smoke output' }
+    if (-not $visibleRows) {
+        $failures += "painted lower-content row ink was absent or too weak (best $($bestMetrics.InkPct.ToString('0.000'))%)"
+    }
+
+    $frames = 0
+    $fps = 0.0
+    $maxGap = 0.0
+    if ($frameMatch.Success) {
+        $frames = [int]$frameMatch.Groups[1].Value
+        $fps = [double]$frameMatch.Groups[2].Value
+        $maxGap = [double]$frameMatch.Groups[3].Value
+        if ($frames -lt 100) { $failures += "only $frames paced frames measured" }
+        if ($fps -lt 30.0) { $failures += "frame rate below 30 fps: $fps" }
+    }
+    if ($sizeMatch.Success -and [int]$sizeMatch.Groups[1].Value -lt $Rows) {
+        $failures += "virtual accessibility size $($sizeMatch.Groups[1].Value) is below requested rows $Rows"
+    }
+    if ($boundsMatch.Success) {
+        if ([double]$boundsMatch.Groups[1].Value -le 0 -or [double]$boundsMatch.Groups[2].Value -le 0) {
+            $failures += 'inventory bounds are empty'
+        }
+    }
+
+    Write-Output "capture: $CapturePath"
+    $desktopGraphics = [System.Drawing.Graphics]::FromHwnd([System.IntPtr]::Zero)
+    $dpiX = $desktopGraphics.DpiX
+    $desktopGraphics.Dispose()
+    Write-Output ("window: {0}x{1}; system dpi {2} ({3}%); palette content-bg {4}% nav-bg {5}%; lower-content dark ink {6}%" -f
+        $bestMetrics.Width, $bestMetrics.Height,
+        $dpiX.ToString('0'), ($dpiX / 0.96).ToString('0'),
+        $bestMetrics.ContentPct.ToString('0.00'), $bestMetrics.NavPct.ToString('0.00'),
+        $bestMetrics.InkPct.ToString('0.000'))
+    if ($frameMatch.Success) {
+        Write-Output "frames: $frames; fps: $fps; max_frame_gap_ms: $maxGap"
+    }
+    if ($memoryMatch.Success) {
+        Write-Output "memory_before_bytes: $($memoryMatch.Groups[1].Value); memory_after_bytes: $($memoryMatch.Groups[2].Value); peak_bytes: $($memoryMatch.Groups[3].Value)"
+    }
+    if ($sizeMatch.Success) {
+        Write-Output "virtual accessibility size_of_set: $($sizeMatch.Groups[1].Value)"
+    }
+
+    if ($failures.Count -eq 0) {
+        Write-Output 'RESULT WC-02 10k visible-rendering validation passed'
+        exit 0
+    }
+    foreach ($failure in $failures) { Write-Output "FAIL: $failure" }
+    if ($stderr) { Write-Output "stderr tail: $($stderr.Substring([Math]::Max(0, $stderr.Length - 500)))" }
+    exit 1
+} finally {
+    $env:LOCALAPPDATA = $oldLocalAppData
+    if ($null -ne $oldRenderer) { $env:ZGX_RENDERER = $oldRenderer }
+    if ($proc -and -not $proc.HasExited) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item $isolatedLocalAppData -Recurse -Force -ErrorAction SilentlyContinue
+}
