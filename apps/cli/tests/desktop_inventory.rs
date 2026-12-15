@@ -492,6 +492,73 @@ fn cli_fixture_export_and_hidden_filter_are_read_only() {
 }
 
 #[test]
+fn cli_msi_maintenance_inspection_is_read_only_and_context_honest() {
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+    let before = std::fs::read(&fixture).unwrap();
+    let entries = cli_json(&[
+        "inventory",
+        "list",
+        "--format",
+        "json",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    let machine = entries_named(entries.as_array().unwrap(), &setup.machine_name)[0];
+    let stable_id = machine["stable_id"].as_str().unwrap();
+
+    let operation = cli_json(&[
+        "inventory",
+        "maintenance",
+        "--stable-id",
+        stable_id,
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+
+    assert_eq!(operation["read_only"].as_bool(), Some(true));
+    assert_eq!(operation["mutation_enabled"].as_bool(), Some(false));
+    assert_eq!(operation["msi_registration_count"].as_u64(), Some(0));
+    assert_eq!(
+        operation["actions"]["repair"]["supported"].as_bool(),
+        Some(false)
+    );
+    assert!(
+        operation["actions"]["repair"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("not enumerated")),
+        "unexpected repair reason: {operation}"
+    );
+    assert_eq!(
+        operation["actions"]["forced_msi_removal"]["supported"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        operation["actions"]["standard_removal"]["supported"].as_bool(),
+        Some(true),
+        "the fixture uses an explicit /x uninstall command"
+    );
+    assert!(
+        operation["recovery_options"]
+            .as_array()
+            .is_some_and(|options| {
+                options.iter().any(|option| {
+                    option
+                        .as_str()
+                        .is_some_and(|text| text.contains("not enumerated"))
+                })
+            }),
+        "missing recovery guidance: {operation}"
+    );
+    assert_eq!(std::fs::read(&fixture).unwrap(), before);
+    assert!(
+        !setup.maintenance_marker.exists(),
+        "maintenance inspection executed a registered command"
+    );
+}
+
+#[test]
 fn cli_rejects_unsupported_desktop_inventory_fixture_schema() {
     let temp = tempfile::tempdir().unwrap();
     let fixture = temp.path().join("unsupported-schema.json");

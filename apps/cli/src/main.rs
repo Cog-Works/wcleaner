@@ -2713,6 +2713,14 @@ enum InventoryCommand {
         #[arg(long)]
         launch: bool,
     },
+    /// Read-only Windows Installer maintenance inspection: product contexts,
+    /// cached-installer evidence, and supported change/repair/removal paths.
+    Maintenance {
+        #[arg(long)]
+        stable_id: String,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
+    },
     List {
         #[arg(long)]
         include_hidden: bool,
@@ -9995,6 +10003,189 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "does_not_uninstall": true,
                 "warning": "only the registry listing DisplayName changed; program files and registration are otherwise untouched",
                 "execution": report,
+            }))?;
+        }
+        Command::Inventory {
+            command:
+                InventoryCommand::Maintenance {
+                    stable_id,
+                    inventory_fixture,
+                },
+        } => {
+            let entries = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?;
+            let matches = entries
+                .iter()
+                .filter(|entry| entry.stable_id == stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(target_invalid(format!(
+                    "stable install ID must resolve to exactly one entry, found {}",
+                    matches.len()
+                )));
+            }
+            let entry = matches[0];
+            let metadata = wcleaner_windows::program_details_metadata(entry);
+            let change_reason = if metadata.no_modify == Some(true) {
+                "vendor registration sets NoModify; change is disabled"
+            } else if metadata.modify_path.is_some() {
+                "registered ModifyPath is available"
+            } else {
+                "no registered ModifyPath; vendor change is unsupported"
+            };
+            let repair_base_reason = if metadata.no_repair == Some(true) {
+                "vendor registration sets NoRepair; repair is disabled"
+            } else if entry.kind != wcleaner_core::InstallKind::Msi {
+                "entry is not a Windows Installer package"
+            } else if entry.product_id.is_some() {
+                "MSI product-code repair path is available"
+            } else {
+                "no MSI product code is registered"
+            };
+            let standard_removal_parse = entry.uninstall_command.as_deref().map(|command| {
+                wcleaner_windows::parse_vendor_uninstall_command(command)
+                    .map(|parsed| parsed.action)
+            });
+            let standard_removal_supported = metadata.no_remove != Some(true)
+                && matches!(
+                    standard_removal_parse,
+                    Some(Ok(wcleaner_windows::VendorUninstallAction::Uninstall))
+                );
+            let standard_removal_reason = if metadata.no_remove == Some(true) {
+                "vendor registration sets NoRemove".to_string()
+            } else if entry.uninstall_command.is_none() {
+                "no registered uninstall command".to_string()
+            } else {
+                match &standard_removal_parse {
+                    Some(Ok(wcleaner_windows::VendorUninstallAction::Uninstall)) => {
+                        "registered command has uninstall intent".to_string()
+                    }
+                    Some(Ok(wcleaner_windows::VendorUninstallAction::RepairOrModify)) => {
+                        "registered command is a repair/modify action, not removal; use maintenance or the typed forced-MSI path after review".to_string()
+                    }
+                    Some(Ok(wcleaner_windows::VendorUninstallAction::Ambiguous)) => {
+                        "registered Windows Installer command has ambiguous intent".to_string()
+                    }
+                    Some(Err(error)) => format!("registered uninstall command cannot be parsed: {error}"),
+                    None => "no registered uninstall command".to_string(),
+                }
+            };
+            let (msi_installations, inspection_error) = match entry.product_id.as_deref() {
+                Some(product_id) => {
+                    match wcleaner_windows::inspect_msi_product_installations(product_id) {
+                        Ok(installations) => (installations, None),
+                        Err(error) => (Vec::new(), Some(error.to_string())),
+                    }
+                }
+                None => (
+                    Vec::new(),
+                    Some("no MSI product code is registered".to_string()),
+                ),
+            };
+            let registration_count = msi_installations.len();
+            let repair_supported = metadata.no_repair != Some(true)
+                && entry.kind == wcleaner_core::InstallKind::Msi
+                && entry.product_id.is_some()
+                && registration_count > 0;
+            let repair_reason = if metadata.no_repair != Some(true)
+                && entry.kind == wcleaner_core::InstallKind::Msi
+                && entry.product_id.is_some()
+                && registration_count == 0
+            {
+                "MSI product code is not enumerated in an install context; repair cannot be trusted as available"
+            } else {
+                repair_base_reason
+            };
+            let forced_msi_supported = entry.kind == wcleaner_core::InstallKind::Msi
+                && entry.product_id.is_some()
+                && registration_count > 0;
+            let forced_msi_reason = if forced_msi_supported {
+                "typed non-interactive recovery path is available after explicit approval"
+            } else if entry.kind == wcleaner_core::InstallKind::Msi && entry.product_id.is_some() {
+                "product code is valid but not enumerated in an install context"
+            } else {
+                "requires a Windows Installer entry with a product code"
+            };
+            let missing_cached_packages = msi_installations
+                .iter()
+                .filter(|installation| installation.local_package_exists == Some(false))
+                .count();
+            let unknown_cached_packages = msi_installations
+                .iter()
+                .filter(|installation| {
+                    installation.local_package.is_some()
+                        && installation.local_package_exists.is_none()
+                })
+                .count();
+            let mut recovery_options = Vec::new();
+            if inspection_error.is_some() {
+                recovery_options.push(
+                    "refresh inventory and resolve a valid machine/user MSI product context before maintenance".to_string(),
+                );
+            }
+            if registration_count == 0 && entry.kind == wcleaner_core::InstallKind::Msi {
+                recovery_options.push(
+                    "the product is not enumerated in an install context; forced msiexec removal is likely to fail with product-not-installed evidence rather than success".to_string(),
+                );
+            }
+            if registration_count > 1 {
+                recovery_options.push(
+                    "multiple install contexts carry this product; resolve the exact machine/owning-user context instead of guessing".to_string(),
+                );
+            }
+            if missing_cached_packages > 0 {
+                recovery_options.push(
+                    "cached installer package evidence is missing; use original vendor media or a reviewed forced-scan recovery path, and never treat hiding the listing as removal".to_string(),
+                );
+            }
+            if unknown_cached_packages > 0 {
+                recovery_options.push(
+                    "cached installer package existence is unreadable; validate access before relying on repair".to_string(),
+                );
+            }
+            if recovery_options.is_empty() {
+                recovery_options.push(
+                    "use the supported vendor change/repair path first; use forced scan/removal only after explicit review and backup".to_string(),
+                );
+            }
+            print_operation_output(&serde_json::json!({
+                "stable_id": stable_id,
+                "display_name": entry.display_name,
+                "kind": entry.kind,
+                "account_scope": entry.account_scope,
+                "product_id": entry.product_id,
+                "read_only": true,
+                "mutation_enabled": false,
+                "msi_installations": msi_installations,
+                "msi_registration_count": registration_count,
+                "multiple_install_contexts": registration_count > 1,
+                "missing_cached_packages": missing_cached_packages,
+                "unknown_cached_packages": unknown_cached_packages,
+                "inspection_error": inspection_error,
+                "actions": {
+                    "change": {
+                        "supported": metadata.no_modify != Some(true) && metadata.modify_path.is_some(),
+                        "reason": change_reason,
+                        "command": metadata.modify_path,
+                    },
+                    "repair": {
+                        "supported": repair_supported,
+                        "reason": repair_reason,
+                        "command": entry.product_id.as_ref().map(|product| format!("msiexec.exe /f {product}")),
+                    },
+                    "standard_removal": {
+                        "supported": standard_removal_supported,
+                        "reason": standard_removal_reason,
+                        "command": entry.uninstall_command,
+                    },
+                    "forced_msi_removal": {
+                        "supported": forced_msi_supported,
+                        "reason": forced_msi_reason,
+                        "non_interactive": true,
+                        "norestart": true,
+                    }
+                },
+                "recovery_options": recovery_options,
+                "safety_note": "this inspection is read-only; hiding or removing a listing is never represented as uninstalling the product or preserving shared MSI components",
             }))?;
         }
         Command::Inventory {

@@ -175,6 +175,44 @@ impl JobProcessObservation {
     }
 }
 
+fn windows_installer_exit_detail(exit_code: Option<i32>) -> Option<(&'static str, &'static str)> {
+    match exit_code {
+        Some(1602) => Some((
+            "windows installer operation cancelled by the user",
+            "no removal success is implied; review the unchanged target before retrying",
+        )),
+        Some(1603) => Some((
+            "windows installer fatal error during maintenance",
+            "collect the vendor/MSI log and use the documented repair or forced-scan recovery path after review",
+        )),
+        Some(1605) => Some((
+            "windows installer product is not currently installed in the resolved context",
+            "refresh inventory and resolve the exact machine/user product context; hiding the listing is not removal",
+        )),
+        Some(1618) => Some((
+            "another windows installer operation is busy",
+            "wait for the active installer to finish or reboot-recover it, then retry; do not start a parallel removal",
+        )),
+        Some(1619) => Some((
+            "windows installer package could not be opened",
+            "the cached installer may be missing or unreadable; use original vendor media or a reviewed forced-scan recovery path",
+        )),
+        Some(1620) => Some((
+            "windows installer package is invalid or unsupported",
+            "obtain a valid vendor package; do not treat hiding the listing as successful removal",
+        )),
+        Some(1638) => Some((
+            "another version of the windows installer product is installed",
+            "resolve the exact product version/context before maintenance or removal",
+        )),
+        Some(1641) | Some(3010) => Some((
+            "windows installer requires a restart",
+            "restart before continuing cleanup; the journaled operation remains pending rather than complete",
+        )),
+        _ => None,
+    }
+}
+
 fn run_vendor_invocation(
     invocation: &wcleaner_windows::VendorUninstallInvocation,
 ) -> Result<serde_json::Value, String> {
@@ -194,6 +232,10 @@ fn run_vendor_invocation(
                     let exit_code = status.code();
                     let reboot_required = matches!(exit_code, Some(1641) | Some(3010));
                     let cancelled = matches!(exit_code, Some(1602) | Some(1223));
+                    let installer_detail = invocation
+                        .windows_installer
+                        .then(|| windows_installer_exit_detail(exit_code))
+                        .flatten();
                     return Ok(serde_json::json!({
                         "stable_id": invocation.stable_id,
                         "display_name": invocation.display_name,
@@ -209,6 +251,8 @@ fn run_vendor_invocation(
                             "failed"
                         },
                         "windows_installer": invocation.windows_installer,
+                        "windows_installer_error": installer_detail.map(|detail| detail.0),
+                        "windows_installer_recovery": installer_detail.map(|detail| detail.1),
                         "quiet_command": invocation.quiet_command,
                         "process_tree_observation": job.as_ref().map(|job| job.mode).unwrap_or("unavailable"),
                         "active_processes_remaining": active_processes
@@ -2835,6 +2879,37 @@ mod tests {
         assert!(
             elapsed >= std::time::Duration::from_millis(2400),
             "detached process tree was not awaited: elapsed {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn windows_installer_exit_codes_carry_recovery_meaning() {
+        let mut invocation = powershell_invocation("exit 1618");
+        invocation.windows_installer = true;
+        let busy = run_vendor_invocation(&invocation).unwrap();
+        assert_eq!(
+            busy.get("outcome").and_then(serde_json::Value::as_str),
+            Some("failed")
+        );
+        assert_eq!(
+            busy.get("windows_installer_error")
+                .and_then(serde_json::Value::as_str),
+            Some("another windows installer operation is busy")
+        );
+        assert!(
+            busy.get("windows_installer_recovery")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|hint| hint.contains("wait for the active installer"))
+        );
+
+        let mut invocation = powershell_invocation("exit 1605");
+        invocation.windows_installer = true;
+        let missing = run_vendor_invocation(&invocation).unwrap();
+        assert_eq!(
+            missing
+                .get("windows_installer_error")
+                .and_then(serde_json::Value::as_str),
+            Some("windows installer product is not currently installed in the resolved context")
         );
     }
 
