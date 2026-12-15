@@ -4470,6 +4470,7 @@ dependencies = [
  "wcleaner-core",
  "wcleaner-engine",
  "wcleaner-exporters",
+ "wcleaner-help",
  "wcleaner-junk",
  "wcleaner-scanner",
  "wcleaner-storage",

@@ -20,6 +20,12 @@ const EN: &[(&str, &str)] = &[
     ("nav.trace-logs", "Tracing logs"),
     ("nav.settings", "Settings"),
     ("action.refresh", "Refresh inventory"),
+    ("action.help", "Help"),
+    ("help.close", "Close help"),
+    (
+        "help.no-topics",
+        "No help topics are available for this module yet.",
+    ),
     ("action.cancel-scan", "Cancel scan"),
     ("action.refresh-unavailable", "Refresh unavailable"),
     ("action.search", "Search"),
@@ -358,6 +364,12 @@ const DE: &[(&str, &str)] = &[
     ("nav.trace-logs", "Aufzeichnungsprotokolle"),
     ("nav.settings", "Einstellungen"),
     ("action.refresh", "Inventar aktualisieren"),
+    ("action.help", "Hilfe"),
+    ("help.close", "Hilfe schließen"),
+    (
+        "help.no-topics",
+        "Für dieses Modul sind noch keine Hilfethemen verfügbar.",
+    ),
     ("action.cancel-scan", "Scan abbrechen"),
     (
         "action.refresh-unavailable",

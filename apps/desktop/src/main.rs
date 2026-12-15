@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod fixture_tree;
+mod help_content;
 mod leftovers;
 mod picker;
 mod programs;
@@ -1906,6 +1907,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 initial_module
             };
             let module = cx.ui.signal(initial_module);
+            let help_open = cx.ui.signal(false);
+            let help_scroll = cx.ui.signal(0.);
+            let help_open_key = help_open.clone();
+            let help_open_panel = help_open.clone();
+            let help_scroll_panel = help_scroll.clone();
 
             let query = cx.ui.signal(
                 search_seed
@@ -2224,7 +2230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         language.clone(),
                         hidden_modules.clone(),
                         theme_signal.clone(),
-                        system_dark_signal.clone(),
+                        (system_dark_signal.clone(), help_open.clone()),
                     ))
                     .child(switch(
                         move || {
@@ -2236,12 +2242,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     content_status.get(),
                                     tuple_settings_status.get(),
                                     review_revision.get(),
+                                    help_open_key.get(),
                                 ),
                                 inventory_view_for_key.get(),
                                 (theme_key.get(), system_dark_key.get()),
                             )
                         },
-                        move |((selected, search, data, status, settings_status_text, _), _, (live_theme, live_system_dark)), _cx| {
+                        move |((selected, search, data, status, settings_status_text, _, help_shown), _, (live_theme, live_system_dark)), _cx| {
                             // Recomputed inside the reactive closure so a live
                             // theme change rethemes every content surface, not
                             // just the chrome.
@@ -2253,6 +2260,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if let Some(view) = exec.review_view() {
                                     return view;
                                 }
+                            }
+                            if help_shown {
+                                return help_content::help_panel(
+                                    module_help_ids(&selected),
+                                    help_open_panel.clone(),
+                                    help_scroll_panel.clone(),
+                                    &language,
+                                );
                             }
                             match selected {
                                 DesktopModule::Programs => module_shell(
@@ -2942,9 +2957,10 @@ fn module_navigation(
 
     theme: Signal<wcleaner_core::settings::Theme>,
 
-    system_dark: Signal<bool>,
+    system_dark_and_help: (Signal<bool>, Signal<bool>),
 ) -> View {
     use wcleaner_core::resources::tr;
+    let (system_dark, help_open) = system_dark_and_help;
     // (module, settings-id, resource key) in canonical tab order. Hidden
     // modules are skipped at build time; settings is never hideable.
     let entries: [(DesktopModule, &str, &str); 11] = [
@@ -3002,6 +3018,17 @@ fn module_navigation(
         tr(&language, "nav.settings"),
     ))
     .child(refresh_control)
+    .child(
+        button()
+            .w_full()
+            .px(10.)
+            .py(7.)
+            .child(text(tr(&language, "action.help")).text_size(scaled_font(13.)))
+            .on_click(move || {
+                let open = help_open.get();
+                help_open.set(!open);
+            }),
+    )
 }
 
 fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: String) -> View {
@@ -3325,6 +3352,26 @@ fn settings_view(
         .child(row().gap(6.).children_vec(visibility_rows))
         .child(text(tr(language, "settings.note")).text_size(scaled_font(12.)))
         .child(text(status_text.to_string()).text_size(scaled_font(12.)))
+}
+
+/// Index module ids whose topics are relevant to each desktop module. The
+/// help index tags topics by task area rather than shell module, so one
+/// shell module often draws on several task areas.
+fn module_help_ids(module: &DesktopModule) -> &'static [&'static str] {
+    match module {
+        DesktopModule::Programs => &["programs", "uninstaller", "leftovers"],
+        DesktopModule::Hunter => &["hunter"],
+        DesktopModule::WindowsApps => &["windows-apps"],
+        DesktopModule::OperationHistory => &["history"],
+        DesktopModule::BrowserExtensions => &["browser"],
+        DesktopModule::BrowserCleaner => &["browser", "privacy"],
+        DesktopModule::Backups => &["backup-manager", "recovery"],
+        DesktopModule::JunkFiles => &["junk", "erasure"],
+        DesktopModule::Tools => &["windows-tools"],
+        DesktopModule::Autoruns => &["startup"],
+        DesktopModule::TraceLogs => &["traced-programs"],
+        DesktopModule::Settings => &["support"],
+    }
 }
 
 fn module_shell(
