@@ -44,11 +44,12 @@ pub struct UiSettings {
     #[serde(default = "default_start_module")]
     pub start_module: String,
 
+    /// Persisted for forward compatibility with a tray-capable shell. zgx has
+    /// no tray API today, so this flag is intentionally unwired: it never
+    /// changes behavior, and it can never reduce or bypass a destructive
+    /// operation's required approval.
     #[serde(default)]
     pub minimize_to_tray: bool,
-
-    #[serde(default)]
-    pub confirm_before_destructive: bool,
 
     /// Whether scheduled update checks are enabled. The schedule itself is
     /// registered with Windows Task Scheduler; this flag is the user-visible
@@ -106,7 +107,6 @@ impl Default for UiSettings {
             language: default_language(),
             start_module: default_start_module(),
             minimize_to_tray: false,
-            confirm_before_destructive: true,
             update_checks_enabled: false,
             update_manifest_url: String::new(),
             update_signer_thumbprint: String::new(),
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_fields() {
-        let document = r#"{"schema_version":1,"font_scale":1.0,"language":"en","start_module":"programs","minimize_to_tray":false,"confirm_before_destructive":true,"theme":"light","approval_fingerprint":"abc"}"#;
+        let document = r#"{"schema_version":1,"font_scale":1.0,"language":"en","start_module":"programs","minimize_to_tray":false,"theme":"light","approval_fingerprint":"abc"}"#;
         assert!(parse_settings(document).is_err());
     }
 
