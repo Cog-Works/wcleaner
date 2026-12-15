@@ -3394,12 +3394,15 @@ fn settings_view(
         .gap(10.)
         .p(10.)
         .child(
-            text(format!(
-                "Theme: {:?} · font scale {}% · start module {} · language {}",
-                current.theme,
-                (current.font_scale * 100.0) as u32,
-                current.start_module,
-                current.language
+            text(wcleaner_core::resources::trf(
+                language,
+                "settings.current-summary",
+                &[
+                    &format!("{:?}", current.theme),
+                    &((current.font_scale * 100.0) as u32).to_string(),
+                    &current.start_module,
+                    &current.language,
+                ],
             ))
             .text_size(scaled_font(14.)),
         )
@@ -4417,16 +4420,14 @@ fn windows_tools_list(
 
     if let Some(error) = tools_error {
         rows.push(
-            row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .child(
-                    text(format!(
-                        "custom Windows tools could not be loaded; built-in tools remain available: {error}"
-                    ))
-                    .text_size(scaled_font(12.)),
-                ),
+            row().w_full().px(10.).py(8.).child(
+                text(wcleaner_core::resources::trf(
+                    language,
+                    "tools.load-error",
+                    &[&error],
+                ))
+                .text_size(scaled_font(12.)),
+            ),
         );
     }
 
@@ -4590,8 +4591,10 @@ fn windows_tools_list(
         .w_full()
         .h_full()
         .gap(6.)
-        .child(text(format!(
-            "{tool_count} tools shown; launch is never repair completion"
+        .child(text(wcleaner_core::resources::trf(
+            language,
+            "tools.shown-note",
+            &[&tool_count.to_string()],
         )))
         .child(
             scroll(offset)

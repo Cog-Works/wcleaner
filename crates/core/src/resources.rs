@@ -41,6 +41,18 @@ const EN: &[(&str, &str)] = &[
         "Export written locally to {}; nothing was uploaded.",
     ),
     ("diagnostics.failed", "Diagnostic export failed: {}"),
+    (
+        "settings.current-summary",
+        "Theme: {} · font scale {}% · start module {} · language {}",
+    ),
+    (
+        "tools.load-error",
+        "custom Windows tools could not be loaded; built-in tools remain available: {}",
+    ),
+    (
+        "tools.shown-note",
+        "{} tools shown; launch is never repair completion",
+    ),
     ("action.cancel-scan", "Cancel scan"),
     ("action.refresh-unavailable", "Refresh unavailable"),
     ("action.search", "Search"),
@@ -418,6 +430,18 @@ const DE: &[(&str, &str)] = &[
         "Export lokal nach {} geschrieben; nichts wurde hochgeladen.",
     ),
     ("diagnostics.failed", "Diagnose-Export fehlgeschlagen: {}"),
+    (
+        "settings.current-summary",
+        "Design: {} · Schriftgrad {}% · Startmodul {} · Sprache {}",
+    ),
+    (
+        "tools.load-error",
+        "Benutzerdefinierte Windows-Werkzeuge konnten nicht geladen werden; integrierte Werkzeuge bleiben verfügbar: {}",
+    ),
+    (
+        "tools.shown-note",
+        "{} Werkzeuge angezeigt; Start ist niemals Reparaturabschluss",
+    ),
     ("action.cancel-scan", "Scan abbrechen"),
     (
         "action.refresh-unavailable",
