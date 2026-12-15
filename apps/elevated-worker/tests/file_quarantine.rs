@@ -159,7 +159,7 @@ fn status(value: &serde_json::Value) -> &str {
 
 fn long_unicode_dir(root: &Path) -> PathBuf {
     let mut dir = root.join("Ünïcødé-日本語-🧹");
-    while dir.as_os_str().len() < 320 {
+    while dir.to_string_lossy().encode_utf16().count() < 320 {
         dir = dir.join("ディレクトリ-répertoire-каталог");
     }
     std::fs::create_dir_all(&dir).unwrap();
