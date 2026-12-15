@@ -3797,9 +3797,9 @@ fn backup_list(
                                 "backup.item-line",
                                 &[
                                     backup.kind,
-                                    backup.detail,
-                                    backup.verification,
-                                    backup.operation_id,
+                                    &backup.detail,
+                                    &backup.verification,
+                                    &backup.operation_id,
                                 ],
                             ))
                             .text_size(scaled_font(12.)),
