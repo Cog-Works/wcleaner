@@ -3,6 +3,14 @@
 //! resolves that window to its process and installed product through the
 //! hunter identity rules — executable-path matching only, never titles.
 //! Escape closes the picker at any time.
+//!
+//! Actions (open location, confirmed close, confirmed uninstall) are shared
+//! by the buttons and the keyboard accelerators L/C/U. Close and uninstall
+//! are two-step confirmed actions; close runs through the typed journaled
+//! process-termination contract (identity and termination share one handle,
+//! the creation filetime must match exactly), and uninstall runs the same
+//! journaled, approval-stamped engine path as the programs module — never a
+//! bare CLI shell-out without an approval context.
 
 use std::time::Duration;
 
@@ -20,13 +28,21 @@ enum PickerState {
         stable_id: Option<String>,
         install_location: Option<String>,
         process_id: u32,
+        creation_filetime: Option<u64>,
     },
-    /// A close request was armed: the next click confirms it. Carries the
-    /// identity being closed so a stale resolution can never terminate a
-    /// recycled process.
+    /// A close request was armed: the next invocation confirms it. Carries
+    /// the exact identity being closed — executable path and creation
+    /// filetime — so a recycled pid can never be terminated by mistake.
     CloseArmed {
         process_id: u32,
         process_path: String,
+        creation_filetime: u64,
+        label: String,
+    },
+    /// An uninstall request was armed: the next invocation confirms it and
+    /// runs the journaled vendor uninstall pipeline in-process.
+    UninstallArmed {
+        stable_id: String,
         label: String,
     },
     ActionOutcome {
@@ -128,6 +144,7 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                                     stable_id: first.map(|m| m.stable_id.clone()),
                                     install_location: first.map(|m| m.install_location.clone()),
                                     process_id: identity.process_id,
+                                    creation_filetime: identity.creation_filetime,
                                 });
                             }
                             None => {
@@ -169,7 +186,10 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 }
             }
             PickerState::CloseArmed { label, .. } => {
-                format!("Click close again to confirm terminating {label}")
+                format!("Press C again to confirm terminating {label}")
+            }
+            PickerState::UninstallArmed { label, .. } => {
+                format!("Press U again to confirm uninstalling {label}")
             }
             PickerState::ActionOutcome { text } => text,
             PickerState::Unresolved { reason } => format!("Unresolved: {reason}"),
@@ -229,130 +249,15 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 .gap(6.)
                 .child({
                     let state = state.clone();
-                    action_button("open location", move || {
-                        let resolved = state.with_untracked(Clone::clone);
-                        if let PickerState::Resolved {
-                            install_location: Some(loc),
-                            ..
-                        } = resolved
-                        {
-                            // Stale rejection: the location must still exist on
-                            // disk; a removed product never opens a wrong path.
-                            if std::path::Path::new(&loc).is_dir() {
-                                let _ = std::process::Command::new("explorer")
-                                    .arg(&loc)
-                                    .spawn();
-                                state.set(PickerState::ActionOutcome {
-                                    text: format!("Opened {loc}"),
-                                });
-                            } else {
-                                state.set(PickerState::ActionOutcome {
-                                    text: format!("Stale: {loc} no longer exists"),
-                                });
-                            }
-                        }
-                    })
+                    action_button("open location", move || perform_action(&state, "open"))
                 })
                 .child({
                     let state = state.clone();
-                    action_button("close app", move || {
-                        let current = state.with_untracked(Clone::clone);
-                        match current {
-                            PickerState::Resolved {
-                                process_id,
-                                process_path: Some(path),
-                                ref title,
-                                ..
-                            } => {
-                                // First click arms only — the confirmed close the
-                                // acceptance requires is the second click.
-                                log_action("close_armed", &format!("pid {process_id}"));
-                                state.set(PickerState::CloseArmed {
-                                    process_id,
-                                    process_path: path,
-                                    label: title.clone(),
-                                });
-                            }
-                            PickerState::CloseArmed {
-                                process_id,
-                                process_path,
-                                ..
-                            } => {
-                                // Stale-identity rejection: the process must still
-                                // be the exact image that was resolved. A recycled
-                                // pid running anything else is never terminated.
-                                if wcleaner_windows::process_image_matches(
-                                    process_id,
-                                    &process_path,
-                                ) {
-                                    let ok =
-                                        wcleaner_windows::terminate_process_by_id(process_id);
-                                    log_action("close_confirm", &format!("pid {process_id} ok {ok}"));
-                                    state.set(PickerState::ActionOutcome {
-                                        text: if ok {
-                                            format!("Process {process_id} terminated")
-                                        } else {
-                                            format!("Could not terminate process {process_id}")
-                                        },
-                                    });
-                                } else {
-                                    log_action("close_stale_refused", &format!("pid {process_id}"));
-                                    state.set(PickerState::ActionOutcome {
-                                        text: "Stale identity: process no longer runs the resolved image — refused".into(),
-                                    });
-                                }
-                            }
-                            _ => {}
-                        }
-                    })
+                    action_button("close app", move || perform_action(&state, "close"))
                 })
                 .child({
                     let state = state.clone();
-                    action_button("uninstall", move || {
-                        let resolved = state.with_untracked(Clone::clone);
-                        if let PickerState::Resolved {
-                            stable_id: Some(id),
-                            install_location: Some(loc),
-                            ..
-                        } = resolved
-                        {
-                            // Stale rejection before handoff: the install location
-                            // must still exist, then the interactive CLI takes over
-                            // in its own console so approval stays with the user.
-                            if !std::path::Path::new(&loc).is_dir() {
-                                state.set(PickerState::ActionOutcome {
-                                    text: format!("Stale: {loc} no longer exists — refused"),
-                                });
-                                return;
-                            }
-                            let cli = std::env::current_exe()
-                                .ok()
-                                .and_then(|p| p.parent().map(|d| d.join("wcleaner-cli.exe")));
-                            let outcome = match cli {
-                                Some(cli) if cli.is_file() => {
-                                    let db = dirs_or_default_database();
-                                    std::process::Command::new("cmd")
-                                        .args([
-                                            "/c",
-                                            "start",
-                                            "wcleaner-uninstall",
-                                            &cli.to_string_lossy(),
-                                            "uninstall",
-                                            "execute-vendor",
-                                            "--stable-id",
-                                            &id,
-                                            "--database",
-                                            &db,
-                                        ])
-                                        .spawn()
-                                        .map(|_| format!("Uninstall console opened for {id}"))
-                                        .unwrap_or_else(|e| format!("Handoff failed: {e}"))
-                                }
-                                _ => "wcleaner-cli.exe not found beside the desktop binary".into(),
-                            };
-                            state.set(PickerState::ActionOutcome { text: outcome });
-                        }
-                    })
+                    action_button("uninstall", move || perform_action(&state, "uninstall"))
                 }),
         )
 }
@@ -372,9 +277,9 @@ fn log_action(event: &str, detail: &str) {
 }
 
 /// The picker actions, shared by the buttons and the keyboard accelerators
-/// (L = open location, C = confirmed close, U = uninstall handoff). Keyboard
-/// invocation exists because the picker is a tool window: every action stays
-/// reachable even where pointer hit-testing is unreliable.
+/// (L = open location, C = confirmed close, U = confirmed uninstall).
+/// Keyboard invocation exists because the picker is a tool window: every
+/// action stays reachable even where pointer hit-testing is unreliable.
 fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
     let current = state.with_untracked(Clone::clone);
     match (action, current) {
@@ -385,6 +290,8 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
                 ..
             },
         ) => {
+            // Stale rejection: the location must still exist on disk; a
+            // removed product never opens a wrong path.
             if std::path::Path::new(&loc).is_dir() {
                 let _ = std::process::Command::new("explorer").arg(&loc).spawn();
                 log_action("open_location", &loc);
@@ -403,14 +310,18 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
             PickerState::Resolved {
                 process_id,
                 process_path: Some(path),
+                creation_filetime: Some(creation),
                 ref title,
                 ..
             },
         ) => {
+            // First invocation arms only — the confirmed close the acceptance
+            // requires is the second one.
             log_action("close_armed", &format!("pid {process_id}"));
             state.set(PickerState::CloseArmed {
                 process_id,
                 process_path: path,
+                creation_filetime: creation,
                 label: title.clone(),
             });
         }
@@ -419,25 +330,40 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
             PickerState::CloseArmed {
                 process_id,
                 process_path,
+                creation_filetime,
                 ..
             },
         ) => {
-            if wcleaner_windows::process_image_matches(process_id, &process_path) {
-                let ok = wcleaner_windows::terminate_process_by_id(process_id);
-                log_action("close_confirm", &format!("pid {process_id} ok {ok}"));
-                state.set(PickerState::ActionOutcome {
-                    text: if ok {
-                        format!("Process {process_id} terminated")
-                    } else {
-                        format!("Could not terminate process {process_id}")
-                    },
-                });
-            } else {
-                log_action("close_stale_refused", &format!("pid {process_id}"));
-                state.set(PickerState::ActionOutcome {
-                    text: "Stale identity: process no longer runs the resolved image — refused"
-                        .into(),
-                });
+            // The typed journaled contract: identity verification and
+            // termination share one handle, the creation filetime must match
+            // exactly — a pid recycled even by the same image can never pass —
+            // and critical Windows processes are protected inside the contract.
+            match wcleaner_windows::terminate_process_if_identity_matches(
+                process_id,
+                &process_path,
+                creation_filetime,
+            ) {
+                Ok(wcleaner_windows::ProcessTerminationStatus::Terminated) => {
+                    log_action("close_confirm", &format!("pid {process_id} terminated"));
+                    state.set(PickerState::ActionOutcome {
+                        text: format!("Process {process_id} terminated"),
+                    });
+                }
+                Ok(wcleaner_windows::ProcessTerminationStatus::AlreadyExited) => {
+                    log_action(
+                        "close_stale_refused",
+                        &format!("pid {process_id} already exited"),
+                    );
+                    state.set(PickerState::ActionOutcome {
+                        text: "Process already exited — nothing terminated".into(),
+                    });
+                }
+                Err(error) => {
+                    log_action("close_stale_refused", &format!("pid {process_id}: {error}"));
+                    state.set(PickerState::ActionOutcome {
+                        text: format!("Refused: {error}"),
+                    });
+                }
             }
         }
         (
@@ -445,9 +371,12 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
             PickerState::Resolved {
                 stable_id: Some(id),
                 install_location: Some(loc),
+                ref title,
                 ..
             },
         ) => {
+            // Stale rejection before arming: the install location must still
+            // exist. The second invocation is the confirmation.
             if !std::path::Path::new(&loc).is_dir() {
                 log_action("uninstall_stale_refused", &loc);
                 state.set(PickerState::ActionOutcome {
@@ -455,35 +384,42 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
                 });
                 return;
             }
-            let cli = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("wcleaner-cli.exe")));
-            let outcome = match cli {
-                Some(cli) if cli.is_file() => {
-                    let db = dirs_or_default_database();
-                    std::process::Command::new("cmd")
-                        .args([
-                            "/c",
-                            "start",
-                            "wcleaner-uninstall",
-                            &cli.to_string_lossy(),
-                            "uninstall",
-                            "execute-vendor",
-                            "--stable-id",
-                            &id,
-                            "--database",
-                            &db,
-                        ])
-                        .spawn()
-                        .map(|_| {
-                            log_action("uninstall_handoff", &id);
-                            format!("Uninstall console opened for {id}")
-                        })
-                        .unwrap_or_else(|e| format!("Handoff failed: {e}"))
+            log_action("uninstall_armed", &id);
+            state.set(PickerState::UninstallArmed {
+                stable_id: id,
+                label: title.clone(),
+            });
+        }
+        ("uninstall", PickerState::UninstallArmed { stable_id, .. }) => {
+            log_action("uninstall_confirm", &stable_id);
+            let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
+            let entry = entries
+                .iter()
+                .find(|entry| entry.stable_id == stable_id)
+                .cloned();
+            match entry {
+                // Stale rejection: the inventory entry must still exist at
+                // confirm time — a product removed between resolution and
+                // confirmation is never uninstalled by accident.
+                None => {
+                    log_action("uninstall_stale_refused", &stable_id);
+                    state.set(PickerState::ActionOutcome {
+                        text: "Stale: inventory entry no longer exists — refused".into(),
+                    });
                 }
-                _ => "wcleaner-cli.exe not found beside the desktop binary".into(),
-            };
-            state.set(PickerState::ActionOutcome { text: outcome });
+                Some(entry) => match crate::execute_vendor_uninstall_entry(&entry) {
+                    Ok(message) => {
+                        log_action("uninstall_completed", &stable_id);
+                        state.set(PickerState::ActionOutcome { text: message });
+                    }
+                    Err(error) => {
+                        log_action("uninstall_failed", &format!("{stable_id}: {error}"));
+                        state.set(PickerState::ActionOutcome {
+                            text: format!("Uninstall failed: {error}"),
+                        });
+                    }
+                },
+            }
         }
         _ => {}
     }
@@ -500,9 +436,4 @@ fn action_button(label: &'static str, on_click: impl FnMut() + 'static) -> View 
                 cx.stop_propagation();
             }
         })
-}
-
-fn dirs_or_default_database() -> String {
-    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-    format!(r"{base}\WCleaner\wcleaner.db")
 }

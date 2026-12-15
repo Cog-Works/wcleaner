@@ -14339,6 +14339,7 @@ mod tests {
             title: "Fixture".into(),
             process_id: 42,
             process_path: Some(r"C:\Fixture\fixture.exe".into()),
+            creation_filetime: Some(133_000_000_000_000_000),
             install_matches: vec![install("one"), install("two")],
             ambiguous: true,
         };

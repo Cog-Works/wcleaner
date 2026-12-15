@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use wcleaner_core::resources::tr;
 use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView};
 
 use zgx::background::BackgroundPool;
@@ -1898,7 +1899,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             match selected {
                                 DesktopModule::Programs => module_shell(
-                                    "Installed programs",
+                                    tr(&language, "nav.programs"),
                                     query.clone(),
                                     &status,
                                     programs::inventory_list_filtered(
@@ -1918,7 +1919,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
 
                                 DesktopModule::Hunter => module_shell(
-                                    "Hunter mode",
+                                    tr(&language, "nav.hunter"),
                                     query.clone(),
                                     &status,
                                     hunter_windows_list(
@@ -1930,7 +1931,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
 
                                 DesktopModule::WindowsApps => module_shell(
-                                    "Windows apps",
+                                    tr(&language, "nav.windows-apps"),
                                     query.clone(),
                                     &status,
                                     windows_apps_list(
@@ -1942,14 +1943,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
 
                                 DesktopModule::OperationHistory => module_shell(
-                                    "Operation history",
+                                    tr(&language, "nav.operation-history"),
                                     query.clone(),
                                     &status,
                                     operation_history_list(data.operation_history.clone(), &search),
                                 ),
 
                                 DesktopModule::BrowserExtensions => module_shell(
-                                    "Browser extensions",
+                                    tr(&language, "nav.browser-extensions"),
                                     query.clone(),
                                     &status,
                                     browser_extensions_list(
@@ -1961,7 +1962,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
 
                                 DesktopModule::BrowserCleaner => module_shell(
-                                    "Browser cleaner",
+                                    tr(&language, "nav.browser-cleaner"),
                                     query.clone(),
                                     &status,
                                     browser_privacy_list(
@@ -1973,7 +1974,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
 
                                 DesktopModule::Backups => module_shell(
-                                    "Backup Manager",
+                                    tr(&language, "nav.backups"),
                                     query.clone(),
                                     &status,
                                     backup_list(
@@ -1985,7 +1986,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
 
                                 DesktopModule::JunkFiles => module_shell(
-                                    "Junk files",
+                                    tr(&language, "nav.junk-files"),
                                     query.clone(),
                                     &status,
                                     junk_files_list(
@@ -1997,7 +1998,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
 
                                 DesktopModule::Tools => module_shell(
-                                    "Windows tools",
+                                    tr(&language, "nav.windows-tools"),
                                     query.clone(),
                                     &status,
                                     windows_tools_list(
@@ -2010,7 +2011,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
 
                                 DesktopModule::Autoruns => module_shell(
-                                    "Startup programs",
+                                    tr(&language, "nav.autoruns"),
                                     query.clone(),
                                     &status,
                                     autoruns_list(
@@ -2023,7 +2024,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
 
                                 DesktopModule::TraceLogs => module_shell(
-                                    "Tracing logs",
+                                    tr(&language, "nav.trace-logs"),
                                     query.clone(),
                                     &status,
                                     trace_logs_list(
@@ -2035,7 +2036,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ),
                                 ),
                                 DesktopModule::Settings => module_shell(
-                                    "Settings",
+                                    tr(&language, "nav.settings"),
                                     query.clone(),
                                     &status,
                                     settings_view(
@@ -2793,7 +2794,7 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
         .child(text(status_text.to_string()).text_size(scaled_font(12.)))
 }
 
-fn module_shell(title: &'static str, query: Signal<String>, status: &str, content: View) -> View {
+fn module_shell(title: String, query: Signal<String>, status: &str, content: View) -> View {
     column()
         .w_full()
         .h_full()
