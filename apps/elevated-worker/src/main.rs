@@ -366,6 +366,8 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
         PrivilegedOperation::ApplyReviewedLeftover { .. }
             | PrivilegedOperation::BackupRegistryKey { .. }
             | PrivilegedOperation::RestoreRegistryKey { .. }
+            | PrivilegedOperation::BackupRegistryHives { .. }
+            | PrivilegedOperation::RehearseRegistryHiveRecovery { .. }
             | PrivilegedOperation::QuarantineFile { .. }
             | PrivilegedOperation::RestoreQuarantinedFile { .. }
             | PrivilegedOperation::DeleteRegistryKey { .. }
@@ -437,6 +439,55 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 wcleaner_backup::registry::restore_registry_backup(&mut io, &vault, backup_id)
                     .map(|snapshot| serde_json::json!({"restored_registry_key": snapshot.key_path}))
                     .map_err(|error| error.to_string())
+            })
+        }
+        PrivilegedOperation::BackupRegistryHives {
+            operation_id,
+            hives,
+        } => {
+            let io = wcleaner_windows::WindowsRegistryHiveIo;
+            wcleaner_backup::registry::resolve_registry_hive_targets(hives)
+                .and_then(|targets| {
+                    wcleaner_backup::registry::backup_registry_hives(
+                        &io,
+                        &targets,
+                        wcleaner_backup::registry::RegistryHiveBackupKind::Full,
+                        wcleaner_backup::registry::RegistryBackupContext {
+                            vault: &vault,
+                            operation_id,
+                            now_epoch_seconds: request.now_epoch_seconds,
+                            disk_space_probe: &WorkerDiskSpaceProbe,
+                        },
+                    )
+                })
+                .map(|manifest| serde_json::json!({"registry_hive_backup": manifest}))
+                .map_err(|error| error.to_string())
+        }
+        PrivilegedOperation::RehearseRegistryHiveRecovery {
+            operation_id,
+            backup_id,
+            rehearsal_root,
+        } => {
+            let verification =
+                wcleaner_backup::registry::verify_registry_hive_backup(&vault, backup_id)
+                    .map_err(|error| error.to_string())
+                    .and_then(|manifest| {
+                        if manifest.operation_id == *operation_id {
+                            Ok(())
+                        } else {
+                            Err("registry hive backup belongs to a different operation".to_string())
+                        }
+                    });
+            verification.and_then(|()| {
+                let mut io = wcleaner_windows::WindowsRegistryHiveIo;
+                wcleaner_backup::registry::rehearse_registry_hive_recovery(
+                    &mut io,
+                    &vault,
+                    backup_id,
+                    rehearsal_root,
+                )
+                .map(|report| serde_json::json!({"registry_hive_rehearsal": report}))
+                .map_err(|error| error.to_string())
             })
         }
         PrivilegedOperation::QuarantineFile { operation_id, path } => {

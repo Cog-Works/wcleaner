@@ -51,6 +51,7 @@ impl RegistryBackupIo for Registry {
         Ok(RegistryKeySnapshot {
             key_path: path.into(),
             view: view.clone(),
+            security_descriptor_sddl: None,
             subkeys: Default::default(),
             values: vec![RegistryValueSnapshot {
                 name: "fixture".into(),
