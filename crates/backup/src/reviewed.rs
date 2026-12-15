@@ -15,6 +15,11 @@ pub enum Outcome {
     Locked,
 }
 
+fn is_lock(error: &BackupError) -> bool {
+    cfg!(windows)
+        && matches!(error, BackupError::Io(e) if matches!(e.raw_os_error(), Some(32 | 33)))
+}
+
 fn stale() -> Outcome {
     Outcome::Skipped {
         reason: "changed, missing or unreadable since preview".into(),
@@ -230,16 +235,15 @@ impl Recovery<'_> {
         };
         let leaf = Path::new(path);
         let checked_open = |deleting| -> Result<fs::File, Outcome> {
-            let file = open_leaf(leaf, deleting).map_err(|error| {
-                #[cfg(windows)]
-                if matches!(&error, BackupError::Io(e) if matches!(e.raw_os_error(), Some(32 | 33)))
-                {
-                    return Outcome::Locked;
+            let classify = |error: BackupError| {
+                if is_lock(&error) {
+                    Outcome::Locked
+                } else {
+                    stale()
                 }
-                let _ = error;
-                stale()
-            })?;
-            if file_source(path, &file).as_ref().ok() != Some(source) {
+            };
+            let file = open_leaf(leaf, deleting).map_err(classify)?;
+            if &file_source(path, &file).map_err(classify)? != source {
                 return Err(stale());
             }
             Ok(file)
@@ -247,7 +251,7 @@ impl Recovery<'_> {
         if let Err(outcome) = checked_open(false) {
             return Ok(outcome);
         }
-        let manifest = backup_path(
+        let manifest = match backup_path(
             leaf,
             self.vault,
             self.operation_id,
@@ -255,8 +259,11 @@ impl Recovery<'_> {
             self.now,
             self.space,
             self.security,
-        )
-        .map_err(|e| e.to_string())?;
+        ) {
+            Ok(manifest) => manifest,
+            Err(error) if is_lock(&error) => return Ok(Outcome::Locked),
+            Err(error) => return Err(error.to_string()),
+        };
         if !revalidate()? {
             return Ok(stale());
         }
