@@ -6811,7 +6811,9 @@ pub fn watch_system_theme_changes(
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_NOTIFY, &mut key) != 0 {
             return;
         }
-        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        // Auto-reset: the wait consumes each notification so the loop cannot
+        // spin on a stale signalled state.
+        let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
         if event.is_null() {
             windows_sys::Win32::System::Registry::RegCloseKey(key);
             return;
