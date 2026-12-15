@@ -1777,7 +1777,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .w_full()
                         .px(10.)
                         .py(7.)
-                        .child(text("Cancel scan").text_size(scaled_font(14.)))
+                        .child(text(tr(&language, "action.cancel-scan")).text_size(scaled_font(14.)))
                         .on_click(move || {
                             if !cancel_running.with_untracked(|running| *running) {
                                 return;
@@ -1810,7 +1810,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .px(10.)
                         .py(7.)
                         .disabled(true)
-                        .child(text("Refresh unavailable").text_size(scaled_font(14.)))
+                        .child(text(tr(&language, "action.refresh-unavailable")).text_size(scaled_font(14.)))
                 }
             };
 
@@ -1998,7 +1998,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_exec.clone(),
                                         content_armed.clone(),
                                     ),
-                                ),
+                                &language
+),
 
                                 DesktopModule::Hunter => module_shell(
                                     tr(&language, "nav.hunter"),
@@ -2010,7 +2011,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_exec.clone(),
                                         content_armed.clone(),
                                     ),
-                                ),
+                                &language
+),
 
                                 DesktopModule::WindowsApps => module_shell(
                                     tr(&language, "nav.windows-apps"),
@@ -2022,14 +2024,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_exec.clone(),
                                         content_armed.clone(),
                                     ),
-                                ),
+                                &language
+),
 
                                 DesktopModule::OperationHistory => module_shell(
                                     tr(&language, "nav.operation-history"),
                                     query.clone(),
                                     &status,
                                     operation_history_list(data.operation_history.clone(), &search),
-                                ),
+                                &language
+),
 
                                 DesktopModule::BrowserExtensions => module_shell(
                                     tr(&language, "nav.browser-extensions"),
@@ -2041,7 +2045,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_exec.clone(),
                                         content_armed.clone(),
                                     ),
-                                ),
+                                &language
+),
 
                                 DesktopModule::BrowserCleaner => module_shell(
                                     tr(&language, "nav.browser-cleaner"),
@@ -2053,7 +2058,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_exec.clone(),
                                         content_armed.clone(),
                                     ),
-                                ),
+                                &language
+),
 
                                 DesktopModule::Backups => module_shell(
                                     tr(&language, "nav.backups"),
@@ -2065,7 +2071,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_exec.clone(),
                                         content_armed.clone(),
                                     ),
-                                ),
+                                &language
+),
 
                                 DesktopModule::JunkFiles => module_shell(
                                     tr(&language, "nav.junk-files"),
@@ -2077,7 +2084,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_exec.clone(),
                                         content_armed.clone(),
                                     ),
-                                ),
+                                &language
+),
 
                                 DesktopModule::Tools => module_shell(
                                     tr(&language, "nav.windows-tools"),
@@ -2090,7 +2098,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &search,
                                         content_exec.clone(),
                                     ),
-                                ),
+                                &language
+),
 
                                 DesktopModule::Autoruns => module_shell(
                                     tr(&language, "nav.autoruns"),
@@ -2103,7 +2112,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &search,
                                         content_exec.clone(),
                                     ),
-                                ),
+                                &language
+),
 
                                 DesktopModule::TraceLogs => module_shell(
                                     tr(&language, "nav.trace-logs"),
@@ -2116,7 +2126,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_exec.clone(),
                                         content_armed.clone(),
                                     ),
-                                ),
+                                &language
+),
                                 DesktopModule::Settings => module_shell(
                                     tr(&language, "nav.settings"),
                                     query.clone(),
@@ -2127,7 +2138,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         theme_signal.clone(),
                                         &language,
                                     ),
-                                ),
+                                &language
+),
                             }
                         },
                     )),
@@ -2909,14 +2921,20 @@ fn settings_view(
         .child(text(status_text.to_string()).text_size(scaled_font(12.)))
 }
 
-fn module_shell(title: String, query: Signal<String>, status: &str, content: View) -> View {
+fn module_shell(
+    title: String,
+    query: Signal<String>,
+    status: &str,
+    content: View,
+    language: &str,
+) -> View {
     column()
         .w_full()
         .h_full()
         .p(16.)
         .gap(12.)
         .child(text(title).text_size(scaled_font(24.)))
-        .child(text_input("Search", query).w(420.))
+        .child(text_input(tr(language, "action.search"), query).w(420.))
         .child(text(status.to_string()).text_size(scaled_font(12.)))
         .child(content)
 }
