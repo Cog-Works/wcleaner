@@ -22,6 +22,7 @@ use windows_sys::Win32::UI::Shell::{
 
 const DRIVE_FIXED: u32 = 3;
 const SHELL_MAX_PATH: usize = 260;
+const EXPLORER_POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
 const BIT_BUCKET_VOLUMES: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
 
@@ -185,6 +186,18 @@ fn ensure_recycle_bin_accepts(volume_root: &Path, size_bytes: u64) -> Result<(),
                 .map(|end| &volume_name[start..=start + end])
         })
         .ok_or("volume GUID unavailable")?;
+    for hive in [
+        windows_registry::LOCAL_MACHINE,
+        windows_registry::CURRENT_USER,
+    ] {
+        let disabled = hive
+            .open(EXPLORER_POLICIES)
+            .and_then(|key| key.get_u32("NoRecycleFiles"))
+            .unwrap_or(0);
+        if disabled != 0 {
+            return Err("NoRecycleFiles policy makes the shell delete permanently".into());
+        }
+    }
     let policy = windows_registry::CURRENT_USER
         .open(format!(r"{BIT_BUCKET_VOLUMES}\{guid}"))
         .map_err(|_| "Recycle Bin policy for the volume is unavailable".to_string())?;

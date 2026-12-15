@@ -32,7 +32,7 @@ Created/accessed/modified timestamps are captured in manifests as Unix seconds p
 
 - network/device paths and paths at or above `MAX_PATH` (the shell API cannot address them);
 - volumes that are not fixed local drives, or where `SHQueryRecycleBinW` fails;
-- volumes whose per-user `BitBucket\Volume\{GUID}` policy is missing, has `NukeOnDelete` set, or whose `MaxCapacity` the item does not fit;
+- the `NoRecycleFiles` Explorer policy (machine or user), and volumes whose per-user `BitBucket\Volume\{GUID}` policy is missing, has `NukeOnDelete` set, or whose remaining `MaxCapacity` (after current contents) the item does not fit, so recycling never evicts older items;
 - reparse points anywhere in the tree, and any item that cannot be opened for `DELETE` with full sharing (locked by another process).
 
 After the shell returns, the adapter requires a new `$I` record in the current user's `$Recycle.Bin\<SID>` whose original path matches and whose `$R` payload exists. `remove_recoverably` additionally requires the source to be gone and, for files, the recorded size to match. The receipt (`original_path`, `recycled_path`, `info_path`, `size_bytes`) and the vault refusal reason are returned as `recycle_bin` in worker and engine output in place of `file_backup_id`. For a hard-linked file only the approved link is recycled; the other links keep the data.
