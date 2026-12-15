@@ -401,10 +401,11 @@ pub fn remove_recoverably(
             };
             // Same redirect rules as the vault: never hand a linked tree to the shell.
             let size_bytes = measured_source_bytes(source)?;
+            let is_directory = fs::symlink_metadata(source)?.is_dir();
             let receipt = recycle_bin
                 .recycle(source)
                 .map_err(BackupError::RecycleBin)?;
-            if source.try_exists()? || receipt.size_bytes != size_bytes {
+            if source.try_exists()? || (!is_directory && receipt.size_bytes != size_bytes) {
                 return Err(BackupError::RecycleBin(format!(
                     "{} was not verifiably moved to the Recycle Bin",
                     source.display()

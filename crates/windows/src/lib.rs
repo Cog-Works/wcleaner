@@ -23,8 +23,10 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 
+mod recycle_bin;
 mod store_app_inventory;
 mod store_app_operations;
+pub use recycle_bin::WindowsRecycleBinIo;
 pub use store_app_inventory::*;
 pub use store_app_operations::*;
 

@@ -73,6 +73,22 @@ impl wcleaner_browser::FirefoxExtensionRemovalDelegate
     }
 }
 
+fn recoverable_removal_context<'a>(
+    vault: &'a std::path::Path,
+    operation_id: &'a str,
+    now_epoch_seconds: u64,
+    security_io: &'a wcleaner_windows::WindowsSecurityMetadataIo,
+) -> wcleaner_backup::RecoverableRemovalContext<'a> {
+    wcleaner_backup::RecoverableRemovalContext {
+        vault,
+        operation_id,
+        now_epoch_seconds,
+        disk_space_probe: &WorkerDiskSpaceProbe,
+        security_io: Some(security_io),
+        recycle_bin: Some(&wcleaner_windows::WindowsRecycleBinIo),
+    }
+}
+
 static BACKUP_VAULT_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 fn backup_vault_path() -> std::path::PathBuf {
@@ -458,16 +474,22 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 }))
             } else {
                 let target = file_target_for_path(path);
-                wcleaner_backup::quarantine_path_with_security(
+                wcleaner_backup::remove_recoverably(
                     std::path::Path::new(path),
-                    &vault,
-                    operation_id,
                     &target,
-                    request.now_epoch_seconds,
-                    &WorkerDiskSpaceProbe,
-                    Some(&security_io),
+                    recoverable_removal_context(
+                        &vault,
+                        operation_id,
+                        request.now_epoch_seconds,
+                        &security_io,
+                    ),
                 )
-                .map(|manifest| serde_json::json!({"file_backup": manifest}))
+                .map(|removal| match removal {
+                    wcleaner_backup::RecoverableRemoval::Vault { manifest } => {
+                        serde_json::json!({"file_backup": manifest})
+                    }
+                    recycled => serde_json::json!({"recycle_bin": recycled}),
+                })
                 .map_err(|error| error.to_string())
             }
         }
@@ -776,20 +798,27 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                                 }
                             }))
                         } else {
-                            wcleaner_backup::quarantine_path_with_security(
+                            wcleaner_backup::remove_recoverably(
                                 std::path::Path::new(path),
-                                &vault,
-                                operation_id,
                                 target,
-                                request.now_epoch_seconds,
-                                &WorkerDiskSpaceProbe,
-                                Some(&security_io),
+                                recoverable_removal_context(
+                                    &vault,
+                                    operation_id,
+                                    request.now_epoch_seconds,
+                                    &security_io,
+                                ),
                             )
-                            .map(|manifest| {
-                                serde_json::json!({
+                            .map(|removal| match removal {
+                                wcleaner_backup::RecoverableRemoval::Vault { manifest } => {
+                                    serde_json::json!({
+                                        "target": target,
+                                        "file_backup_id": manifest.backup_id
+                                    })
+                                }
+                                recycled => serde_json::json!({
                                     "target": target,
-                                    "file_backup_id": manifest.backup_id
-                                })
+                                    "recycle_bin": recycled
+                                }),
                             })
                             .map_err(|error| error.to_string())
                         }
