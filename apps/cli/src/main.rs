@@ -9656,7 +9656,12 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "install_location": entry.install_location,
                 })),
                 "ambiguous_candidates": matches.len().saturating_sub(1),
-                "resolution_state": if best.is_some() { "matched" } else { "unresolved" },
+                "resolution_state": if matches.len() > 1 { "ambiguous" } else if best.is_some() { "matched" } else { "unresolved" },
+                "candidates": matches.iter().map(|entry| serde_json::json!({
+                    "stable_id": entry.stable_id,
+                    "display_name": entry.display_name,
+                    "install_location": entry.install_location,
+                })).collect::<Vec<_>>(),
                 "note": "identity derives only from the resolved target path; shortcut display names are never used for matching",
             }))?;
         }
@@ -9690,7 +9695,12 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "install_location": entry.install_location,
                 })),
                 "ambiguous_candidates": matches.len().saturating_sub(1),
-                "resolution_state": if best.is_some() { "matched" } else { "unresolved" },
+                "resolution_state": if matches.len() > 1 { "ambiguous" } else if best.is_some() { "matched" } else { "unresolved" },
+                "candidates": matches.iter().map(|entry| serde_json::json!({
+                    "stable_id": entry.stable_id,
+                    "display_name": entry.display_name,
+                    "install_location": entry.install_location,
+                })).collect::<Vec<_>>(),
             }))?;
         }
         Command::Hunter {
