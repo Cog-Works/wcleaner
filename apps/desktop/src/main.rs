@@ -3237,9 +3237,9 @@ fn settings_view(
                 .py(4.)
                 .child(
                     text(if compact {
-                        tr(&language, "picker.compact-label")
+                        tr(language, "picker.compact-label")
                     } else {
-                        tr(&language, "picker.normal-label")
+                        tr(language, "picker.normal-label")
                     })
                     .text_size(scaled_font(11.)),
                 )
