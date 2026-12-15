@@ -1,4 +1,5 @@
 pub mod resources;
+pub mod restore_point;
 pub mod settings;
 pub mod update;
 pub mod windows_tools;

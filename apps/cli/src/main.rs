@@ -2412,7 +2412,10 @@ enum UninstallCommand {
         approve: bool,
         #[arg(long)]
         approve_automatic_cleanup: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Continue without verified new restore-point protection after reviewing the risk"
+        )]
         allow_restore_point_unavailable: bool,
         #[arg(long, value_enum, default_value_t = ScanLevel::Moderate)]
         intensity: ScanLevel,
@@ -2446,7 +2449,10 @@ enum UninstallCommand {
         prefer_quiet: bool,
         #[arg(long)]
         interactive_fallback: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Continue without verified new restore-point protection after reviewing the risk"
+        )]
         allow_restore_point_unavailable: bool,
     },
     PlanVendorBatch {
@@ -2543,7 +2549,10 @@ enum HunterCommand {
         approve: bool,
         #[arg(long)]
         forced_msi: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Continue without verified new restore-point protection after reviewing the risk"
+        )]
         allow_restore_point_unavailable: bool,
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
@@ -3907,6 +3916,18 @@ fn target_invalid(message: impl Into<String>) -> anyhow::Error {
 
 fn blocked_by_state(message: impl Into<String>) -> anyhow::Error {
     cli_exit_error(EXIT_BLOCKED_BY_STATE, message)
+}
+
+fn restore_point_execution_error(error: wcleaner_engine::EngineError) -> anyhow::Error {
+    match error {
+        wcleaner_engine::EngineError::RestorePointUnavailable(_) => blocked_by_state(format!(
+            "{error}; explicit fallback requires --allow-restore-point-unavailable after reviewing the risk"
+        )),
+        wcleaner_engine::EngineError::RestorePointBoundary(_) => {
+            blocked_by_state(error.to_string())
+        }
+        other => anyhow::Error::new(other),
+    }
 }
 
 fn operation_cancelled(message: impl Into<String>) -> anyhow::Error {
@@ -7166,51 +7187,35 @@ fn execute_vendor_uninstall_batch(
         expires_epoch_seconds: now + 300,
     };
     let mut executor = connect_elevated_executor(&plan, &approval, now)?;
-    let restore_point = match executor.create_restore_point() {
-        Ok(receipt) => receipt,
-        Err(error) if allow_restore_point_unavailable => serde_json::json!({
-            "status": "unavailable",
-            "error": error,
-            "protection_created": false,
-        }),
-        Err(error) => {
-            return Err(blocked_by_state(format!(
-                "restore point preflight failed; uninstall was not started: {error}"
-            )));
-        }
-    };
     let mut store = wcleaner_storage::Store::open(database)?;
     let cancellation = cli_cancellation_token()?;
-    let report = if forced_msi {
-        wcleaner_engine::execute_forced_msi_uninstall_stage(
-            &mut store,
-            &plan,
-            &approval,
-            &mut executor,
-            &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
-            now,
-        )?
+    let mode = if forced_msi {
+        wcleaner_engine::VendorUninstallMode::ForcedMsi
+    } else if prefer_quiet {
+        wcleaner_engine::VendorUninstallMode::PreferQuiet
     } else {
-        if prefer_quiet {
-            wcleaner_engine::execute_vendor_uninstall_stage_preferring_quiet(
-                &mut store,
-                &plan,
-                &approval,
-                &mut executor,
-                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
-                now,
-            )?
-        } else {
-            wcleaner_engine::execute_vendor_uninstall_stage(
-                &mut store,
-                &plan,
-                &approval,
-                &mut executor,
-                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
-                now,
-            )?
-        }
+        wcleaner_engine::VendorUninstallMode::Interactive
     };
+    let restore_point_policy = if allow_restore_point_unavailable {
+        wcleaner_engine::RestorePointFallbackPolicy::AllowUnavailableExplicitly
+    } else {
+        wcleaner_engine::RestorePointFallbackPolicy::RequireVerifiedNew
+    };
+    let execution = wcleaner_engine::execute_vendor_uninstall_with_restore_preflight(
+        &mut store,
+        &plan,
+        &approval,
+        &mut executor,
+        &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+        now,
+        wcleaner_engine::VendorUninstallExecutionOptions {
+            mode,
+            restore_point_fallback: restore_point_policy,
+        },
+    )
+    .map_err(restore_point_execution_error)?;
+    let restore_point = execution.restore_point;
+    let report = execution.vendor;
     let mut fallback_output = serde_json::Value::Null;
     if prefer_quiet
         && interactive_fallback
@@ -8277,29 +8282,29 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             };
             let mut vendor_executor =
                 connect_elevated_executor(&vendor_plan, &vendor_approval, now)?;
-            let restore_point = match vendor_executor.create_restore_point() {
-                Ok(receipt) => receipt,
-                Err(error) if allow_restore_point_unavailable => serde_json::json!({
-                    "status": "unavailable",
-                    "error": error,
-                    "protection_created": false,
-                }),
-                Err(error) => {
-                    return Err(blocked_by_state(format!(
-                        "restore point preflight failed; uninstall was not started: {error}"
-                    )));
-                }
-            };
             let mut store = wcleaner_storage::Store::open(&database)?;
             let cancellation = cli_cancellation_token()?;
-            let vendor_report = wcleaner_engine::execute_vendor_uninstall_stage(
-                &mut store,
-                &vendor_plan,
-                &vendor_approval,
-                &mut vendor_executor,
-                &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
-                now,
-            )?;
+            let restore_point_policy = if allow_restore_point_unavailable {
+                wcleaner_engine::RestorePointFallbackPolicy::AllowUnavailableExplicitly
+            } else {
+                wcleaner_engine::RestorePointFallbackPolicy::RequireVerifiedNew
+            };
+            let vendor_execution =
+                wcleaner_engine::execute_vendor_uninstall_with_restore_preflight(
+                    &mut store,
+                    &vendor_plan,
+                    &vendor_approval,
+                    &mut vendor_executor,
+                    &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                    now,
+                    wcleaner_engine::VendorUninstallExecutionOptions {
+                        mode: wcleaner_engine::VendorUninstallMode::Interactive,
+                        restore_point_fallback: restore_point_policy,
+                    },
+                )
+                .map_err(restore_point_execution_error)?;
+            let restore_point = vendor_execution.restore_point;
+            let vendor_report = vendor_execution.vendor;
             if vendor_report.failed_items > 0
                 || vendor_report.cancelled
                 || vendor_report.pending_restart
@@ -8307,6 +8312,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
+                        "restore_point": restore_point.clone(),
                         "vendor": vendor_report,
                         "cleanup": serde_json::Value::Null,
                         "cleanup_skipped": true,
@@ -8344,6 +8350,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
+                        "restore_point": restore_point.clone(),
                         "vendor": vendor_report,
                         "cleanup": serde_json::Value::Null,
                         "cleanup_skipped": true,

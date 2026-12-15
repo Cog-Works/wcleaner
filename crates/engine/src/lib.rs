@@ -19,6 +19,10 @@ pub enum EngineError {
     MissingOperation(String),
     #[error("operation cannot resume from state: {0}")]
     InvalidResumeState(String),
+    #[error("restore point preflight failed; uninstall was not started: {0}")]
+    RestorePointUnavailable(String),
+    #[error("restore point worker boundary failed; uninstall was not started: {0}")]
+    RestorePointBoundary(String),
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -170,11 +174,7 @@ impl ElevatedItemExecutor {
             .session
             .send_request(&request)
             .map_err(|error| error.to_string())?;
-        if response.get("status").and_then(serde_json::Value::as_str) == Some("completed") {
-            Ok(response)
-        } else {
-            Err(format!("restore point creation failed: {response}"))
-        }
+        Ok(response)
     }
 
     pub fn launch_windows_tool(
@@ -327,10 +327,332 @@ impl VendorUninstallExecutor for ElevatedItemExecutor {
     }
 }
 
+pub trait RestorePointExecutor {
+    fn create_restore_point(&mut self) -> Result<serde_json::Value, String>;
+}
+
+impl RestorePointExecutor for ElevatedItemExecutor {
+    fn create_restore_point(&mut self) -> Result<serde_json::Value, String> {
+        ElevatedItemExecutor::create_restore_point(self)
+    }
+}
+
+pub trait VendorRestorePointExecutor: VendorUninstallExecutor + RestorePointExecutor {}
+
+impl<T> VendorRestorePointExecutor for T where T: VendorUninstallExecutor + RestorePointExecutor {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct VendorStageMode {
-    forced_msi: bool,
-    prefer_quiet: bool,
+pub enum RestorePointFallbackPolicy {
+    RequireVerifiedNew,
+    AllowUnavailableExplicitly,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VendorUninstallExecutionOptions {
+    pub mode: VendorUninstallMode,
+    pub restore_point_fallback: RestorePointFallbackPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VendorStageOptions {
+    mode: VendorUninstallMode,
+    record_operation: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestorePointPreflightOutcome {
+    pub protection_created: bool,
+    pub boundary_failure: bool,
+    pub detail: String,
+    pub output: serde_json::Value,
+}
+
+fn restore_point_report_value(response: &serde_json::Value) -> Option<&serde_json::Value> {
+    response
+        .get("result")
+        .and_then(|result| result.get("restore_point"))
+        .or_else(|| response.get("restore_point"))
+}
+
+/// Evaluate the typed worker response without treating an API request as proof
+/// of protection. Only a report whose independent enumeration classified the
+/// sequence as `verified_new` creates protection. Reused and unverifiable
+/// sequences are recoverable preflight failures; malformed or rejected worker
+/// responses are boundary failures and must not be papered over by fallback.
+pub fn evaluate_restore_point_response(
+    response: &serde_json::Value,
+) -> RestorePointPreflightOutcome {
+    match response.get("status").and_then(serde_json::Value::as_str) {
+        Some("completed") => {
+            let Some(report_value) = restore_point_report_value(response) else {
+                return RestorePointPreflightOutcome {
+                    protection_created: false,
+                    boundary_failure: true,
+                    detail: "worker completed without a restore-point report".into(),
+                    output: response.clone(),
+                };
+            };
+            let report = serde_json::from_value::<
+                wcleaner_core::restore_point::RestorePointCreationReport,
+            >(report_value.clone());
+            let Ok(report) = report else {
+                return RestorePointPreflightOutcome {
+                    protection_created: false,
+                    boundary_failure: true,
+                    detail: "worker returned a malformed restore-point report".into(),
+                    output: response.clone(),
+                };
+            };
+            let status = report.status;
+            let expects_new_protection =
+                status == wcleaner_core::restore_point::RestorePointRequestStatus::VerifiedNew;
+            let booleans_consistent = report.protection_created == expects_new_protection
+                && report.verified_enumerated == report.protection_created
+                && report.enumeration_attempts > 0;
+            let evidence_consistent = match status {
+                wcleaner_core::restore_point::RestorePointRequestStatus::VerifiedNew => {
+                    report.sequence_existed_before == Some(false)
+                        && report.exact_match_after
+                        && report.matched_description
+                        && report.matched_restore_point_type
+                        && report.matched_event_type
+                }
+                wcleaner_core::restore_point::RestorePointRequestStatus::ReusedExisting => {
+                    report.sequence_existed_before == Some(true)
+                }
+                wcleaner_core::restore_point::RestorePointRequestStatus::RequestedUnverified => {
+                    true
+                }
+            };
+            if !booleans_consistent || !evidence_consistent {
+                return RestorePointPreflightOutcome {
+                    protection_created: false,
+                    boundary_failure: true,
+                    detail: "worker restore-point report is internally inconsistent".into(),
+                    output: report_value.clone(),
+                };
+            }
+            if expects_new_protection {
+                RestorePointPreflightOutcome {
+                    protection_created: true,
+                    boundary_failure: false,
+                    detail: format!(
+                        "verified new restore point sequence {}",
+                        report.sequence_number
+                    ),
+                    output: report_value.clone(),
+                }
+            } else {
+                let detail = match status {
+                    wcleaner_core::restore_point::RestorePointRequestStatus::ReusedExisting => {
+                        format!(
+                            "Windows reused existing restore point sequence {} instead of creating a new one",
+                            report.sequence_number
+                        )
+                    }
+                    wcleaner_core::restore_point::RestorePointRequestStatus::RequestedUnverified => {
+                        format!(
+                            "restore point sequence {} was requested but could not be verified as a new enumerated restore point",
+                            report.sequence_number
+                        )
+                    }
+                    wcleaner_core::restore_point::RestorePointRequestStatus::VerifiedNew => {
+                        unreachable!("verified reports are handled above")
+                    }
+                };
+                RestorePointPreflightOutcome {
+                    protection_created: false,
+                    boundary_failure: false,
+                    detail,
+                    output: report_value.clone(),
+                }
+            }
+        }
+        Some("failed") => {
+            let detail = response
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("restore point creation failed without worker detail");
+            RestorePointPreflightOutcome {
+                protection_created: false,
+                boundary_failure: false,
+                detail: detail.into(),
+                output: serde_json::json!({
+                    "status": "unavailable",
+                    "protection_created": false,
+                    "verified_enumerated": false,
+                    "detail": detail,
+                    "worker_response": response,
+                }),
+            }
+        }
+        Some("rejected") => {
+            let detail = response
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("worker rejected restore point creation");
+            RestorePointPreflightOutcome {
+                protection_created: false,
+                boundary_failure: true,
+                detail: detail.into(),
+                output: response.clone(),
+            }
+        }
+        _ => RestorePointPreflightOutcome {
+            protection_created: false,
+            boundary_failure: true,
+            detail: "worker returned an unknown restore-point response status".into(),
+            output: response.clone(),
+        },
+    }
+}
+
+fn restore_point_output_with_fallback(
+    outcome: &RestorePointPreflightOutcome,
+    explicit_fallback: bool,
+) -> serde_json::Value {
+    let mut output = outcome.output.clone();
+    if let Some(object) = output.as_object_mut() {
+        object.insert(
+            "explicit_fallback".into(),
+            serde_json::json!(explicit_fallback),
+        );
+    }
+    output
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VendorUninstallWithRestorePointReport {
+    pub restore_point: serde_json::Value,
+    pub vendor: ExecutionReport,
+}
+
+/// Run restore-point preflight and the journaled vendor uninstall stage as one
+/// fail-closed workflow. Transport/contract failures are never eligible for
+/// fallback. Only an executed preflight that honestly reports disabled,
+/// failed, reused, or unverified protection may continue when the interactive
+/// caller explicitly supplied the fallback policy.
+pub fn execute_vendor_uninstall_with_restore_preflight(
+    store: &mut Store,
+    plan: &OperationPlan,
+    approval: &Approval,
+    executor: &mut dyn VendorRestorePointExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+    options: VendorUninstallExecutionOptions,
+) -> Result<VendorUninstallWithRestorePointReport, EngineError> {
+    approval
+        .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
+        .map_err(EngineError::Approval)?;
+    // The preflight is part of the approved execution attempt. Recording the
+    // plan before the external worker call preserves crash/recovery evidence;
+    // a refusal below transitions the operation to failed without mutating any
+    // install entry.
+    store.record_operation(plan, OperationState::Running, now_epoch_seconds)?;
+    let response = match executor.create_restore_point() {
+        Ok(response) => response,
+        Err(error) => {
+            let evidence = serde_json::json!({
+                "stage": "restore_point_preflight",
+                "protection_created": false,
+                "boundary_failure": true,
+                "explicit_fallback": false,
+                "detail": error,
+                "mutation_started": false,
+            });
+            store.record_operation_evidence(
+                &plan.id,
+                "restore_point_preflight",
+                &evidence,
+                now_epoch_seconds + 1,
+            )?;
+            store.update_operation_state(
+                &plan.id,
+                OperationState::Failed,
+                &evidence,
+                now_epoch_seconds + 2,
+            )?;
+            return Err(EngineError::RestorePointBoundary(
+                evidence["detail"]
+                    .as_str()
+                    .unwrap_or("restore point boundary failed")
+                    .into(),
+            ));
+        }
+    };
+    let preflight = evaluate_restore_point_response(&response);
+    let explicit_fallback = !preflight.protection_created
+        && !preflight.boundary_failure
+        && options.restore_point_fallback == RestorePointFallbackPolicy::AllowUnavailableExplicitly;
+    let restore_point = restore_point_output_with_fallback(&preflight, explicit_fallback);
+    let evidence = serde_json::json!({
+        "stage": "restore_point_preflight",
+        "detail": preflight.detail,
+        "protection_created": preflight.protection_created,
+        "boundary_failure": preflight.boundary_failure,
+        "explicit_fallback": explicit_fallback,
+        "mutation_started": false,
+        "report": restore_point,
+    });
+    store.record_operation_evidence(
+        &plan.id,
+        "restore_point_preflight",
+        &evidence,
+        now_epoch_seconds + 1,
+    )?;
+    if preflight.boundary_failure {
+        store.update_operation_state(
+            &plan.id,
+            OperationState::Failed,
+            &evidence,
+            now_epoch_seconds + 2,
+        )?;
+        return Err(EngineError::RestorePointBoundary(preflight.detail));
+    }
+    if !preflight.protection_created
+        && options.restore_point_fallback == RestorePointFallbackPolicy::RequireVerifiedNew
+    {
+        store.update_operation_state(
+            &plan.id,
+            OperationState::Failed,
+            &evidence,
+            now_epoch_seconds + 2,
+        )?;
+        return Err(EngineError::RestorePointUnavailable(preflight.detail));
+    }
+    let vendor = execute_vendor_uninstall_stage_with_mode(
+        store,
+        plan,
+        approval,
+        executor,
+        should_cancel,
+        now_epoch_seconds,
+        VendorStageOptions {
+            mode: options.mode,
+            record_operation: false,
+        },
+    )?;
+    Ok(VendorUninstallWithRestorePointReport {
+        restore_point,
+        vendor,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VendorUninstallMode {
+    Interactive,
+    PreferQuiet,
+    ForcedMsi,
+}
+
+impl VendorUninstallMode {
+    fn forced_msi(self) -> bool {
+        self == Self::ForcedMsi
+    }
+
+    fn prefer_quiet(self) -> bool {
+        self == Self::PreferQuiet
+    }
 }
 
 pub fn execute_vendor_uninstall_stage(
@@ -348,9 +670,9 @@ pub fn execute_vendor_uninstall_stage(
         executor,
         should_cancel,
         now_epoch_seconds,
-        VendorStageMode {
-            forced_msi: false,
-            prefer_quiet: false,
+        VendorStageOptions {
+            mode: VendorUninstallMode::Interactive,
+            record_operation: true,
         },
     )
 }
@@ -370,9 +692,9 @@ pub fn execute_vendor_uninstall_stage_preferring_quiet(
         executor,
         should_cancel,
         now_epoch_seconds,
-        VendorStageMode {
-            forced_msi: false,
-            prefer_quiet: true,
+        VendorStageOptions {
+            mode: VendorUninstallMode::PreferQuiet,
+            record_operation: true,
         },
     )
 }
@@ -392,9 +714,9 @@ pub fn execute_forced_msi_uninstall_stage(
         executor,
         should_cancel,
         now_epoch_seconds,
-        VendorStageMode {
-            forced_msi: true,
-            prefer_quiet: false,
+        VendorStageOptions {
+            mode: VendorUninstallMode::ForcedMsi,
+            record_operation: true,
         },
     )
 }
@@ -406,7 +728,7 @@ fn execute_vendor_uninstall_stage_with_mode(
     executor: &mut dyn VendorUninstallExecutor,
     should_cancel: &mut dyn FnMut() -> bool,
     now_epoch_seconds: u64,
-    mode: VendorStageMode,
+    stage_options: VendorStageOptions,
 ) -> Result<ExecutionReport, EngineError> {
     approval
         .validate(plan, &plan.requested_by_sid, now_epoch_seconds)
@@ -421,7 +743,9 @@ fn execute_vendor_uninstall_stage_with_mode(
             "vendor uninstall stage requires only install entry targets".into(),
         ));
     }
-    store.record_operation(plan, OperationState::Running, now_epoch_seconds)?;
+    if stage_options.record_operation {
+        store.record_operation(plan, OperationState::Running, now_epoch_seconds)?;
+    }
     let mut report = ExecutionReport {
         operation_id: plan.id.clone(),
         completed_items: 0,
@@ -444,7 +768,7 @@ fn execute_vendor_uninstall_stage_with_mode(
             &plan.id,
             target,
             OperationItemState::InProgress,
-            &serde_json::json!({"stage":"vendor_uninstall","forced_msi":mode.forced_msi,"prefer_quiet":mode.prefer_quiet}),
+            &serde_json::json!({"stage":"vendor_uninstall","forced_msi":stage_options.mode.forced_msi(),"prefer_quiet":stage_options.mode.prefer_quiet()}),
             now_epoch_seconds + 1,
         )?;
         let CleanupTarget::InstallEntry { stable_id, .. } = target else {
@@ -452,9 +776,9 @@ fn execute_vendor_uninstall_stage_with_mode(
                 "vendor uninstall target changed shape after validation".into(),
             ));
         };
-        let execution = if mode.forced_msi {
+        let execution = if stage_options.mode.forced_msi() {
             executor.run_forced_msi_uninstaller(stable_id)
-        } else if mode.prefer_quiet {
+        } else if stage_options.mode.prefer_quiet() {
             executor.run_vendor_uninstaller_preferring_quiet(stable_id)
         } else {
             executor.run_vendor_uninstaller(stable_id)
@@ -1024,6 +1348,39 @@ fn run_plan_items(
     Ok(report)
 }
 
+fn restore_point_preflight_permits_vendor_resume(
+    store: &Store,
+    operation_id: &str,
+) -> Result<Option<bool>, EngineError> {
+    let entries = store.operation_journal_entries(operation_id)?;
+    let Some(entry) = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.transition == "evidence:restore_point_preflight")
+    else {
+        return Ok(None);
+    };
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&entry.payload_json) else {
+        return Ok(Some(false));
+    };
+    let (Some(protection_created), Some(explicit_fallback), Some(boundary_failure)) = (
+        payload
+            .get("protection_created")
+            .and_then(serde_json::Value::as_bool),
+        payload
+            .get("explicit_fallback")
+            .and_then(serde_json::Value::as_bool),
+        payload
+            .get("boundary_failure")
+            .and_then(serde_json::Value::as_bool),
+    ) else {
+        return Ok(Some(false));
+    };
+    Ok(Some(
+        (protection_created || explicit_fallback) && !boundary_failure,
+    ))
+}
+
 pub fn resume_vendor_uninstall_operation(
     store: &mut Store,
     operation_id: &str,
@@ -1063,6 +1420,20 @@ pub fn resume_vendor_uninstall_operation(
     {
         return Err(EngineError::InvalidResumeState(
             "vendor uninstall outcome is unknown or failed; manual review required".into(),
+        ));
+    }
+    let preflight_permits_resume =
+        restore_point_preflight_permits_vendor_resume(store, operation_id)?;
+    if preflight_permits_resume == Some(false) {
+        return Err(EngineError::InvalidResumeState(
+            "restore point preflight did not permit vendor uninstall; start a new operation".into(),
+        ));
+    }
+    if preflight_permits_resume.is_none()
+        && operation_items.iter().all(|item| item.state == "pending")
+    {
+        return Err(EngineError::InvalidResumeState(
+            "operation was interrupted before restore point preflight evidence; start a new operation".into(),
         ));
     }
     let mut forced_votes = operation_items
