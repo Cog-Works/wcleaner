@@ -2812,6 +2812,11 @@ fn shortcut_creation_roundtrips_in_tempdir_and_rejects_overwrite() {
     .unwrap();
     assert!(link.is_file());
     assert!(std::fs::metadata(&link).unwrap().len() > 0);
+    let resolved = std::path::PathBuf::from(resolve_shortcut_target(&link).unwrap());
+    assert_eq!(
+        std::fs::canonicalize(resolved).unwrap(),
+        std::fs::canonicalize(&target).unwrap()
+    );
     let overwrite = create_shortcut_link(
         &link.display().to_string(),
         &target.display().to_string(),
