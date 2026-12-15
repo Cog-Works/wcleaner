@@ -784,8 +784,8 @@ enum BackupCommand {
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
-    /// Read-only operation rollback plan. Repeat --backup-id to review a subset;
-    /// omit it to review all incomplete recoverable backups for the operation.
+    /// Read-only operation rollback plan. Repeat --backup-id or --item-key to
+    /// review a subset; omit both to review all incomplete recoverable backups.
     RollbackPlan {
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -12130,6 +12130,13 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
         Command::Backup {
             command: BackupCommand::StorageInfo { vault },
         } => {
+            let vault_source = if vault.is_some() {
+                "cli_argument"
+            } else if std::env::var_os("WCLEANER_BACKUP_VAULT").is_some() {
+                "environment_override"
+            } else {
+                "fixed_programdata_default"
+            };
             let vault = resolve_backup_vault(vault)?;
             let files = wcleaner_backup::list_file_backups(&vault)?;
             let (file_copies, corrupt_file_copies) =
@@ -12161,7 +12168,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "corrupt_registry_hive_backup_count": hives.corrupt_backup_ids.len(),
                     "vault_file_bytes": vault_bytes,
                     "configuration_environment_variable": "WCLEANER_BACKUP_VAULT",
-                    "vault_source": if std::env::var_os("WCLEANER_BACKUP_VAULT").is_some() { "environment_override" } else { "fixed_programdata_default" },
+                    "vault_source": vault_source,
                     "storage_settings": {
                         "file_backups": "verified_vault_backup_is_the_default_for_recoverable_cleanup",
                         "recycle_bin_fallback": "best_effort_only_when_vault_cannot_preserve_metadata",
@@ -12251,7 +12258,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         "Use `backup rollback-plan --operation-id <id>` for read-only leftover rollback review after cleanup finishes or before deciding against resume.",
                         "Use `recover resume --operation-id <id> --approve` only after reviewing the plan and machine state.",
                         "Use `backup verify-hives --backup-id <id>` before offline WinRE hive recovery; see docs/registry-backup.md.",
-                        "Backups referenced by unfinished operations are protected from manual and age-based purge.",
+                        "Backups referenced by unfinished operations or unresolved rollback recovery are protected from manual and age-based purge.",
                         "Restoring leftover backups does not reinstall or undo a vendor uninstaller."
                     ],
                     "read_only": true,

@@ -1565,6 +1565,7 @@ fn execute_backup_rollback(row: BackupRow, operation_remainder: bool) -> Result<
                 .join("WCleaner")
                 .join("BackupVault")
         });
+    wcleaner_backup::validate_backup_vault_path(&vault).map_err(|error| error.to_string())?;
     let database = desktop_history_database();
     if !database.is_file() {
         return Err(format!(

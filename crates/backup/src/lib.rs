@@ -2154,6 +2154,7 @@ mod tests {
                 .set_modified(modified),
         )
         .unwrap();
+        #[cfg(windows)]
         let original_created = std::fs::metadata(&source).unwrap().created().unwrap();
         let manifest = quarantine_path(
             &source,
@@ -2176,12 +2177,15 @@ mod tests {
             .or_else(|_| modified.duration_since(restored))
             .unwrap();
         assert!(delta < std::time::Duration::from_millis(1));
-        let restored_created = restored_metadata.created().unwrap();
-        let created_delta = restored_created
-            .duration_since(original_created)
-            .or_else(|_| original_created.duration_since(restored_created))
-            .unwrap();
-        assert!(created_delta < std::time::Duration::from_millis(1));
+        #[cfg(windows)]
+        {
+            let restored_created = restored_metadata.created().unwrap();
+            let created_delta = restored_created
+                .duration_since(original_created)
+                .or_else(|_| original_created.duration_since(restored_created))
+                .unwrap();
+            assert!(created_delta < std::time::Duration::from_millis(1));
+        }
     }
 
     #[cfg(windows)]

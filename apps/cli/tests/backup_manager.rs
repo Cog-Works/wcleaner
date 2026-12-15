@@ -305,6 +305,7 @@ fn cli_rollback_restores_subset_then_remainder_in_new_processes_and_reports_conf
         "--vault".into(),
         vault.display().to_string(),
     ]);
+    assert_eq!(storage["vault_source"].as_str(), Some("cli_argument"));
     assert_eq!(
         storage["storage_settings"]["active_recovery_sets_survive_expiry"].as_bool(),
         Some(true)

@@ -588,7 +588,8 @@ fn e2e_selective_registry_subset_then_remainder_reports_reinstall_conflicts() {
     );
     assert!(initial.vendor_changes.is_empty());
 
-    let wrong_account = SyntheticRegistry::with_account("fixture-machine", r"FIXTURE\other-user");
+    let mut wrong_account =
+        SyntheticRegistry::with_account("fixture-machine", r"FIXTURE\other-user");
     let denied =
         inspect_operation_rollback(&preview_store, &vault, operation_id, None, &wrong_account)
             .unwrap();
@@ -606,6 +607,39 @@ fn e2e_selective_registry_subset_then_remainder_reports_reinstall_conflicts() {
             .is_some_and(|detail| detail.contains("not current account"))
     );
     drop(preview_store);
+
+    {
+        let mut store = Store::open(&database).unwrap();
+        let denied_report = execute_operation_rollback(
+            &mut store,
+            &vault,
+            operation_id,
+            None,
+            None,
+            &mut wrong_account,
+            90,
+        )
+        .unwrap();
+        assert!(denied_report.restored_backup_ids.is_empty());
+        assert_eq!(denied_report.skipped_unavailable_backup_ids.len(), 2);
+        assert!(
+            denied_report
+                .skipped_unavailable_backup_ids
+                .iter()
+                .all(|backup_id| backup_ids.contains(backup_id))
+        );
+        assert_eq!(denied_report.journal_evidence_written, 2);
+        assert!(!denied_report.rollback_complete);
+    }
+    let readonly = ReadOnlyStore::open_existing(&database).unwrap();
+    let active_ids = active_recovery_backup_ids(&readonly).unwrap();
+    assert!(
+        backup_ids
+            .iter()
+            .all(|backup_id| active_ids.contains(backup_id)),
+        "unavailable rollback attempts must remain protected for later review or retry"
+    );
+    drop(readonly);
 
     {
         let mut store = Store::open(&database).unwrap();
@@ -758,7 +792,7 @@ fn e2e_active_recovery_backup_survives_age_purge_until_operation_finishes() {
             .record_operation_evidence(
                 "op-active-retention",
                 "retention-fixture",
-                &serde_json::json!({"file_backup_id": copy.backup_id}),
+                &serde_json::json!({"file_backup_ids": [copy.backup_id]}),
                 20,
             )
             .unwrap();
@@ -791,6 +825,13 @@ fn e2e_active_recovery_backup_survives_age_purge_until_operation_finishes() {
             store = Store::open(&database).unwrap();
         }
     }
+
+    let copy_preview = rollback_preview(&database, &vault, "op-active-retention");
+    assert_eq!(
+        copy_preview.file_copy_backup_ids_excluded,
+        vec![copy.backup_id.clone()]
+    );
+    assert!(copy_preview.missing_backup_ids.is_empty());
 
     let readonly = ReadOnlyStore::open_existing(&database).unwrap();
     let active_ids = active_recovery_backup_ids(&readonly).unwrap();
@@ -1023,6 +1064,24 @@ fn e2e_exact_recreated_file_is_audit_completed_without_payload_restore() {
     );
     fs::write(&file, "exact original").unwrap();
 
+    let mut store = Store::open(&database).unwrap();
+    store
+        .record_operation_evidence(
+            operation_id,
+            "backup-rollback",
+            &serde_json::json!({
+                "format_version": 1,
+                "event": "started",
+                "operation_id": operation_id,
+                "backup_id": manifests[0].backup_id,
+                "backup_kind": "file",
+                "detail": null,
+                "created_epoch_seconds": 90
+            }),
+            90,
+        )
+        .unwrap();
+    drop(store);
     let mut store = Store::open(&database).unwrap();
     let report = execute_operation_rollback(
         &mut store,

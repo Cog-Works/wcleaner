@@ -216,10 +216,17 @@ pub fn collect_backup_id_strings(value: &serde_json::Value, ids: &mut BTreeSet<S
     match value {
         serde_json::Value::Object(map) => {
             for (key, child) in map {
-                if key.contains("backup_id")
-                    && let Some(id) = child.as_str()
-                {
-                    ids.insert(id.to_string());
+                if key.contains("backup_id") {
+                    if let Some(id) = child.as_str() {
+                        ids.insert(id.to_string());
+                    } else if let Some(children) = child.as_array() {
+                        ids.extend(
+                            children
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_string),
+                        );
+                    }
                 }
                 collect_backup_id_strings(child, ids);
             }
@@ -785,6 +792,11 @@ fn referenced_backup_ids(data: &OperationData) -> BTreeSet<String> {
     {
         collect_backup_id_strings(&plan, &mut ids);
     }
+    for entry in &data.journal {
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&entry.payload_json) {
+            collect_backup_id_strings(&payload, &mut ids);
+        }
+    }
     ids
 }
 
@@ -1247,6 +1259,17 @@ pub fn execute_operation_rollback(
                 });
             }
             RollbackAssessmentStatus::Unavailable => {
+                write_rollback_evidence(
+                    store,
+                    operation_id,
+                    &backup,
+                    RollbackEvent::Failed,
+                    Some(backup.detail.clone().unwrap_or_else(|| {
+                        "current state is unavailable; rollback was not attempted".into()
+                    })),
+                    now_epoch_seconds,
+                )?;
+                journal_evidence_written += 1;
                 skipped_unavailable_backup_ids.push(backup.backup_id.clone());
             }
             RollbackAssessmentStatus::Pending => {
