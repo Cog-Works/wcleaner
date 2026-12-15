@@ -1598,6 +1598,9 @@ fn desktop_module_from_id(id: &str) -> DesktopModule {
         "trace-logs" => DesktopModule::TraceLogs,
         "windows-tools" => DesktopModule::Tools,
         "history" => DesktopModule::OperationHistory,
+        // Not a valid persisted start module (the schema excludes it) but the
+        // validation-hook override uses it to open the settings surface.
+        "settings" => DesktopModule::Settings,
         _ => DesktopModule::Programs,
     }
 }
@@ -1645,9 +1648,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let palette = palette_for(ui_settings.theme);
             let theme_signal = cx.ui.signal(ui_settings.theme);
             let language: Rc<str> = Rc::from(ui_settings.language.as_str());
-            let module = cx
-                .ui
-                .signal(desktop_module_from_id(&ui_settings.start_module));
+            // Validation hook: WCDESKTOP_START_MODULE overrides the start
+            // module so harnesses can open surfaces that have no keyboard
+            // shortcut (settings is beyond the ctrl+digit range).
+            let start_module_override = std::env::var("WCDESKTOP_START_MODULE").ok();
+            let initial_module = match start_module_override.as_deref() {
+                Some(id) => desktop_module_from_id(id),
+                None => desktop_module_from_id(&ui_settings.start_module),
+            };
+            let module = cx.ui.signal(initial_module);
 
             let query = cx.ui.signal(String::new());
 
@@ -2116,6 +2125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_settings_status.clone(),
                                         &settings_status_text,
                                         theme_signal.clone(),
+                                        &language,
                                     ),
                                 ),
                             }
@@ -2692,6 +2702,7 @@ fn settings_view(
     status: Signal<String>,
     status_text: &str,
     theme_signal: Signal<wcleaner_core::settings::Theme>,
+    language: &str,
 ) -> View {
     let current = wcleaner_core::settings::load_settings();
     let theme_rows = [
@@ -2805,7 +2816,7 @@ fn settings_view(
         button()
             .px(8.)
             .py(4.)
-            .child(text("Export settings").text_size(scaled_font(11.)))
+            .child(text(tr(language, "settings.export")).text_size(scaled_font(11.)))
             .on_click(move || {
                 let settings = wcleaner_core::settings::load_settings();
                 let result =
@@ -2827,7 +2838,7 @@ fn settings_view(
         button()
             .px(8.)
             .py(4.)
-            .child(text("Import settings").text_size(scaled_font(11.)))
+            .child(text(tr(language, "settings.import")).text_size(scaled_font(11.)))
             .on_click(move || {
                 // Imports are validated through the exact schema as the CLI:
                 // unknown fields (including anything resembling consent) are
@@ -2882,22 +2893,19 @@ fn settings_view(
             ))
             .text_size(scaled_font(14.)),
         )
-        .child(text("Theme").text_size(scaled_font(15.)))
+        .child(text(tr(language, "settings.theme")).text_size(scaled_font(15.)))
         .child(row().gap(8.).children_vec(theme_rows))
-        .child(text("Font scale").text_size(scaled_font(15.)))
+        .child(text(tr(language, "settings.font-scale")).text_size(scaled_font(15.)))
         .child(row().gap(8.).children_vec(scale_rows))
-        .child(text("Language").text_size(scaled_font(15.)))
+        .child(text(tr(language, "settings.language")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(language_rows))
-        .child(text("Import / export").text_size(scaled_font(15.)))
+        .child(text(tr(language, "settings.import-export")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(io_rows))
-        .child(text("Start module").text_size(scaled_font(15.)))
+        .child(text(tr(language, "settings.start-module")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(module_rows))
-        .child(text("Module visibility").text_size(scaled_font(15.)))
+        .child(text(tr(language, "settings.visibility")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(visibility_rows))
-        .child(
-            text("Settings are validated before saving and never carry cleanup consent; changes apply on next launch.")
-                .text_size(scaled_font(12.)),
-        )
+        .child(text(tr(language, "settings.note")).text_size(scaled_font(12.)))
         .child(text(status_text.to_string()).text_size(scaled_font(12.)))
 }
 

@@ -21,6 +21,18 @@ const EN: &[(&str, &str)] = &[
     ("nav.settings", "Settings"),
     ("action.refresh", "Refresh inventory"),
     ("action.cancel-scan", "Cancel scan"),
+    ("settings.theme", "Theme"),
+    ("settings.font-scale", "Font scale"),
+    ("settings.language", "Language"),
+    ("settings.import-export", "Import / export"),
+    ("settings.start-module", "Start module"),
+    ("settings.visibility", "Module visibility"),
+    ("settings.export", "Export settings"),
+    ("settings.import", "Import settings"),
+    (
+        "settings.note",
+        "Settings are validated before saving and never carry cleanup consent. Theme applies live; font scale, language, start module, and visibility apply on next launch.",
+    ),
 ];
 
 /// German overlay demonstrating the multi-language mechanism; partial by
@@ -40,6 +52,18 @@ const DE: &[(&str, &str)] = &[
     ("nav.settings", "Einstellungen"),
     ("action.refresh", "Inventar aktualisieren"),
     ("action.cancel-scan", "Scan abbrechen"),
+    ("settings.theme", "Design"),
+    ("settings.font-scale", "Schriftgrad"),
+    ("settings.language", "Sprache"),
+    ("settings.import-export", "Import / Export"),
+    ("settings.start-module", "Startmodul"),
+    ("settings.visibility", "Modulsichtbarkeit"),
+    ("settings.export", "Einstellungen exportieren"),
+    ("settings.import", "Einstellungen importieren"),
+    (
+        "settings.note",
+        "Einstellungen werden vor dem Speichern geprüft und enthalten niemals eine Bereinigungszustimmung. Das Design gilt sofort; Schriftgrad, Sprache, Startmodul und Sichtbarkeit gelten ab dem nächsten Start.",
+    ),
 ];
 
 /// Look up `key` for `language`, falling back to English for unknown
@@ -93,6 +117,15 @@ mod tests {
             "nav.settings",
             "action.refresh",
             "action.cancel-scan",
+            "settings.theme",
+            "settings.font-scale",
+            "settings.language",
+            "settings.import-export",
+            "settings.start-module",
+            "settings.visibility",
+            "settings.export",
+            "settings.import",
+            "settings.note",
         ] {
             let german = tr("de", key);
             assert_ne!(german, key, "missing German overlay for {key}");
