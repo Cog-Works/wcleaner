@@ -4,7 +4,10 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+
+#[path = "support/ipc.rs"]
+mod ipc;
 
 use wcleaner_backup::SecurityMetadataIo;
 use wcleaner_core::{
@@ -16,52 +19,29 @@ use wcleaner_windows::WindowsSecurityMetadataIo;
 const SECRET: &str = "file-quarantine-secret-0123456789012345678901";
 
 struct Session {
-    child: std::process::Child,
+    _worker: ipc::WorkerProcess,
     stream: std::net::TcpStream,
     reader: std::io::BufReader<std::net::TcpStream>,
 }
 
 impl Session {
-    fn start(temp: &Path, vault: &Path, operation_id: &str) -> Self {
+    fn start(temp: &Path, vault: &Path, plan: &OperationPlan) -> Self {
         let secret_path = temp.join("session.secret");
-        std::fs::write(&secret_path, format!("{SECRET}\n")).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"))
-            .env("WCLEANER_BACKUP_VAULT", vault)
-            .args(["--ipc", &secret_path.to_string_lossy()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let port = (0..80)
-            .find_map(|_| {
-                let port = std::fs::read_to_string(&secret_path)
-                    .ok()
-                    .and_then(|contents| contents.lines().nth(1)?.parse::<u16>().ok());
-                if port.is_none() {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                port
-            })
-            .expect("worker did not publish an IPC port");
-        let mut stream =
-            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-        let hello = wcleaner_core::PrivilegedSessionHello {
-            protocol_version: wcleaner_core::PRIVILEGED_IPC_PROTOCOL_VERSION,
-            operation_id: operation_id.into(),
-            session_secret: SECRET.into(),
-        };
-        stream
-            .write_all((serde_json::to_string(&hello).unwrap() + "\n").as_bytes())
-            .unwrap();
-        let reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut session = Self {
-            child,
+        let worker = ipc::WorkerProcess::spawn(&secret_path, SECRET, vault, &[]);
+        let port = ipc::wait_for_port(&secret_path);
+        let (stream, reader, ready) = ipc::connect_authenticated(
+            port,
+            SECRET,
+            &plan.id,
+            &plan.fingerprint(),
+            &plan.requested_by_sid,
+        );
+        assert!(ready.contains("ready"), "{ready}");
+        Self {
+            _worker: worker,
             stream,
             reader,
-        };
-        let ready = session.read_line();
-        assert!(ready.contains("ready"), "{ready}");
-        session
+        }
     }
 
     fn read_line(&mut self) -> String {
@@ -79,55 +59,62 @@ impl Session {
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn request(target: CleanupTarget, operation: PrivilegedOperation) -> PrivilegedRequest {
-    let plan = OperationPlan {
+fn quarantine_plan(target: CleanupTarget) -> OperationPlan {
+    OperationPlan {
         id: "op-quarantine".into(),
         module: Module::DesktopUninstall,
         account_scope: AccountScope::Machine,
         scan_intensity: Some(Safe),
         targets: vec![target],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
-    };
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
+    }
+}
+
+fn request(plan: &OperationPlan, operation: PrivilegedOperation) -> PrivilegedRequest {
     PrivilegedRequest {
         approval: Approval {
             operation_id: plan.id.clone(),
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation,
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
-        plan,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
+        plan: plan.clone(),
     }
 }
 
-fn delete_request(target: CleanupTarget) -> PrivilegedRequest {
+fn delete_request(plan: &OperationPlan) -> PrivilegedRequest {
     request(
-        target,
+        plan,
         PrivilegedOperation::DeleteApprovedTargets {
-            operation_id: "op-quarantine".into(),
+            operation_id: plan.id.clone(),
         },
     )
 }
 
-fn restore_request(target: CleanupTarget, backup_id: &str) -> PrivilegedRequest {
+fn restore_request(plan: &OperationPlan, backup_id: &str) -> PrivilegedRequest {
     request(
-        target,
+        plan,
         PrivilegedOperation::RestoreQuarantinedFile {
-            operation_id: "op-quarantine".into(),
+            operation_id: plan.id.clone(),
             backup_id: backup_id.into(),
         },
     )
+}
+
+fn run_worker(request: &PrivilegedRequest, vault: &Path) -> serde_json::Value {
+    let input = serde_json::to_string(request).unwrap() + "\n";
+    let output = ipc::worker_output(&input, vault, &[]);
+    let first_line = output
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("worker produced no IPC response"));
+    serde_json::from_str(first_line)
+        .unwrap_or_else(|error| panic!("worker output was not JSON: {error}; output: {output}"))
 }
 
 fn file_target(path: &Path) -> CleanupTarget {
@@ -191,13 +178,14 @@ fn long_unicode_path_and_explicit_acl_round_trip_through_worker() {
     let before = security.capture_security_descriptor(&source).unwrap();
     assert!(dacl(&before).contains(";;;WD)"), "{before}");
 
-    let mut session = Session::start(temp.path(), &vault, "op-quarantine");
-    let removed = session.send(&delete_request(file_target(&source)));
+    let plan = quarantine_plan(file_target(&source));
+    let mut session = Session::start(temp.path(), &vault, &plan);
+    let removed = session.send(&delete_request(&plan));
     assert_eq!(status(&removed), "completed", "{removed}");
     assert!(!source.exists());
     let backup_id = find_string(&removed, "file_backup_id").expect("vault backup id");
 
-    let restored = session.send(&restore_request(file_target(&source), &backup_id));
+    let restored = session.send(&restore_request(&plan, &backup_id));
     assert_eq!(status(&restored), "completed", "{restored}");
     assert_eq!(
         std::fs::read_to_string(&source).unwrap(),
@@ -213,14 +201,15 @@ fn worker_retry_refuses_to_delete_file_changed_since_backup() {
     let vault = temp.path().join("vault");
     let source = long_unicode_dir(temp.path()).join("report.docx");
     std::fs::write(&source, "reviewed").unwrap();
-    let mut session = Session::start(temp.path(), &vault, "op-quarantine");
-    let removed = session.send(&delete_request(file_target(&source)));
+    let plan = quarantine_plan(file_target(&source));
+    let mut session = Session::start(temp.path(), &vault, &plan);
+    let removed = session.send(&delete_request(&plan));
     let backup_id = find_string(&removed, "file_backup_id").expect("vault backup id");
-    let restored = session.send(&restore_request(file_target(&source), &backup_id));
+    let restored = session.send(&restore_request(&plan, &backup_id));
     assert_eq!(status(&restored), "completed", "{restored}");
     std::fs::write(&source, "newer user edit").unwrap();
 
-    let retried = session.send(&delete_request(file_target(&source)));
+    let retried = session.send(&delete_request(&plan));
 
     assert_ne!(status(&retried), "completed", "{retried}");
     assert!(
@@ -248,8 +237,8 @@ fn worker_never_follows_junction_inside_approved_directory() {
         .unwrap();
     assert!(junction.status.success(), "{junction:?}");
 
-    let mut session = Session::start(temp.path(), &vault, "op-quarantine");
-    let result = session.send(&delete_request(directory_target(&source)));
+    let plan = quarantine_plan(directory_target(&source));
+    let result = run_worker(&delete_request(&plan), &vault);
 
     assert_ne!(status(&result), "completed", "{result}");
     assert!(
@@ -276,8 +265,8 @@ fn worker_leaves_unpreservable_long_path_file_in_place() {
     stream.push(":Zone.Identifier");
     std::fs::write(PathBuf::from(&stream), "ZoneId=3").unwrap();
 
-    let mut session = Session::start(temp.path(), &vault, "op-quarantine");
-    let result = session.send(&delete_request(file_target(&source)));
+    let plan = quarantine_plan(file_target(&source));
+    let result = run_worker(&delete_request(&plan), &vault);
 
     assert_ne!(status(&result), "completed", "{result}");
     assert!(result.to_string().contains("MAX_PATH"), "{result}");
@@ -299,8 +288,8 @@ fn worker_recycles_alternate_stream_file_with_verified_receipt() {
     stream.push(":Zone.Identifier");
     std::fs::write(PathBuf::from(&stream), "ZoneId=3").unwrap();
 
-    let mut session = Session::start(temp.path(), &vault, "op-quarantine");
-    let result = session.send(&delete_request(file_target(&source)));
+    let plan = quarantine_plan(file_target(&source));
+    let result = run_worker(&delete_request(&plan), &vault);
 
     assert_eq!(status(&result), "completed", "{result}");
     assert!(!source.exists());
