@@ -2075,10 +2075,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut labels = Vec::new();
                         let mut stack = vec![scene.root()];
                         while let Some(id) = stack.pop() {
-                            if let Some(node) = semantics.get(id) {
-                                if !node.label.is_empty() {
-                                    labels.push(node.label.clone());
-                                }
+                            if let Some(node) = semantics.get(id).filter(|node| !node.label.is_empty()) {
+                                labels.push(node.label.clone());
                             }
                             stack.extend(scene.children(id).iter().copied());
                         }
