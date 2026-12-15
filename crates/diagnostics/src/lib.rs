@@ -478,13 +478,13 @@ impl Redactor {
         );
         text = self.replace_regex(
             &text,
-            r"(?i)\b((?:[a-z0-9]+[-_ ])?(?:password|passphrase|tokens?|secrets?|credentials?|api[-_ ]?key))(\s*[:=]\s*)([^\s;,&]+)",
+            r"(?i)\b([a-z0-9_-]*(?:password|passphrase|tokens?|secrets?|credentials?|api[-_ ]?key|private[-_ ]?key)[a-z0-9_-]*)(\s*[:=]\s*)([^\s;,&]+)",
             "credential",
             |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
         );
         text = self.replace_regex(
             &text,
-            r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b",
+            r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b",
             "credential",
             |_| "<redacted-token>".into(),
         );
@@ -601,6 +601,28 @@ mod tests {
     }
 
     #[test]
+    fn export_redacts_credential_keys_with_prefixes_and_suffixes() {
+        let mut input = input();
+        input.sections[0].entries.push(DiagnosticEntry::Text {
+            label: "cloud".into(),
+            value: "AWS_SECRET_ACCESS_KEY=aws-secret-value AZURE_CLIENT_SECRET=azure-secret-value PRIVATE_KEY=private-key-value".into(),
+        });
+        let prepared = prepare_export(input).unwrap();
+        for secret in [
+            "aws-secret-value",
+            "azure-secret-value",
+            "private-key-value",
+        ] {
+            assert!(!prepared.review_text.contains(secret), "leaked {secret}");
+        }
+        assert!(
+            prepared.review_text.matches("<redacted-secret>").count() >= 4,
+            "{}",
+            prepared.review_text
+        );
+    }
+
+    #[test]
     fn export_redacts_sensitive_values_before_review() {
         let prepared = prepare_export(input()).unwrap();
         assert!(!prepared.review_text.contains("alice@example.com"));
@@ -711,6 +733,10 @@ mod tests {
                 "aws=AKIAABCDEFGHIJKLMNOP ",
                 "slack=xoxb-123456789012-abcdefghijkl ",
                 "google=AIza1234567890abcdefghijklmnopqrstuvwxy ",
+                "openai=sk-1234567890abcdefghijABCDEFGHIJ ",
+                "stripe=sk_live_1234567890abcdef ",
+                "gitlab=glpat-1234567890abcdefghij ",
+                "npm=npm_1234567890abcdefghijklmnopqrstuvwxyz ",
                 "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz"
             )
             .into(),
@@ -721,6 +747,10 @@ mod tests {
             "AKIAABCDEFGHIJKLMNOP",
             "xoxb-123456789012-abcdefghijkl",
             "AIza1234567890abcdefghijklmnopqrstuvwxy",
+            "sk-1234567890abcdefghijABCDEFGHIJ",
+            "sk_live_1234567890abcdef",
+            "glpat-1234567890abcdefghij",
+            "npm_1234567890abcdefghijklmnopqrstuvwxyz",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz",
         ] {
             assert!(!prepared.review_text.contains(leaked), "leaked {leaked}");
