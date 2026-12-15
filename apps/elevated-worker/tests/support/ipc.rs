@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -51,7 +52,7 @@ pub struct WorkerProcess {
 }
 
 impl WorkerProcess {
-    pub fn spawn(secret_path: &Path, secret: &str, vault: &Path, envs: &[(&str, &Path)]) -> Self {
+    pub fn spawn(secret_path: &Path, secret: &str, vault: &Path, envs: &[(&str, &OsStr)]) -> Self {
         std::fs::write(secret_path, format!("{secret}\n")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"));
         command
@@ -112,7 +113,7 @@ fn request_shape(input: &str) -> Option<PrivilegedRequest> {
         .next()
 }
 
-pub fn worker_output(input: &str, vault: &Path, envs: &[(&str, &Path)]) -> String {
+pub fn worker_output(input: &str, vault: &Path, envs: &[(&str, &OsStr)]) -> String {
     let request = request_shape(input);
     let operation_id = request
         .as_ref()
