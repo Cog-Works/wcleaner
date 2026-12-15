@@ -1,3 +1,4 @@
+pub mod inventory_view;
 pub mod resources;
 pub mod restore_point;
 pub mod settings;

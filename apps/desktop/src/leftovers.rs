@@ -1,4 +1,4 @@
-use super::{DesktopExec, program_matches, scaled_font};
+use super::{DesktopExec, scaled_font};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -248,10 +248,20 @@ impl DesktopExec {
         if matches!(command, Command::Open) {
             let search = query.with_untracked(|s| s.to_lowercase());
             let entry = self.data.with_untracked(|data| {
-                data.entries
-                    .iter()
-                    .find(|entry| program_matches(entry, &search))
-                    .cloned()
+                let view_state = self.inventory_view.with_untracked(Clone::clone);
+                let projection = wcleaner_core::inventory_view::project_inventory(
+                    &view_state,
+                    data.entries.as_slice(),
+                    data.entries_metadata.as_ref(),
+                    &search,
+                    now(),
+                );
+                projection.rows.iter().find_map(|row| match row {
+                    wcleaner_core::inventory_view::InventoryListRow::Entry(row) => {
+                        Some(row.entry.clone())
+                    }
+                    wcleaner_core::inventory_view::InventoryListRow::GroupHeader { .. } => None,
+                })
             });
             if let Some(entry) = entry {
                 self.open_review(entry, armed);

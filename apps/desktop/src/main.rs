@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod leftovers;
+mod programs;
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     rc::Rc,
     sync::{
         Arc,
@@ -100,6 +102,12 @@ struct DesktopData {
 
     entries: Rc<Vec<InstallEntry>>,
 
+    entries_metadata: Rc<BTreeMap<String, wcleaner_core::inventory_view::InventoryEntryMetadata>>,
+
+    inventory_error: Option<String>,
+
+    inventory_merge: wcleaner_core::inventory_view::InventoryMergeSummary,
+
     tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>,
 
     tools_error: Option<String>,
@@ -140,6 +148,12 @@ impl DesktopData {
 
             entries: Rc::new(Vec::new()),
 
+            entries_metadata: Rc::new(BTreeMap::new()),
+
+            inventory_error: None,
+
+            inventory_merge: wcleaner_core::inventory_view::InventoryMergeSummary::default(),
+
             tools: Rc::new(Vec::new()),
 
             tools_error: None,
@@ -171,6 +185,10 @@ impl DesktopData {
 
 struct DesktopDataLoad {
     entries: Vec<InstallEntry>,
+
+    entries_metadata: BTreeMap<String, wcleaner_core::inventory_view::InventoryEntryMetadata>,
+
+    inventory_error: Option<String>,
 
     tools: Vec<wcleaner_windows::WindowsToolStatus>,
 
@@ -286,12 +304,34 @@ fn load_browser_privacy_rows(cancel: Arc<AtomicBool>) -> Vec<BrowserPrivacyRow> 
     rows
 }
 
+fn inventory_entries_metadata(
+    entries: &[InstallEntry],
+) -> BTreeMap<String, wcleaner_core::inventory_view::InventoryEntryMetadata> {
+    entries
+        .iter()
+        .map(|entry| {
+            let details = wcleaner_windows::program_details_metadata(entry);
+            (
+                entry.stable_id.clone(),
+                wcleaner_core::inventory_view::InventoryEntryMetadata {
+                    display_icon: details.display_icon,
+                    install_date: details.install_date,
+                    website: details.url_info_about,
+                    update_link: details.url_update_info,
+                    help_link: details.help_link,
+                },
+            )
+        })
+        .collect()
+}
+
 fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
     }
 
-    let entries = inventory_entries();
+    let (entries, inventory_error) = inventory_entries();
+    let entries_metadata = inventory_entries_metadata(&entries);
 
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
@@ -392,16 +432,49 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
 
         entries,
 
+        entries_metadata,
+
+        inventory_error,
+
         privacy_rows,
     }))
 }
 
 impl DesktopData {
-    fn loaded(loaded: Box<DesktopDataLoad>, revision: u64) -> Self {
+    fn loaded(
+        loaded: Box<DesktopDataLoad>,
+        revision: u64,
+        previous_entries: &[InstallEntry],
+        previous_entries_metadata: &BTreeMap<
+            String,
+            wcleaner_core::inventory_view::InventoryEntryMetadata,
+        >,
+    ) -> Self {
+        // A discovery failure is not an empty inventory. Keep the last good
+        // program rows and metadata untouched while other modules still refresh.
+        let (entries, entries_metadata, inventory_merge) = if loaded.inventory_error.is_some() {
+            (
+                previous_entries.to_vec(),
+                previous_entries_metadata.clone(),
+                wcleaner_core::inventory_view::InventoryMergeSummary::default(),
+            )
+        } else {
+            let merge = wcleaner_core::inventory_view::merge_inventory_entries(
+                previous_entries,
+                loaded.entries,
+            );
+            (merge.entries, loaded.entries_metadata, merge.summary)
+        };
         Self {
             revision,
 
-            entries: Rc::new(loaded.entries),
+            entries: Rc::new(entries),
+
+            entries_metadata: Rc::new(entries_metadata),
+
+            inventory_error: loaded.inventory_error,
+
+            inventory_merge,
 
             tools: Rc::new(loaded.tools),
 
@@ -443,6 +516,8 @@ fn start_desktop_inventory_load(
 
     scan_running: Signal<bool>,
 
+    inventory_view: Signal<wcleaner_core::inventory_view::InventoryViewState>,
+
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
 ) {
     if scan_running.with_untracked(|running| *running) {
@@ -471,6 +546,8 @@ fn start_desktop_inventory_load(
 
             let completion_state = cancel_state.clone();
 
+            let view_state_result = inventory_view.clone();
+
             tasks.spawn(async move {
                 let outcome = job.await;
 
@@ -495,11 +572,60 @@ fn start_desktop_inventory_load(
 
                 match outcome {
                     Ok(DesktopLoadOutcome::Loaded(loaded)) => {
-                        let revision = data_result.with_untracked(|data| data.revision) + 1;
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let mut view_save_error = None;
+                        if loaded.inventory_error.is_none() {
+                            let changed = view_state_result.update(|state| {
+                                state.observe_inventory(&loaded.entries, now);
+                            });
+                            if changed {
+                                view_save_error = view_state_result
+                                    .with_untracked(|state| {
+                                        wcleaner_core::inventory_view::save_inventory_view_state(
+                                            state,
+                                        )
+                                    })
+                                    .err();
+                            }
+                        }
+                        let (previous_entries, previous_entries_metadata, was_initial, revision) =
+                            data_result.with_untracked(|data| {
+                                (
+                                    data.entries.clone(),
+                                    data.entries_metadata.clone(),
+                                    data.revision == 0,
+                                    data.revision + 1,
+                                )
+                            });
+                        let discovery_error = loaded.inventory_error.clone();
+                        data_result.set(DesktopData::loaded(
+                            loaded,
+                            revision,
+                            &previous_entries,
+                            &previous_entries_metadata,
+                        ));
 
-                        data_result.set(DesktopData::loaded(loaded, revision));
-
-                        status_result.set(String::new());
+                        if let Some(error) = discovery_error {
+                            status_result.set(format!(
+                                "Inventory discovery failed: {error}; no program rows were changed"
+                            ));
+                        } else if let Some(error) = view_save_error {
+                            status_result.set(format!(
+                                "Inventory loaded, but new-install view state was not saved: {error}"
+                            ));
+                        } else if was_initial {
+                            status_result.set(String::new());
+                        } else {
+                            let summary =
+                                data_result.with_untracked(|data| data.inventory_merge);
+                            status_result.set(format!(
+                                "Inventory refreshed incrementally: +{} added, ~{} changed, -{} removed, {} unchanged",
+                                summary.added, summary.changed, summary.removed, summary.unchanged
+                            ));
+                        }
                     }
 
                     Ok(DesktopLoadOutcome::Cancelled) => {
@@ -533,6 +659,7 @@ struct DesktopExec {
     pool: BackgroundPool,
     tasks: TaskSpawner,
     data: Signal<DesktopData>,
+    inventory_view: Signal<wcleaner_core::inventory_view::InventoryViewState>,
     status: Signal<String>,
     running: Signal<bool>,
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
@@ -608,6 +735,7 @@ fn spawn_desktop_operation(
                     exec.data.clone(),
                     exec.status.clone(),
                     exec.running.clone(),
+                    exec.inventory_view.clone(),
                     exec.cancel_state.clone(),
                 );
             });
@@ -1449,6 +1577,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let scan_running = cx.ui.signal(false);
 
+            let inventory_view_state = cx
+                .ui
+                .signal(wcleaner_core::inventory_view::load_inventory_view_state());
+            let inventory_group_input = cx.ui.signal(String::new());
+            let inventory_comment_input = cx.ui.signal(String::new());
+
             let armed_uninstall = cx.ui.signal(None::<String>);
 
             let cancel_state = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
@@ -1461,6 +1595,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
                     data: desktop_data.clone(),
+                    inventory_view: inventory_view_state.clone(),
                     status: inventory_status.clone(),
                     running: scan_running.clone(),
                     cancel_state: cancel_state.clone(),
@@ -1480,6 +1615,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         desktop_data.clone(),
                         inventory_status.clone(),
                         scan_running.clone(),
+                        inventory_view_state.clone(),
                         cancel_state.clone(),
                     );
 
@@ -1494,6 +1630,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let refresh_running = scan_running.clone();
 
                     let refresh_cancel_state = cancel_state.clone();
+
+                    let refresh_inventory_view = inventory_view_state.clone();
 
                     let cancel_button_state = cancel_state.clone();
 
@@ -1516,6 +1654,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 refresh_data.clone(),
                                 refresh_status.clone(),
                                 refresh_running.clone(),
+                                refresh_inventory_view.clone(),
                                 refresh_cancel_state.clone(),
                             );
                         });
@@ -1577,6 +1716,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let content_armed = armed_uninstall.clone();
 
+            let content_inventory_view = inventory_view_state.clone();
+
+            let content_inventory_group_input = inventory_group_input.clone();
+
+            let content_inventory_comment_input = inventory_comment_input.clone();
+
             // Keyboard shortcuts: Ctrl+1..Ctrl+9,Ctrl+0 switch modules in nav
             // order; F5 refreshes inventories through the exact same pipeline
             // as the Refresh button. Unhandled keystrokes bubble unchanged.
@@ -1626,12 +1771,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let shortcut_module = module.clone();
             let shortcut_scan_running = scan_running.clone();
             let shortcut_cancel = cancel_state.clone();
+            let shortcut_inventory_view = inventory_view_state.clone();
             let shortcut_data = desktop_data.clone();
             let shortcut_status = inventory_status.clone();
             let review_exec = exec_context.clone();
             let review_module = module.clone();
             let review_query = query.clone();
             let review_armed = armed_uninstall.clone();
+            let inventory_view_for_key = content_inventory_view.clone();
             let view = cx.render(
                 row()
                     .w_full()
@@ -1665,6 +1812,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 shortcut_data.clone(),
                                 shortcut_status.clone(),
                                 shortcut_scan_running.clone(),
+                                shortcut_inventory_view.clone(),
                                 shortcut_cancel.clone(),
                             );
                         }
@@ -1681,15 +1829,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .child(switch(
                         move || {
                             (
-                                content_module.get(),
-                                content_query.get().to_lowercase(),
-                                content_data.get(),
-                                content_status.get(),
-                                tuple_settings_status.get(),
-                                review_revision.get(),
+                                (
+                                    content_module.get(),
+                                    content_query.get().to_lowercase(),
+                                    content_data.get(),
+                                    content_status.get(),
+                                    tuple_settings_status.get(),
+                                    review_revision.get(),
+                                ),
+                                inventory_view_for_key.get(),
                             )
                         },
-                        move |(selected, search, data, status, settings_status_text, _), _cx| {
+                        move |((selected, search, data, status, settings_status_text, _), _), _cx| {
                             if let Some(exec) = &content_exec {
                                 if selected != DesktopModule::Programs {
                                     exec.review.close();
@@ -1702,11 +1853,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     "Installed programs",
                                     query.clone(),
                                     &status,
-                                    inventory_list_filtered(
+                                    programs::inventory_list_filtered(
                                         data.entries.clone(),
+                                        data.entries_metadata.clone(),
+                                        data.inventory_error.clone(),
+                                        data.inventory_merge,
                                         &search,
                                         content_offset.clone(),
                                         inventory_status.clone(),
+                                        content_inventory_view.clone(),
+                                        content_inventory_group_input.clone(),
+                                        content_inventory_comment_input.clone(),
                                         content_exec.clone(),
                                         content_armed.clone(),
                                     ),
@@ -2021,49 +2178,55 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
     }
 }
 
-fn inventory_entries() -> Vec<InstallEntry> {
+fn inventory_entries() -> (Vec<InstallEntry>, Option<String>) {
     if let Some(rows) = std::env::args().find_map(|arg| {
         arg.strip_prefix("--fixture-rows=")
             .and_then(|value| value.parse::<usize>().ok())
     }) {
-        return (0..rows)
-            .map(|index| InstallEntry {
-                stable_id: format!("fixture-{index}"),
+        return (
+            (0..rows)
+                .map(|index| InstallEntry {
+                    stable_id: format!("fixture-{index}"),
 
-                display_name: format!("Fixture Program {index:05}"),
+                    display_name: format!("Fixture Program {index:05}"),
 
-                version: Some("1.0".into()),
+                    version: Some("1.0".into()),
 
-                publisher: Some("Fixture Publisher".into()),
+                    publisher: Some("Fixture Publisher".into()),
 
-                install_location: Some(r"C:\Program Files\Fixture".into()),
+                    install_location: Some(r"C:\Program Files\Fixture".into()),
 
-                uninstall_command: None,
+                    uninstall_command: None,
 
-                quiet_uninstall_command: None,
+                    quiet_uninstall_command: None,
 
-                registry_key: None,
+                    registry_key: None,
 
-                product_id: Some(format!("{{FIXTURE-{index:05}}}")),
+                    product_id: Some(format!("{{FIXTURE-{index:05}}}")),
 
-                owner_sid: None,
+                    owner_sid: None,
 
-                registry_view: Some(RegistryView::X64),
+                    registry_view: Some(RegistryView::X64),
 
-                account_scope: AccountScope::Machine,
+                    account_scope: AccountScope::Machine,
 
-                kind: InstallKind::Exe,
+                    kind: InstallKind::Exe,
 
-                size_bytes: Some(1024),
+                    size_bytes: Some(1024),
 
-                system_component: false,
+                    system_component: false,
 
-                hidden: false,
-            })
-            .collect();
+                    hidden: false,
+                })
+                .collect(),
+            None,
+        );
     }
 
-    wcleaner_windows::discover_desktop_installs().unwrap_or_default()
+    match wcleaner_windows::discover_desktop_installs() {
+        Ok(entries) => (entries, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    }
 }
 
 fn trace_logs_list(
@@ -2633,217 +2796,6 @@ fn match_catalog_entry(entry: &InstallEntry) -> String {
         "Catalog: {} for '{}' ({})",
         outcome, entry.display_name, recommendation
     )
-}
-
-fn program_matches(entry: &InstallEntry, search: &str) -> bool {
-    search.is_empty()
-        || entry.display_name.to_lowercase().contains(search)
-        || entry
-            .publisher
-            .as_deref()
-            .unwrap_or_default()
-            .to_lowercase()
-            .contains(search)
-}
-
-fn inventory_list_filtered(
-    entries: Rc<Vec<InstallEntry>>,
-
-    search: &str,
-
-    offset: Signal<f32>,
-
-    export_status: Signal<String>,
-
-    exec: Option<Rc<DesktopExec>>,
-
-    armed_uninstall: Signal<Option<String>>,
-) -> View {
-    let filtered = entries
-        .iter()
-        .filter(|entry| program_matches(entry, search))
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let count = filtered.len();
-
-    let row_entries = Rc::new(filtered);
-
-    let list_entries = row_entries.clone();
-
-    let export_entries = row_entries.clone();
-
-    let catalog_status_outer = export_status.clone();
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(8.)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(10.)
-                .child(text(format!(
-                    "{count} entries · F2 reviews leftovers for the first match"
-                )))
-                .child(
-                    button()
-                        .px(10.)
-                        .py(5.)
-                        .child(text("Export HTML").text_size(scaled_font(13.)))
-                        .on_click(move || {
-                            let rows = wcleaner_exporters::inventory_rows(&export_entries);
-
-                            let contents = wcleaner_exporters::export_inventory(
-                                &rows,
-                                wcleaner_exporters::InventoryExportFormat::Html,
-                            );
-
-                            let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-                                export_status.set("Export failed: LOCALAPPDATA unavailable".into());
-
-                                return;
-                            };
-
-                            let directory = std::path::PathBuf::from(base)
-                                .join("WCleaner")
-                                .join("Exports");
-
-                            let result = std::fs::create_dir_all(&directory).and_then(|_| {
-                                let stamp = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|duration| duration.as_secs())
-                                    .unwrap_or(0);
-
-                                let path = directory.join(format!("inventory-{stamp}.html"));
-
-                                std::fs::write(&path, contents).map(|_| path)
-                            });
-
-                            match result {
-                                Ok(path) => {
-                                    export_status.set(format!(
-                                        "Exported {} inventory rows to {}",
-                                        rows.len(),
-                                        path.display()
-                                    ));
-                                }
-
-                                Err(error) => {
-                                    export_status.set(format!("Inventory export failed: {error}"));
-                                }
-                            }
-                        }),
-                ),
-        )
-        .child(
-            virtual_list(
-                offset,
-                44.,
-                4,
-                move || count,
-                |index| index,
-                move |_, index, _| {
-                    let entry = &list_entries[index];
-
-                    let base = row()
-                        .w_full()
-                        .h_full()
-                        .px(12.)
-                        .items_center()
-                        .gap(12.)
-                        .child(text(entry.display_name.clone()).w(320.))
-                        .child(text(entry.version.clone().unwrap_or_default()).w(120.))
-                        .child(text(entry.publisher.clone().unwrap_or_default()).w_full());
-                    // Two-click destructive consent: the first click arms the
-                    // exact row, the second click on the armed row executes.
-                    // The click handler re-reads the armed state fresh rather
-                    // than trusting the render-time capture, so the consent
-                    // sequence is correct even if the label re-render lags.
-                    let catalog_status = catalog_status_outer.clone();
-                    let entry_for_catalog = entry.clone();
-                    let base = base.child(
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .child(text("Catalog").text_size(scaled_font(13.)))
-                            .on_click(move || {
-                                catalog_status.set(match_catalog_entry(&entry_for_catalog));
-                            }),
-                    );
-                    if let Some(exec) = exec.clone() {
-                        let review_exec = exec.clone();
-                        let review_entry = entry.clone();
-                        let review_armed = armed_uninstall.clone();
-                        let base = base.child(
-                            button()
-                                .px(8.)
-                                .py(5.)
-                                .child(text("Leftovers").text_size(scaled_font(13.)))
-                                .on_click(move || {
-                                    review_exec.open_review(review_entry.clone(), &review_armed)
-                                }),
-                        );
-                        let stable_id = entry.stable_id.clone();
-                        let armed_now = armed_uninstall
-                            .with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
-                        let entry_for_click = entry.clone();
-                        let armed_state = armed_uninstall.clone();
-                        let row_id = stable_id.clone();
-                        base.child(
-                            button()
-                                .px(10.)
-                                .py(5.)
-                                .child(
-                                    text(if armed_now {
-                                        "Confirm uninstall"
-                                    } else {
-                                        "Uninstall"
-                                    })
-                                    .text_size(scaled_font(13.)),
-                                )
-                                .on_click(move || {
-                                    let row_id_click = row_id.clone();
-                                    let is_armed = armed_state.with_untracked(|armed| {
-                                        armed.as_deref() == Some(row_id_click.as_str())
-                                    });
-                                    if !is_armed {
-                                        armed_state.set(Some(row_id_click));
-                                        return;
-                                    }
-                                    armed_state.set(None);
-                                    let entry_operation = entry_for_click.clone();
-                                    // Keep the original scan roots even if the vendor
-                                    // removes its inventory registration.
-                                    let review_entry = entry_for_click.clone();
-                                    let review_armed = armed_state.clone();
-                                    spawn_desktop_operation(
-                                        &exec,
-                                        format!(
-                                            "Running vendor uninstaller for {}...",
-                                            entry_for_click.display_name
-                                        ),
-                                        move || execute_vendor_uninstall_entry(&entry_operation),
-                                        move |exec| {
-                                            exec.running.set(false);
-                                            if !exec.review.is_open() {
-                                                exec.open_review(review_entry, &review_armed);
-                                            }
-                                        },
-                                    );
-                                }),
-                        )
-                    } else {
-                        base
-                    }
-                },
-            )
-            .w_full()
-            .h_full()
-            .keyboard_navigation(true)
-            .id("inventory-list"),
-        )
 }
 
 fn browser_extensions_list(
