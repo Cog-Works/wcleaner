@@ -1,3 +1,5 @@
+pub mod review;
+
 use same_file::Handle;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -275,6 +277,19 @@ pub fn scan_registry_roots(
     provider: &dyn RegistryProvider,
     options: &RegistryScanOptions,
 ) -> RegistryScanReport {
+    scan_registry_with_context(provider, options, |_, _, _| {})
+}
+
+enum RegistryContext {
+    Parent,
+    Incomplete,
+}
+
+fn scan_registry_with_context(
+    provider: &dyn RegistryProvider,
+    options: &RegistryScanOptions,
+    mut record_context: impl FnMut(&RegistryView, &str, RegistryContext),
+) -> RegistryScanReport {
     let mut report = RegistryScanReport::default();
     let mut seen = HashSet::new();
     let mut visited = 0usize;
@@ -307,6 +322,9 @@ pub fn scan_registry_roots(
 
             let values_result = provider.values(&root.view, &key_path);
             let subkeys_result = provider.subkeys(&root.view, &key_path);
+            if values_result.is_err() || subkeys_result.is_err() {
+                record_context(&root.view, &normalized, RegistryContext::Incomplete);
+            }
             let key_accessible = values_result.is_ok() || subkeys_result.is_ok();
             let values = match values_result {
                 Ok(values) => values,
@@ -332,6 +350,10 @@ pub fn scan_registry_roots(
                 continue;
             }
 
+            // Record branches even when depth limits or exclusions hide their children.
+            if root.shared_key || !subkeys.is_empty() {
+                record_context(&root.view, &normalized, RegistryContext::Parent);
+            }
             if root.shared_key {
                 for (name, data) in values {
                     if matches_any_term(&name, &root.match_terms)

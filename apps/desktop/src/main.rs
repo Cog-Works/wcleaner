@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod leftovers;
+
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -517,6 +519,7 @@ fn start_desktop_inventory_load(
 /// clone into button handlers.
 #[derive(Clone)]
 struct DesktopExec {
+    review: leftovers::ReviewUi,
     pool: BackgroundPool,
     tasks: TaskSpawner,
     data: Signal<DesktopData>,
@@ -542,6 +545,15 @@ fn spawn_autoruns_operation<F>(exec: &DesktopExec, in_progress: String, operatio
 where
     F: FnOnce() -> Result<String, String> + Send + 'static,
 {
+    spawn_desktop_operation(exec, in_progress, operation, |_| {});
+}
+
+fn spawn_desktop_operation(
+    exec: &DesktopExec,
+    in_progress: String,
+    operation: impl FnOnce() -> Result<String, String> + Send + 'static,
+    on_success: impl FnOnce(&DesktopExec) + 'static,
+) {
     if exec.running.with_untracked(|running| *running) {
         exec.status
             .set("another inventory operation is already running; wait for it to finish".into());
@@ -570,6 +582,7 @@ where
                 match outcome {
                     Ok(Ok(message)) => {
                         exec.status.set(message);
+                        on_success(&exec);
                     }
                     Ok(Err(error)) => {
                         exec.status.set(error);
@@ -826,7 +839,7 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
         ));
     }
     Ok(format!(
-        "vendor uninstaller completed for {}; scan leftovers with the CLI uninstall execute flow",
+        "vendor uninstaller completed for {}",
         entry.display_name
     ))
 }
@@ -1422,8 +1435,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cancel_state = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
 
             let pool_result = BackgroundPool::new(2, 4);
+            let review_revision = cx.ui.signal(0_u64);
             let exec_context = pool_result.as_ref().ok().map(|pool| {
                 Rc::new(DesktopExec {
+                    review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.)),
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
                     data: desktop_data.clone(),
@@ -1591,12 +1606,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let shortcut_cancel = cancel_state.clone();
             let shortcut_data = desktop_data.clone();
             let shortcut_status = inventory_status.clone();
+            let review_exec = exec_context.clone();
+            let review_module = module.clone();
+            let review_query = query.clone();
+            let review_armed = armed_uninstall.clone();
             let view = cx.render(
                 row()
                     .w_full()
                     .h_full()
                     .bg(rgb(palette.content_bg))
                     .keymap(keymap)
+                    // Replacing the review page can unmount the focused row.
+                    .takes_unfocused_keys()
+                    .on_event(move |cx| {
+                        if cx.phase != zgx::input::EventPhase::Bubble
+                            && let Some(command) = leftovers::shortcut(&cx.event)
+                            && review_module.with_untracked(|m| *m == DesktopModule::Programs)
+                            && let Some(exec) = &review_exec
+                            && exec.review_command(command, &review_query, &review_armed)
+                        {
+                            cx.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    })
                     .on_action(move |action: &SwitchModuleAction, action_cx| {
                         shortcut_module.set(action.0.clone());
                         action_cx.prevent_default();
@@ -1632,9 +1664,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 content_data.get(),
                                 content_status.get(),
                                 tuple_settings_status.get(),
+                                review_revision.get(),
                             )
                         },
-                        move |(selected, search, data, status, settings_status_text), _cx| {
+                        move |(selected, search, data, status, settings_status_text, _), _cx| {
+                            if let Some(exec) = &content_exec {
+                                if selected != DesktopModule::Programs {
+                                    exec.review.close();
+                                } else if let Some(view) = exec.review_view() {
+                                    return view;
+                                }
+                            }
                             match selected {
                                 DesktopModule::Programs => module_shell(
                                     "Installed programs",
@@ -2567,6 +2607,17 @@ fn match_catalog_entry(entry: &InstallEntry) -> String {
     )
 }
 
+fn program_matches(entry: &InstallEntry, search: &str) -> bool {
+    search.is_empty()
+        || entry.display_name.to_lowercase().contains(search)
+        || entry
+            .publisher
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains(search)
+}
+
 fn inventory_list_filtered(
     entries: Rc<Vec<InstallEntry>>,
 
@@ -2582,16 +2633,7 @@ fn inventory_list_filtered(
 ) -> View {
     let filtered = entries
         .iter()
-        .filter(|entry| {
-            search.is_empty()
-                || entry.display_name.to_lowercase().contains(search)
-                || entry
-                    .publisher
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .contains(search)
-        })
+        .filter(|entry| program_matches(entry, search))
         .cloned()
         .collect::<Vec<_>>();
 
@@ -2614,7 +2656,9 @@ fn inventory_list_filtered(
                 .w_full()
                 .items_center()
                 .gap(10.)
-                .child(text(format!("{count} entries discovered")))
+                .child(text(format!(
+                    "{count} entries · F2 reviews leftovers for the first match"
+                )))
                 .child(
                     button()
                         .px(10.)
@@ -2701,6 +2745,18 @@ fn inventory_list_filtered(
                             }),
                     );
                     if let Some(exec) = exec.clone() {
+                        let review_exec = exec.clone();
+                        let review_entry = entry.clone();
+                        let review_armed = armed_uninstall.clone();
+                        let base = base.child(
+                            button()
+                                .px(8.)
+                                .py(5.)
+                                .child(text("Leftovers").text_size(scaled_font(13.)))
+                                .on_click(move || {
+                                    review_exec.open_review(review_entry.clone(), &review_armed)
+                                }),
+                        );
                         let stable_id = entry.stable_id.clone();
                         let armed_now = armed_uninstall
                             .with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
@@ -2730,13 +2786,23 @@ fn inventory_list_filtered(
                                     }
                                     armed_state.set(None);
                                     let entry_operation = entry_for_click.clone();
-                                    spawn_autoruns_operation(
+                                    // Keep the original scan roots even if the vendor
+                                    // removes its inventory registration.
+                                    let review_entry = entry_for_click.clone();
+                                    let review_armed = armed_state.clone();
+                                    spawn_desktop_operation(
                                         &exec,
                                         format!(
                                             "Running vendor uninstaller for {}...",
                                             entry_for_click.display_name
                                         ),
                                         move || execute_vendor_uninstall_entry(&entry_operation),
+                                        move |exec| {
+                                            exec.running.set(false);
+                                            if !exec.review.is_open() {
+                                                exec.open_review(review_entry, &review_armed);
+                                            }
+                                        },
                                     );
                                 }),
                         )
