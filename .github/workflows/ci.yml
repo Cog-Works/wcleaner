@@ -17,7 +17,7 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy, rustfmt
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Validate parity matrix
         run: python scripts/check_parity_matrix.py
@@ -33,6 +33,8 @@ jobs:
         run: python scripts/check_catalog_benchmark_ci.py
       - name: Build x64 artifacts
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc
+      - name: Build x86 non-desktop feasibility artifacts
+        run: cargo build -p wcleaner-cli -p wcleaner-elevated-worker --target i686-pc-windows-msvc
       - uses: actions/upload-artifact@v4
         with:
           name: wcleaner-windows-x64
