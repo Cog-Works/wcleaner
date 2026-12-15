@@ -88,6 +88,8 @@ for i in range(1, 21):
 u.mouse_event(0x0004, 0, 0, 0, 0)
 time.sleep(2)
 
+files_before = sum(len(files) for _, _, files in os.walk(FIX))
+
 # first F: start scan, then cancel quickly while still scanning
 focus_picker()
 press_key(0x46)
@@ -111,12 +113,12 @@ fixture_files = sum(len(files) for _, _, files in os.walk(FIX))
 print('scan started:', bool(started))
 print('scan cancelled evidence:', bool(cancelled))
 print('armed despite cancel (must be False):', bool(armed))
-print('fixture files intact:', fixture_files, '(must be > 0)')
+print('fixture files before:', files_before, 'after:', fixture_files, '(must be equal)')
 picker.terminate()
 target.terminate()
 try:
     winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UN + r'\WCSacrificial')
 except Exception:
     pass
-ok = started and cancelled and not armed and fixture_files > 0
+ok = started and cancelled and not armed and fixture_files == files_before
 print('RESULT scan cancellation validated:', bool(ok))
