@@ -875,6 +875,16 @@ fn execute_vendor_uninstall_stage_with_mode_pausable(
         match execution {
             Ok(result) => {
                 let mut result = result;
+                if let Some(object) = result.as_object_mut() {
+                    object.insert(
+                        "forced_msi".into(),
+                        serde_json::json!(stage_options.mode.forced_msi()),
+                    );
+                    object.insert(
+                        "prefer_quiet".into(),
+                        serde_json::json!(stage_options.mode.prefer_quiet()),
+                    );
+                }
                 let reboot_required = json_contains_reboot_required(&result);
                 if reboot_required
                     && let Some(object) = result
@@ -910,7 +920,7 @@ fn execute_vendor_uninstall_stage_with_mode_pausable(
                     &plan.id,
                     target,
                     OperationItemState::Failed,
-                    &serde_json::json!({"error": error, "stage":"vendor_uninstall"}),
+                    &serde_json::json!({"error": error, "stage":"vendor_uninstall", "forced_msi": stage_options.mode.forced_msi(), "prefer_quiet": stage_options.mode.prefer_quiet()}),
                     now_epoch_seconds + 2,
                 )?;
                 report.failed_items += 1;
@@ -2150,6 +2160,85 @@ mod tests {
         assert_eq!(
             states.iter().filter(|state| **state == "completed").count(),
             1
+        );
+    }
+
+    #[test]
+    fn vendor_batch_pause_stops_at_item_boundary_and_resume_runs_only_pending() {
+        let mut store = Store::in_memory().unwrap();
+        let mut plan = vendor_plan("cli-vendor-uninstall-pause-fixture");
+        plan.targets.push(CleanupTarget::InstallEntry {
+            stable_id: "second-fixture".into(),
+            expected_identity_sha256: "second-identity".into(),
+        });
+        let mut executor = RecordingVendorExecutor {
+            calls: 0,
+            stable_ids: Vec::new(),
+            fail: false,
+            fail_on: None,
+            reboot_required: false,
+        };
+        let mut pause_checks = 0usize;
+        let initial = execute_vendor_uninstall_stage_with_mode_pausable(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            &mut || {
+                pause_checks += 1;
+                pause_checks > 1
+            },
+            2,
+            VendorStageOptions {
+                mode: VendorUninstallMode::Interactive,
+                record_operation: true,
+                lock_cleanup: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(initial.completed_items, 1);
+        assert_eq!(executor.calls, 1);
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("interrupted")
+        );
+        let first_key = wcleaner_storage::operation_item_key(&plan.targets[0]).unwrap();
+        let second_key = wcleaner_storage::operation_item_key(&plan.targets[1]).unwrap();
+        let items = store.all_operation_items(&plan.id).unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .find(|item| item.item_key == first_key)
+                .map(|item| item.state.as_str()),
+            Some("completed")
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|item| item.item_key == second_key)
+                .map(|item| item.state.as_str()),
+            Some("pending")
+        );
+
+        let resumed = resume_vendor_uninstall_operation(
+            &mut store,
+            &plan.id,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            5,
+        )
+        .unwrap();
+        assert_eq!(resumed.completed_items, 1);
+        assert_eq!(executor.calls, 2);
+        assert_eq!(
+            executor.stable_ids,
+            vec!["stable-fixture".to_string(), "second-fixture".to_string()]
+        );
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("completed")
         );
     }
 
