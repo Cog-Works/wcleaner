@@ -2012,6 +2012,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &search,
                                         content_exec.clone(),
                                         content_armed.clone(),
+                                        &language,
                                     ),
                                 &language
 ),
@@ -2059,6 +2060,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &search,
                                         content_exec.clone(),
                                         content_armed.clone(),
+                                        &language,
                                     ),
                                 &language
 ),
@@ -2072,6 +2074,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &search,
                                         content_exec.clone(),
                                         content_armed.clone(),
+                                        &language,
                                     ),
                                 &language
 ),
@@ -2113,6 +2116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         data.scheduled_tasks.clone(),
                                         &search,
                                         content_exec.clone(),
+                                        &language,
                                     ),
                                 &language
 ),
@@ -2127,6 +2131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &search,
                                         content_exec.clone(),
                                         content_armed.clone(),
+                                        &language,
                                     ),
                                 &language
 ),
@@ -2405,6 +2410,8 @@ fn trace_logs_list(
     exec: Option<Rc<DesktopExec>>,
 
     armed_uninstall: Signal<Option<String>>,
+
+    language: &str,
 ) -> View {
     let filtered = entries
         .iter()
@@ -2459,9 +2466,9 @@ fn trace_logs_list(
                             .disabled(entry.automatic_records == 0)
                             .child(
                                 text(if armed_now {
-                                    "Confirm traced uninstall"
+                                    tr(language, "action.confirm-traced-uninstall")
                                 } else {
-                                    "Uninstall traced program"
+                                    tr(language, "action.uninstall-traced")
                                 })
                                 .text_size(scaled_font(13.)),
                             )
@@ -2482,11 +2489,10 @@ fn trace_logs_list(
                                 );
                             })
                     } else {
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(true)
-                            .child(text("Uninstall traced program").text_size(scaled_font(13.)))
+                        button().px(10.).py(5.).disabled(true).child(
+                            text(tr(language, "action.uninstall-traced"))
+                                .text_size(scaled_font(13.)),
+                        )
                     }
                 }))
         })
@@ -2508,6 +2514,8 @@ fn browser_privacy_list(
     search: &str,
     exec: Option<Rc<DesktopExec>>,
     armed_clean: Signal<Option<String>>,
+
+    language: &str,
 ) -> View {
     let filtered = rows
         .iter()
@@ -2607,7 +2615,7 @@ fn browser_privacy_list(
                             .px(10.)
                             .py(5.)
                             .disabled(true)
-                            .child(text("Clean").text_size(scaled_font(13.)))
+                            .child(text(tr(language, "action.clean")).text_size(scaled_font(13.)))
                     }
                 })
         })
@@ -3392,6 +3400,8 @@ fn backup_list(
     search: &str,
     exec: Option<Rc<DesktopExec>>,
     armed_restore: Signal<Option<String>>,
+
+    language: &str,
 ) -> View {
     let filtered = backups
         .iter()
@@ -3479,7 +3489,7 @@ fn backup_list(
                             .px(10.)
                             .py(5.)
                             .disabled(true)
-                            .child(text("Restore").text_size(scaled_font(13.)))
+                            .child(text(tr(language, "action.restore")).text_size(scaled_font(13.)))
                     }
                 })
         })
@@ -3742,6 +3752,8 @@ fn autoruns_list(
     search: &str,
 
     exec: Option<Rc<DesktopExec>>,
+
+    language: &str,
 ) -> View {
     let filtered = entries
         .iter()
@@ -3800,7 +3812,7 @@ fn autoruns_list(
 
     let mut rows = Vec::new();
 
-    rows.push(text("Startup entries").text_size(scaled_font(15.)));
+    rows.push(text(tr(language, "autoruns.startup-entries")).text_size(scaled_font(15.)));
 
     rows.extend(filtered.into_iter().map(|entry| {
         let toggleable = entry.registry_view.is_some();
@@ -3859,7 +3871,7 @@ fn autoruns_list(
         }
     }));
 
-    rows.push(text("Services").text_size(scaled_font(15.)));
+    rows.push(text(tr(language, "autoruns.services")).text_size(scaled_font(15.)));
 
     rows.extend(filtered_services.into_iter().map(|entry| {
         let protected = wcleaner_windows::service_protection_reason(&entry.name).is_some();
@@ -3949,7 +3961,7 @@ fn autoruns_list(
         }
     }));
 
-    rows.push(text("Scheduled tasks").text_size(scaled_font(15.)));
+    rows.push(text(tr(language, "autoruns.scheduled-tasks")).text_size(scaled_font(15.)));
 
     rows.extend(filtered_tasks.into_iter().map(|entry| {
         let protected =
@@ -4056,6 +4068,8 @@ fn hunter_windows_list(
     exec: Option<Rc<DesktopExec>>,
 
     armed_uninstall: Signal<Option<String>>,
+
+    language: &str,
 ) -> View {
     let filtered = entries
         .iter()
@@ -4160,11 +4174,9 @@ fn hunter_windows_list(
                                 );
                             })
                     } else {
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(true)
-                            .child(text("Uninstall").text_size(scaled_font(13.)))
+                        button().px(10.).py(5.).disabled(true).child(
+                            text(tr(language, "action.uninstall")).text_size(scaled_font(13.)),
+                        )
                     }
                 })
         })
