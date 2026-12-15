@@ -44,6 +44,85 @@ pub fn sha256_file_hex(path: &std::path::Path) -> Option<String> {
     )
 }
 
+struct UntracedDirectoryScan {
+    untraced: Vec<String>,
+    errors: Vec<String>,
+    truncated: bool,
+}
+
+/// Inspect a candidate directory before any recursive deletion. Unlike a
+/// convenience file listing, this scan is part of the mutation safety
+/// boundary: enumeration errors or resource-cap truncation are evidence of
+/// unknown content and must make the target review-only. WalkDir does not
+/// follow directory symlinks unless configured to do so, and this code leaves
+/// that default intact.
+fn scan_directory_for_untraced_files(
+    root: &std::path::Path,
+    traced_files: &std::collections::HashSet<String>,
+    protected_files: &std::collections::HashSet<String>,
+) -> UntracedDirectoryScan {
+    const MAX_SCAN_ENTRIES: usize = 5000;
+    let mut untraced = Vec::new();
+    let mut errors = Vec::new();
+    let mut truncated = false;
+    for (scanned_entries, entry) in walkdir::WalkDir::new(root).into_iter().enumerate() {
+        if scanned_entries >= MAX_SCAN_ENTRIES {
+            errors.push(format!(
+                "directory enumeration exceeded the {MAX_SCAN_ENTRIES}-entry safety cap"
+            ));
+            truncated = true;
+            break;
+        }
+        match entry {
+            Ok(entry) => {
+                if entry.file_type().is_file() {
+                    let text = entry.path().display().to_string().to_lowercase();
+                    if !traced_files.contains(&text) || protected_files.contains(&text) {
+                        if untraced.len() < 8 {
+                            untraced.push(entry.path().display().to_string());
+                        }
+                        if untraced.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error) => errors.push(format!(
+                "{}: {error}",
+                error
+                    .path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| root.display().to_string())
+            )),
+        }
+    }
+    UntracedDirectoryScan {
+        untraced,
+        errors,
+        truncated,
+    }
+}
+
+fn untraced_directory_review(path: &str, scan: UntracedDirectoryScan) -> serde_json::Value {
+    let certain_untraced = !scan.untraced.is_empty();
+    serde_json::json!({
+        "target": path,
+        "reason": if certain_untraced {
+            "directory_contains_untraced_files"
+        } else {
+            "directory_enumeration_uncertain"
+        },
+        "detail": if certain_untraced {
+            "directory holds files the trace never recorded creating or content reconciled as user-modified; manual review required rather than deleting protected data"
+        } else {
+            "directory contents could not be enumerated completely; manual review required rather than recursively deleting unknown data"
+        },
+        "untraced_examples": scan.untraced,
+        "enumeration_errors": scan.errors,
+        "enumeration_truncated": scan.truncated,
+    })
+}
+
 /// Revalidate traced deletion candidates against live machine state. Records
 /// are data, never instructions: a file whose capture-time SHA-256 no longer
 /// matches was modified after the install (by the user or an updater) and is
@@ -129,33 +208,15 @@ pub fn reconcile_traced_targets(
                         // from files; a traced "file" target that is a live
                         // directory must be held to directory semantics so
                         // untraced user data inside it is never deleted.
-                        let mut untraced = Vec::new();
-                        for entry in walkdir::WalkDir::new(path_buf)
-                            .max_depth(8)
-                            .into_iter()
-                            .take(5000)
-                            .flatten()
-                        {
-                            if entry.file_type().is_file() {
-                                let text = entry.path().display().to_string().to_lowercase();
-                                if !traced_files.contains(&text) || protected_files.contains(&text)
-                                {
-                                    untraced.push(entry.path().display().to_string());
-                                    if untraced.len() >= 8 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if untraced.is_empty() {
+                        let scan = scan_directory_for_untraced_files(
+                            path_buf,
+                            &traced_files,
+                            &protected_files,
+                        );
+                        if scan.untraced.is_empty() && scan.errors.is_empty() {
                             kept.push(target.clone());
                         } else {
-                            reviews.push(serde_json::json!({
-                                "target": path,
-                                "reason": "directory_contains_untraced_files",
-                                "detail": "traced target is a live directory holding files the trace never recorded creating or content reconciled as user-modified; manual review required rather than deleting protected data",
-                                "untraced_examples": untraced,
-                            }));
+                            reviews.push(untraced_directory_review(path, scan));
                         }
                     } else {
                         kept.push(target.clone());
@@ -164,34 +225,19 @@ pub fn reconcile_traced_targets(
             }
             wcleaner_core::CleanupTarget::Directory { path } => {
                 let root = std::path::Path::new(path);
-                let mut untraced = Vec::new();
-                if root.is_dir() {
-                    for entry in walkdir::WalkDir::new(root)
-                        .max_depth(8)
-                        .into_iter()
-                        .take(5000)
-                        .flatten()
-                    {
-                        if entry.file_type().is_file() {
-                            let text = entry.path().display().to_string().to_lowercase();
-                            if !traced_files.contains(&text) || protected_files.contains(&text) {
-                                untraced.push(entry.path().display().to_string());
-                                if untraced.len() >= 8 {
-                                    break;
-                                }
-                            }
-                        }
+                let scan = if root.is_dir() {
+                    scan_directory_for_untraced_files(root, &traced_files, &protected_files)
+                } else {
+                    UntracedDirectoryScan {
+                        untraced: Vec::new(),
+                        errors: Vec::new(),
+                        truncated: false,
                     }
-                }
-                if untraced.is_empty() {
+                };
+                if scan.untraced.is_empty() && scan.errors.is_empty() {
                     kept.push(target.clone());
                 } else {
-                    reviews.push(serde_json::json!({
-                        "target": path,
-                        "reason": "directory_contains_untraced_files",
-                        "detail": "directory holds files the trace never recorded creating; manual review required rather than deleting unknown data",
-                        "untraced_examples": untraced,
-                    }));
+                    reviews.push(untraced_directory_review(path, scan));
                 }
             }
             _ => kept.push(target.clone()),
@@ -383,4 +429,76 @@ pub fn plan_traced_uninstall(
         }
     }
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deeply_nested_untraced_file_forces_directory_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("traced-root");
+        let mut nested = root.clone();
+        for component in 0..12 {
+            nested = nested.join(format!("level-{component}"));
+        }
+        std::fs::create_dir_all(&nested).unwrap();
+        let user_file = nested.join("user-data.txt");
+        std::fs::write(&user_file, b"post-install user data").unwrap();
+        let root_text = root.display().to_string();
+        let targets = vec![wcleaner_core::CleanupTarget::Directory {
+            path: root_text.clone(),
+        }];
+        let records = vec![serde_json::json!({})];
+
+        let (kept, reviews) = reconcile_traced_targets(&targets, &records);
+
+        assert!(
+            kept.is_empty(),
+            "deep untraced content must block execution"
+        );
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(
+            reviews[0]["reason"].as_str(),
+            Some("directory_contains_untraced_files")
+        );
+        assert_eq!(
+            reviews[0]["untraced_examples"][0].as_str(),
+            Some(user_file.display().to_string().as_str())
+        );
+        assert!(
+            reviews[0]["enumeration_errors"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+    }
+
+    #[test]
+    fn exact_traced_file_inside_directory_does_not_count_as_untraced() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("traced-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let traced_file = root.join("created-by-installer.txt");
+        std::fs::write(&traced_file, b"installer bytes").unwrap();
+        let root_text = root.display().to_string();
+        let file_text = traced_file.display().to_string();
+        let targets = vec![
+            wcleaner_core::CleanupTarget::File {
+                path: file_text.clone(),
+            },
+            wcleaner_core::CleanupTarget::Directory {
+                path: root_text.clone(),
+            },
+        ];
+        let records = vec![serde_json::json!({}), serde_json::json!({})];
+
+        let (kept, reviews) = reconcile_traced_targets(&targets, &records);
+
+        assert_eq!(kept.len(), 2);
+        assert!(
+            reviews.is_empty(),
+            "traced child alone must not review its parent: {reviews:?}"
+        );
+    }
 }

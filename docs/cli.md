@@ -197,7 +197,13 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
   metadata is treated as user-modified and moved to review, never deleted;
   a traced directory containing files the trace never recorded creating —
   or files reconciled as user-modified — is itself moved to review with
-  examples rather than deleting protected data through recursion.
+  examples rather than deleting protected data through recursion. Directory
+  inspection is part of the mutation safety boundary rather than a best-effort
+  listing: it has no shallow-depth hole, and enumeration errors or the
+  5,000-entry safety cap produce `directory_enumeration_uncertain` review
+  evidence instead of silently treating unseen content as absent. Regression
+  coverage proves a user file nested 12 levels deep still protects its traced
+  parent directory while an exact traced child does not count as untraced.
   Records without hash evidence use existence/identity revalidation only — a
   documented conservative limitation. Verified live: an exact-content file was
   deleted, a byte-modified file survived with `content_changed_since_capture`,
