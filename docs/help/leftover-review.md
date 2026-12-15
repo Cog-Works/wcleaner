@@ -29,7 +29,9 @@ wcleaner-cli scan registry --key "HKCU\\Software\\Vendor\\Product"
 wcleaner-cli scan registry --key "HKLM\\Software\\Vendor\\Product" --view x64
 ```
 
-Use `--view x86` when reviewing a 32-bit registry-view root. Repeat `--match` only when narrowing review terms intentionally, and use `--exclude` for keys that must be preserved.
+Use `--view x86` when reviewing a 32-bit registry-view root. Repeat `--match` only when narrowing review terms intentionally, and use `--exclude` for keys that must be preserved. When the root itself is shared, pass `--shared`; the scan then proposes only matching values and does not turn the shared parent or sibling subkeys into key candidates.
+
+An exact key below an already-loaded user hive can be reviewed explicitly, for example `HKU\S-1-5-21-...\Software\Vendor\Product`. This is a per-account opt-in for that exact key only. The scanner does not enumerate accounts, load offline hives, or scan a broad `HKU\<SID>` root, and user-hive scan output is not mutation authority.
 
 Do not interpret a matching vendor or product name as exclusive ownership. Uninstaller keys, shared components, COM registration, services, drivers, and user settings can be shared or required by other software.
 

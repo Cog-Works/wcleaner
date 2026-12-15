@@ -21,7 +21,7 @@ use windows::Win32::System::ApplicationInstallationAndServicing::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR, w};
-use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
+use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 
 mod store_app_inventory;
 pub use store_app_inventory::*;
@@ -1363,14 +1363,14 @@ pub struct WindowsRegistryProvider;
 
 impl wcleaner_scanner::RegistryProvider for WindowsRegistryProvider {
     fn subkeys(&self, view: &RegistryView, key_path: &str) -> Result<Vec<String>, String> {
-        let key = open_registry_path(view, key_path)?;
+        let key = open_registry_scan_path(view, key_path)?;
         key.keys()
             .map(|keys| keys.collect())
             .map_err(|error| error.to_string())
     }
 
     fn values(&self, view: &RegistryView, key_path: &str) -> Result<Vec<(String, String)>, String> {
-        let key = open_registry_path(view, key_path)?;
+        let key = open_registry_scan_path(view, key_path)?;
         let values = key.values().map_err(|error| error.to_string())?;
         Ok(values
             .map(|(name, value)| {
@@ -1434,6 +1434,41 @@ pub fn registry_string_value_if_present(
         }
     }
     Ok(None)
+}
+
+fn open_registry_scan_path(view: &RegistryView, key_path: &str) -> Result<Key, String> {
+    let normalized = key_path.replace('/', "\\").to_ascii_lowercase();
+    let (root, relative) = if let Some(relative) = normalized
+        .strip_prefix("hkey_local_machine\\")
+        .or_else(|| normalized.strip_prefix("hklm\\"))
+    {
+        (LOCAL_MACHINE, relative)
+    } else if let Some(relative) = normalized
+        .strip_prefix("hkey_current_user\\")
+        .or_else(|| normalized.strip_prefix("hkcu\\"))
+    {
+        (CURRENT_USER, relative)
+    } else if let Some(relative) = normalized
+        .strip_prefix("hkey_users\\")
+        .or_else(|| normalized.strip_prefix("hku\\"))
+    {
+        if relative.split('\\').filter(|part| !part.is_empty()).count() < 2 {
+            return Err("explicit user-hive scan path must include a key below HKU\\<SID>".into());
+        }
+        (USERS, relative)
+    } else {
+        return Err(
+            "registry scan path must start with HKLM/HKEY_LOCAL_MACHINE, HKCU/HKEY_CURRENT_USER, or an explicitly opted-in loaded user hive under HKU/HKEY_USERS"
+                .into(),
+        );
+    };
+    let mut options = root.options();
+    options.read();
+    match view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    options.open(relative).map_err(|error| error.to_string())
 }
 
 fn open_registry_path(view: &RegistryView, key_path: &str) -> Result<Key, String> {
