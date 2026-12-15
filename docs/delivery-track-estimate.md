@@ -1,0 +1,87 @@
+# WC-07 delivery-track estimate
+
+Evidence date: 2026-12-15
+Planning baseline: `PLAN.md`, `docs/parity-matrix.tsv`, `docs/m0-feasibility.md`, `docs/install-capture-benchmark.md`, `docs/catalog-benchmark.md`, and current GitHub issue state.
+
+This is a remaining-work estimate, not a release commitment. Ranges assume the safety rules in `AGENTS.md` remain hard requirements: recovery before destructive enablement, resettable disposable fixtures for destructive validation, no inventory/trace upload by default, and no parity claim for unverified rows.
+
+## Evidence baseline
+
+- Parity matrix: 80 rows across 24 modules; 79 are `manual-derived-unverified` and 1 is `manual-conflict-recorded`. None may be treated as reference-verified parity evidence yet.
+- zgx accessibility/rendering: structural accessibility and 10k-row scheduling evidence exists, but visible presentation is blocked on the current GPU-less Server VM; Narrator, keyboard-only review, high-DPI, and real client rendering remain unresolved.
+- Legacy/platform evidence: x86 CLI/worker compile and link for `i686-pc-windows-msvc`; x86 desktop is blocked by upstream zgx pointer-width errors; Win7 tier-3 targets have no pinned-toolchain prebuilt std; no Windows 7/8/8.1/Server launch matrix exists.
+- Fixture/lab evidence: deterministic synthetic fixtures exist, but a formally resettable multi-OS VM lab with snapshots, multiple users, reboots, and power-loss injection does not.
+- Capture prototype: ETW plus snapshot reconciliation is chosen as the measurement direction, with evidence for process-tree attribution, first-launch/path inference, noise filtering, pause timestamps, volume-aware normalization, and overhead measurements. Real nested installers, registry mutation recall, reboot/power loss, high-load dropped events, production cancellation, and WC-51 normalization remain incomplete.
+- Catalog infrastructure: a 56-target comparison corpus (beyond the initial 25) plus signing, offline cache, matching, benchmark, maintenance, and publishing primitives exist. There is still no licensed clean-room capture corpus, independent replay evidence, measured cleanup corpus, or real long-tail coverage.
+- CI cost baseline: the Windows job already runs format, clippy, tests, catalog regression, x64 release artifacts, and x86 non-desktop feasibility builds. Resettable VM qualification is not in CI and will dominate validation cost if added.
+
+## Staffing assumptions
+
+Range unit: one engineer-week means one focused engineer for one week. The estimate assumes:
+
+- 1 senior Windows/Rust engineer owning engine, worker, recovery, and installer security.
+- 1 Windows integration engineer owning installers, shell integration, browser/profile adapters, tracing, and platform matrix work.
+- 1 desktop/accessibility engineer owning zgx, localization, keyboard/Narrator/high-DPI, and review UX.
+- 1 QA/fixture engineer owning resettable VMs, fixture generation, differential runs, metrics, and negative controls.
+- 0.5 catalog engineer/reviewer for clean-room capture production, replay review, freshness, and withdrawal.
+- 0.2 release/security reviewer for signing, update trust, privacy, diagnostics, support, and release decisions.
+
+A smaller team can implement the same scope, but calendar time increases because destructive validation, accessibility validation, catalog review, and platform qualification do not parallelize safely into one person.
+
+## Remaining track ranges
+
+| Track | Remaining engineering range | Critical dependencies | Main evidence still required | Risk owner |
+| --- | ---: | --- | --- | --- |
+| Recovery and storage hardening | 4–8 engineer-weeks | Existing journal/backup primitives; resettable VMs; low-disk/power-loss fixtures | crash injection around every transition, rollback drills, backup retention, concurrent recovery, restore fidelity metrics | senior Windows/Rust engineer |
+| Standard uninstall MVP qualification | 6–10 engineer-weeks | recovery hardening; fixture lab; reference snapshots | identical-snapshot differential runs at Safe/Moderate/Advanced, zero protected loss, cancellation honesty, latency and restore-fidelity report | QA/fixture engineer |
+| Advanced/forced removal, batch, picker, shell integration | 8–14 engineer-weeks | MVP qualification; typed worker contract; resettable destructive VM | mixed queue with failure/reboot, exact operation progress, ambiguous-target review, every picker action on resettable VM with negative controls | Windows integration engineer |
+| Installation capture and traced uninstall | 12–20 engineer-weeks | WC-06 prototype; production capture session; resettable multi-VM replay lab | real nested installers, registry mutation recall, dropped-event/resource policy, reboot/power loss, cancellation, unrelated-write isolation, second-VM replay | Windows integration engineer |
+| Trace library/catalog production and freshness | 10–18 engineer-weeks plus continuing operations | traced uninstall; clean-room licensed corpus; reviewer capacity | 25 initial captures then agreed 56-target corpus, provenance/reviewer/hash/cleanup records, independent replay, refresh/withdrawal service levels | catalog engineer/reviewer |
+| Browser, Windows app, privacy, junk, autorun, and utility modules | 8–14 engineer-weeks | M1 recovery/journal; per-module fixture matrices | per-browser/profile before-after evidence, managed-policy cases, multi-user scope, locked targets, negative controls, cancellation and denied-access behavior | Windows integration engineer |
+| Desktop personalization, accessibility, and localization | 6–12 engineer-weeks | upstream zgx repair or fallback; real Windows client VMs | visible rendering evidence, keyboard-only review, Narrator at 100–200% DPI, high-DPI layouts, localized static/dynamic status breadth, reduced-motion/contrast review | desktop/accessibility engineer |
+| CLI, help, diagnostics, and supportability | 3–6 engineer-weeks | stable command surface; operation history | full command matrix, ambiguity/denied-elevation/reboot fixtures, documented exit-code comparison, desktop contextual help, human diagnostic review | senior Windows/Rust engineer |
+| Installer, update, rollback, signing, and distribution | 5–9 engineer-weeks | signing material; real installer/update fixtures; rollback design | signed install/upgrade/remove matrix, Authenticode/signature negatives, interrupted-upgrade rollback, settings preservation, offline behavior, self-removal | release/security reviewer |
+| Cross-version safety/performance qualification and parity audit | 8–16 engineer-weeks | all feature tracks; resettable OS matrix; licensed reference environment | per-platform metrics, protected-loss zero, rollback completeness, accessibility metrics, legacy-cell decisions, known-difference publication | QA/fixture engineer |
+
+## Calendar estimate and dependencies
+
+With the staffing assumptions above and substantial parallelization, a realistic remaining calendar range is **9–15 months** before a parity release candidate. A constrained one- or two-person effort should expect **18–30+ months**, because the resettable validation matrix, independent catalog review, accessibility validation, and clean-room captures are time-consuming even when implementation is fast.
+
+Critical path:
+
+1. Resettable fixture lab and recovery hardening.
+2. Standard uninstall MVP qualification.
+3. Advanced/forced/traced removal and production capture.
+4. Catalog production and independent replay.
+5. Cross-platform qualification and parity audit.
+
+Catalog production should start as soon as traced removal can produce validated records, not wait for feature completion. Accessibility and legacy feasibility must also run in parallel because either can force architecture changes that are expensive after feature completion.
+
+## Cost drivers and explicit risks
+
+- **Resettable VM infrastructure** is currently the largest validation blocker. Persistent developer-machine evidence is not sufficient for destructive, reboot, registry-mutation, or multi-user acceptance rows.
+- **zgx rendering/accessibility** remains unresolved. Upstream x86 pointer-width errors are proven; visible rendering and Narrator evidence are still missing even on x64.
+- **Legacy Windows support** may be economically impossible under the pinned Rust toolchain. Win7 tier-3 targets require custom std investigation; unsupported cells must be explicitly waived rather than silently dropped.
+- **Reference comparison** requires licensed Revo installation and controlled identical snapshots. Manual-derived rows are not parity evidence.
+- **Catalog breadth** has a long-tail operations cost. Signing/matching infrastructure does not equal coverage; each record needs clean-room capture provenance, review, replay, cleanup measurement, refresh, and withdrawal handling.
+- **ETW capture fidelity** can degrade under load or across elevation/shell/script broker transitions. Dropped events must produce conservative incomplete-trace behavior, not hidden data loss.
+- **CI cost** will grow materially once x86 artifacts, installer signing validation, multi-architecture builds, and resettable VM integration are added. The current GitHub-hosted CI can preserve compile/regression evidence but cannot by itself prove destructive or reboot behavior.
+- **Privacy/support risk** remains because diagnostic redaction is conservative pattern matching, not a formal secret-detection proof.
+
+## Unresolved accessibility and legacy gaps
+
+These gaps must remain explicit in every release decision:
+
+- No visible zgx render validation on a supported client/display environment.
+- No Narrator/screen-reader evidence at 100–200% DPI.
+- No keyboard-only end-to-end evidence for leftover review, picker actions, destructive confirmations, or recovery workflows.
+- No high-DPI layout/mixed-monitor evidence.
+- No x86 desktop build because pinned upstream `zgx-desktop` is not pointer-width clean.
+- No 32-bit OS launch evidence even though x86 CLI/worker binaries compile/link.
+- No Win7 compile evidence because prebuilt tier-3 std artifacts are unavailable for pinned Rust 1.100.1.
+- No Windows 8/8.1 or Server SKU launch/API/graphics/signing matrix.
+- No decision yet on whether unsupported legacy cells are excluded, waived, or carried by a compatibility adapter.
+
+## Use of this estimate
+
+Update this document whenever WC-02, WC-03, WC-04, WC-06, WC-27, WC-52, or WC-77 evidence changes materially. Treat ranges as planning uncertainty, not scope reductions. A documented waiver can narrow supported platforms or catalog claims, but it cannot convert an unverified parity-matrix row into parity.

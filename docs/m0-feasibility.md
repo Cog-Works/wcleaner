@@ -30,6 +30,10 @@ Follow-up evidence `2026-12-13.3`: an opaque light root background was added to 
 - Keep the application architecture independent of renderer choice so a native adapter or zgx runtime fallback can be introduced without changing policy, inventory, recovery, or cleanup engines.
 - Do not mark x86 desktop or Win7 cells as parity. The x86 non-desktop binaries compile/link, but they still need launch and API-availability evidence on actual 32-bit Windows images; x86 desktop requires an upstream zgx pointer-width fix or a patched vendored dependency; Win7 requires a custom std/toolchain investigation before even compile evidence is possible.
 
+## Delivery-track estimate
+
+The WC-07 staffing assumptions, remaining ranges, dependency ordering, risk owners, CI cost drivers, and unresolved accessibility/legacy gaps are recorded in [delivery-track-estimate.md](delivery-track-estimate.md). The estimate is a planning baseline and must be revised when fixture-lab, rendering, capture, or platform evidence changes materially.
+
 ## Prototype safety note
 
 No destructive operation was run. Read-only registry inventory was tested successfully through the CLI. Synthetic file fixtures were generated only under the repository's ignored `fixtures/generated` directory.
