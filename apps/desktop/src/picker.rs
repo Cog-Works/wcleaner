@@ -7,7 +7,6 @@
 use std::time::Duration;
 
 use zgx::compose::prelude::*;
-use zgx::input::Key;
 
 #[derive(Clone, Debug, PartialEq)]
 enum PickerState {
@@ -23,8 +22,6 @@ enum PickerState {
         reason: String,
     },
 }
-
-struct PickerEscapeAction;
 
 pub fn picker_component() -> View {
     component(picker_view)
@@ -115,32 +112,28 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
 
     let status_text = {
         let state = state.clone();
-        move || {
-            match state.get() {
-                PickerState::Idle => {
-                    "Hold the crosshair and drag onto a window. Escape closes.".into()
-                }
-                PickerState::Dragging => "Dragging… release over the target window".into(),
-                PickerState::Resolved {
-                    title,
-                    process_path,
-                    matched,
-                    ambiguous,
-                } => {
-                    let path = process_path
-                        .unwrap_or_else(|| "(path unknown — protected or elevated)".into());
-                    match matched {
-                        Some(name) if ambiguous => {
-                            format!("{title}\n{path}\nMatches: {name} (+ more — ambiguous)")
-                        }
-                        Some(name) => format!("{title}\n{path}\nMatches: {name}"),
-                        None => format!(
-                            "{title}\n{path}\nNo installed product matches — safe unresolved state"
-                        ),
+        move || match state.get() {
+            PickerState::Idle => "Hold the crosshair and drag onto a window. Escape closes.".into(),
+            PickerState::Dragging => "Dragging… release over the target window".into(),
+            PickerState::Resolved {
+                title,
+                process_path,
+                matched,
+                ambiguous,
+            } => {
+                let path =
+                    process_path.unwrap_or_else(|| "(path unknown — protected or elevated)".into());
+                match matched {
+                    Some(name) if ambiguous => {
+                        format!("{title}\n{path}\nMatches: {name} (+ more — ambiguous)")
                     }
+                    Some(name) => format!("{title}\n{path}\nMatches: {name}"),
+                    None => format!(
+                        "{title}\n{path}\nNo installed product matches — safe unresolved state"
+                    ),
                 }
-                PickerState::Unresolved { reason } => format!("Unresolved: {reason}"),
             }
+            PickerState::Unresolved { reason } => format!("Unresolved: {reason}"),
         }
     };
 
@@ -148,18 +141,9 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
     column()
         .gap(10.)
         .p(14.)
-        .keymap(
-            zgx::actions::Keymap::new().bind(
-                zgx::actions::KeyBinding::new(
-                    [zgx::actions::Keystroke::new(
-                        Key::Escape,
-                        zgx::input::Modifiers::default(),
-                    )],
-                    zgx::actions::Action::new(PickerEscapeAction),
-                )
-                .expect("single-stroke escape binding"),
-            ),
-        )
+        // Keys with nothing focused must still reach the picker: it is a
+        // small tool window whose descendants may hold no focus at all.
+        .takes_unfocused_keys()
         .on_event(move |cx| {
             if cx.phase == zgx::input::EventPhase::Capture {
                 return;
@@ -167,11 +151,16 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
             if matches!(cx.event, zgx::input::InputEvent::PointerDown { .. }) {
                 state_for_press.set(PickerState::Dragging);
             }
-        })
-        .on_action(|_action: &PickerEscapeAction, action_cx| {
-            action_cx.prevent_default();
-            // The picker is a standalone tool window: escape exits it.
-            std::process::exit(0);
+            // Escape closes the picker: handled directly rather than through a
+            // keymap because key sequences resolve along the focus path, and
+            // this small tool window may hold no focused descendant at all.
+            if let zgx::input::InputEvent::KeyDown {
+                key: zgx::input::Key::Escape,
+                ..
+            } = cx.event
+            {
+                std::process::exit(0);
+            }
         })
         .child(text("WCleaner Picker").text_size(15.))
         .child(
