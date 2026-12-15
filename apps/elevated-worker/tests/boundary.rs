@@ -972,7 +972,7 @@ fn worker_rejects_forced_msi_removal_for_incomplete_fixture_enumeration_before_e
 
     assert!(output.contains(r#""status":"failed""#), "{output}");
     assert!(
-        output.contains("context enumeration is incomplete"),
+        output.contains("context enumeration for product code") && output.contains("is incomplete"),
         "incomplete fixture enumeration did not fail before execution: {output}"
     );
     assert!(
