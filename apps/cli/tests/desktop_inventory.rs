@@ -1,0 +1,485 @@
+#![cfg(windows)]
+
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use wcleaner_core::RegistryView;
+use wcleaner_windows::{
+    DesktopInstallDiscoveryFixture, DesktopInstallSourceRecord, MsiInstallContext,
+};
+
+const MACHINE_PRODUCT: &str = "{11111111-1111-4111-8111-111111111111}";
+const USER_PRODUCT: &str = "{22222222-2222-4222-8222-222222222222}";
+const USER_A_SID: &str = "S-1-5-21-1000000001-1000000002-1000000003-1001";
+const USER_B_SID: &str = "S-1-5-21-1000000001-1000000002-1000000003-1002";
+const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+
+struct FixtureSetup {
+    document: DesktopInstallDiscoveryFixture,
+    machine_name: String,
+    machine_key: String,
+    machine_location: String,
+    machine_size_bytes: u64,
+    user_name: String,
+    user_a_location: String,
+    user_b_location: String,
+    architecture_name: String,
+    versioned_name: String,
+    hidden_name: String,
+    maintenance_marker: PathBuf,
+}
+
+fn uninstall_key(root: &str, child: &str) -> String {
+    format!(r"{root}\{UNINSTALL_ROOT}\{child}")
+}
+
+fn lab_path(root: &Path, relative: &Path) -> String {
+    root.join(relative).display().to_string()
+}
+
+fn package<'a>(
+    lab: &'a wcleaner_fixtures::FixtureLabManifest,
+    package_id: &str,
+) -> &'a wcleaner_fixtures::FixturePackage {
+    lab.packages
+        .iter()
+        .find(|package| package.package_id == package_id)
+        .unwrap_or_else(|| panic!("fixture package missing: {package_id}"))
+}
+
+fn fixture_setup(temp: &tempfile::TempDir) -> FixtureSetup {
+    let lab_root = temp.path().join("lab");
+    let lab = wcleaner_fixtures::create_fixture_lab(&lab_root).unwrap();
+    let machine_package = package(&lab, "fixture-msi-machine");
+    let user_package = package(&lab, "fixture-exe-user");
+    let side_one = package(&lab, "fixture-side-by-side-1");
+    let side_two = package(&lab, "fixture-side-by-side-2");
+
+    let machine_name = machine_package.display_name.clone();
+    let machine_location = lab_path(&lab_root, &machine_package.install_root);
+    let machine_key = uninstall_key("HKLM", MACHINE_PRODUCT);
+    let machine_size_bytes = 8 * 1024 * 1024;
+    let user_name = user_package.display_name.clone();
+    let user_a_location = lab_path(&lab_root, &user_package.install_root);
+    let user_b_location = lab_path(
+        &lab_root,
+        Path::new(r"Users\FixtureUserB\AppData\Local\Programs\WCleanerFixtureExe"),
+    );
+    let architecture_name = "WCleaner Architecture Fixture".to_string();
+    let versioned_name = "WCleaner Side-by-Side Fixture".to_string();
+    let hidden_name = "WCleaner Hidden System Fixture".to_string();
+    let maintenance_marker = lab_root.join("maintenance-executed.txt");
+    let maintenance_command = format!(
+        "cmd.exe /c echo executed>\"{}\"",
+        maintenance_marker.display()
+    );
+    let user_key = uninstall_key("HKCU", USER_PRODUCT);
+    let architecture_key = uninstall_key("HKLM", "WCleanerArchitectureFixture");
+
+    let document = DesktopInstallDiscoveryFixture::new(vec![
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key: machine_key.clone(),
+            registry_view: RegistryView::X64,
+            display_name: machine_name.clone(),
+            version: Some(machine_package.version.clone()),
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some(format!("msiexec.exe /x{MACHINE_PRODUCT}")),
+            quiet_uninstall_command: None,
+            product_id: Some(MACHINE_PRODUCT.into()),
+            owner_sid: None,
+            size_bytes: Some(machine_size_bytes),
+            system_component: false,
+        },
+        DesktopInstallSourceRecord::MsiProduct {
+            product_id: MACHINE_PRODUCT.into(),
+            context: MsiInstallContext::Machine,
+            owner_sid: None,
+            display_name: machine_name.clone(),
+            version: Some(machine_package.version.clone()),
+            publisher: Some("WCleaner Fixture Publisher".into()),
+            install_location: Some(machine_location.clone()),
+        },
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key: architecture_key.clone(),
+            registry_view: RegistryView::X86,
+            display_name: architecture_name.clone(),
+            version: Some("1.0.0".into()),
+            publisher: Some("WCleaner Fixture Publisher".into()),
+            install_location: Some(lab_path(&lab_root, Path::new(r"ProgramFiles\ArchFixture"))),
+            uninstall_command: Some(lab_path(
+                &lab_root,
+                Path::new(r"ProgramFiles\ArchFixture\uninstall.exe"),
+            )),
+            quiet_uninstall_command: None,
+            product_id: None,
+            owner_sid: None,
+            size_bytes: Some(1024 * 1024),
+            system_component: false,
+        },
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key: architecture_key,
+            registry_view: RegistryView::X64,
+            display_name: architecture_name.clone(),
+            version: Some("1.0.0".into()),
+            publisher: Some("WCleaner Fixture Publisher".into()),
+            install_location: Some(lab_path(&lab_root, Path::new(r"ProgramFiles\ArchFixture"))),
+            uninstall_command: Some(lab_path(
+                &lab_root,
+                Path::new(r"ProgramFiles\ArchFixture\uninstall.exe"),
+            )),
+            quiet_uninstall_command: None,
+            product_id: None,
+            owner_sid: None,
+            size_bytes: Some(1024 * 1024),
+            system_component: false,
+        },
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key: user_key.clone(),
+            registry_view: RegistryView::X64,
+            display_name: user_name.clone(),
+            version: Some(user_package.version.clone()),
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some(format!(r"{}\uninstall.exe /S", user_a_location)),
+            quiet_uninstall_command: None,
+            product_id: Some(USER_PRODUCT.into()),
+            owner_sid: Some(USER_A_SID.into()),
+            size_bytes: Some(2 * 1024 * 1024),
+            system_component: false,
+        },
+        DesktopInstallSourceRecord::MsiProduct {
+            product_id: USER_PRODUCT.into(),
+            context: MsiInstallContext::UserManaged,
+            owner_sid: Some(USER_A_SID.into()),
+            display_name: user_name.clone(),
+            version: Some(user_package.version.clone()),
+            publisher: Some("WCleaner User Publisher".into()),
+            install_location: Some(user_a_location.clone()),
+        },
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key: user_key.clone(),
+            registry_view: RegistryView::X86,
+            display_name: user_name.clone(),
+            version: Some(user_package.version.clone()),
+            publisher: None,
+            install_location: None,
+            uninstall_command: Some(format!(r"{}\uninstall.exe /S", user_a_location)),
+            quiet_uninstall_command: None,
+            product_id: Some(USER_PRODUCT.into()),
+            owner_sid: Some(USER_A_SID.into()),
+            size_bytes: Some(2 * 1024 * 1024),
+            system_component: false,
+        },
+        DesktopInstallSourceRecord::MsiProduct {
+            product_id: USER_PRODUCT.into(),
+            context: MsiInstallContext::UserUnmanaged,
+            owner_sid: Some(USER_B_SID.into()),
+            display_name: user_name.clone(),
+            version: Some(user_package.version.clone()),
+            publisher: Some("WCleaner User Publisher".into()),
+            install_location: Some(user_b_location.clone()),
+        },
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key: uninstall_key("HKLM", "WCleanerSideBySide-1.0.0"),
+            registry_view: RegistryView::X64,
+            display_name: versioned_name.clone(),
+            version: Some(side_one.version.clone()),
+            publisher: Some("WCleaner Fixture Publisher".into()),
+            install_location: Some(lab_path(&lab_root, &side_one.install_root)),
+            uninstall_command: Some(
+                lab_path(&lab_root, &side_one.install_root) + r"\uninstall.exe",
+            ),
+            quiet_uninstall_command: None,
+            product_id: None,
+            owner_sid: None,
+            size_bytes: None,
+            system_component: false,
+        },
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key: uninstall_key("HKLM", "WCleanerSideBySide-2.0.0"),
+            registry_view: RegistryView::X64,
+            display_name: versioned_name.clone(),
+            version: Some(side_two.version.clone()),
+            publisher: Some("WCleaner Fixture Publisher".into()),
+            install_location: Some(lab_path(&lab_root, &side_two.install_root)),
+            uninstall_command: Some(
+                lab_path(&lab_root, &side_two.install_root) + r"\uninstall.exe",
+            ),
+            quiet_uninstall_command: None,
+            product_id: None,
+            owner_sid: None,
+            size_bytes: None,
+            system_component: false,
+        },
+        DesktopInstallSourceRecord::UninstallRegistry {
+            registry_key: uninstall_key("HKLM", "WCleanerHiddenSystemFixture"),
+            registry_view: RegistryView::X64,
+            display_name: hidden_name.clone(),
+            version: Some("3.0.0".into()),
+            publisher: Some("WCleaner Fixture Publisher".into()),
+            install_location: None,
+            uninstall_command: Some(maintenance_command),
+            quiet_uninstall_command: None,
+            product_id: None,
+            owner_sid: None,
+            size_bytes: None,
+            system_component: true,
+        },
+    ]);
+
+    FixtureSetup {
+        document,
+        machine_name,
+        machine_key,
+        machine_location,
+        machine_size_bytes,
+        user_name,
+        user_a_location,
+        user_b_location,
+        architecture_name,
+        versioned_name,
+        hidden_name,
+        maintenance_marker,
+    }
+}
+
+fn write_fixture(temp: &tempfile::TempDir, document: &DesktopInstallDiscoveryFixture) -> PathBuf {
+    let path = temp.path().join("desktop-install-discovery.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(document).unwrap()).unwrap();
+    path
+}
+
+fn cli_output(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn cli_json(args: &[&str]) -> serde_json::Value {
+    let output = cli_output(args);
+    assert!(
+        output.status.success(),
+        "CLI failed: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "CLI stdout was not JSON: {error}; stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+fn entries_named<'a>(
+    entries: &'a [serde_json::Value],
+    display_name: &str,
+) -> Vec<&'a serde_json::Value> {
+    entries
+        .iter()
+        .filter(|entry| entry["display_name"].as_str() == Some(display_name))
+        .collect()
+}
+
+#[test]
+fn cli_fixture_inventory_merges_msi_and_preserves_scope_version_and_architecture() {
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+
+    let inventory = cli_json(&[
+        "inventory",
+        "list",
+        "--include-hidden",
+        "--format",
+        "json",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    let entries = inventory.as_array().expect("inventory must be an array");
+    assert_eq!(entries.len(), 8, "unexpected merged inventory: {inventory}");
+    assert!(
+        entries.iter().all(|entry| entry["display_name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("WCleaner"))),
+        "fixture inventory leaked host entries: {inventory}"
+    );
+
+    let machine = entries_named(entries, &setup.machine_name);
+    assert_eq!(
+        machine.len(),
+        1,
+        "MSI registry/enumeration records did not merge"
+    );
+    let machine = machine[0];
+    assert_eq!(machine["product_id"].as_str(), Some(MACHINE_PRODUCT));
+    assert_eq!(
+        machine["registry_key"].as_str(),
+        Some(setup.machine_key.as_str())
+    );
+    assert_eq!(machine["registry_view"].as_str(), Some("X64"));
+    assert_eq!(machine["account_scope"].as_str(), Some("Machine"));
+    assert_eq!(machine["kind"].as_str(), Some("Msi"));
+    assert_eq!(
+        machine["publisher"].as_str(),
+        Some("WCleaner Fixture Publisher")
+    );
+    assert_eq!(
+        machine["install_location"].as_str(),
+        Some(setup.machine_location.as_str())
+    );
+    assert_eq!(
+        machine["size_bytes"].as_u64(),
+        Some(setup.machine_size_bytes)
+    );
+    assert!(
+        machine["quiet_uninstall_command"]
+            .as_str()
+            .is_some_and(|command| command.contains("/qn")),
+        "MSI metadata did not contribute the quiet uninstall command: {machine}"
+    );
+
+    let architecture = entries_named(entries, &setup.architecture_name);
+    assert_eq!(
+        architecture.len(),
+        2,
+        "x86 and x64 HKLM registrations must remain separate"
+    );
+    let mut views = architecture
+        .iter()
+        .filter_map(|entry| entry["registry_view"].as_str())
+        .collect::<Vec<_>>();
+    views.sort_unstable();
+    assert_eq!(views, ["X64", "X86"]);
+    assert_ne!(
+        architecture[0]["stable_id"].as_str(),
+        architecture[1]["stable_id"].as_str()
+    );
+
+    let users = entries_named(entries, &setup.user_name);
+    assert_eq!(users.len(), 2, "per-user MSI installs must remain separate");
+    let user_a = users
+        .iter()
+        .find(|entry| entry["owner_sid"].as_str() == Some(USER_A_SID))
+        .expect("missing user A install");
+    let user_b = users
+        .iter()
+        .find(|entry| entry["owner_sid"].as_str() == Some(USER_B_SID))
+        .expect("missing user B install");
+    assert!(user_a["registry_key"].as_str().is_some());
+    assert_eq!(
+        user_a["install_location"].as_str(),
+        Some(setup.user_a_location.as_str())
+    );
+    assert!(user_b["registry_key"].is_null());
+    assert_eq!(
+        user_b["install_location"].as_str(),
+        Some(setup.user_b_location.as_str())
+    );
+    assert_ne!(user_a["stable_id"].as_str(), user_b["stable_id"].as_str());
+
+    let versions = entries_named(entries, &setup.versioned_name);
+    assert_eq!(versions.len(), 2, "side-by-side versions were merged");
+    let mut version_values = versions
+        .iter()
+        .filter_map(|entry| entry["version"].as_str())
+        .collect::<Vec<_>>();
+    version_values.sort_unstable();
+    assert_eq!(version_values, ["1.0.0", "2.0.0"]);
+
+    let hidden = entries_named(entries, &setup.hidden_name);
+    assert_eq!(hidden.len(), 1);
+    assert_eq!(hidden[0]["hidden"].as_bool(), Some(true));
+    assert_eq!(hidden[0]["system_component"].as_bool(), Some(true));
+    assert!(
+        !setup.maintenance_marker.exists(),
+        "inventory executed the registered maintenance command"
+    );
+}
+
+#[test]
+fn cli_fixture_export_and_hidden_filter_are_read_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+    let before = std::fs::read(&fixture).unwrap();
+
+    let visible = cli_json(&[
+        "inventory",
+        "list",
+        "--format",
+        "json",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    let visible_entries = visible.as_array().unwrap();
+    assert_eq!(visible_entries.len(), 7);
+    assert!(
+        entries_named(visible_entries, &setup.hidden_name).is_empty(),
+        "hidden system component was visible without --include-hidden: {visible}"
+    );
+
+    let export_path = temp.path().join("inventory-export.json");
+    let operation = cli_json(&[
+        "inventory",
+        "export",
+        "--include-hidden",
+        "--format",
+        "json",
+        "--output",
+        &export_path.display().to_string(),
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    assert_eq!(operation["status"].as_str(), Some("exported"));
+    assert_eq!(operation["entries"].as_u64(), Some(8));
+    let exported: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&export_path).unwrap()).unwrap();
+    assert_eq!(exported.as_array().map(Vec::len), Some(8));
+    assert_eq!(
+        std::fs::read(&fixture).unwrap(),
+        before,
+        "read-only inventory changed its fixture input"
+    );
+    assert!(
+        !setup.maintenance_marker.exists(),
+        "inventory export executed the registered maintenance command"
+    );
+}
+
+#[test]
+fn cli_rejects_unsupported_desktop_inventory_fixture_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = temp.path().join("unsupported-schema.json");
+    std::fs::write(
+        &fixture,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 999,
+            "source_records": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = cli_output(&[
+        "inventory",
+        "list",
+        "--format",
+        "json",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+
+    assert!(!output.status.success());
+    let stderr: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stderr["error"]["exit_code"].as_u64(), Some(4));
+    assert!(
+        stderr["error"]["message"].as_str().is_some_and(
+            |message| message.contains("unsupported desktop install discovery fixture schema")
+        ),
+        "unexpected stderr: {stderr}"
+    );
+}
