@@ -2723,13 +2723,16 @@ fn trace_logs_list(
                 .bg(rgb(palette.card_bg))
                 .child(text(entry.display_name).text_size(scaled_font(16.)))
                 .child(
-                    text(format!(
-                        "{} · {} records · automatic {} · review {} · blocked {}",
-                        entry.log_id,
-                        entry.record_count,
-                        entry.automatic_records,
-                        entry.review_records,
-                        entry.blocked_records
+                    text(wcleaner_core::resources::trf(
+                        language,
+                        "traces.records-line",
+                        &[
+                            &entry.log_id,
+                            &entry.record_count.to_string(),
+                            &entry.automatic_records.to_string(),
+                            &entry.review_records.to_string(),
+                            &entry.blocked_records.to_string(),
+                        ],
                     ))
                     .text_size(scaled_font(13.)),
                 )
@@ -2820,9 +2823,9 @@ fn browser_privacy_list(
         .into_iter()
         .map(|entry| {
             let running_note = if entry.browser_running {
-                "browser running - cleanup blocked"
+                tr(language, "browser.running-blocked")
             } else {
-                "browser not running"
+                tr(language, "browser.not-running")
             };
             row()
                 .w_full()
@@ -2848,7 +2851,7 @@ fn browser_privacy_list(
                                 &[
                                     &entry.entries.to_string(),
                                     &entry.reclaimable_bytes.to_string(),
-                                    running_note,
+                                    &running_note,
                                     &entry.path,
                                 ],
                             ))

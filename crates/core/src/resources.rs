@@ -249,6 +249,15 @@ const EN: &[(&str, &str)] = &[
     ("tools.custom-prefix", "custom · "),
     ("tools.elevation-expected", "elevation expected · "),
     ("tools.manual-section", " · manual section {}"),
+    (
+        "browser.running-blocked",
+        "browser running - cleanup blocked",
+    ),
+    ("browser.not-running", "browser not running"),
+    (
+        "traces.records-line",
+        "{} · {} records · automatic {} · review {} · blocked {}",
+    ),
     ("browser.confirm-cleanup", "Confirm cleanup"),
     ("browser.clean", "Clean"),
     (
@@ -597,6 +606,15 @@ const DE: &[(&str, &str)] = &[
     ("tools.custom-prefix", "benutzerdefiniert · "),
     ("tools.elevation-expected", "Erhöhung erwartet · "),
     ("tools.manual-section", " · Handbuchabschnitt {}"),
+    (
+        "browser.running-blocked",
+        "Browser läuft - Bereinigung blockiert",
+    ),
+    ("browser.not-running", "Browser läuft nicht"),
+    (
+        "traces.records-line",
+        "{} · {} Einträge · automatisch {} · prüfen {} · blockiert {}",
+    ),
     ("browser.confirm-cleanup", "Bereinigung bestätigen"),
     ("browser.clean", "Bereinigen"),
     (
