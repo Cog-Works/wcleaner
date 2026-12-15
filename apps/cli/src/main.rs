@@ -7477,6 +7477,13 @@ fn validate_forced_scan_path(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn normalized_forced_path_identity(path: &std::path::Path) -> String {
+    path.display()
+        .to_string()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
 fn exact_install_matches<'a>(
     entries: &'a [wcleaner_core::InstallEntry],
     exact_name: &str,
@@ -7528,87 +7535,114 @@ fn scan_forced_removal_target(
         exclusions,
         cancel_requested,
     } = options;
-    if exact_name.is_some() == path.is_some() {
+    if exact_name.is_none() && path.is_none() {
         return Err(target_invalid(
-            "forced scan requires exactly one of --exact-name or --path",
+            "forced scan requires --exact-name, --path, or both as a cross-checked pair",
         ));
     }
     let mut registry_roots = Vec::new();
-    let (target_kind, target_identity, account_scope, catalog_match, file_roots) =
-        if let Some(exact_name) = exact_name {
-            let discovered_entries = if entries_override.is_none() {
-                Some(wcleaner_windows::discover_desktop_installs()?)
-            } else {
-                None
-            };
-            let entries = entries_override
-                .or(discovered_entries.as_deref())
-                .expect("entries source selected");
-            let matches = exact_install_matches(entries, exact_name, bitness);
-            if matches.len() != 1 {
-                return Err(target_invalid(format!(
-                    "exact install name must resolve to exactly one entry, found {}",
-                    matches.len()
-                )));
-            }
-            let entry = matches[0];
-            registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
-            let catalog_match = catalog_match_evidence_for_entry(entry);
-            (
-                "registered-install",
-                serde_json::json!({
-                    "display_name": entry.display_name,
-                    "stable_id": entry.stable_id,
-                    "registry_view": entry.registry_view,
-                }),
-                entry.account_scope.clone(),
-                catalog_match,
-                wcleaner_windows::file_scan_roots_for_install(entry),
-            )
+    let (target_kind, target_identity, account_scope, catalog_match, file_roots) = if let Some(
+        exact_name,
+    ) = exact_name
+    {
+        let discovered_entries = if entries_override.is_none() {
+            Some(wcleaner_windows::discover_desktop_installs()?)
         } else {
-            let path = path.expect("exactly one forced target validated");
+            None
+        };
+        let entries = entries_override
+            .or(discovered_entries.as_deref())
+            .expect("entries source selected");
+        let matches = exact_install_matches(entries, exact_name, bitness);
+        if matches.len() != 1 {
+            return Err(target_invalid(format!(
+                "exact install name must resolve to exactly one entry, found {}",
+                matches.len()
+            )));
+        }
+        let entry = matches[0];
+        if let Some(path) = path.as_ref() {
             if !path.exists() {
                 return Err(target_invalid(format!(
                     "forced scan path does not exist: {}",
                     path.display()
                 )));
             }
-            validate_forced_scan_path(&path)?;
-            let confidence = if path.is_dir() {
-                wcleaner_core::Confidence::High
-            } else {
-                wcleaner_core::Confidence::Low
-            };
-            let normalized = path.display().to_string().replace('/', "\\").to_lowercase();
-            let machine_target = [
-                r"c:\program files",
-                r"c:\program files (x86)",
-                r"c:\programdata",
-                r"c:\windows",
-            ]
-            .iter()
-            .any(|root| normalized == *root || normalized.starts_with(&format!("{root}\\")));
-            (
-                "exact-path",
-                serde_json::json!({"path": path}),
-                if machine_target {
-                    wcleaner_core::AccountScope::Machine
-                } else {
-                    wcleaner_core::AccountScope::CurrentUser
-                },
-                serde_json::Value::Null,
-                vec![wcleaner_scanner::FileScanRoot {
-                    path,
-                    evidence: vec![wcleaner_core::OwnershipEvidence {
-                        kind: wcleaner_core::EvidenceKind::InstallPath,
-                        detail: "exact user-supplied forced-removal scan path".into(),
-                        confidence,
-                    }],
-                    similar_name_only: false,
-                    shared_dependency: false,
-                }],
-            )
+            validate_forced_scan_path(path)?;
+            let install_location = entry.install_location.as_deref().ok_or_else(|| {
+                target_invalid(format!(
+                    "exact install '{}' has no install location for required path cross-check",
+                    entry.display_name
+                ))
+            })?;
+            let expected = normalized_forced_path_identity(std::path::Path::new(install_location));
+            let actual = normalized_forced_path_identity(path);
+            if actual != expected {
+                return Err(target_invalid(format!(
+                    "exact install path does not match inventory identity for '{}': expected {}, got {}",
+                    entry.display_name,
+                    install_location,
+                    path.display()
+                )));
+            }
+        }
+        registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
+        let catalog_match = catalog_match_evidence_for_entry(entry);
+        (
+            "registered-install",
+            serde_json::json!({
+                "display_name": entry.display_name,
+                "stable_id": entry.stable_id,
+                "registry_view": entry.registry_view,
+            }),
+            entry.account_scope.clone(),
+            catalog_match,
+            wcleaner_windows::file_scan_roots_for_install(entry),
+        )
+    } else {
+        let path = path.expect("path-only forced target validated");
+        if !path.exists() {
+            return Err(target_invalid(format!(
+                "forced scan path does not exist: {}",
+                path.display()
+            )));
+        }
+        validate_forced_scan_path(&path)?;
+        let confidence = if path.is_dir() {
+            wcleaner_core::Confidence::High
+        } else {
+            wcleaner_core::Confidence::Low
         };
+        let normalized = path.display().to_string().replace('/', "\\").to_lowercase();
+        let machine_target = [
+            r"c:\program files",
+            r"c:\program files (x86)",
+            r"c:\programdata",
+            r"c:\windows",
+        ]
+        .iter()
+        .any(|root| normalized == *root || normalized.starts_with(&format!("{root}\\")));
+        (
+            "exact-path",
+            serde_json::json!({"path": path}),
+            if machine_target {
+                wcleaner_core::AccountScope::Machine
+            } else {
+                wcleaner_core::AccountScope::CurrentUser
+            },
+            serde_json::Value::Null,
+            vec![wcleaner_scanner::FileScanRoot {
+                path,
+                evidence: vec![wcleaner_core::OwnershipEvidence {
+                    kind: wcleaner_core::EvidenceKind::InstallPath,
+                    detail: "exact user-supplied forced-removal scan path".into(),
+                    confidence,
+                }],
+                similar_name_only: false,
+                shared_dependency: false,
+            }],
+        )
+    };
     let file_report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
         roots: file_roots,
         intensity: intensity.clone(),
@@ -9026,9 +9060,113 @@ fn revo_export_compatibility_args(args: &[std::ffi::OsString]) -> Option<Vec<std
     Some(translated)
 }
 
+fn invalid_revo_regular_uninstall_args(program: std::ffi::OsString) -> Vec<std::ffi::OsString> {
+    vec![program, "revo-regular-uninstall-syntax-error".into()]
+}
+
+fn revo_regular_uninstall_compatibility_args(
+    args: &[std::ffi::OsString],
+) -> Option<Vec<std::ffi::OsString>> {
+    if !args
+        .get(1)
+        .is_some_and(|arg| arg.to_string_lossy().eq_ignore_ascii_case("/mu"))
+    {
+        return None;
+    }
+    let invalid = || invalid_revo_regular_uninstall_args(args[0].clone());
+    let Some(name) = args.get(2).cloned() else {
+        return Some(invalid());
+    };
+    if name.to_string_lossy().trim().is_empty() {
+        return Some(invalid());
+    }
+    let mut path = None::<std::ffi::OsString>;
+    let mut mode = None::<&'static str>;
+    let mut bitness = None::<&'static str>;
+    let mut execute = false;
+    let mut passthrough = Vec::new();
+    let mut index = 3;
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_string_lossy();
+        if text.eq_ignore_ascii_case("/path") {
+            if path.is_some() || index + 1 >= args.len() {
+                return Some(invalid());
+            }
+            path = Some(args[index + 1].clone());
+            index += 2;
+        } else if text.eq_ignore_ascii_case("/mode") {
+            if mode.is_some() || index + 1 >= args.len() {
+                return Some(invalid());
+            }
+            let value = args[index + 1].to_string_lossy();
+            mode = if value.eq_ignore_ascii_case("safe") {
+                Some("safe")
+            } else if value.eq_ignore_ascii_case("moderate") {
+                Some("moderate")
+            } else if value.eq_ignore_ascii_case("advanced") {
+                Some("advanced")
+            } else {
+                return Some(invalid());
+            };
+            index += 2;
+        } else if text.eq_ignore_ascii_case("/32") || text.eq_ignore_ascii_case("/64") {
+            let value = if text.eq_ignore_ascii_case("/32") {
+                "x86"
+            } else {
+                "x64"
+            };
+            if bitness.is_some() {
+                return Some(invalid());
+            }
+            bitness = Some(value);
+            index += 1;
+        } else if text == "--execute" {
+            if execute {
+                return Some(invalid());
+            }
+            execute = true;
+            index += 1;
+        } else {
+            passthrough.push(arg.clone());
+            index += 1;
+        }
+    }
+    let (Some(path), Some(mode), Some(bitness)) = (path, mode, bitness) else {
+        return Some(invalid());
+    };
+    let path_text = path.to_string_lossy();
+    if path_text.trim().is_empty() || path_text.ends_with('\\') || path_text.ends_with('/') {
+        return Some(invalid());
+    }
+    let subcommand = if execute {
+        "forced-clean"
+    } else {
+        "forced-scan"
+    };
+    let mut translated = vec![
+        args[0].clone(),
+        "uninstall".into(),
+        subcommand.into(),
+        "--exact-name".into(),
+        name,
+        "--path".into(),
+        path,
+        "--intensity".into(),
+        mode.into(),
+        "--bitness".into(),
+        bitness.into(),
+    ];
+    translated.extend(passthrough);
+    Some(translated)
+}
+
 fn compatibility_args() -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(translated) = revo_export_compatibility_args(&args) {
+        return translated;
+    }
+    if let Some(translated) = revo_regular_uninstall_compatibility_args(&args) {
         return translated;
     }
     if args

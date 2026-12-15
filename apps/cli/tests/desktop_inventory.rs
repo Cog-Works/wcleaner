@@ -759,6 +759,82 @@ fn cli_revo_traced_uninstall_and_hunter_aliases_translate_without_mutation() {
 }
 
 #[test]
+fn cli_revo_regular_uninstall_alias_scans_cross_checked_target_read_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("BrokenAppFixture");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("payload.dat"), "fixture").unwrap();
+    let document = DesktopInstallDiscoveryFixture::new(vec![forced_scan_record(
+        "Broken App Fixture",
+        "BrokenAppFixture",
+        RegistryView::X64,
+        &app,
+    )]);
+    let fixture = write_fixture(&temp, &document);
+    let fixture_before = std::fs::read(&fixture).unwrap();
+    let isolated_localappdata = temp.path().join("isolated-localappdata");
+    std::fs::create_dir_all(&isolated_localappdata).unwrap();
+
+    let scan = cli_json_with_localappdata(
+        &[
+            "/mu",
+            "Broken App Fixture",
+            "/path",
+            &app.display().to_string(),
+            "/mode",
+            "Advanced",
+            "/64",
+            "--inventory-fixture",
+            &fixture.display().to_string(),
+        ],
+        &isolated_localappdata,
+    );
+    assert_eq!(scan["scan_only"].as_bool(), Some(true));
+    assert_eq!(scan["mutation_enabled"].as_bool(), Some(false));
+    assert_eq!(scan["target_kind"].as_str(), Some("registered-install"));
+    assert!(scan["file_scan"]["candidates"].as_u64().unwrap() >= 1);
+    assert_eq!(std::fs::read(&fixture).unwrap(), fixture_before);
+    assert_eq!(
+        std::fs::read_to_string(app.join("payload.dat")).unwrap(),
+        "fixture"
+    );
+
+    let trailing = format!("{}{}", app.display(), std::path::MAIN_SEPARATOR);
+    let invalid = cli_output(&[
+        "/mu",
+        "Broken App Fixture",
+        "/path",
+        &trailing,
+        "/mode",
+        "Advanced",
+        "/64",
+    ]);
+    assert_eq!(invalid.status.code(), Some(2));
+    let stderr: serde_json::Value = serde_json::from_slice(&invalid.stderr).unwrap();
+    assert_eq!(stderr["error"]["class"].as_str(), Some("syntax_error"));
+
+    let execute_without_review = cli_output(&[
+        "/mu",
+        "Broken App Fixture",
+        "/path",
+        &app.display().to_string(),
+        "/mode",
+        "Advanced",
+        "/64",
+        "--execute",
+    ]);
+    assert_eq!(execute_without_review.status.code(), Some(2));
+    let stderr: serde_json::Value = serde_json::from_slice(&execute_without_review.stderr).unwrap();
+    assert_eq!(stderr["error"]["class"].as_str(), Some("syntax_error"));
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--approval-fingerprint")),
+        "unexpected execute-without-review error: {stderr}"
+    );
+}
+
+#[test]
 fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only() {
     let temp = tempfile::tempdir().unwrap();
     let app = temp.path().join("BrokenAppFixture");
@@ -816,6 +892,43 @@ fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only
         "similarly named negative-control directory was pulled into the scan: {scan}"
     );
     assert_eq!(std::fs::read(&fixture).unwrap(), fixture_before);
+
+    let cross_checked = cli_json(&[
+        "uninstall",
+        "forced-scan",
+        "--exact-name",
+        "Broken App Fixture",
+        "--path",
+        &app.display().to_string(),
+        "--bitness",
+        "x64",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    assert_eq!(cross_checked["scan_only"].as_bool(), Some(true));
+    assert_eq!(
+        cross_checked["target_kind"].as_str(),
+        Some("registered-install")
+    );
+
+    let wrong_path = cli_output(&[
+        "uninstall",
+        "forced-scan",
+        "--exact-name",
+        "Broken App Fixture",
+        "--path",
+        &similar.display().to_string(),
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    assert_eq!(wrong_path.status.code(), Some(4));
+    let stderr: serde_json::Value = serde_json::from_slice(&wrong_path.stderr).unwrap();
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("does not match inventory identity")),
+        "unexpected path cross-check error: {stderr}"
+    );
 
     let ambiguous_document = DesktopInstallDiscoveryFixture::new(vec![
         forced_scan_record(
