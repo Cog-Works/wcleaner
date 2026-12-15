@@ -1,14 +1,18 @@
-﻿# Definitive test: capture the SCREEN at the window rectangle (what a user
-# would actually see) rather than PrintWindow, with the raster renderer.
+﻿# Painted-pixel evidence: capture the SCREEN at the window rectangle (what a
+# user would actually see) and assert the shell palette covers it.
+# Renderer selection: ZGX_RENDERER=gpu presents correctly on this VM even
+# though the only adapter is the Microsoft Basic Render Driver (CPU, Dx12) —
+# independent validation confirmed the first frame is drawn by the GPU path
+# on that adapter. The software raster path does NOT present on this VM's
+# display stack (the window is transparent to what is behind it), which is a
+# raster-path presentation boundary documented in docs/m0-feasibility.md.
+# The default here is therefore gpu, the path real hardware takes; pass
+# PIXEL_TEST_RENDERER=raster to reproduce the raster negative boundary.
 Add-Type -AssemblyName System.Drawing
 Get-Process wcleaner-desktop -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep 1
-# Run both renderers in sequence: the GPU default and the software raster
-# path fail identically on this VM, which is what places the defect below
-# renderer choice. RENDERER=raster here; the default run is the same binary
-# without the variable — the harness driver invokes both and aggregates.
 if (-not $env:PIXEL_TEST_RENDERER) {
-    $env:ZGX_RENDERER = 'raster'
+    $env:ZGX_RENDERER = 'gpu'
 } else {
     $env:ZGX_RENDERER = $env:PIXEL_TEST_RENDERER
 }
@@ -47,12 +51,16 @@ $bmp.Save('C:\Users\Administrator\wcleaner-screen-capture.png', [System.Drawing.
 Write-Host 'capture saved'
 $g.Dispose(); $bmp.Dispose()
 Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-# verdict: the shell palette must cover the content area. Zero coverage with
-# a crisp view of windows behind means the client area does not present —
-# the documented VM display-stack limitation, not application logic.
+# verdict: the shell palette must cover the content area. On the default gpu
+# path absence is a genuine failure; on the raster path absence reproduces the
+# documented raster presentation boundary of this VM instead.
 if ($lightPct -gt 20 -and $navPct -gt 2) {
     Write-Host 'RESULT painted-pixel validation passed'
     exit 0
 }
-Write-Host 'RESULT painted pixels absent (documented display-stack boundary on this VM)'
-exit 2
+if ($env:ZGX_RENDERER -eq 'raster') {
+    Write-Host 'RESULT painted pixels absent on the raster path (documented raster presentation boundary on this VM)'
+    exit 2
+}
+Write-Host 'RESULT FAIL painted pixels absent on the gpu path, which presents on this VM'
+exit 1

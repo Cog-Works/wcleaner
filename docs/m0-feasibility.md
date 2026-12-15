@@ -72,12 +72,27 @@ presentation defect machine-checkable rather than observational
 - Window chrome (non-client title bar) does render, so the failure is
   specific to client-area composition/presentation, not window creation.
 
-Because both the GPU and the software raster paths fail identically, the
-defect sits in presentation/composition on this VM's display stack, below
-the renderer choice; no application or zgx-renderer selection can fix it
-here. Painted-pixel evidence therefore genuinely requires a different
-Windows display environment, exactly as earlier feasibility entries
-assumed — now with machine-verifiable proof rather than inference.
+Correction `2026-12-16.3` (independent reviewer rerun, locally
+reproduced): the universal-impossibility conclusion above is wrong. Only
+the software raster path fails to present on this VM. With
+`ZGX_RENDERER=gpu` the window paints correctly — screen capture shows the
+shell palette covering the client area (content-bg 62.8%, nav-bg 6.2%)
+even though the only adapter is the Microsoft Basic Render Driver (CPU,
+Dx12); the shader log confirms the first frame is presented by the GPU
+path on that adapter. The earlier harness silently forced the raster
+renderer when its selector variable was unset, so the "both renderers
+fail" claim never actually tested the GPU path.
+
+What stands after the correction:
+
+- The software raster presentation path genuinely does not present on
+  this VM (transparent to the background) — a raster-path boundary, not
+  a universal one.
+- The GPU path presents correctly here through the CPU/Dx12 adapter, so
+  painted-pixel evidence IS obtainable on this VM and the harness now
+  defaults to it (`pixel_paint_test.ps1` exit 0).
+- Text legibility/contrast and visual truncation quality remain open
+  evidence questions, but they are now investigable in principle.
 
 ## Implications
 
