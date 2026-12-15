@@ -416,11 +416,14 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             let io = wcleaner_windows::WindowsRegistryBackupIo::default();
             wcleaner_backup::registry::backup_registry_key(
                 &io,
-                &vault,
-                operation_id,
                 view,
                 key_path,
-                request.now_epoch_seconds,
+                wcleaner_backup::registry::RegistryBackupContext {
+                    vault: &vault,
+                    operation_id,
+                    now_epoch_seconds: request.now_epoch_seconds,
+                    disk_space_probe: &WorkerDiskSpaceProbe,
+                },
             )
             .map(|manifest| serde_json::json!({"registry_backup": manifest}))
             .map_err(|error| error.to_string())
@@ -510,11 +513,14 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
                 wcleaner_backup::registry::backup_registry_key(
                     &registry_io,
-                    &vault,
-                    operation_id,
                     view,
                     key_path,
-                    request.now_epoch_seconds,
+                    wcleaner_backup::registry::RegistryBackupContext {
+                        vault: &vault,
+                        operation_id,
+                        now_epoch_seconds: request.now_epoch_seconds,
+                        disk_space_probe: &WorkerDiskSpaceProbe,
+                    },
                 )
                 .map_err(|error| error.to_string())
                 .and_then(|manifest| {
@@ -555,12 +561,15 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
                     wcleaner_backup::registry::backup_registry_values(
                         &registry_io,
-                        &vault,
-                        operation_id,
                         view,
                         key_path,
                         std::slice::from_ref(value_name),
-                        request.now_epoch_seconds,
+                        wcleaner_backup::registry::RegistryBackupContext {
+                            vault: &vault,
+                            operation_id,
+                            now_epoch_seconds: request.now_epoch_seconds,
+                            disk_space_probe: &WorkerDiskSpaceProbe,
+                        },
                     )
                     .map_err(|error| error.to_string())
                     .and_then(|manifest| {
@@ -692,11 +701,14 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 let backup = if full_key_backups.contains(&backup_key) {
                     wcleaner_backup::registry::backup_registry_key(
                         &registry_io,
-                        &vault,
-                        operation_id,
                         view,
                         key_path_original,
-                        request.now_epoch_seconds,
+                        wcleaner_backup::registry::RegistryBackupContext {
+                            vault: &vault,
+                            operation_id,
+                            now_epoch_seconds: request.now_epoch_seconds,
+                            disk_space_probe: &WorkerDiskSpaceProbe,
+                        },
                     )
                 } else {
                     let wanted = selected_value_backups
@@ -727,12 +739,15 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     }
                     wcleaner_backup::registry::backup_registry_values(
                         &registry_io,
-                        &vault,
-                        operation_id,
                         view,
                         key_path_original,
                         &existing,
-                        request.now_epoch_seconds,
+                        wcleaner_backup::registry::RegistryBackupContext {
+                            vault: &vault,
+                            operation_id,
+                            now_epoch_seconds: request.now_epoch_seconds,
+                            disk_space_probe: &WorkerDiskSpaceProbe,
+                        },
                     )
                 };
                 match backup {
@@ -894,12 +909,15 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     Some(
                         wcleaner_backup::registry::backup_registry_values(
                             &registry_io,
-                            &vault,
-                            operation_id,
                             registry_view,
                             &target.approved_key_path,
                             std::slice::from_ref(&target.name),
-                            request.now_epoch_seconds,
+                            wcleaner_backup::registry::RegistryBackupContext {
+                                vault: &vault,
+                                operation_id,
+                                now_epoch_seconds: request.now_epoch_seconds,
+                                disk_space_probe: &WorkerDiskSpaceProbe,
+                            },
                         )
                         .map_err(|error| error.to_string())?
                         .backup_id,
@@ -937,12 +955,15 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                         Some(
                             wcleaner_backup::registry::backup_registry_values(
                                 &registry_io,
-                                &vault,
-                                operation_id,
                                 registry_view,
                                 source,
                                 std::slice::from_ref(name),
-                                request.now_epoch_seconds,
+                                wcleaner_backup::registry::RegistryBackupContext {
+                                    vault: &vault,
+                                    operation_id,
+                                    now_epoch_seconds: request.now_epoch_seconds,
+                                    disk_space_probe: &WorkerDiskSpaceProbe,
+                                },
                             )
                             .map_err(|error| error.to_string())?
                             .backup_id,
@@ -1035,12 +1056,15 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     (Ok(true), Ok(true)) => Ok(Some(
                         wcleaner_backup::registry::backup_registry_values(
                             &registry_io,
-                            &vault,
-                            operation_id,
                             registry_view,
                             key_path,
                             std::slice::from_ref(&target.name),
-                            request.now_epoch_seconds,
+                            wcleaner_backup::registry::RegistryBackupContext {
+                                vault: &vault,
+                                operation_id,
+                                now_epoch_seconds: request.now_epoch_seconds,
+                                disk_space_probe: &WorkerDiskSpaceProbe,
+                            },
                         )
                         .map_err(|error| error.to_string())?
                         .backup_id,
@@ -1529,12 +1553,15 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     }
                     let manifest = wcleaner_backup::registry::backup_registry_values(
                         &registry_io,
-                        &vault,
-                        operation_id,
                         view,
                         registry_key,
                         &["DisplayName".to_string()],
-                        request.now_epoch_seconds,
+                        wcleaner_backup::registry::RegistryBackupContext {
+                            vault: &vault,
+                            operation_id,
+                            now_epoch_seconds: request.now_epoch_seconds,
+                            disk_space_probe: &WorkerDiskSpaceProbe,
+                        },
                     )
                     .map_err(|error| format!("registry backup failed before rename: {error}"))?;
                     wcleaner_windows::write_registry_string_value(
@@ -1599,11 +1626,14 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
                     let manifest = wcleaner_backup::registry::backup_registry_key(
                         &registry_io,
-                        &vault,
-                        operation_id,
                         view,
                         registry_key,
-                        request.now_epoch_seconds,
+                        wcleaner_backup::registry::RegistryBackupContext {
+                            vault: &vault,
+                            operation_id,
+                            now_epoch_seconds: request.now_epoch_seconds,
+                            disk_space_probe: &WorkerDiskSpaceProbe,
+                        },
                     )
                     .map_err(|error| format!("registry backup failed before listing removal: {error}"))?;
                     wcleaner_windows::delete_registry_key(view, registry_key)

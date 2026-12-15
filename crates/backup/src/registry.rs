@@ -1,4 +1,4 @@
-use crate::validate_backup_id;
+use crate::{DiskSpaceProbe, validate_backup_id};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -64,6 +64,8 @@ pub enum RegistryBackupError {
     WrongMachine,
     #[error("registry backup id is invalid")]
     InvalidBackupId,
+    #[error("insufficient registry backup space: {0}")]
+    InsufficientSpace(String),
     #[error("registry restore selection matched no backed-up values")]
     EmptySelection,
 }
@@ -87,6 +89,14 @@ pub trait RegistryBackupIo {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct RegistryBackupContext<'a> {
+    pub vault: &'a Path,
+    pub operation_id: &'a str,
+    pub now_epoch_seconds: u64,
+    pub disk_space_probe: &'a dyn DiskSpaceProbe,
+}
+
 pub(super) fn registry_backup_id(
     operation_id: &str,
     view: &RegistryView,
@@ -95,13 +105,23 @@ pub(super) fn registry_backup_id(
     stable_hex_digest(format!("registry:{operation_id}:{}:{key_path}", view_name(view)).as_bytes())
 }
 
+fn ensure_registry_backup_space(
+    vault: &Path,
+    snapshot_json: &str,
+    manifest_json: &str,
+    disk_space_probe: &dyn DiskSpaceProbe,
+) -> Result<(), RegistryBackupError> {
+    let required_bytes = (snapshot_json.len() as u64).saturating_add(manifest_json.len() as u64);
+    disk_space_probe
+        .ensure_free_space(vault, required_bytes)
+        .map_err(RegistryBackupError::InsufficientSpace)
+}
+
 pub fn backup_registry_key(
     io: &dyn RegistryBackupIo,
-    vault: &Path,
-    operation_id: &str,
     view: &RegistryView,
     key_path: &str,
-    now_epoch_seconds: u64,
+    context: RegistryBackupContext<'_>,
 ) -> Result<RegistryBackupManifest, RegistryBackupError> {
     let snapshot = io
         .snapshot_key(view, key_path)
@@ -109,11 +129,11 @@ pub fn backup_registry_key(
     validate_snapshot_identity(&snapshot, view, key_path)?;
     let snapshot_json = serde_json::to_string_pretty(&snapshot)?;
     let snapshot_hash = sha256_hex(snapshot_json.as_bytes());
-    let backup_id = registry_backup_id(operation_id, view, key_path);
-    let root = registry_backup_root(vault, &backup_id);
+    let backup_id = registry_backup_id(context.operation_id, view, key_path);
+    let root = registry_backup_root(context.vault, &backup_id);
     if root.exists() {
         let (existing, _) = verify_registry_backup_at(&root)?;
-        if existing.operation_id != operation_id
+        if existing.operation_id != context.operation_id
             || !existing.key_path.eq_ignore_ascii_case(key_path)
             || existing.view != *view
         {
@@ -121,27 +141,31 @@ pub fn backup_registry_key(
         }
         return Ok(existing);
     }
-    let staging = vault.join(format!(".registry-staging-{backup_id}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    fs::create_dir_all(&staging)?;
-    fs::write(staging.join("snapshot.json"), &snapshot_json)?;
     let manifest = RegistryBackupManifest {
         format_version: REGISTRY_BACKUP_FORMAT_VERSION,
-        backup_id,
-        operation_id: operation_id.into(),
+        backup_id: backup_id.clone(),
+        operation_id: context.operation_id.into(),
         key_path: key_path.into(),
         view: view.clone(),
         machine_fingerprint: io.machine_fingerprint(),
         selected_value_names: Vec::new(),
         snapshot_sha256: snapshot_hash,
-        created_epoch_seconds: now_epoch_seconds,
+        created_epoch_seconds: context.now_epoch_seconds,
     };
-    fs::write(
-        staging.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest)?,
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    ensure_registry_backup_space(
+        context.vault,
+        &snapshot_json,
+        &manifest_json,
+        context.disk_space_probe,
     )?;
+    let staging = context.vault.join(format!(".registry-staging-{backup_id}"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
+    fs::write(staging.join("snapshot.json"), &snapshot_json)?;
+    fs::write(staging.join("manifest.json"), manifest_json)?;
     verify_registry_backup_at(&staging)?;
     if let Some(parent) = root.parent() {
         fs::create_dir_all(parent)?;
@@ -152,12 +176,10 @@ pub fn backup_registry_key(
 
 pub fn backup_registry_values(
     io: &dyn RegistryBackupIo,
-    vault: &Path,
-    operation_id: &str,
     view: &RegistryView,
     key_path: &str,
     value_names: &[String],
-    now_epoch_seconds: u64,
+    context: RegistryBackupContext<'_>,
 ) -> Result<RegistryBackupManifest, RegistryBackupError> {
     if value_names.is_empty() {
         return Err(RegistryBackupError::Source(
@@ -189,15 +211,16 @@ pub fn backup_registry_values(
     );
     let backup_id = stable_hex_digest(
         format!(
-            "registry-values:{operation_id}:{}:{key_path}:{selection_hash}",
+            "registry-values:{}:{}:{key_path}:{selection_hash}",
+            context.operation_id,
             view_name(view)
         )
         .as_bytes(),
     );
-    let root = registry_backup_root(vault, &backup_id);
+    let root = registry_backup_root(context.vault, &backup_id);
     if root.exists() {
         let (existing, _) = verify_registry_backup_at(&root)?;
-        if existing.operation_id != operation_id
+        if existing.operation_id != context.operation_id
             || !existing.key_path.eq_ignore_ascii_case(key_path)
             || existing.view != *view
         {
@@ -205,27 +228,31 @@ pub fn backup_registry_values(
         }
         return Ok(existing);
     }
-    let staging = vault.join(format!(".registry-staging-{backup_id}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    fs::create_dir_all(&staging)?;
-    fs::write(staging.join("snapshot.json"), &snapshot_json)?;
     let manifest = RegistryBackupManifest {
         format_version: REGISTRY_BACKUP_FORMAT_VERSION,
-        backup_id,
-        operation_id: operation_id.into(),
+        backup_id: backup_id.clone(),
+        operation_id: context.operation_id.into(),
         key_path: key_path.into(),
         view: view.clone(),
         machine_fingerprint: io.machine_fingerprint(),
         selected_value_names: selected_names,
         snapshot_sha256: snapshot_hash,
-        created_epoch_seconds: now_epoch_seconds,
+        created_epoch_seconds: context.now_epoch_seconds,
     };
-    fs::write(
-        staging.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest)?,
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    ensure_registry_backup_space(
+        context.vault,
+        &snapshot_json,
+        &manifest_json,
+        context.disk_space_probe,
     )?;
+    let staging = context.vault.join(format!(".registry-staging-{backup_id}"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
+    fs::write(staging.join("snapshot.json"), &snapshot_json)?;
+    fs::write(staging.join("manifest.json"), manifest_json)?;
     verify_registry_backup_at(&staging)?;
     if let Some(parent) = root.parent() {
         fs::create_dir_all(parent)?;
@@ -506,6 +533,14 @@ pub fn diff_registry_snapshots(
 mod tests {
     use super::*;
 
+    struct AllowSpaceProbe;
+
+    impl DiskSpaceProbe for AllowSpaceProbe {
+        fn ensure_free_space(&self, _vault: &Path, _required_bytes: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     #[derive(Clone)]
     struct MemoryRegistry {
         fingerprint: String,
@@ -682,11 +717,14 @@ mod tests {
         };
         let manifest = backup_registry_key(
             &registry,
-            temp.path(),
-            "op-registry",
             &RegistryView::X64,
             r"HKCU\Software\Fixture",
-            10,
+            RegistryBackupContext {
+                vault: temp.path(),
+                operation_id: "op-registry",
+                now_epoch_seconds: 10,
+                disk_space_probe: &AllowSpaceProbe,
+            },
         )
         .unwrap();
         verify_registry_backup(temp.path(), &manifest.backup_id).unwrap();
@@ -708,12 +746,15 @@ mod tests {
         };
         let manifest = backup_registry_values(
             &registry,
-            temp.path(),
-            "op-selective-registry",
             &RegistryView::X64,
             r"HKCU\Software\Fixture",
             &["Word".into(), "Binary".into()],
-            10,
+            RegistryBackupContext {
+                vault: temp.path(),
+                operation_id: "op-selective-registry",
+                now_epoch_seconds: 10,
+                disk_space_probe: &AllowSpaceProbe,
+            },
         )
         .unwrap();
         assert_eq!(manifest.selected_value_names, vec!["Binary", "Word"]);
@@ -738,12 +779,15 @@ mod tests {
         };
         let manifest = backup_registry_values(
             &registry,
-            temp.path(),
-            "op-selective-registry",
             &RegistryView::X64,
             r"HKCU\Software\Fixture",
             &["Missing".into()],
-            10,
+            RegistryBackupContext {
+                vault: temp.path(),
+                operation_id: "op-selective-registry",
+                now_epoch_seconds: 10,
+                disk_space_probe: &AllowSpaceProbe,
+            },
         )
         .unwrap();
         assert_eq!(manifest.selected_value_names, vec!["Missing"]);
@@ -765,21 +809,27 @@ mod tests {
         };
         let first = backup_registry_key(
             &registry,
-            temp.path(),
-            "op-registry-retry",
             &RegistryView::X64,
             r"HKCU\Software\Fixture",
-            10,
+            RegistryBackupContext {
+                vault: temp.path(),
+                operation_id: "op-registry-retry",
+                now_epoch_seconds: 10,
+                disk_space_probe: &AllowSpaceProbe,
+            },
         )
         .unwrap();
         registry.snapshot.values[0].data = RegistryValueData::Bytes(vec![9, 9, 9]);
         let second = backup_registry_key(
             &registry,
-            temp.path(),
-            "op-registry-retry",
             &RegistryView::X64,
             r"HKCU\Software\Fixture",
-            11,
+            RegistryBackupContext {
+                vault: temp.path(),
+                operation_id: "op-registry-retry",
+                now_epoch_seconds: 11,
+                disk_space_probe: &AllowSpaceProbe,
+            },
         )
         .unwrap();
         assert_eq!(first.backup_id, second.backup_id);
@@ -813,11 +863,14 @@ mod tests {
         };
         let manifest = backup_registry_key(
             &registry,
-            temp.path(),
-            "op-registry",
             &RegistryView::X64,
             r"HKCU\Software\Fixture",
-            10,
+            RegistryBackupContext {
+                vault: temp.path(),
+                operation_id: "op-registry",
+                now_epoch_seconds: 10,
+                disk_space_probe: &AllowSpaceProbe,
+            },
         )
         .unwrap();
         fs::write(
@@ -843,11 +896,14 @@ mod tests {
         };
         let manifest = backup_registry_key(
             &registry,
-            temp.path(),
-            "op-full-selective-restore",
             &RegistryView::X64,
             r"HKCU\Software\Fixture",
-            10,
+            RegistryBackupContext {
+                vault: temp.path(),
+                operation_id: "op-full-selective-restore",
+                now_epoch_seconds: 10,
+                disk_space_probe: &AllowSpaceProbe,
+            },
         )
         .unwrap();
         let restored = restore_registry_backup_selected_values(
@@ -882,11 +938,14 @@ mod tests {
         };
         let manifest = backup_registry_key(
             &source,
-            temp.path(),
-            "op-registry",
             &RegistryView::X64,
             r"HKCU\Software\Fixture",
-            10,
+            RegistryBackupContext {
+                vault: temp.path(),
+                operation_id: "op-registry",
+                now_epoch_seconds: 10,
+                disk_space_probe: &AllowSpaceProbe,
+            },
         )
         .unwrap();
         assert!(matches!(
