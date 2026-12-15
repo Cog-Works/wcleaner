@@ -1643,6 +1643,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let hidden_modules: Rc<Vec<String>> = Rc::new(ui_settings.hidden_modules.clone());
             set_font_scale(ui_settings.font_scale);
             let palette = palette_for(ui_settings.theme);
+            let theme_signal = cx.ui.signal(ui_settings.theme);
             let language: Rc<str> = Rc::from(ui_settings.language.as_str());
             let module = cx
                 .ui
@@ -1883,6 +1884,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let review_query = query.clone();
             let review_armed = armed_uninstall.clone();
             let inventory_view_for_key = content_inventory_view.clone();
+            let theme_key = theme_signal.clone();
             if std::env::args().any(|arg| arg == "--fixture-tree") {
                 cx.render(fixture_tree::fixture_tree_component());
                 return;
@@ -1892,6 +1894,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .w_full()
                     .h_full()
                     .bg(rgb(palette.content_bg))
+                    .reactive_style({
+                        let theme = theme_signal.clone();
+                        move || {
+                            Styles::new().bg(rgb(palette_for(theme.get()).content_bg))
+                        }
+                    })
                     .keymap(keymap)
                     // Replacing the review page can unmount the focused row.
                     .takes_unfocused_keys()
@@ -1933,6 +1941,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         refresh_control,
                         language.clone(),
                         hidden_modules.clone(),
+                        theme_signal.clone(),
                     ))
                     .child(switch(
                         move || {
@@ -1946,9 +1955,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     review_revision.get(),
                                 ),
                                 inventory_view_for_key.get(),
+                                theme_key.get(),
                             )
                         },
-                        move |((selected, search, data, status, settings_status_text, _), _), _cx| {
+                        move |((selected, search, data, status, settings_status_text, _), _, live_theme), _cx| {
+                            // Recomputed inside the reactive closure so a live
+                            // theme change rethemes every content surface, not
+                            // just the chrome.
+                            let palette = palette_for(live_theme);
                             if let Some(exec) = &content_exec {
                                 if selected != DesktopModule::Programs {
                                     exec.review.close();
@@ -2101,6 +2115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     settings_view(
                                         content_settings_status.clone(),
                                         &settings_status_text,
+                                        theme_signal.clone(),
                                     ),
                                 ),
                             }
@@ -2595,6 +2610,8 @@ fn module_navigation(
     language: Rc<str>,
 
     hidden_modules: Rc<Vec<String>>,
+
+    theme: Signal<wcleaner_core::settings::Theme>,
 ) -> View {
     use wcleaner_core::resources::tr;
     // (module, settings-id, resource key) in canonical tab order. Hidden
@@ -2635,6 +2652,12 @@ fn module_navigation(
         .gap(8.)
         .bg(rgb(palette.nav_bg))
         .text_color(rgb(palette.nav_text))
+        .reactive_style(move || {
+            let palette = palette_for(theme.get());
+            Styles::new()
+                .bg(rgb(palette.nav_bg))
+                .text_color(rgb(palette.nav_text))
+        })
         .child(text("WCleaner").text_size(scaled_font(24.)));
     for (module, id, key) in entries {
         if hidden_modules.iter().any(|hidden| hidden == id) {
@@ -2665,7 +2688,11 @@ fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: Str
 /// validated and persisted immediately through the same schema as the CLI;
 /// theme and font scaling are captured at startup, so the view is explicit
 /// that they apply on the next launch rather than pretending a live retheme.
-fn settings_view(status: Signal<String>, status_text: &str) -> View {
+fn settings_view(
+    status: Signal<String>,
+    status_text: &str,
+    theme_signal: Signal<wcleaner_core::settings::Theme>,
+) -> View {
     let current = wcleaner_core::settings::load_settings();
     let theme_rows = [
         (wcleaner_core::settings::Theme::Light, "Light"),
@@ -2679,6 +2706,7 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
     .into_iter()
     .map(|(theme, label)| {
         let status = status.clone();
+        let theme_signal = theme_signal.clone();
         button()
             .px(10.)
             .py(6.)
@@ -2688,7 +2716,8 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
                 settings.theme = theme;
                 match wcleaner_core::settings::save_settings(&settings) {
                     Ok(()) => {
-                        status.set(format!("Theme set to {label}; takes effect on next launch"))
+                        theme_signal.set(theme);
+                        status.set(format!("Theme set to {label}; applied live"))
                     }
                     Err(error) => status.set(format!("Could not save settings: {error}")),
                 };
