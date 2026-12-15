@@ -924,6 +924,65 @@ fn execute_single_autoruns_target(
 /// Conservative desktop policy: a system restore point is required because the
 /// GUI offers no risk-acknowledgement flag; when protection cannot be created
 /// the operation refuses with guidance rather than running unprotected.
+/// Journaled, approval-stamped process termination through the elevated
+/// worker: the same contract the CLI close paths use. Identity verification
+/// (executable path plus exact creation filetime) is re-checked inside the
+/// worker against a single handle, so a recycled pid can never be terminated,
+/// and the operation is recorded in the operation journal.
+pub(crate) fn execute_journaled_process_termination(
+    process_id: u32,
+    executable_path: &str,
+    creation_filetime: u64,
+) -> Result<String, String> {
+    let user_sid = wcleaner_windows::current_user_sid()
+        .ok_or_else(|| "current user SID unavailable".to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let plan = wcleaner_core::OperationPlan {
+        id: format!(
+            "desktop-process-termination-{}",
+            wcleaner_core::stable_hex_digest(format!("{process_id}|{now}|{user_sid}").as_bytes())
+        ),
+        module: wcleaner_core::Module::DesktopUninstall,
+        account_scope: wcleaner_core::AccountScope::CurrentUser,
+        scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+        targets: vec![wcleaner_core::CleanupTarget::ProcessTermination {
+            process_id,
+            executable_path: executable_path.to_string(),
+            creation_filetime,
+        }],
+        requested_by_sid: user_sid.clone(),
+        created_epoch_seconds: now,
+    };
+    let approval = wcleaner_core::Approval {
+        operation_id: plan.id.clone(),
+        plan_fingerprint: plan.fingerprint(),
+        account_scope: plan.account_scope.clone(),
+        granted_by_sid: user_sid,
+        expires_epoch_seconds: now + 300,
+    };
+    let mut executor =
+        wcleaner_engine::ElevatedItemExecutor::connect_with_error(&plan, &approval, now)
+            .map_err(|error| error.to_string())?;
+    let mut store = wcleaner_storage::Store::open(desktop_history_database())
+        .map_err(|error| error.to_string())?;
+    let execution = wcleaner_engine::execute_plan(
+        &mut store,
+        &plan,
+        &approval,
+        &mut executor,
+        &mut || false,
+        now,
+    )
+    .map_err(|error| error.to_string())?;
+    if execution.failed_items > 0 {
+        return Err("process termination failed; examine the operation journal".to_string());
+    }
+    Ok(format!("process {process_id} termination journaled"))
+}
+
 fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String> {
     if entry.uninstall_command.is_none() && entry.quiet_uninstall_command.is_none() {
         return Err("entry has no uninstall command; use forced removal analysis instead".into());

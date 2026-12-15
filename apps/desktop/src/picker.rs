@@ -334,28 +334,25 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
                 ..
             },
         ) => {
-            // The typed journaled contract: identity verification and
-            // termination share one handle, the creation filetime must match
-            // exactly — a pid recycled even by the same image can never pass —
-            // and critical Windows processes are protected inside the contract.
-            match wcleaner_windows::terminate_process_if_identity_matches(
+            // The journaled, approval-stamped contract: the termination is
+            // executed by the elevated worker as a typed privileged operation
+            // recorded in the operation journal. Identity verification and
+            // termination share one handle inside the worker, the creation
+            // filetime must match exactly — a pid recycled even by the same
+            // image can never pass — and critical Windows processes are
+            // protected inside the contract.
+            match crate::execute_journaled_process_termination(
                 process_id,
                 &process_path,
                 creation_filetime,
             ) {
-                Ok(wcleaner_windows::ProcessTerminationStatus::Terminated) => {
-                    log_action("close_confirm", &format!("pid {process_id} terminated"));
-                    state.set(PickerState::ActionOutcome {
-                        text: format!("Process {process_id} terminated"),
-                    });
-                }
-                Ok(wcleaner_windows::ProcessTerminationStatus::AlreadyExited) => {
+                Ok(detail) => {
                     log_action(
-                        "close_stale_refused",
-                        &format!("pid {process_id} already exited"),
+                        "close_confirm",
+                        &format!("pid {process_id} terminated ({detail})"),
                     );
                     state.set(PickerState::ActionOutcome {
-                        text: "Process already exited — nothing terminated".into(),
+                        text: format!("Process {process_id} terminated"),
                     });
                 }
                 Err(error) => {
