@@ -7,6 +7,7 @@
 
     <Feature Id="Main" Title="WCleaner" Level="1">
       <ComponentGroupRef Id="Binaries" />
+      <ComponentGroupRef Id="Shortcuts" />
     </Feature>
 
     <!-- Installer-invoked update completion: after the files land, the
@@ -26,6 +27,9 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="WCleaner" />
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="WCleaner" />
+    </StandardDirectory>
   </Package>
 
   <Fragment>
@@ -39,6 +43,18 @@
       <Component Id="WorkerExe" Guid="B1A2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C03">
         <File Id="WorkerFile" Source="bin\wcleaner-elevated-worker.exe" KeyPath="yes" />
       </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="Shortcuts" Directory="ApplicationProgramsFolder">
+        <Component Id="StartMenuShortcut" Guid="B1A2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C04">
+          <Shortcut Id="WCleanerStartMenu" Name="WCleaner"
+                    Target="[INSTALLFOLDER]wcleaner-desktop.exe"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="CleanupProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+          <RegistryValue Root="HKLM" Key="Software\WCleaner" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
     </ComponentGroup>
   </Fragment>
 </Wix>
