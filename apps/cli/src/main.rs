@@ -4775,6 +4775,25 @@ fn read_update_journal(path: &std::path::Path) -> Result<String, String> {
     read_update_journal_payload(&text, &key)
 }
 
+/// Machine provenance marker proving that at least one genuine elevated apply
+/// initialized the journal namespace. The marker is not secret and carries no
+/// journal authority by itself; its purpose is narrower and critical: recovery
+/// must not authenticate a preplanted first-use journal with a preplanted
+/// first-use key merely because both attacker-controlled files agree with each
+/// other. Standard users cannot fabricate this HKLM marker.
+fn update_journal_machine_initialized() -> Result<bool, String> {
+    wcleaner_windows::read_machine_wcleaner_marker("UpdateJournalInitialized")
+        .map(|value| value.as_deref() == Some("1"))
+}
+
+fn require_update_journal_machine_initialized() -> Result<(), String> {
+    if update_journal_machine_initialized()? {
+        Ok(())
+    } else {
+        Err("update journal namespace has no machine provenance marker; refusing first-use preplanted state".into())
+    }
+}
+
 fn apply_staged_update(
     staged_package: &str,
     expected_version: &str,
@@ -5208,6 +5227,18 @@ fn apply_staged_update(
     atomic_write_file(&journal_path, &apply_envelope).map_err(|error| {
         operational_trace_error(format!("update journal write failed: {error}"))
     })?;
+    // Record machine-scope provenance only after the protected namespace and
+    // authenticated journal exist, but before any installer mutation starts.
+    // Without this marker, recovery/completion must reject first-use file
+    // state as potentially preplanted even if the attacker knows the key they
+    // planted there themselves.
+    wcleaner_windows::write_machine_wcleaner_marker("UpdateJournalInitialized", "1").map_err(
+        |error| {
+            operational_trace_error(format!(
+                "update journal machine provenance marker write failed: {error}"
+            ))
+        },
+    )?;
     // Launch detached so the installer can replace this running binary; the
     // process must not be a child that dies with us.
     let lower = staged_package.to_ascii_lowercase();
@@ -5393,6 +5424,8 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             "note": "no update journal present; no interrupted upgrade to recover",
         }));
     }
+    require_update_journal_machine_initialized()
+        .map_err(|error| operational_trace_error(format!("update journal refused: {error}")))?;
     let text = read_update_journal(&journal_path)
         .map_err(|error| operational_trace_error(format!("update journal refused: {error}")))?;
     let journal: serde_json::Value = serde_json::from_str(&text)
@@ -7000,6 +7033,9 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
+            require_update_journal_machine_initialized().map_err(|error| {
+                operational_trace_error(format!("update journal refused: {error}"))
+            })?;
             let text = read_update_journal(&journal_path).map_err(|error| {
                 operational_trace_error(format!("update journal refused: {error}"))
             })?;

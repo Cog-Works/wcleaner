@@ -563,13 +563,19 @@ chain:
   immediately before execution, and verifies the package with the platform
   Authenticode runtime: unsigned, tampered, untrusted, or wrong-signer
   binaries never execute, regardless of what manifest metadata claims.
-  snapshot. Snapshots are recursive and verified: a SHA-256 integrity
+  Before launch, apply captures a rollback snapshot. Snapshots are recursive and verified: a SHA-256 integrity
   manifest bound into the journal covers every file, and restore fails
   closed on any tampering. Content, timestamps, Win32 attributes, security
   descriptors (raw byte-exact), junctions, and file/directory symlinks all
   round-trip; dead-target links and links with shell-metacharacter paths
   restore exactly through direct reparse-point and CreateSymbolicLinkW
   APIs rather than shell command lines.
+- Update journals are HMAC-authenticated with machine-protected key material
+  and additionally gated by a machine-scope HKLM provenance marker written by
+  a genuine elevated apply. Recovery/completion rejects first-use preplanted
+  journal+key file pairs even when their HMACs are internally consistent;
+  rollback cleanup accepts only the exact real generated snapshot directory
+  and refuses reparse-shaped roots instead of following them.
 - `update recover` detects interrupted upgrades on next start and
   `--restore --confirm` restores the snapshot. Restore never writes
   through a link: file-level and ancestor-level reparse links planted

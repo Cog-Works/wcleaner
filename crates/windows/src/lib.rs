@@ -6714,6 +6714,58 @@ pub fn system_prefers_dark_theme() -> bool {
     status.is_ok() && data == 0
 }
 
+/// Write a machine-scope WCleaner registry marker, creating the product key
+/// when necessary. This is intentionally limited to small ASCII provenance
+/// markers; it is not a general registry-write surface. HKLM ACLs are owned
+/// by the platform/installer rather than improvised here.
+pub fn write_machine_wcleaner_marker(value_name: &str, data: &str) -> Result<(), String> {
+    if value_name.is_empty()
+        || value_name.len() > 128
+        || data.len() > 128
+        || value_name.chars().any(|c| c.is_control())
+        || data.chars().any(|c| c.is_control())
+    {
+        return Err(
+            "machine marker name/data is empty, too long, or contains control characters".into(),
+        );
+    }
+    let key = windows_registry::LOCAL_MACHINE
+        .options()
+        .write()
+        .create()
+        .open(r"Software\WCleaner")
+        .map_err(|error| error.to_string())?;
+    key.set_string(value_name, data)
+        .map_err(|error| error.to_string())
+}
+
+/// Read a machine-scope WCleaner registry marker. Missing key and missing
+/// value both mean absent; malformed type or access failure is an error rather
+/// than trusted/absent state.
+pub fn read_machine_wcleaner_marker(value_name: &str) -> Result<Option<String>, String> {
+    if value_name.is_empty() || value_name.len() > 128 || value_name.chars().any(|c| c.is_control())
+    {
+        return Err(
+            "machine marker name is empty, too long, or contains control characters".into(),
+        );
+    }
+    const HRESULT_FILE_NOT_FOUND: i32 = -2147024894; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+    let key = match windows_registry::LOCAL_MACHINE
+        .options()
+        .read()
+        .open(r"Software\WCleaner")
+    {
+        Ok(key) => key,
+        Err(error) if error.code().0 == HRESULT_FILE_NOT_FOUND => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    match key.get_string(value_name) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code().0 == HRESULT_FILE_NOT_FOUND => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn read_registry_string_value(
     view: &RegistryView,
     key_path: &str,
@@ -10861,6 +10913,15 @@ mod registry_encoding_tests {
             error.to_string().contains("reparse"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn machine_marker_reads_missing_values_without_confusing_access_errors() {
+        let absent = read_machine_wcleaner_marker("WCleanerDefinitelyAbsentTestMarker")
+            .expect("missing HKLM marker reads should be safe absent state");
+        assert_eq!(absent, None);
+        assert!(read_machine_wcleaner_marker("bad\u{0}name").is_err());
+        assert!(write_machine_wcleaner_marker("good", "bad\u{0}data").is_err());
     }
 
     #[test]
