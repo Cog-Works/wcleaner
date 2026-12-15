@@ -315,6 +315,94 @@ fn cli_json(args: &[&str]) -> serde_json::Value {
     })
 }
 
+struct ForcedScanIsolatedEnv {
+    app_data: PathBuf,
+    local_app_data: PathBuf,
+    program_data: PathBuf,
+    program_files: PathBuf,
+    program_files_x86: PathBuf,
+    public: PathBuf,
+    user_profile: PathBuf,
+}
+
+impl ForcedScanIsolatedEnv {
+    fn new(root: &Path) -> Self {
+        let user_profile = root.join("Users").join("FixtureUser");
+        let app_data = user_profile.join(r"AppData\Roaming");
+        let local_app_data = user_profile.join(r"AppData\Local");
+        let program_data = root.join("ProgramData");
+        let program_files = root.join("ProgramFiles");
+        let program_files_x86 = root.join("ProgramFilesX86");
+        let public = root.join("Users").join("Public");
+        for path in [
+            &app_data,
+            &local_app_data,
+            &program_data,
+            &program_files,
+            &program_files_x86,
+            &public,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::create_dir_all(program_data.join(r"Microsoft\Windows\Start Menu\Programs"))
+            .unwrap();
+        std::fs::create_dir_all(app_data.join(r"Microsoft\Windows\Start Menu\Programs")).unwrap();
+        std::fs::create_dir_all(user_profile.join("Desktop")).unwrap();
+        std::fs::create_dir_all(public.join("Desktop")).unwrap();
+        Self {
+            app_data,
+            local_app_data,
+            program_data,
+            program_files,
+            program_files_x86,
+            public,
+            user_profile,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"));
+        command
+            .env("APPDATA", &self.app_data)
+            .env("LOCALAPPDATA", &self.local_app_data)
+            .env("PROGRAMDATA", &self.program_data)
+            .env("ProgramFiles", &self.program_files)
+            .env("ProgramFiles(x86)", &self.program_files_x86)
+            .env("PUBLIC", &self.public)
+            .env("USERPROFILE", &self.user_profile);
+        command
+    }
+}
+
+fn cli_output_forced_env(env: &ForcedScanIsolatedEnv, args: &[&str]) -> std::process::Output {
+    env.command().args(args).output().unwrap()
+}
+
+fn cli_json_forced_env(env: &ForcedScanIsolatedEnv, args: &[&str]) -> serde_json::Value {
+    let output = cli_output_forced_env(env, args);
+    assert!(
+        output.status.success(),
+        "CLI failed: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "CLI stdout was not JSON: {error}; stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+fn empty_inventory_fixture(temp: &tempfile::TempDir) -> PathBuf {
+    write_fixture(temp, &DesktopInstallDiscoveryFixture::new(vec![]))
+}
+
+fn forced_report_text(report: &serde_json::Value) -> String {
+    report.to_string().to_lowercase()
+}
+
 fn entries_named<'a>(
     entries: &'a [serde_json::Value],
     display_name: &str,
@@ -843,6 +931,7 @@ fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only
     std::fs::create_dir_all(&similar).unwrap();
     std::fs::write(app.join("orphan.dat"), "partially removed payload").unwrap();
     std::fs::write(app.join("logs").join("old.log"), "log").unwrap();
+    std::fs::write(app.join("BrokenAppFixture.exe"), "exe").unwrap();
     std::fs::write(similar.join("negative-control.txt"), "must survive").unwrap();
 
     let single = DesktopInstallDiscoveryFixture::new(vec![forced_scan_record(
@@ -909,6 +998,61 @@ fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only
     assert_eq!(
         cross_checked["target_kind"].as_str(),
         Some("registered-install")
+    );
+
+    let executable_cross_checked = cli_json(&[
+        "uninstall",
+        "forced-scan",
+        "--exact-name",
+        "Broken App Fixture",
+        "--path",
+        &app.join("BrokenAppFixture.exe").display().to_string(),
+        "--bitness",
+        "x64",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    assert_eq!(
+        executable_cross_checked["target_kind"].as_str(),
+        Some("registered-install")
+    );
+
+    let data_file_cross_check = cli_output(&[
+        "uninstall",
+        "forced-scan",
+        "--exact-name",
+        "Broken App Fixture",
+        "--path",
+        &app.join("orphan.dat").display().to_string(),
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    assert_eq!(data_file_cross_check.status.code(), Some(4));
+    let stderr: serde_json::Value = serde_json::from_slice(&data_file_cross_check.stderr).unwrap();
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("does not match inventory identity")),
+        "non-executable file inside the install folder must not satisfy the executable cross-check: {stderr}"
+    );
+
+    let wrong_bitness = cli_output(&[
+        "uninstall",
+        "forced-scan",
+        "--exact-name",
+        "Broken App Fixture",
+        "--bitness",
+        "x86",
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    assert_eq!(wrong_bitness.status.code(), Some(4));
+    let stderr: serde_json::Value = serde_json::from_slice(&wrong_bitness.stderr).unwrap();
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("outside the selected registry view")),
+        "registered identity outside the selected bitness must not fall back to filesystem remnants: {stderr}"
     );
 
     let wrong_path = cli_output(&[
@@ -1009,6 +1153,585 @@ fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only
     assert_eq!(
         lookup["trace_log_lookup"]["matches"][0]["display_name"].as_str(),
         Some("Broken App Fixture")
+    );
+}
+
+#[test]
+fn cli_forced_scan_unregistered_exact_name_discovers_unique_orphan_read_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+    let name = "WCleaner Unlisted Orphan Fixture";
+    let search_root = temp.path().join("UnlistedOrphanSearchRoot");
+    std::fs::create_dir_all(&search_root).unwrap();
+    let orphan = search_root.join(name);
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("orphan.exe"), b"orphan").unwrap();
+    std::fs::write(orphan.join("data.dat"), b"data").unwrap();
+    let similar = search_root.join(format!("{name} Similar"));
+    std::fs::create_dir_all(&similar).unwrap();
+    std::fs::write(similar.join("negative-control.txt"), b"must survive").unwrap();
+    let inventory = empty_inventory_fixture(&temp);
+    let inventory_arg = inventory.display().to_string();
+    let orphan_path = orphan.display().to_string();
+    let search_root_arg = search_root.display().to_string();
+
+    let report = cli_json_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            name,
+            "--inventory-fixture",
+            &inventory_arg,
+            "--search-location",
+            &search_root_arg,
+        ],
+    );
+
+    assert_eq!(report["scan_only"].as_bool(), Some(true));
+    assert_eq!(report["mutation_enabled"].as_bool(), Some(false));
+    assert_eq!(report["account_scope"].as_str(), Some("CurrentUser"));
+    assert_eq!(
+        report["target_kind"].as_str(),
+        Some("unregistered-exact-name")
+    );
+    assert_eq!(
+        report["resolution"]["status"].as_str(),
+        Some("resolved_unregistered_filesystem_candidate")
+    );
+    assert_eq!(report["target"]["match_kind"].as_str(), Some("Directory"));
+    assert_eq!(
+        report["target"]["path"].as_str(),
+        Some(orphan_path.as_str())
+    );
+    assert_eq!(
+        report["automatic_cleanup"]["candidate_count"].as_u64(),
+        Some(1),
+        "{report}"
+    );
+    assert_eq!(
+        report["automatic_cleanup"]["approval_fingerprint"]
+            .as_str()
+            .map(str::len),
+        Some(64),
+        "{report}"
+    );
+    let text = forced_report_text(&report);
+    assert!(
+        text.contains("wcleaner unlisted orphan fixture"),
+        "exact orphan missing from scan: {report}"
+    );
+    assert!(
+        !text.contains("wcleaner unlisted orphan fixture similar"),
+        "similarly named sibling was incorrectly scanned: {report}"
+    );
+    assert_eq!(
+        std::fs::read(orphan.join("data.dat")).unwrap(),
+        b"data",
+        "read-only scan changed the orphan fixture"
+    );
+    assert_eq!(
+        std::fs::read(similar.join("negative-control.txt")).unwrap(),
+        b"must survive"
+    );
+
+    let bitness_constrained = cli_output_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            name,
+            "--bitness",
+            "x86",
+            "--inventory-fixture",
+            &inventory_arg,
+            "--search-location",
+            &search_root_arg,
+        ],
+    );
+    assert_eq!(bitness_constrained.status.code(), Some(4));
+    let stderr: serde_json::Value = serde_json::from_slice(&bitness_constrained.stderr).unwrap();
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot apply --bitness")),
+        "unverifiable bitness constraints must fail closed for unregistered filesystem remnants: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(orphan.join("data.dat")).unwrap(),
+        b"data",
+        "bitness failure changed the orphan fixture"
+    );
+}
+
+#[test]
+fn cli_forced_scan_unregistered_exact_name_matches_executable_stem_read_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+    let name = "WCleaner Exe Orphan Fixture";
+    let executable_root = temp.path().join("ExecutableOrphanSearchRoot");
+    let directory_root = temp.path().join("ExeSuffixDirectorySearchRoot");
+    std::fs::create_dir_all(&executable_root).unwrap();
+    std::fs::create_dir_all(&directory_root).unwrap();
+    let executable = executable_root.join(format!("{name}.exe"));
+    std::fs::write(&executable, b"orphan executable").unwrap();
+    let similar = executable_root.join(format!("{name} Similar.exe"));
+    std::fs::write(&similar, b"must survive").unwrap();
+    let directory_with_exe_suffix = directory_root.join(format!("{name}.exe"));
+    std::fs::create_dir_all(&directory_with_exe_suffix).unwrap();
+    std::fs::write(
+        directory_with_exe_suffix.join("negative-control.txt"),
+        b"must survive",
+    )
+    .unwrap();
+    let inventory = empty_inventory_fixture(&temp);
+    let inventory_arg = inventory.display().to_string();
+    let executable_path = executable.display().to_string();
+    let executable_root_arg = executable_root.display().to_string();
+    let directory_root_arg = directory_root.display().to_string();
+
+    let report = cli_json_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            name,
+            "--inventory-fixture",
+            &inventory_arg,
+            "--search-location",
+            &executable_root_arg,
+            "--search-location",
+            &directory_root_arg,
+        ],
+    );
+
+    assert_eq!(report["scan_only"].as_bool(), Some(true));
+    assert_eq!(report["mutation_enabled"].as_bool(), Some(false));
+    assert_eq!(
+        report["target_kind"].as_str(),
+        Some("unregistered-exact-name")
+    );
+    assert_eq!(report["target"]["match_kind"].as_str(), Some("Executable"));
+    assert_eq!(
+        report["target"]["path"].as_str(),
+        Some(executable_path.as_str())
+    );
+    assert_eq!(
+        report["automatic_cleanup"]["candidate_count"].as_u64(),
+        Some(0),
+        "an uncorroborated executable-only orphan must remain review evidence at Moderate intensity: {report}"
+    );
+    let text = forced_report_text(&report);
+    assert!(
+        text.contains("wcleaner exe orphan fixture.exe"),
+        "exact executable orphan missing from scan: {report}"
+    );
+    assert!(
+        !text.contains("wcleaner exe orphan fixture similar.exe"),
+        "similarly named executable was incorrectly scanned: {report}"
+    );
+    assert!(
+        !text.contains("negative-control.txt"),
+        "a directory with an .exe suffix must not satisfy executable-stem matching: {report}"
+    );
+    assert_eq!(std::fs::read(&executable).unwrap(), b"orphan executable");
+    assert_eq!(std::fs::read(&similar).unwrap(), b"must survive");
+    assert_eq!(
+        std::fs::read(directory_with_exe_suffix.join("negative-control.txt")).unwrap(),
+        b"must survive"
+    );
+}
+
+#[test]
+fn cli_forced_clean_unregistered_exact_name_wrong_fingerprint_fails_before_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+    let name = "WCleaner Fingerprint Orphan Fixture";
+    let search_root = temp.path().join("FingerprintOrphanSearchRoot");
+    std::fs::create_dir_all(&search_root).unwrap();
+    let orphan = search_root.join(name);
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("data.dat"), b"data").unwrap();
+    let similar = search_root.join(format!("{name} Similar"));
+    std::fs::create_dir_all(&similar).unwrap();
+    std::fs::write(similar.join("negative-control.txt"), b"must survive").unwrap();
+    let inventory = empty_inventory_fixture(&temp);
+    let inventory_arg = inventory.display().to_string();
+    let database = temp.path().join("forced-clean-history.sqlite");
+    let database_arg = database.display().to_string();
+    let search_root_arg = search_root.display().to_string();
+
+    let scan = cli_json_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            name,
+            "--inventory-fixture",
+            &inventory_arg,
+            "--search-location",
+            &search_root_arg,
+        ],
+    );
+    assert_eq!(
+        scan["automatic_cleanup"]["candidate_count"].as_u64(),
+        Some(1),
+        "{scan}"
+    );
+
+    let wrong_fingerprint = "0".repeat(64);
+    let clean = cli_output_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-clean",
+            "--exact-name",
+            name,
+            "--inventory-fixture",
+            &inventory_arg,
+            "--database",
+            &database_arg,
+            "--search-location",
+            &search_root_arg,
+            "--approve",
+            "--approve-automatic-cleanup",
+            "--approval-fingerprint",
+            &wrong_fingerprint,
+        ],
+    );
+    assert_eq!(clean.status.code(), Some(3));
+    let stderr: serde_json::Value = serde_json::from_slice(&clean.stderr).unwrap();
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("target set changed since review")),
+        "wrong fingerprint did not fail closed before cleanup: {stderr}"
+    );
+    assert_eq!(std::fs::read(orphan.join("data.dat")).unwrap(), b"data");
+    assert_eq!(
+        std::fs::read(similar.join("negative-control.txt")).unwrap(),
+        b"must survive"
+    );
+    assert!(
+        !database.exists(),
+        "wrong-fingerprint cleanup created a history database before approval validation"
+    );
+}
+
+#[test]
+fn cli_forced_scan_unregistered_exact_name_ambiguous_orphans_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+    let name = "WCleaner Ambiguous Orphan Fixture";
+    let first_root = temp.path().join("AmbiguousOrphanSearchRootA");
+    let second_root = temp.path().join("AmbiguousOrphanSearchRootB");
+    for root in [&first_root, &second_root] {
+        let candidate = root.join(name);
+        std::fs::create_dir_all(&candidate).unwrap();
+        std::fs::write(candidate.join("remnant.dat"), b"remnant").unwrap();
+    }
+    let inventory = empty_inventory_fixture(&temp);
+    let inventory_arg = inventory.display().to_string();
+    let first_root_arg = first_root.display().to_string();
+    let second_root_arg = second_root.display().to_string();
+
+    let output = cli_output_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            name,
+            "--inventory-fixture",
+            &inventory_arg,
+            "--search-location",
+            &first_root_arg,
+            "--search-location",
+            &second_root_arg,
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(4));
+    let stderr: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let message = stderr["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("ambiguous across 2 filesystem candidates"),
+        "unexpected ambiguity error: {stderr}"
+    );
+    assert!(
+        message.contains("--path"),
+        "ambiguity error must direct the user to exact-path review: {stderr}"
+    );
+    assert!(
+        first_root.join(name).join("remnant.dat").exists(),
+        "failed read-only scan must not mutate the first ambiguous candidate"
+    );
+    assert!(
+        second_root.join(name).join("remnant.dat").exists(),
+        "failed read-only scan must not mutate the second ambiguous candidate"
+    );
+}
+
+#[test]
+fn cli_forced_scan_unregistered_exact_name_uses_custom_search_location_only_when_given() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+    let custom_root = temp.path().join("CustomApplications");
+    let name = "WCleaner Custom Orphan Fixture";
+    let orphan = custom_root.join(name);
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("remnant.dat"), b"remnant").unwrap();
+    let inventory = empty_inventory_fixture(&temp);
+    let inventory_arg = inventory.display().to_string();
+    let custom_root_arg = custom_root.display().to_string();
+    let orphan_path = orphan.display().to_string();
+    let missing_location = temp.path().join("MissingSearchRoot");
+    let missing_location_arg = missing_location.display().to_string();
+    let file_location = temp.path().join("FileSearchRoot");
+    std::fs::write(&file_location, b"not a directory").unwrap();
+    let file_location_arg = file_location.display().to_string();
+
+    let without_location = cli_output_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            name,
+            "--inventory-fixture",
+            &inventory_arg,
+        ],
+    );
+    assert_eq!(without_location.status.code(), Some(4));
+
+    let report = cli_json_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            name,
+            "--inventory-fixture",
+            &inventory_arg,
+            "--search-location",
+            &custom_root_arg,
+            "--search-location",
+            &missing_location_arg,
+            "--search-location",
+            &file_location_arg,
+        ],
+    );
+    assert_eq!(
+        report["target_kind"].as_str(),
+        Some("unregistered-exact-name")
+    );
+    assert_eq!(report["account_scope"].as_str(), Some("CurrentUser"));
+    assert_eq!(
+        report["target"]["path"].as_str(),
+        Some(orphan_path.as_str())
+    );
+    assert_eq!(
+        report["automatic_cleanup"]["candidate_count"].as_u64(),
+        Some(1),
+        "{report}"
+    );
+    assert!(
+        forced_report_text(&report).contains("wcleaner custom orphan fixture"),
+        "custom bounded search root was not scanned: {report}"
+    );
+    let skipped = report["resolution"]["skipped_search_locations"]
+        .as_array()
+        .expect("skipped search locations must be an array")
+        .iter()
+        .filter_map(|entry| entry.as_str().map(str::to_lowercase))
+        .collect::<Vec<_>>();
+    assert!(
+        skipped
+            .iter()
+            .any(|entry| entry.contains(&missing_location_arg.to_lowercase())),
+        "missing custom search location was not reported: {report}"
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|entry| entry.contains(&file_location_arg.to_lowercase())),
+        "file custom search location was not reported: {report}"
+    );
+    assert_eq!(
+        std::fs::read(orphan.join("remnant.dat")).unwrap(),
+        b"remnant"
+    );
+}
+
+#[test]
+fn cli_forced_scan_exact_folder_and_executable_paths_are_contained_read_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+
+    let fixture_root = temp.path().join("ExactPathFixtures");
+    std::fs::create_dir_all(&fixture_root).unwrap();
+    let folder = fixture_root.join("WCleaner Folder Fixture");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("payload.dat"), b"payload").unwrap();
+    let folder_similar = fixture_root.join("WCleaner Folder Fixture Similar");
+    std::fs::create_dir_all(&folder_similar).unwrap();
+    std::fs::write(folder_similar.join("negative-control.txt"), b"must survive").unwrap();
+    let folder_arg = folder.display().to_string();
+
+    let folder_report =
+        cli_json_forced_env(&env, &["uninstall", "forced-scan", "--path", &folder_arg]);
+    assert_eq!(folder_report["target_kind"].as_str(), Some("exact-path"));
+    assert_eq!(folder_report["account_scope"].as_str(), Some("CurrentUser"));
+    assert_eq!(
+        folder_report["target"]["input_kind"].as_str(),
+        Some("folder")
+    );
+    assert_eq!(
+        folder_report["target"]["executable_parent_inferred"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        folder_report["automatic_cleanup"]["candidate_count"].as_u64(),
+        Some(1),
+        "{folder_report}"
+    );
+    let folder_text = forced_report_text(&folder_report);
+    assert!(folder_text.contains("wcleaner folder fixture"));
+    assert!(!folder_text.contains("wcleaner folder fixture similar"));
+
+    let exe_folder = fixture_root.join("WCleaner Exe Fixture");
+    std::fs::create_dir_all(&exe_folder).unwrap();
+    let executable = exe_folder.join("WCleaner Exe Fixture.exe");
+    std::fs::write(&executable, b"exe").unwrap();
+    std::fs::write(exe_folder.join("helper.dat"), b"helper").unwrap();
+    let exe_similar = fixture_root.join("WCleaner Exe Fixture Similar");
+    std::fs::create_dir_all(&exe_similar).unwrap();
+    std::fs::write(exe_similar.join("negative-control.txt"), b"must survive").unwrap();
+    let executable_arg = executable.display().to_string();
+    let exe_folder_arg = exe_folder.display().to_string();
+
+    let exe_report = cli_json_forced_env(
+        &env,
+        &["uninstall", "forced-scan", "--path", &executable_arg],
+    );
+    assert_eq!(
+        exe_report["target"]["input_kind"].as_str(),
+        Some("executable")
+    );
+    assert_eq!(
+        exe_report["target"]["executable_parent_inferred"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        exe_report["target"]["scan_root"].as_str(),
+        Some(exe_folder_arg.as_str())
+    );
+    assert_eq!(
+        exe_report["automatic_cleanup"]["candidate_count"].as_u64(),
+        Some(1),
+        "{exe_report}"
+    );
+    let exe_text = forced_report_text(&exe_report);
+    assert!(exe_text.contains("helper.dat"));
+    assert!(!exe_text.contains("wcleaner exe fixture similar"));
+    assert_eq!(std::fs::read(&executable).unwrap(), b"exe");
+    assert_eq!(
+        std::fs::read(exe_similar.join("negative-control.txt")).unwrap(),
+        b"must survive"
+    );
+
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let system_root_name = system_root
+        .file_name()
+        .expect("SystemRoot must have a final component")
+        .to_os_string();
+    let broad_alias = system_root.join("..").join(system_root_name);
+    let broad_alias_arg = broad_alias.display().to_string();
+    let broad = cli_output_forced_env(
+        &env,
+        &["uninstall", "forced-scan", "--path", &broad_alias_arg],
+    );
+    assert_eq!(broad.status.code(), Some(4));
+    let stderr: serde_json::Value = serde_json::from_slice(&broad.stderr).unwrap();
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("too broad")),
+        "dot-segment alias for a broad root was not rejected: {stderr}"
+    );
+}
+
+#[test]
+fn cli_forced_scan_unregistered_name_path_pair_requires_exact_correspondence() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+    let name = "WCleaner Paired Orphan Fixture";
+    let fixture_root = temp.path().join("PairedOrphanFixtures");
+    std::fs::create_dir_all(&fixture_root).unwrap();
+    let orphan = fixture_root.join(name);
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("remnant.dat"), b"remnant").unwrap();
+    let similar = fixture_root.join(format!("{name} Similar"));
+    std::fs::create_dir_all(&similar).unwrap();
+    std::fs::write(similar.join("negative-control.txt"), b"must survive").unwrap();
+    let inventory = empty_inventory_fixture(&temp);
+    let inventory_arg = inventory.display().to_string();
+    let orphan_arg = orphan.display().to_string();
+    let similar_arg = similar.display().to_string();
+
+    let report = cli_json_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            name,
+            "--path",
+            &orphan_arg,
+            "--inventory-fixture",
+            &inventory_arg,
+        ],
+    );
+    assert_eq!(report["target_kind"].as_str(), Some("exact-path"));
+    assert_eq!(
+        report["resolution"]["status"].as_str(),
+        Some("resolved_unregistered_exact_path")
+    );
+    assert!(
+        forced_report_text(&report).contains("wcleaner paired orphan fixture"),
+        "paired exact path was not scanned: {report}"
+    );
+
+    let mismatched = cli_output_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            name,
+            "--path",
+            &similar_arg,
+            "--inventory-fixture",
+            &inventory_arg,
+        ],
+    );
+    assert_eq!(mismatched.status.code(), Some(4));
+    let stderr: serde_json::Value = serde_json::from_slice(&mismatched.stderr).unwrap();
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("does not correspond")),
+        "unexpected mismatch error: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(similar.join("negative-control.txt")).unwrap(),
+        b"must survive"
     );
 }
 
