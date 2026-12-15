@@ -9264,7 +9264,54 @@ pub enum VaultSecurityError {
 pub fn ensure_protected_backup_vault(vault: &std::path::Path) -> Result<(), VaultSecurityError> {
     std::fs::create_dir_all(vault)
         .map_err(|error| VaultSecurityError::Create(error.to_string()))?;
+    // A protected directory reached through reparse indirection is not
+    // protected at all: the ACL lands on the reparse target (or worse, the
+    // creator swaps the link afterwards), so junctions and symlinks are
+    // refused rather than silently hardened in the wrong place.
+    if path_is_reparse_point(vault) {
+        return Err(VaultSecurityError::Security(
+            "protected directory must not be a reparse point".into(),
+        ));
+    }
     restrict_directory_to_system_and_administrators(vault)
+}
+
+/// True when the path itself carries FILE_ATTRIBUTE_REPARSE_POINT (junction,
+/// symlink, or other reparse tag). Missing paths report false; callers decide
+/// whether absence is acceptable.
+pub fn path_is_reparse_point(path: &std::path::Path) -> bool {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW};
+
+    let wide = registry_wide(&path.to_string_lossy());
+    // SAFETY: `wide` is null-terminated UTF-16 and outlives the call.
+    let attributes = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    attributes != u32::MAX && (attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+/// Cryptographically secure random bytes from the operating system
+/// (BCryptGenRandom with the system-preferred RNG).
+pub fn random_bytes(length: usize) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Security::Cryptography::BCryptGenRandom;
+
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut buffer = vec![0u8; length];
+    // SAFETY: `buffer` is valid writable memory of exactly `length` bytes for
+    // the duration of the call; the null algorithm handle selects the
+    // system-preferred RNG in combination with the flag.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr(),
+            length as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "system random generation failed: NTSTATUS {status:#x}"
+        ));
+    }
+    Ok(buffer)
 }
 
 fn restrict_directory_to_system_and_administrators(
@@ -9332,16 +9379,27 @@ fn restrict_directory_to_system_and_administrators(
         ));
     }
 
+    // Ownership is part of the protection, not an afterthought: the owner of
+    // a directory can rewrite its DACL at any time regardless of the ACL
+    // contents, so a preexisting user-owned directory would still be
+    // attacker-controlled after hardening. Ownership is reset to the
+    // Administrators group along with the DACL. SE_RESTORE best-effort enables
+    // the assignment; without it the API fails honestly rather than
+    // half-applying protection.
+    let _ = enable_process_privilege(windows::Win32::Security::SE_RESTORE_NAME);
     let path_wide = registry_wide(&path.to_string_lossy());
     // SAFETY: `path_wide` is null-terminated UTF-16 and outlives the call.
-    // `acl` is a valid ACL allocated by SetEntriesInAclW. Owner, group, and
-    // SACL are left unchanged; the protected DACL replaces inherited access.
+    // `acl` is a valid ACL allocated by SetEntriesInAclW and both SIDs remain
+    // valid until the LocalFree calls below. The protected DACL replaces
+    // inherited access and ownership is assigned to Administrators.
     let result = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
+            DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION
+                | windows::Win32::Security::OWNER_SECURITY_INFORMATION,
+            Some(administrators_sid),
             None,
             Some(acl),
             None,

@@ -4449,6 +4449,119 @@ fn update_journal_path() -> std::path::PathBuf {
         .join("update-journal.json")
 }
 
+fn hex_encode(data: &[u8]) -> String {
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).ok())
+        .collect()
+}
+
+const UPDATE_JOURNAL_PROTECTION_PREFIX: &str = "WCJ2:";
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let hashed = sha2::Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = sha2::Sha256::new();
+    inner.update(key_block.iter().map(|byte| byte ^ 0x36).collect::<Vec<_>>());
+    inner.update(message);
+    let inner_hash = inner.finalize();
+    let mut outer = sha2::Sha256::new();
+    outer.update(key_block.iter().map(|byte| byte ^ 0x5c).collect::<Vec<_>>());
+    outer.update(inner_hash);
+    outer.finalize().to_vec()
+}
+
+fn update_journal_key_path() -> std::path::PathBuf {
+    std::env::var_os("PROGRAMDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("WCleaner")
+        .join("update-journal.key")
+}
+
+/// Load the journal authentication key, creating it on first use. The key
+/// lives inside the ACL-restricted machine directory, so only SYSTEM and
+/// administrators can read it — which is exactly the trust boundary the ACL
+/// enforcement already establishes. Anything an unprivileged local writer
+/// plants then fails HMAC verification instead of steering rollback deletion.
+fn load_or_create_journal_key() -> Result<Vec<u8>, String> {
+    let key_path = update_journal_key_path();
+    if let Ok(raw) = std::fs::read_to_string(&key_path) {
+        if let Some(key) = hex_decode(raw.trim())
+            && key.len() == 32
+        {
+            return Ok(key);
+        }
+        return Err("update journal key file is corrupt; refusing to trust journal state".into());
+    }
+    let key = wcleaner_windows::random_bytes(32)?;
+    std::fs::write(&key_path, hex_encode(&key)).map_err(|error| error.to_string())?;
+    Ok(key)
+}
+
+/// Write the update journal authenticated with HMAC-SHA256 keyed by the
+/// machine-protected key. The journal steers rollback deletion and
+/// completion, so unauthenticated machine state is not acceptable even inside
+/// an ACL-restricted directory: any writer who somehow reaches the file still
+/// cannot forge valid content.
+fn update_journal_envelope(json: &str) -> std::io::Result<String> {
+    let key = load_or_create_journal_key()
+        .map_err(|error| std::io::Error::other(format!("journal key unavailable: {error}")))?;
+    let mac = hex_encode(&hmac_sha256(&key, json.as_bytes()));
+    Ok(format!("{UPDATE_JOURNAL_PROTECTION_PREFIX}{mac}\n{json}"))
+}
+
+fn write_update_journal(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    atomic_write_file(path, &update_journal_envelope(json)?)
+}
+
+/// Read and authenticate the update journal. Anything that is not a valid
+/// HMAC-authenticated payload written by this product — plaintext JSON
+/// included — is foreign or tampered state and must fail closed: recovery
+/// decisions and deletion targets derive from this content.
+fn read_update_journal(path: &std::path::Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let Some(envelope) = text.strip_prefix(UPDATE_JOURNAL_PROTECTION_PREFIX) else {
+        return Err(
+            "update journal is not authenticated machine state (missing protection envelope)"
+                .into(),
+        );
+    };
+    let Some((mac_hex, payload)) = envelope.split_once('\n') else {
+        return Err("update journal protection envelope is malformed".into());
+    };
+    let key = load_or_create_journal_key()?;
+    let expected = hmac_sha256(&key, payload.as_bytes());
+    let Some(presented) = hex_decode(mac_hex.trim()) else {
+        return Err("update journal authentication tag is invalid".into());
+    };
+    if presented.len() != expected.len()
+        || !presented
+            .iter()
+            .zip(expected.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            .eq(&0)
+    {
+        return Err("update journal authentication failed: content is forged or tampered".into());
+    }
+    Ok(payload.to_string())
+}
+
 fn apply_staged_update(
     staged_package: &str,
     expected_version: &str,
@@ -4874,7 +4987,7 @@ fn apply_staged_update(
             ))
         })?;
     }
-    atomic_write_file(&journal_path, &serde_json::to_string_pretty(&journal)?).map_err(
+    write_update_journal(&journal_path, &serde_json::to_string_pretty(&journal)?).map_err(
         |error| operational_trace_error(format!("update journal write failed: {error}")),
     )?;
     // Launch detached so the installer can replace this running binary; the
@@ -5056,12 +5169,14 @@ fn decode_security_descriptor_hex(sd_hex: &str) -> Option<Vec<u8>> {
 
 fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_json::Value> {
     let journal_path = update_journal_path();
-    let Ok(text) = std::fs::read_to_string(&journal_path) else {
+    if !journal_path.exists() {
         return Ok(serde_json::json!({
             "outcome": "no_pending_update",
             "note": "no update journal present; no interrupted upgrade to recover",
         }));
-    };
+    }
+    let text = read_update_journal(&journal_path)
+        .map_err(|error| operational_trace_error(format!("update journal refused: {error}")))?;
     let journal: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| operational_trace_error(format!("update journal corrupt: {error}")))?;
     // Concurrent recovery executions must never interleave: two processes
@@ -6147,7 +6262,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             );
             updated["pending_boot_replacements"] = serde_json::json!(boot_scheduled.clone());
             updated["pending_boot_deletions"] = serde_json::json!(boot_deletions_scheduled.clone());
-            atomic_write_file(&journal_path, &serde_json::to_string_pretty(&updated)?).map_err(
+            write_update_journal(&journal_path, &serde_json::to_string_pretty(&updated)?).map_err(
                 |error| {
                     operational_trace_error(format!(
                         "deferred-state journal write failed for {}: {error}",
@@ -6556,7 +6671,7 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
         }
         UpdateCommand::Complete {} => {
             let journal_path = update_journal_path();
-            let Ok(text) = std::fs::read_to_string(&journal_path) else {
+            if !journal_path.exists() {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -6565,7 +6680,10 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                     }))?
                 );
                 return Ok(());
-            };
+            }
+            let text = read_update_journal(&journal_path).map_err(|error| {
+                operational_trace_error(format!("update journal refused: {error}"))
+            })?;
             let journal: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
                 operational_trace_error(format!("update journal corrupt: {error}"))
             })?;
@@ -6587,14 +6705,22 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             let mut completed = journal.clone();
             completed["state"] = serde_json::json!("upgrade_completed");
             let completed_text = serde_json::to_string_pretty(&completed)?;
-            if atomic_write_file(&journal_path, &completed_text).is_err() {
+            let completed_envelope = update_journal_envelope(&completed_text).map_err(|error| {
+                operational_trace_error(format!(
+                    "completion journal protection failed for {}: {error}",
+                    journal_path.display()
+                ))
+            })?;
+            if atomic_write_file(&journal_path, &completed_envelope).is_err() {
                 // Fallback ordering contract: when the atomic replace fails
                 // (for example a scanner holds the journal open without delete
                 // sharing), the completion marker must still land. An in-place
                 // write succeeds under read/write sharing where a replace cannot;
                 // the tiny crash window is the price of never stranding a
-                // completed upgrade in the interrupted state.
-                std::fs::write(&journal_path, &completed_text).map_err(|error| {
+                // completed upgrade in the interrupted state. The fallback
+                // carries the same authenticated envelope — protection is part
+                // of the content, not of the write mechanism.
+                std::fs::write(&journal_path, &completed_envelope).map_err(|error| {
                     operational_trace_error(format!(
                         "completion marker write failed for {}: {error}",
                         journal_path.display()
@@ -6617,18 +6743,47 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                 .get("rollback_snapshot")
                 .and_then(|v| v.as_str())
                 .map(|root| {
-                    // Containment must be evaluated on canonicalized paths:
-                    // lexical starts_with is trivially escaped by `..`
-                    // components, which would let a crafted journal delete
-                    // directories outside the WCleaner namespace. A snapshot
-                    // root that cannot canonicalize is never deleted.
-                    let base = std::env::var_os("PROGRAMDATA")
+                    // Cleanup deletes only the exact snapshot root this
+                    // product generates — `%PROGRAMDATA%\WCleaner\UpdateRollback\v<version>`
+                    // — not merely any descendant of the namespace: a journal
+                    // pointing at the bare UpdateRollback directory or a
+                    // sibling version's snapshot must never widen the deletion
+                    // scope. Containment and identity are evaluated on
+                    // canonicalized paths because lexical comparison is
+                    // trivially escaped by `..` components or reparse
+                    // indirection. A root that cannot canonicalize is never
+                    // deleted.
+                    // The snapshot embeds the version being replaced — the
+                    // journal's previous_version — not the completing binary's
+                    // own version, so identity must be reconstructed from the
+                    // journal and shape-validated: previous_version must be a
+                    // plain dotted version (no separators or traversal), the
+                    // canonical parent must be exactly the UpdateRollback
+                    // directory, and the final component exactly `v<version>`.
+                    let previous_version = journal
+                        .get("previous_version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let version_shape_valid = !previous_version.is_empty()
+                        && previous_version
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+                    let rollback_base = std::env::var_os("PROGRAMDATA")
                         .map(std::path::PathBuf::from)
                         .unwrap_or_else(std::env::temp_dir)
-                        .join("WCleaner");
-                    match (std::fs::canonicalize(root), std::fs::canonicalize(&base)) {
-                        (Ok(path), Ok(base)) => {
-                            path.starts_with(&base) && std::fs::remove_dir_all(&path).is_ok()
+                        .join("WCleaner")
+                        .join("UpdateRollback");
+                    let expected = rollback_base.join(format!("v{previous_version}"));
+                    match (
+                        version_shape_valid,
+                        std::fs::canonicalize(root),
+                        std::fs::canonicalize(&expected),
+                        std::fs::canonicalize(&rollback_base),
+                    ) {
+                        (true, Ok(path), Ok(expected), Ok(base)) => {
+                            path == expected
+                                && path.parent() == Some(base.as_path())
+                                && std::fs::remove_dir_all(&path).is_ok()
                         }
                         _ => false,
                     }
