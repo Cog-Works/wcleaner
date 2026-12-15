@@ -1691,7 +1691,22 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             }))
         })(),
         PrivilegedOperation::LaunchWindowsTool { spec, .. } => {
-            wcleaner_windows::launch_windows_tool_from_privileged_spec(spec)
+            // UAC may have delayed execution or selected a different user.
+            // Recheck the approval against this worker's token and clock.
+            (|| {
+                if wcleaner_windows::current_process_is_elevated() != Some(true) {
+                    return Err("Windows tool launch requires an elevated worker".into());
+                }
+                let sid = wcleaner_windows::current_user_sid()
+                    .ok_or_else(|| "worker user SID unavailable".to_string())?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|error| error.to_string())?
+                    .as_secs();
+                request.approval.validate(&request.plan, &sid, now)
+                    .map_err(|error| format!("Windows tool approval rejected: {error:?}"))?;
+                wcleaner_windows::launch_windows_tool_from_privileged_spec(spec)
+            })()
         }
         PrivilegedOperation::RunMonitoredInstallerCapture { spec, .. } => {
             run_monitored_installer_capture(spec)
@@ -1797,6 +1812,18 @@ fn response_for_line(line: &str, bound_operation_id: Option<&str>) -> serde_json
                 });
             }
             match validate_privileged_request(&request) {
+                Ok(())
+                    if bound_operation_id.is_none()
+                        && matches!(
+                            request.operation,
+                            PrivilegedOperation::LaunchWindowsTool { .. }
+                        ) =>
+                {
+                    serde_json::json!({
+                        "status": "rejected",
+                        "detail": "Windows tool launches require authenticated IPC"
+                    })
+                }
                 Ok(()) => execute_typed_operation(&request),
                 Err(error) => serde_json::json!({
                     "status": "rejected",

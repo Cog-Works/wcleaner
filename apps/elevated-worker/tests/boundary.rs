@@ -131,6 +131,36 @@ fn worker_rejects_shell_command_shapes() {
 }
 
 #[test]
+fn worker_requires_authenticated_ipc_for_a_valid_windows_tool_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool("check-disk");
+    let request = windows_tool_request(spec.clone(), spec);
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"rejected""#), "{output}");
+    assert!(output.contains("authenticated IPC"), "{output}");
+}
+
+#[test]
+fn worker_rejects_windows_tool_approval_for_another_module_or_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool("check-disk");
+    for (module, scope) in [
+        (Module::DesktopUninstall, AccountScope::Machine),
+        (Module::WindowsTools, AccountScope::CurrentUser),
+    ] {
+        let mut request = windows_tool_request(spec.clone(), spec.clone());
+        request.plan.module = module;
+        request.plan.account_scope = scope.clone();
+        request.approval.account_scope = scope;
+        request.approval.plan_fingerprint = request.plan.fingerprint();
+        let input = serde_json::to_string(&request).unwrap() + "\n";
+        let output = worker_output(&input, &temp.path().join("vault"));
+        assert!(output.contains("TargetOutsidePlan"), "{output}");
+    }
+}
+
+#[test]
 fn worker_rejects_custom_windows_tool_ids_for_elevated_launch() {
     let temp = tempfile::tempdir().unwrap();
     let spec = wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool("fixture-tool");

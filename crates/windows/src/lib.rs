@@ -7321,6 +7321,12 @@ fn system32_aware_file_exists(path: &std::path::Path) -> bool {
 }
 
 fn windows_tool_files_exist(spec: &WindowsToolSpec) -> bool {
+    if spec.origin == wcleaner_core::windows_tools::WindowsToolOrigin::Custom {
+        return std::path::Path::new(&spec.program).is_file();
+    }
+    if system_windows_directory().is_none() {
+        return false;
+    }
     if !system32_aware_file_exists(std::path::Path::new(&spec.program)) {
         return false;
     }
@@ -7628,12 +7634,22 @@ pub fn spawn_windows_tool_invocation(
             && matches!(bytes[2], b'\\' | b'/')
         {
             command.current_dir(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()));
+        } else {
+            return Err("could not resolve Windows system volume for Check Disk".into());
         }
     }
     if invocation.console_backed {
         use std::os::windows::process::CommandExt;
         use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
         command.creation_flags(CREATE_NEW_CONSOLE.0);
+    } else {
+        // Keep child output out of the launcher's JSON and avoid leaving
+        // caller pipes open for the lifetime of the external application.
+        use std::process::Stdio;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
     }
     let child = command
         .spawn()
@@ -7694,20 +7710,21 @@ fn windows_tools_epoch_seconds() -> u64 {
 }
 
 pub fn windows_tools_platform_matrix() -> Result<serde_json::Value, String> {
-    windows_tools_platform_matrix_with_probe_records(Vec::new())
+    Ok(windows_tools_platform_matrix_with_probe_records(
+        &windows_tools_status()?,
+        &[],
+    ))
 }
 
 pub fn windows_tools_platform_matrix_with_probe_records(
-    probe_records: Vec<WindowsToolProbeRecord>,
-) -> Result<serde_json::Value, String> {
-    let tools = windows_tools_status()?;
-    Ok(
-        wcleaner_core::windows_tools::build_windows_tools_platform_matrix(
-            &windows_tools_host_platform(),
-            &tools,
-            &probe_records,
-            windows_tools_epoch_seconds(),
-        ),
+    tools: &[WindowsToolStatus],
+    probe_records: &[WindowsToolProbeRecord],
+) -> serde_json::Value {
+    wcleaner_core::windows_tools::build_windows_tools_platform_matrix(
+        &windows_tools_host_platform(),
+        tools,
+        probe_records,
+        windows_tools_epoch_seconds(),
     )
 }
 

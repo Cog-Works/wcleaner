@@ -7616,6 +7616,7 @@ fn repair_result_for_probe(
 }
 
 fn probe_windows_tools_for_matrix(
+    inventory_statuses: &[wcleaner_windows::WindowsToolStatus],
     probe_tool_ids: Vec<String>,
     confirm_state_change: bool,
     check_disk_volume: Option<String>,
@@ -7626,22 +7627,6 @@ fn probe_windows_tools_for_matrix(
     for id in probe_tool_ids {
         if !unique_ids.contains(&id) {
             unique_ids.push(id);
-        }
-    }
-    // Matrix serialization is strict because it includes the custom-tool
-    // inventory. Validate that inventory before any probe starts; otherwise a
-    // malformed custom store could cause probes to run and then leave no matrix.
-    let inventory_statuses =
-        wcleaner_windows::windows_tools_status().map_err(|error| anyhow::anyhow!(error))?;
-    let builtin_ids = wcleaner_windows::windows_tools_catalog()
-        .into_iter()
-        .map(|tool| tool.id)
-        .collect::<std::collections::BTreeSet<_>>();
-    for id in &unique_ids {
-        if !builtin_ids.contains(id) {
-            return Err(target_invalid(format!(
-                "matrix probe id {id:?} is not one of the 22 reference tools"
-            )));
         }
     }
     let builtin_statuses = inventory_statuses
@@ -7673,7 +7658,7 @@ fn probe_windows_tools_for_matrix(
         let invocation =
             wcleaner_core::windows_tools::resolve_windows_tool_launch(&status.spec, &normalized)
                 .map_err(target_invalid)?;
-        prepared.push((id, normalized, status, invocation));
+        prepared.push((normalized, status, invocation));
     }
 
     // Validate every requested probe before opening the history database or
@@ -7681,11 +7666,11 @@ fn probe_windows_tools_for_matrix(
     // matrix whose earlier tools already ran.
     let mut store = wcleaner_storage::Store::open(database)?;
     let mut records = Vec::new();
-    for (id, normalized, status, invocation) in prepared {
+    for (normalized, status, invocation) in prepared {
         let repair_result = repair_result_for_probe(&invocation);
         if !status.available {
             records.push(wcleaner_core::windows_tools::WindowsToolProbeRecord {
-                tool_id: id,
+                invocation,
                 launch_result: "skipped_unavailable".into(),
                 detail: status.availability_detail,
                 process_id: None,
@@ -7696,7 +7681,7 @@ fn probe_windows_tools_for_matrix(
         }
         if invocation.confirmation_required && !confirm_state_change {
             records.push(wcleaner_core::windows_tools::WindowsToolProbeRecord {
-                tool_id: id,
+                invocation,
                 launch_result: "skipped_confirmation_required".into(),
                 detail:
                     "probe was requested but explicit state-change confirmation was not supplied"
@@ -7709,13 +7694,17 @@ fn probe_windows_tools_for_matrix(
         }
         match wcleaner_engine::windows_tools::launch_windows_tool(
             &normalized,
-            true,
+            &status,
+            confirm_state_change,
             Some(&mut store),
         ) {
             Ok(outcome) => records.push(wcleaner_core::windows_tools::WindowsToolProbeRecord {
-                tool_id: id,
+                invocation,
                 launch_result: outcome.launch_result,
-                detail: outcome.detail,
+                detail: match outcome.history_error {
+                    Some(error) => format!("{}; history recording failed: {error}", outcome.detail),
+                    None => outcome.detail,
+                },
                 process_id: outcome.process_id,
                 elevation_brokered: outcome.elevation_brokered,
                 repair_result: outcome.repair_result,
@@ -7753,7 +7742,7 @@ fn probe_windows_tools_for_matrix(
                     }
                 };
                 records.push(wcleaner_core::windows_tools::WindowsToolProbeRecord {
-                    tool_id: id,
+                    invocation,
                     launch_result: launch_result.into(),
                     detail: error.to_string(),
                     process_id: None,
@@ -7818,10 +7807,33 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
                     "matrix Check Disk volume/mode options require check-disk to be among the probed tools",
                 ));
             }
+            // Capture the inventory once, before any side effects. A concurrent
+            // custom-store edit must not discard evidence after a probe starts.
+            let inventory =
+                wcleaner_windows::windows_tools_status().map_err(|error| anyhow::anyhow!(error))?;
+            let parent = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut export = tempfile::NamedTempFile::new_in(parent)?;
             let probe_records = if probe_tool_ids.is_empty() {
                 Vec::new()
             } else {
+                if std::path::absolute(&output)?
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(
+                        &std::path::absolute(&database)?
+                            .as_os_str()
+                            .to_string_lossy(),
+                    )
+                {
+                    return Err(target_invalid(
+                        "matrix output must differ from the history database",
+                    ));
+                }
                 probe_windows_tools_for_matrix(
+                    &inventory,
                     probe_tool_ids,
                     confirm_state_change,
                     check_disk_volume,
@@ -7829,18 +7841,15 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
                     &database,
                 )?
             };
-            let matrix =
-                wcleaner_windows::windows_tools_platform_matrix_with_probe_records(probe_records)
-                    .map_err(|error| anyhow::anyhow!(error))?;
-            atomic_write_file(
-                &output,
-                &format!(
-                    "{}
-",
-                    serde_json::to_string_pretty(&matrix)?
-                ),
-            )
-            .with_context(|| format!("failed to write {}", output.display()))?;
+            let matrix = wcleaner_windows::windows_tools_platform_matrix_with_probe_records(
+                &inventory,
+                &probe_records,
+            );
+            serde_json::to_writer_pretty(&mut export, &matrix)?;
+            export.as_file().sync_all()?;
+            export
+                .persist(&output)
+                .with_context(|| format!("failed to write {}", output.display()))?;
             let summary = matrix
                 .get("summary")
                 .and_then(serde_json::Value::as_object)
@@ -7930,14 +7939,13 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
                         "dry_run": true,
                         "tool": status,
                         "invocation": invocation,
-                        "launch_would_be_brokered": invocation.requires_elevation
-                            && wcleaner_windows::current_process_is_elevated() != Some(true),
+                        "launch_would_be_brokered": status.available && invocation.requires_elevation,
                         "note": "no process was started; process launch would not prove repair or completion",
                     }))?
                 );
                 return Ok(());
             }
-            wcleaner_engine::windows_tools::validate_windows_tool_launch(
+            let reviewed = wcleaner_engine::windows_tools::validate_windows_tool_launch(
                 &launch_spec,
                 confirm_state_change,
             )
@@ -7945,6 +7953,7 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
             let mut store = wcleaner_storage::Store::open(&database)?;
             let outcome = wcleaner_engine::windows_tools::launch_windows_tool(
                 &launch_spec,
+                &reviewed,
                 confirm_state_change,
                 Some(&mut store),
             )

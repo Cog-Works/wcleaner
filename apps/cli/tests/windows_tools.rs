@@ -6,6 +6,9 @@ use std::process::Command;
 fn cli_output(args: &[&str], custom_store: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
         .args(args)
+        .current_dir(custom_store.parent().unwrap())
+        .env("LOCALAPPDATA", custom_store.parent().unwrap())
+        .env("APPDATA", custom_store.parent().unwrap())
         .env(
             wcleaner_core::windows_tools::CUSTOM_WINDOWS_TOOLS_PATH_ENV,
             custom_store,
@@ -291,13 +294,9 @@ fn matrix_schema_v2_records_all_reference_tools_without_launching() {
 fn custom_tools_add_list_launch_edit_and_remove_through_real_cli() {
     let temp = tempfile::tempdir().unwrap();
     let custom_store = unused_custom_store(&temp);
-    let powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
-    let launch_marker = temp.path().join("custom-tool-launched.marker");
-    let marker_power_shell_path = launch_marker.display().to_string().replace('\'', "''");
-    let fixture_command = format!(
-        "Set-Content -LiteralPath '{}' -Value launched; exit 0",
-        marker_power_shell_path
-    );
+    let program = temp.path().join("Fixture Tool.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_wcleaner-cli"), &program).unwrap();
+    let launch_marker = temp.path().join("child matrix.json");
 
     let (exit, error) = cli_error(
         &[
@@ -353,44 +352,35 @@ fn custom_tools_add_list_launch_edit_and_remove_through_real_cli() {
     assert_eq!(error["error"]["class"].as_str(), Some("target_invalid"));
     assert!(!custom_store.exists());
 
-    let elevated_fixture = [
-        r"C:\Windows\System32\OptionalFeatures.exe",
-        r"C:\Windows\System32\SystemPropertiesAdvanced.exe",
-        r"C:\Windows\System32\dfrgui.exe",
-        r"C:\Windows\System32\cleanmgr.exe",
-        r"C:\Windows\System32\mrt.exe",
-    ]
-    .into_iter()
-    .find(|program| std::path::Path::new(program).is_file());
-    if let Some(elevated_program) = elevated_fixture {
-        let (exit, error) = cli_error(
-            &[
-                "tools",
-                "add",
-                "--id",
-                "elevated-fixture",
-                "--name",
-                "Rejected elevated fixture",
-                "--program",
-                elevated_program,
-                "--read-only",
-            ],
-            &custom_store,
-        );
-        assert_eq!(exit, 4);
-        assert_eq!(error["error"]["class"].as_str(), Some("target_invalid"));
-        assert!(
-            error["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("elevation"),
-            "expected manifest elevation rejection, got {error:?}"
-        );
-        assert!(
-            !custom_store.exists(),
-            "an elevation-requesting custom executable must not be saved"
-        );
-    }
+    let manifest = program.with_extension("exe.manifest");
+    std::fs::write(
+        &manifest,
+        r#"<assembly><requestedExecutionLevel level="requireAdministrator"/></assembly>"#,
+    )
+    .unwrap();
+    let (exit, error) = cli_error(
+        &[
+            "tools",
+            "add",
+            "--id",
+            "elevated-fixture",
+            "--name",
+            "Rejected fixture",
+            "--program",
+            program.to_str().unwrap(),
+            "--read-only",
+        ],
+        &custom_store,
+    );
+    assert_eq!(exit, 4);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("elevation")
+    );
+    assert!(!custom_store.exists());
+    std::fs::remove_file(manifest).unwrap();
 
     let added = cli_json(
         &[
@@ -401,12 +391,12 @@ fn custom_tools_add_list_launch_edit_and_remove_through_real_cli() {
             "--name",
             "Fixture Tool",
             "--program",
-            powershell,
-            "--arg=-NoProfile",
-            "--arg=-NonInteractive",
-            "--arg=-Command",
+            program.to_str().unwrap(),
+            "--arg=tools",
+            "--arg=matrix",
+            "--arg=--output",
             "--arg",
-            fixture_command.as_str(),
+            launch_marker.to_str().unwrap(),
             "--read-only",
             "--description",
             "hermetic no-output process fixture",
@@ -456,17 +446,28 @@ fn custom_tools_add_list_launch_edit_and_remove_through_real_cli() {
 
     let database = temp.path().join("history.db");
     let database_text = database.display().to_string();
-    let launched = cli_json(
-        &[
-            "tools",
-            "launch",
-            "--id",
-            "fixture-tool",
-            "--database",
-            &database_text,
-        ],
-        &custom_store,
-    );
+    let args = [
+        "tools",
+        "launch",
+        "--id",
+        "fixture-tool",
+        "--database",
+        &database_text,
+    ];
+    if wcleaner_windows::current_process_is_elevated() != Some(false) {
+        let (exit, error) = cli_error(&args, &custom_store);
+        assert_eq!(exit, 5);
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unelevated")
+        );
+        assert!(!database.exists());
+        assert!(!launch_marker.exists());
+        return;
+    }
+    let launched = cli_json(&args, &custom_store);
     assert_eq!(
         launched["launch_result"].as_str(),
         Some("process_start_succeeded")
@@ -495,6 +496,9 @@ fn custom_tools_add_list_launch_edit_and_remove_through_real_cli() {
         marker_observed,
         "the custom fixture process did not write its hermetic launch marker"
     );
+    let child_matrix: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&launch_marker).unwrap()).unwrap();
+    assert_eq!(child_matrix["summary"]["launch_probe_records"], 0);
     std::fs::remove_file(&launch_marker).unwrap();
     let operation_id = launched["operation_id"].as_str().unwrap().to_string();
     let history = wcleaner_storage::ReadOnlyStore::open_existing(&database).unwrap();
@@ -573,6 +577,52 @@ fn custom_tools_add_list_launch_edit_and_remove_through_real_cli() {
 }
 
 #[test]
+fn missing_tool_stays_visible_and_cannot_create_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let custom_store = unused_custom_store(&temp);
+    let missing = temp.path().join("missing.exe");
+    let database = temp.path().join("history.db");
+    cli_json(
+        &[
+            "tools",
+            "add",
+            "--id",
+            "missing-tool",
+            "--name",
+            "Absent",
+            "--program",
+            missing.to_str().unwrap(),
+        ],
+        &custom_store,
+    );
+    let list = cli_json(&["tools", "list", "--match", "missing-*"], &custom_store);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["available"], false);
+    assert!(
+        list[0]["availability_detail"]
+            .as_str()
+            .unwrap()
+            .contains("not found")
+    );
+    let (exit, error) = cli_error(
+        &[
+            "tools",
+            "launch",
+            "--id",
+            "missing-tool",
+            "--confirm-state-change",
+            "--database",
+            database.to_str().unwrap(),
+        ],
+        &custom_store,
+    );
+    assert_eq!(exit, 5);
+    assert_eq!(error["error"]["class"], "blocked_by_state");
+    assert!(!database.exists());
+    assert!(!missing.exists());
+}
+
+#[test]
 fn check_disk_dry_run_defaults_read_only_and_repair_requires_explicit_volume() {
     let temp = tempfile::tempdir().unwrap();
     let custom_store = unused_custom_store(&temp);
@@ -618,6 +668,22 @@ fn check_disk_dry_run_defaults_read_only_and_repair_requires_explicit_volume() {
         .filter_map(|argument| argument.as_str())
         .collect::<Vec<_>>();
     assert_eq!(arguments, vec!["D:", "/f"]);
+    for id in ["check-disk", "system-file-checker"] {
+        let (exit, error) = cli_error(
+            &[
+                "tools",
+                "launch",
+                "--id",
+                id,
+                "--dry-run",
+                "--check-disk-mode",
+                "repair",
+            ],
+            &custom_store,
+        );
+        assert_eq!(exit, 4);
+        assert_eq!(error["error"]["class"], "target_invalid");
+    }
     assert_eq!(
         repair["invocation"]["changes_system_state"].as_bool(),
         Some(true)
@@ -675,6 +741,21 @@ fn unknown_tool_is_typed_target_invalid_and_matrix_probe_is_recorded() {
     let output_path_text = output_path.display().to_string();
     let database = temp.path().join("probe-history.db");
     let database_text = database.display().to_string();
+    let (exit, _) = cli_error(
+        &[
+            "tools",
+            "matrix",
+            "--output",
+            &database_text,
+            "--database",
+            &database_text,
+            "--probe",
+            "system-restore",
+        ],
+        &custom_store,
+    );
+    assert_eq!(exit, 4);
+    assert!(!database.exists());
     let output = cli_output(
         &[
             "tools",
@@ -684,7 +765,13 @@ fn unknown_tool_is_typed_target_invalid_and_matrix_probe_is_recorded() {
             "--database",
             &database_text,
             "--probe",
-            "network-information",
+            "check-disk",
+            "--probe",
+            "check-disk",
+            "--check-disk-volume",
+            "d:",
+            "--check-disk-mode",
+            "repair-scan-bad-sectors",
         ],
         &custom_store,
     );
@@ -703,20 +790,24 @@ fn unknown_tool_is_typed_target_invalid_and_matrix_probe_is_recorded() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["id"].as_str() == Some("network-information"))
-        .expect("network information row");
-    assert!(matches!(
-        row["launch_result"].as_str(),
-        Some("process_start_succeeded" | "process_start_failed" | "skipped_unavailable")
-    ));
-    if row["launch_result"].as_str() == Some("process_start_succeeded") {
-        assert!(row["launch_process_id"].as_u64().is_some());
-    }
+        .find(|row| row["id"] == "check-disk")
+        .unwrap();
+    assert_eq!(matrix["summary"]["launch_probes_attempted"], 0);
+    assert_eq!(matrix["summary"]["launch_probe_skipped"], 1);
+    assert!(row["launch_process_id"].is_null());
     assert_eq!(
-        row["repair_result"].as_str(),
-        Some("not_applicable_no_repair_semantics")
+        row["probe_invocation"]["arguments"],
+        serde_json::json!(["D:", "/r"])
     );
-    assert_ne!(row["launch_result"].as_str(), Some("not_attempted"));
+    assert_eq!(row["probe_invocation"]["confirmation_required"], true);
+    assert_eq!(
+        row["launch_result"],
+        if row["available"] == true {
+            "skipped_confirmation_required"
+        } else {
+            "skipped_unavailable"
+        }
+    );
 }
 
 #[test]
@@ -765,7 +856,7 @@ fn malformed_custom_tool_store_is_explicit_and_builtin_launch_degrades() {
             "--database",
             &rejected_probe_database_text,
             "--probe",
-            "network-information",
+            "system-restore",
         ],
         &custom_store,
     );
@@ -780,50 +871,18 @@ fn malformed_custom_tool_store_is_explicit_and_builtin_launch_degrades() {
         "strict matrix inventory failure must happen before journaling or probing"
     );
 
-    // The malformed user store must not disable the fixed built-in catalog.
-    // The process-start result carries the degradation warning explicitly
-    // instead of pretending the custom inventory loaded.
-    let database = temp.path().join("fallback-history.db");
-    let database_text = database.display().to_string();
-    let output = cli_output(
+    // Built-ins still reach the availability/consent gate with a broken store.
+    let (exit, error) = cli_error(
         &[
             "tools",
             "launch",
             "--id",
-            "network-information",
+            "system-restore",
             "--database",
-            &database_text,
+            &rejected_probe_database_text,
         ],
         &custom_store,
     );
-    if output.status.success() {
-        let launched: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            launched["launch_result"].as_str(),
-            Some("process_start_succeeded")
-        );
-        assert_eq!(launched["repair_completed"].as_bool(), Some(false));
-        assert!(
-            launched["inventory_warning"].as_str().is_some_and(
-                |warning| warning.contains("custom Windows tools inventory unavailable")
-            ),
-            "{launched}"
-        );
-    } else {
-        // Console creation can legitimately fail in a non-interactive Windows
-        // service session. That is still explicit launch evidence, but the
-        // malformed custom inventory must not be reported as the cause.
-        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-        assert_eq!(
-            error["error"]["class"].as_str(),
-            Some("operational_failure")
-        );
-        assert!(
-            !error["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("invalid custom Windows tools"),
-            "{error}"
-        );
-    }
+    assert!(matches!(exit, 3 | 5), "{error}");
+    assert!(!rejected_probe_database.exists());
 }

@@ -30,6 +30,16 @@ wcleaner-cli tools matrix --output windows-tools-probe.json --probe network-info
 
 ## Custom tool store
 
+Custom launches require a verified unelevated process. The engine compares the current tool definition with the reviewed row before it starts the process. If the program, arguments or confirmation policy changed, refresh the inventory and review the new definition.
+
+## Recording evidence
+
+Run the default matrix command on each disposable Windows image before probing. Each requested row records its exact `probe_invocation`, including the selected Check Disk volume, mode, arguments and confirmation requirement. The top-level row retains the baseline catalog arguments. Use separate paths for the export and its history database. The export uses the inventory captured before the first probe. Each launch rechecks availability.
+
+The worker accepts launcher requests only over authenticated IPC for a single machine-scoped Windows Tools target. It checks the elevated identity and approval expiry again after UAC. A different administrator account cannot use the requesting user's approval.
+
+## Custom tool definitions
+
 Custom definitions live in `%LOCALAPPDATA%\WCleaner\windows-tools-custom.json` with schema version 1. `WCLEANER_WINDOWS_TOOLS_CUSTOM_PATH` can redirect that file for hermetic tests. Malformed custom configuration is an explicit error in list/inspect/matrix inventory commands. A built-in launch may still use the fixed built-in catalog, but its result includes an inventory warning rather than silently ignoring the broken configuration. The desktop degrades to built-in rows while displaying the configuration error. Validation rejects relative paths, shell/document associations, wildcard or redirection characters, control characters, duplicate IDs, and collisions with built-in IDs.
 
 Custom tools are user-selected current-user processes that must not request elevation in their application manifest. Manifest inspection is a fail-closed guard, not proof that a program can never elevate through operating-system heuristics, a nested process, or another privileged service. WCleaner validates only the launcher definition, manifest elevation declaration, and process start. It does not know whether the custom tool is safe, whether it changed anything, whether it later self-elevates, or whether it completes.

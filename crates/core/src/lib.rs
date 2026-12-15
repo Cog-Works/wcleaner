@@ -1329,7 +1329,10 @@ pub fn validate_privileged_request(
             let catalog_tool = windows_tools::builtin_windows_tools_catalog()
                 .into_iter()
                 .find(|tool| tool.id == spec.tool_id);
-            if !spec.has_valid_shape()
+            if request.plan.module != Module::WindowsTools
+                || request.plan.account_scope != AccountScope::Machine
+                || request.plan.targets.len() != 1
+                || !spec.has_valid_shape()
                 || catalog_tool
                     .as_ref()
                     .is_none_or(|tool| !tool.requires_elevation)

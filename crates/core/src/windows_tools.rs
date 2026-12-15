@@ -1103,7 +1103,7 @@ pub fn custom_windows_tools_path() -> Option<std::path::PathBuf> {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WindowsToolProbeRecord {
-    pub tool_id: String,
+    pub invocation: WindowsToolLaunchInvocation,
     pub launch_result: String,
     pub detail: String,
     pub process_id: Option<u32>,
@@ -1174,7 +1174,7 @@ pub fn build_windows_tools_platform_matrix(
         .map(|status| {
             let probe = probe_records
                 .iter()
-                .find(|record| record.tool_id == status.spec.id);
+                .find(|record| record.invocation.tool_id == status.spec.id);
             let mut row = serde_json::to_value(status).unwrap_or_else(|_| serde_json::json!({}));
             if let Some(object) = row.as_object_mut() {
                 object.insert(
@@ -1197,6 +1197,10 @@ pub fn build_windows_tools_platform_matrix(
                     }),
                 );
                 if let Some(probe) = probe {
+                    object.insert(
+                        "probe_invocation".into(),
+                        serde_json::json!(probe.invocation),
+                    );
                     object.insert(
                         "launch_result".into(),
                         serde_json::json!(probe.launch_result),

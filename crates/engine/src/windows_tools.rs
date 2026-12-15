@@ -329,18 +329,33 @@ fn resolve_launch(
 /// Validate the complete launch plan without opening or creating a history
 /// database and without starting a process. `launch_windows_tool` repeats this
 /// validation immediately before execution because inventory can change.
-pub fn validate_windows_tool_launch(
+fn checked_launch(
     launch_spec: &WindowsToolLaunchSpec,
     state_change_confirmed: bool,
-) -> Result<(), WindowsToolLaunchError> {
-    let (_launch_spec, status, invocation, _inventory_warning) = resolve_launch(launch_spec)?;
+) -> Result<ResolvedWindowsToolLaunch, WindowsToolLaunchError> {
+    let resolved = resolve_launch(launch_spec)?;
+    let (_, status, invocation, _) = &resolved;
     if invocation.confirmation_required && !state_change_confirmed {
         return Err(WindowsToolLaunchError::ConfirmationRequired(format!(
             "{} can change system state; pass explicit state-change confirmation. {}",
             status.spec.name, status.spec.side_effect
         )));
     }
-    Ok(())
+    if status.spec.origin == WindowsToolOrigin::Custom
+        && wcleaner_windows::current_process_is_elevated() != Some(false)
+    {
+        return Err(WindowsToolLaunchError::Unavailable(
+            "Custom tools require a verified unelevated caller".into(),
+        ));
+    }
+    Ok(resolved)
+}
+
+pub fn validate_windows_tool_launch(
+    launch_spec: &WindowsToolLaunchSpec,
+    state_change_confirmed: bool,
+) -> Result<WindowsToolStatus, WindowsToolLaunchError> {
+    checked_launch(launch_spec, state_change_confirmed).map(|(_, status, _, _)| status)
 }
 
 /// Resolve, validate, journal, and launch one catalog or custom Windows tool.
@@ -350,22 +365,22 @@ pub fn validate_windows_tool_launch(
 /// prevents the process from starting.
 pub fn launch_windows_tool(
     launch_spec: &WindowsToolLaunchSpec,
+    reviewed: &WindowsToolStatus,
     state_change_confirmed: bool,
     mut store: Option<&mut Store>,
 ) -> Result<WindowsToolLaunchOutcome, WindowsToolLaunchError> {
-    let (launch_spec, status, invocation, inventory_warning) = resolve_launch(launch_spec)?;
-    if invocation.confirmation_required && !state_change_confirmed {
-        return Err(WindowsToolLaunchError::ConfirmationRequired(format!(
-            "{} can change system state; pass explicit state-change confirmation. {}",
-            status.spec.name, status.spec.side_effect
-        )));
+    let (launch_spec, status, invocation, inventory_warning) =
+        checked_launch(launch_spec, state_change_confirmed)?;
+    if &status != reviewed {
+        return Err(WindowsToolLaunchError::Unavailable(
+            "Tool definition changed since review. Refresh and review it again.".into(),
+        ));
     }
 
     let (plan, approval, target, now_epoch_seconds) = launch_plan(&status, &launch_spec)?;
     journal_start(&mut store, &plan, &target, &invocation, now_epoch_seconds)?;
 
-    let already_elevated = wcleaner_windows::current_process_is_elevated() == Some(true);
-    let execution = if invocation.requires_elevation && !already_elevated {
+    let execution = if invocation.requires_elevation {
         launch_windows_tool_brokered(
             status,
             invocation,

@@ -1397,6 +1397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let smoke = std::env::args().any(|arg| arg == "--smoke-test");
 
             let offset = cx.ui.signal(0.);
+            let tools_offset = cx.ui.signal(0.);
 
             let ui_settings = wcleaner_core::settings::load_settings();
             let hidden_modules: Rc<Vec<String>> = Rc::new(ui_settings.hidden_modules.clone());
@@ -1523,6 +1524,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             if let Some(token) = cancel_button_state.borrow().as_ref() {
                                 token.store(true, Ordering::Release);
+                            } else {
+                                // Process launches have no inventory scan to cancel.
+                                return;
                             }
 
                             cancel_running.set(false);
@@ -1784,6 +1788,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     query.clone(),
                                     &status,
                                     windows_tools_list(
+                                        tools_offset.clone(),
                                         data.tools.clone(),
                                         data.tools_error.clone(),
                                         &search,
@@ -3323,7 +3328,40 @@ fn backup_list(
         .children_vec(rows)
 }
 
+// A process start has no inventory refresh phase. Keep its outcome visible
+// and release the busy signal even when the worker or queue fails.
+fn spawn_tool_launch(
+    exec: &DesktopExec,
+    in_progress: String,
+    operation: impl FnOnce() -> Result<String, String> + Send + 'static,
+) {
+    if exec.running.with_untracked(|running| *running) {
+        return;
+    }
+    let job = match exec.pool.spawn(operation) {
+        Ok(job) => job,
+        Err(error) => {
+            exec.status
+                .set(format!("Could not queue Windows tool launch: {error}"));
+            return;
+        }
+    };
+    exec.running.set(true);
+    exec.status.set(in_progress);
+    let status = exec.status.clone();
+    let running = exec.running.clone();
+    exec.tasks.spawn(async move {
+        let message = match job.await {
+            Ok(Ok(message) | Err(message)) => message,
+            Err(error) => format!("Windows tool launch failed: {error}"),
+        };
+        running.set(false);
+        status.set(message);
+    });
+}
+
 fn windows_tools_list(
+    offset: Signal<f32>,
     tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>,
     tools_error: Option<String>,
     search: &str,
@@ -3451,13 +3489,13 @@ fn windows_tools_list(
                                 ));
                                 return;
                             }
-                            spawn_autoruns_operation(
+                            spawn_tool_launch(
                                 &exec,
                                 format!("Launching {}...", tool.spec.name),
                                 move || {
                                     wcleaner_engine::windows_tools::validate_windows_tool_launch(
                                         &launch_spec,
-                                        true,
+                                        needs_confirmation,
                                     )
                                     .map_err(|error| error.to_string())?;
                                     let mut store = wcleaner_storage::Store::open(
@@ -3470,7 +3508,8 @@ fn windows_tools_list(
                                     })?;
                                     wcleaner_engine::windows_tools::launch_windows_tool(
                                         &launch_spec,
-                                        true,
+                                        &tool,
+                                        needs_confirmation,
                                         Some(&mut store),
                                     )
                                     .map(|outcome| {
@@ -3482,10 +3521,8 @@ fn windows_tools_list(
                                             });
                                         let elevation = if outcome.elevation_brokered {
                                             "through the authenticated elevated helper"
-                                        } else if outcome.invocation.requires_elevation {
-                                            "directly from the already-elevated process"
                                         } else {
-                                            "unelevated"
+                                            "directly"
                                         };
                                         let history = if let Some(error) = outcome.history_error {
                                             format!("; history recording degraded: {error}")
@@ -3518,7 +3555,13 @@ fn windows_tools_list(
         .child(text(format!(
             "{tool_count} tools shown; launch is never repair completion"
         )))
-        .children_vec(rows)
+        .child(
+            scroll(offset)
+                .w_full()
+                .h_full()
+                .scrollbar(true)
+                .children_vec(rows),
+        )
 }
 
 fn autoruns_list(

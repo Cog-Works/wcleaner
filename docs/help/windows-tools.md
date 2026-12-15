@@ -69,6 +69,8 @@ Probe results distinguish process-start success, process-start failure, elevated
 
 ## 5. Custom tools
 
+Run WCleaner unelevated to launch a custom tool. Refresh the inventory after changing a definition so the displayed command matches the launch request.
+
 Custom tools are validated user-defined launcher definitions:
 
 ```powershell
