@@ -1122,6 +1122,17 @@ fn privileged_delete_operation_for_target(
             extension_id: extension_id.clone(),
             expected_extensions_json_sha256: expected_extensions_json_sha256.clone(),
         }),
+        CleanupTarget::FirefoxExtensionBatchRemoval {
+            profile_root,
+            extension_ids,
+            expected_extensions_json_sha256,
+            ..
+        } => Ok(PrivilegedOperation::RemoveFirefoxExtensionBatch {
+            operation_id: operation_id.into(),
+            profile_root: profile_root.clone(),
+            extension_ids: extension_ids.clone(),
+            expected_extensions_json_sha256: expected_extensions_json_sha256.clone(),
+        }),
         CleanupTarget::StartupFolderEntryRemoval {
             startup_id,
             name,

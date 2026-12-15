@@ -379,6 +379,13 @@ pub enum CleanupTarget {
         extension_id: String,
         expected_extensions_json_sha256: String,
     },
+    FirefoxExtensionBatchRemoval {
+        browser: String,
+        profile_id: String,
+        profile_root: String,
+        extension_ids: Vec<String>,
+        expected_extensions_json_sha256: String,
+    },
     ScheduledTaskState {
         task_path: String,
         task_name: String,
@@ -662,6 +669,12 @@ pub enum PrivilegedOperation {
         extension_id: String,
         expected_extensions_json_sha256: String,
     },
+    RemoveFirefoxExtensionBatch {
+        operation_id: OperationId,
+        profile_root: String,
+        extension_ids: Vec<String>,
+        expected_extensions_json_sha256: String,
+    },
     SetScheduledTaskEnabled {
         operation_id: OperationId,
         task_path: String,
@@ -767,6 +780,7 @@ impl PrivilegedOperation {
             | Self::RemoveScheduledTask { operation_id, .. }
             | Self::RemoveService { operation_id, .. }
             | Self::RemoveFirefoxExtension { operation_id, .. }
+            | Self::RemoveFirefoxExtensionBatch { operation_id, .. }
             | Self::SetScheduledTaskEnabled { operation_id, .. }
             | Self::RemoveInstallListing { operation_id, .. }
             | Self::RenameInstallListing { operation_id, .. }
@@ -1207,6 +1221,55 @@ pub fn validate_privileged_request(
                         expected_extensions_json_sha256: approved_hash
                     } if approved_root.eq_ignore_ascii_case(profile_root)
                         && approved_id == extension_id
+                        && approved_hash == expected_extensions_json_sha256
+                )
+            });
+            if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::RemoveFirefoxExtensionBatch {
+            profile_root,
+            extension_ids,
+            expected_extensions_json_sha256,
+            ..
+        } => {
+            let valid_id = |extension_id: &String| {
+                !extension_id.is_empty()
+                    && extension_id.len() <= 256
+                    && !matches!(extension_id.as_str(), "." | "..")
+                    && !extension_id
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+            };
+            let unique_ids = extension_ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>();
+            let valid = !profile_root.is_empty()
+                && profile_root.len() <= 1024
+                && !profile_root.chars().any(|c| c.is_control())
+                && !extension_ids.is_empty()
+                && extension_ids.len() <= 256
+                && unique_ids.len() == extension_ids.len()
+                && extension_ids.iter().all(valid_id)
+                && expected_extensions_json_sha256.len() == 64
+                && expected_extensions_json_sha256
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit());
+            if !valid {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+            let approved = request.plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    CleanupTarget::FirefoxExtensionBatchRemoval {
+                        profile_id: _,
+                        browser: _,
+                        profile_root: approved_root,
+                        extension_ids: approved_ids,
+                        expected_extensions_json_sha256: approved_hash
+                    } if approved_root.eq_ignore_ascii_case(profile_root)
+                        && approved_ids == extension_ids
                         && approved_hash == expected_extensions_json_sha256
                 )
             });
@@ -2608,6 +2671,74 @@ mod tests {
         }
         assert_eq!(
             validate_privileged_request(&request_for(&plan, traversal, 100)),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn firefox_extension_batch_requires_exact_approved_id_set_and_safe_ids() {
+        let hash = "a".repeat(64);
+        let ids = vec!["one@example.com".to_string(), "two@example.com".to_string()];
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.module = Module::BrowserExtensions;
+        plan.targets = vec![CleanupTarget::FirefoxExtensionBatchRemoval {
+            browser: "firefox".into(),
+            profile_id: "profile-one".into(),
+            profile_root: r"C:\Users\Fixture\Firefox\Profiles\profile-one".into(),
+            extension_ids: ids.clone(),
+            expected_extensions_json_sha256: hash.clone(),
+        }];
+        let operation = PrivilegedOperation::RemoveFirefoxExtensionBatch {
+            operation_id: plan.id.clone(),
+            profile_root: r"C:\Users\Fixture\Firefox\Profiles\profile-one".into(),
+            extension_ids: ids,
+            expected_extensions_json_sha256: hash,
+        };
+        validate_privileged_request(&request_for(&plan, operation.clone(), 100)).unwrap();
+
+        let mut missing_id = operation.clone();
+        if let PrivilegedOperation::RemoveFirefoxExtensionBatch { extension_ids, .. } =
+            &mut missing_id
+        {
+            extension_ids.pop();
+        }
+        assert_eq!(
+            validate_privileged_request(&request_for(&plan, missing_id, 100)),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+
+        let mut wrong_hash = operation.clone();
+        if let PrivilegedOperation::RemoveFirefoxExtensionBatch {
+            expected_extensions_json_sha256,
+            ..
+        } = &mut wrong_hash
+        {
+            *expected_extensions_json_sha256 = "b".repeat(64);
+        }
+        assert_eq!(
+            validate_privileged_request(&request_for(&plan, wrong_hash, 100)),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+
+        let mut traversal = operation.clone();
+        if let PrivilegedOperation::RemoveFirefoxExtensionBatch { extension_ids, .. } =
+            &mut traversal
+        {
+            extension_ids[0] = "..".into();
+        }
+        assert_eq!(
+            validate_privileged_request(&request_for(&plan, traversal, 100)),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+
+        let mut duplicate = operation;
+        if let PrivilegedOperation::RemoveFirefoxExtensionBatch { extension_ids, .. } =
+            &mut duplicate
+        {
+            extension_ids[1] = extension_ids[0].clone();
+        }
+        assert_eq!(
+            validate_privileged_request(&request_for(&plan, duplicate, 100)),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
     }

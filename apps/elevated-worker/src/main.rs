@@ -947,6 +947,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::ScheduledTaskRemoval { .. }
                     | CleanupTarget::ServiceRemoval { .. }
                     | CleanupTarget::FirefoxExtensionRemoval { .. }
+                    | CleanupTarget::FirefoxExtensionBatchRemoval { .. }
                     | CleanupTarget::ScheduledTaskState { .. }
                     | CleanupTarget::InstallListingRemoval { .. }
                     | CleanupTarget::InstallListingRename { .. }
@@ -1942,6 +1943,48 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             )?;
             Ok(serde_json::json!({
                 "firefox_extension_removal": execution
+            }))
+        })(),
+        PrivilegedOperation::RemoveFirefoxExtensionBatch {
+            operation_id,
+            profile_root,
+            extension_ids,
+            expected_extensions_json_sha256,
+        } => (|| -> Result<serde_json::Value, String> {
+            let backup_target = request
+                .plan
+                .targets
+                .iter()
+                .find(|target| {
+                    matches!(
+                        target,
+                        CleanupTarget::FirefoxExtensionBatchRemoval {
+                            profile_root: approved_root,
+                            extension_ids: approved_ids,
+                            expected_extensions_json_sha256: approved_hash,
+                            ..
+                        } if approved_root.eq_ignore_ascii_case(profile_root)
+                            && approved_ids == extension_ids
+                            && approved_hash == expected_extensions_json_sha256
+                    )
+                })
+                .ok_or_else(|| {
+                    "approved firefox extension batch target is missing from the operation plan".to_string()
+                })?;
+            let mut delegate = WorkerFirefoxExtensionRemovalDelegate {
+                vault: &vault,
+                operation_id,
+                backup_target,
+                now_epoch_seconds: request.now_epoch_seconds,
+            };
+            let execution = wcleaner_browser::execute_firefox_extension_batch_removal(
+                std::path::Path::new(profile_root),
+                extension_ids,
+                expected_extensions_json_sha256,
+                &mut delegate,
+            )?;
+            Ok(serde_json::json!({
+                "firefox_extension_batch_removal": execution
             }))
         })(),
         PrivilegedOperation::LaunchWindowsTool { spec, .. } => {

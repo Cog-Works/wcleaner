@@ -1,17 +1,42 @@
 #![cfg(windows)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn non_verbatim_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    let bs = char::from(92);
+    let unc_prefix = format!("{bs}{bs}?{bs}UNC{bs}");
+    let verbatim_prefix = format!("{bs}{bs}?{bs}");
+    if let Some(rest) = text.strip_prefix(&unc_prefix) {
+        return PathBuf::from(format!("{bs}{bs}{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(&verbatim_prefix) {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+fn canonical_fixture_path(path: &Path) -> PathBuf {
+    std::fs::create_dir_all(path).unwrap();
+    non_verbatim_path(std::fs::canonicalize(path).unwrap())
+}
 
 fn cli_output_with_browser_roots(
     args: &[String],
     local_app_data: &Path,
     roaming_app_data: &Path,
 ) -> std::process::Output {
+    let local_app_data = canonical_fixture_path(local_app_data);
+    let roaming_app_data = canonical_fixture_path(roaming_app_data);
     Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
         .args(args)
-        .env("LOCALAPPDATA", local_app_data)
-        .env("APPDATA", roaming_app_data)
+        .env("LOCALAPPDATA", &local_app_data)
+        .env("APPDATA", &roaming_app_data)
+        .env(
+            "WCLEANER_BACKUP_VAULT",
+            local_app_data.join("fixture-vault"),
+        )
         .output()
         .unwrap()
 }
@@ -71,6 +96,7 @@ fn revo_browser_extension_alias_plans_exact_default_profile_batch_read_only() {
         &[
             ("tabmix@example.invalid", "Tab Mix"),
             ("builtwith@example.invalid", "BuiltWith"),
+            ("control@example.invalid", "Control"),
         ],
     );
     write_firefox_profile(
@@ -167,18 +193,57 @@ fn revo_browser_extension_alias_plans_exact_default_profile_batch_read_only() {
         &local,
         &roaming,
     );
-    assert_eq!(same_profile_batch.status.code(), Some(4));
-    let stderr: serde_json::Value = serde_json::from_slice(&same_profile_batch.stderr).unwrap();
-    assert_eq!(stderr["error"]["class"].as_str(), Some("target_invalid"));
     assert!(
-        stderr["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("multiple extensions in one Firefox profile")),
-        "unexpected same-profile batch error: {stderr}"
+        same_profile_batch.status.success(),
+        "same-profile batch failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&same_profile_batch.stdout),
+        String::from_utf8_lossy(&same_profile_batch.stderr)
+    );
+    let stdout: serde_json::Value = serde_json::from_slice(&same_profile_batch.stdout).unwrap();
+    assert_eq!(stdout["extension_count"].as_u64(), Some(2));
+    assert_eq!(stdout["execution"]["completed_items"].as_u64(), Some(1));
+    assert_eq!(stdout["execution"]["failed_items"].as_u64(), Some(0));
+    let details = stdout["removal_results"]["details"].as_array().unwrap();
+    assert_eq!(details.len(), 1, "{stdout}");
+    assert_eq!(
+        details[0]["extension_ids"],
+        serde_json::json!(["tabmix@example.invalid", "builtwith@example.invalid"])
+    );
+    assert_eq!(
+        details[0]["metadata_removed_verified"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(details[0]["completion"].as_str(), Some("verified"));
+
+    let selected_profile = roaming
+        .join("Mozilla")
+        .join("Firefox")
+        .join("Profiles")
+        .join("abc.default-release");
+    let after_text = std::fs::read_to_string(selected_profile.join("extensions.json")).unwrap();
+    let after: serde_json::Value = serde_json::from_str(&after_text).unwrap();
+    let remaining = after["addons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|addon| addon["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(remaining, vec!["control@example.invalid"], "{after_text}");
+    let other_profile = roaming
+        .join("Mozilla")
+        .join("Firefox")
+        .join("Profiles")
+        .join("xyz.custom")
+        .join("extensions.json");
+    assert!(
+        std::fs::read_to_string(other_profile)
+            .unwrap()
+            .contains("other-tabmix@example.invalid"),
+        "other profile lost its unrelated extension"
     );
     assert!(
-        !database.exists(),
-        "refused same-profile batch created a history database"
+        database.exists(),
+        "approved batch created no history database"
     );
 
     let malformed =

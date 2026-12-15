@@ -3095,6 +3095,20 @@ fn completed_operation_detail(
     )
 }
 
+fn firefox_extension_removal_details(
+    database: &std::path::Path,
+    operation_id: &str,
+) -> Result<Vec<serde_json::Value>, anyhow::Error> {
+    let mut details =
+        completed_operation_details(database, operation_id, "firefox_extension_removal")?;
+    details.extend(completed_operation_details(
+        database,
+        operation_id,
+        "firefox_extension_batch_removal",
+    )?);
+    Ok(details)
+}
+
 fn parse_browser_kind_filter(value: &str) -> anyhow::Result<wcleaner_browser::BrowserKind> {
     match value.to_ascii_lowercase().as_str() {
         "chrome" => Ok(wcleaner_browser::BrowserKind::Chrome),
@@ -3331,20 +3345,6 @@ fn browser_extension_plan_value(
     })
 }
 
-fn ensure_distinct_extension_removal_profiles(
-    extensions: &[wcleaner_browser::BrowserExtension],
-) -> anyhow::Result<()> {
-    let mut profiles = std::collections::BTreeSet::new();
-    if extensions.iter().any(|extension| {
-        !profiles.insert((extension.browser.clone(), extension.profile_id.clone()))
-    }) {
-        return Err(target_invalid(
-            "batch removal of multiple extensions in one Firefox profile is not implemented because each removal rewrites the same extensions.json; plan/remove one extension at a time until batch metadata mutation is implemented",
-        ));
-    }
-    Ok(())
-}
-
 fn firefox_extension_cleanup_target(
     extension: &wcleaner_browser::BrowserExtension,
     roots: &[wcleaner_browser::BrowserProfileRoot],
@@ -3382,6 +3382,62 @@ fn firefox_extension_cleanup_target(
         extension_id: extension.extension_id.clone(),
         expected_extensions_json_sha256: expected_hash,
     })
+}
+
+fn firefox_extension_cleanup_targets(
+    extensions: &[wcleaner_browser::BrowserExtension],
+    roots: &[wcleaner_browser::BrowserProfileRoot],
+) -> anyhow::Result<Vec<wcleaner_core::CleanupTarget>> {
+    let mut groups: std::collections::BTreeMap<
+        (wcleaner_browser::BrowserKind, String),
+        Vec<&wcleaner_browser::BrowserExtension>,
+    > = std::collections::BTreeMap::new();
+    for extension in extensions {
+        groups
+            .entry((extension.browser.clone(), extension.profile_id.clone()))
+            .or_default()
+            .push(extension);
+    }
+    let mut targets = Vec::new();
+    for ((browser, profile_id), group) in groups {
+        if browser != wcleaner_browser::BrowserKind::Firefox {
+            return Err(target_invalid(
+                "only Firefox extension removal is currently supported; Chromium Secure Preferences is tamper-signed, package-backed Edge uninstall is not implemented, and IE removal is unvalidated",
+            ));
+        }
+        if group.len() == 1 {
+            targets.push(firefox_extension_cleanup_target(group[0], roots)?);
+            continue;
+        }
+        let root = roots
+            .iter()
+            .find(|root| root.browser == browser && root.profile_id == profile_id)
+            .ok_or_else(|| {
+                target_invalid("firefox profile root for the extension batch is unavailable")
+            })?;
+        let extension_ids = group
+            .iter()
+            .map(|extension| extension.extension_id.clone())
+            .collect::<Vec<_>>();
+        let extensions_json_path = root.root.join("extensions.json");
+        let current_text = std::fs::read_to_string(&extensions_json_path).map_err(|error| {
+            target_invalid(format!(
+                "extensions.json unreadable before approval: {error}"
+            ))
+        })?;
+        wcleaner_browser::plan_firefox_extension_batch_removal(&current_text, &extension_ids)
+            .map_err(target_invalid)?;
+        targets.push(wcleaner_core::CleanupTarget::FirefoxExtensionBatchRemoval {
+            browser: "firefox".into(),
+            profile_id,
+            profile_root: root.root.display().to_string(),
+            extension_ids,
+            expected_extensions_json_sha256: wcleaner_core::approval_fingerprint(
+                current_text.as_bytes(),
+            ),
+        });
+    }
+    Ok(targets)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -12582,7 +12638,6 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "one or more extensions are managed or policy-controlled; removal is refused",
                 ));
             }
-            ensure_distinct_extension_removal_profiles(&extensions)?;
             let running = wcleaner_windows::try_browser_processes_running(
                 &wcleaner_browser::BrowserKind::Firefox,
             )
@@ -12597,10 +12652,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     running.len()
                 )));
             }
-            let mut targets = Vec::new();
-            for extension in &extensions {
-                targets.push(firefox_extension_cleanup_target(extension, &roots)?);
-            }
+            let targets = firefox_extension_cleanup_targets(&extensions, &roots)?;
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::BrowserExtensions,
                 targets,
@@ -12608,10 +12660,9 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "firefox-extension-removal",
                 wcleaner_core::AccountScope::CurrentUser,
             )?;
-            let removal_details = match completed_operation_details(
+            let removal_details = match firefox_extension_removal_details(
                 &database,
                 &report.operation_id,
-                "firefox_extension_removal",
             ) {
                 Ok(details) if !details.is_empty() => serde_json::json!({
                     "status": "recorded",
@@ -16406,6 +16457,8 @@ mod tests {
         ));
         let cli_error = error.downcast_ref::<CliExitError>().unwrap();
         assert_eq!(cli_error.code, EXIT_CANCELLED);
+        assert_eq!(cli_error_class(cli_error.code), "cancelled");
+        assert!(cli_error.message.contains("no operation started"));
     }
 
     #[test]
@@ -16608,7 +16661,22 @@ mod tests {
     }
 
     #[test]
-    fn same_profile_extension_batch_execution_is_refused_before_hash_invalidation() {
+    fn same_profile_extension_batch_execution_uses_one_atomic_batch_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile_root = temp.path().join("profile-one");
+        std::fs::create_dir_all(&profile_root).unwrap();
+        std::fs::write(
+            profile_root.join("extensions.json"),
+            serde_json::json!({
+                "addons": [
+                    {"id":"one@example.invalid","type":"extension","location":"app-profile"},
+                    {"id":"control@example.invalid","type":"extension","location":"app-profile"},
+                    {"id":"two@example.invalid","type":"extension","location":"app-profile"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
         let extension = |id: &str| wcleaner_browser::BrowserExtension {
             stable_id: format!("firefox|profile-one|{id}"),
             browser: wcleaner_browser::BrowserKind::Firefox,
@@ -16622,18 +16690,43 @@ mod tests {
             install_location: Some("app-profile".into()),
             path: None,
         };
-        let error = ensure_distinct_extension_removal_profiles(&[
+        let roots = vec![wcleaner_browser::BrowserProfileRoot {
+            browser: wcleaner_browser::BrowserKind::Firefox,
+            profile_id: "profile-one".into(),
+            profile_name: Some("profile-one".into()),
+            root: profile_root.clone(),
+            cache_root: None,
+        }];
+        let extensions = vec![
             extension("one@example.invalid"),
             extension("two@example.invalid"),
-        ])
-        .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<CliExitError>().unwrap().code,
-            EXIT_TARGET_INVALID
-        );
-        assert!(
-            ensure_distinct_extension_removal_profiles(&[extension("one@example.invalid")]).is_ok()
-        );
+        ];
+
+        let targets = firefox_extension_cleanup_targets(&extensions, &roots).unwrap();
+        assert_eq!(targets.len(), 1);
+        match &targets[0] {
+            wcleaner_core::CleanupTarget::FirefoxExtensionBatchRemoval {
+                extension_ids,
+                expected_extensions_json_sha256,
+                ..
+            } => {
+                assert_eq!(
+                    extension_ids,
+                    &vec![
+                        "one@example.invalid".to_string(),
+                        "two@example.invalid".to_string()
+                    ]
+                );
+                assert_eq!(expected_extensions_json_sha256.len(), 64);
+            }
+            other => panic!("same-profile batch did not use atomic batch target: {other:?}"),
+        }
+
+        let single = firefox_extension_cleanup_targets(&extensions[..1], &roots).unwrap();
+        assert!(matches!(
+            single.as_slice(),
+            [wcleaner_core::CleanupTarget::FirefoxExtensionRemoval { .. }]
+        ));
     }
 
     #[test]
