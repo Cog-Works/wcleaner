@@ -2772,6 +2772,8 @@ enum HunterCommand {
     ResolveShortcut {
         #[arg(long)]
         path: String,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
     /// Resolve a dropped file — executable, document, directory or shortcut —
     /// to an installed product. .lnk files resolve through their target;
@@ -2779,6 +2781,8 @@ enum HunterCommand {
     ResolveFile {
         #[arg(long)]
         path: String,
+        #[arg(long, hide = true, value_name = "PATH")]
+        inventory_fixture: Option<PathBuf>,
     },
     ProcessDetails {
         #[arg(long)]
@@ -4726,34 +4730,6 @@ fn collect_execution_outcome(
         }
         _ => {}
     }
-}
-
-/// Match a filesystem path against inventory install locations with
-/// conservative longest-location ordering: the deepest install location that
-/// prefixes the path wins; sibling-prefix collisions are impossible because
-/// the boundary must be a path separator. Matches sort deepest-first and are
-/// deduplicated by stable id.
-fn inventory_matches_for_path<'a>(
-    inventory: &'a [wcleaner_core::InstallEntry],
-    target_path: &str,
-) -> Vec<&'a wcleaner_core::InstallEntry> {
-    let target_lower = target_path.to_lowercase().replace('/', "\\");
-    let target_lower = target_lower.trim_end_matches('\\');
-    let mut matches: Vec<&wcleaner_core::InstallEntry> = inventory
-        .iter()
-        .filter(|entry| {
-            entry.install_location.as_deref().is_some_and(|location| {
-                let loc = location.to_lowercase().replace('/', "\\");
-                let loc = loc.trim_end_matches('\\');
-                target_lower == loc || target_lower.starts_with(&format!("{loc}\\"))
-            })
-        })
-        .collect();
-    matches.sort_by_key(|entry| {
-        std::cmp::Reverse(entry.install_location.as_deref().map(str::len).unwrap_or(0))
-    });
-    matches.dedup_by_key(|entry| entry.stable_id.clone());
-    matches
 }
 
 fn print_operation_output(output: &impl serde::Serialize) -> anyhow::Result<()> {
@@ -11612,28 +11588,40 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             );
         }
         Command::Hunter {
-            command: HunterCommand::ResolveShortcut { path },
+            command:
+                HunterCommand::ResolveShortcut {
+                    path,
+                    inventory_fixture,
+                },
         } => {
-            let resolved = wcleaner_windows::resolve_shortcut_link(&path)
-                .map_err(|error| target_invalid(format!("shortcut resolution failed: {error}")))?;
-            // Match the resolved target against inventory install locations
-            // using the same conservative longest-location ordering as hunter
-            // window matching; an unmatched target is a safe unresolved state,
-            // never a guess by name.
-            let inventory = wcleaner_windows::discover_desktop_installs()?;
-            let matches = inventory_matches_for_path(&inventory, &resolved.target_path);
-            let best = matches.first();
+            if !path.to_lowercase().ends_with(".lnk") {
+                return Err(target_invalid(
+                    "shortcut resolution requires a .lnk file; use resolve-file for direct paths",
+                ));
+            }
+            let inventory = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?;
+            // The one shared filesystem-target resolution rule: the shortcut
+            // target path matches inventory install locations in conservative
+            // deepest-first order; an unmatched target is a safe unresolved
+            // state, never a guess by name. Every candidate is emitted.
+            let identity = wcleaner_windows::resolve_hunter_path_target(
+                &path,
+                wcleaner_windows::HunterTargetKind::DesktopShortcut,
+                &inventory,
+            )
+            .map_err(|error| target_invalid(format!("shortcut resolution failed: {error}")))?;
+            let best = identity.install_matches.first();
             print_operation_output(&serde_json::json!({
                 "shortcut": path,
-                "resolved": resolved,
+                "resolved": identity.shortcut,
                 "inventory_match": best.map(|entry| serde_json::json!({
                     "stable_id": entry.stable_id,
                     "display_name": entry.display_name,
                     "install_location": entry.install_location,
                 })),
-                "ambiguous_candidates": matches.len().saturating_sub(1),
-                "resolution_state": if matches.len() > 1 { "ambiguous" } else if best.is_some() { "matched" } else { "unresolved" },
-                "candidates": matches.iter().map(|entry| serde_json::json!({
+                "ambiguous_candidates": identity.install_matches.len().saturating_sub(1),
+                "resolution_state": identity.resolution_state,
+                "candidates": identity.install_matches.iter().map(|entry| serde_json::json!({
                     "stable_id": entry.stable_id,
                     "display_name": entry.display_name,
                     "install_location": entry.install_location,
@@ -11642,37 +11630,42 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }))?;
         }
         Command::Hunter {
-            command: HunterCommand::ResolveFile { path },
+            command:
+                HunterCommand::ResolveFile {
+                    path,
+                    inventory_fixture,
+                },
         } => {
             // A dropped file resolves to identity through its own path, or —
-            // for .lnk drops — through the shortcut target. Everything else is
-            // a safe unresolved state; file names never participate in matching.
-            let target = if path.to_lowercase().ends_with(".lnk") {
-                wcleaner_windows::resolve_shortcut_link(&path)
-                    .map_err(|error| {
-                        target_invalid(format!("shortcut resolution failed: {error}"))
-                    })?
-                    .target_path
-            } else {
-                if !std::path::Path::new(&path).exists() {
-                    return Err(target_invalid("dropped file does not exist"));
+            // for .lnk drops — through the shortcut target, through the one
+            // shared filesystem-target resolution rule the picker itself uses.
+            // Everything else is a safe unresolved state; file names never
+            // participate in matching.
+            let inventory = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?;
+            let identity = wcleaner_windows::resolve_hunter_path_target(
+                &path,
+                wcleaner_windows::HunterTargetKind::DroppedFile,
+                &inventory,
+            )
+            .map_err(|error| {
+                if error == "hunter filesystem target does not exist" {
+                    target_invalid("dropped file does not exist")
+                } else {
+                    target_invalid(format!("shortcut resolution failed: {error}"))
                 }
-                path.clone()
-            };
-            let inventory = wcleaner_windows::discover_desktop_installs()?;
-            let matches = inventory_matches_for_path(&inventory, &target);
-            let best = matches.first();
+            })?;
+            let best = identity.install_matches.first();
             print_operation_output(&serde_json::json!({
                 "dropped": path,
-                "target": target,
+                "target": identity.target_path,
                 "inventory_match": best.map(|entry| serde_json::json!({
                     "stable_id": entry.stable_id,
                     "display_name": entry.display_name,
                     "install_location": entry.install_location,
                 })),
-                "ambiguous_candidates": matches.len().saturating_sub(1),
-                "resolution_state": if matches.len() > 1 { "ambiguous" } else if best.is_some() { "matched" } else { "unresolved" },
-                "candidates": matches.iter().map(|entry| serde_json::json!({
+                "ambiguous_candidates": identity.install_matches.len().saturating_sub(1),
+                "resolution_state": identity.resolution_state,
+                "candidates": identity.install_matches.iter().map(|entry| serde_json::json!({
                     "stable_id": entry.stable_id,
                     "display_name": entry.display_name,
                     "install_location": entry.install_location,
@@ -16579,6 +16572,7 @@ mod tests {
             creation_filetime: Some(133_000_000_000_000_000),
             install_matches: vec![install("one"), install("two")],
             ambiguous: true,
+            target_kind: wcleaner_windows::HunterTargetKind::Window,
         };
         assert!(
             wcleaner_engine::hunter::resolve_hunter_stable_id(

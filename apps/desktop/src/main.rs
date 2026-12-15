@@ -1888,7 +1888,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             })
             .run(move |cx| {
-                cx.render(picker::picker_component());
+                // zgx has no tray API, so the narrow Windows adapter owns the
+                // notification-area icon for the lifetime of exactly this
+                // picker window. Clicking it restores the picker; Escape still
+                // closes without selecting a target. Startup failure is logged
+                // as validation evidence but never disables the picker itself.
+                match wcleaner_windows::PickerTrayReturn::start() {
+                    Ok(tray_return) => {
+                        picker::append_picker_log(serde_json::json!({
+                            "action": "tray_return_ready",
+                            "owner_hwnd": tray_return.owner_hwnd_for_validation(),
+                            "icon_id": tray_return.icon_id_for_validation(),
+                            // Keep the standard resolution fields present on
+                            // lifecycle entries too: validation harnesses scan
+                            // the whole JSONL log without schema-dependent
+                            // filtering.
+                            "resolution": "tray_return",
+                            "target_kind": Option::<String>::None,
+                            "title": Option::<String>::None,
+                            "process_path": Option::<String>::None,
+                            "matched": Option::<String>::None,
+                            "ambiguous": false,
+                        }));
+                        cx.on_closed(move || drop(tray_return));
+                    }
+                    Err(error) => {
+                        picker::append_picker_log(serde_json::json!({
+                            "action": "tray_return_unavailable",
+                            "detail": error,
+                            "resolution": "tray_return",
+                            "target_kind": Option::<String>::None,
+                            "title": Option::<String>::None,
+                            "process_path": Option::<String>::None,
+                            "matched": Option::<String>::None,
+                            "ambiguous": false,
+                        }));
+                    }
+                }
+                cx.render(picker::picker_component(cx.window.clone()));
             })?;
         return Ok(());
     }

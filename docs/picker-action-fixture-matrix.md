@@ -51,8 +51,29 @@ accelerators exercise the same shared action handlers as the buttons.
 | In-app search (S) | Press S on resolved entry | Opens main shell programs module pre-filtered; never network use | Jump validated with the install display name as the query |
 | Startup controls (A) | Press A on resolved entry | Opens journaled autoruns module pre-filtered to the install location; read-only in the picker | Jump validated; mutation happens only in that reviewed surface |
 
+## Related WC-33 resolution harnesses
+
+The identity-resolution scripts `shortcuttest.py`, `traytest.py`,
+`filedroptest.py`, `trayreturntest.py`, `escapetest.py`, and `multimontest.py` are committed
+under `validation/picker/` for the floating-picker scope. They are machine
+checkable harnesses, not yet validated outcomes in this matrix: they still
+require a Windows run before closure-grade evidence is claimed.
+`multimontest.py`
+specifically requires two physical monitors with different effective DPI and
+exits inconclusive on unsuitable hardware.
+
 ## Boundaries
 
-- Multi-monitor/DPI evidence needs hardware this VM does not have.
-- Elevated-window resolution cannot be validated from a medium-integrity
-  picker on this elevated VM.
+- Multi-monitor/DPI evidence needs hardware this VM does not have. The
+  implementation uses physical virtual-screen coordinates and the committed
+  mixed-DPI harness is the evidence path, but no positive hardware result is
+  claimed here.
+- Elevated-window resolution has live integrity-boundary evidence through
+  `validation/picker/elevpickertest.py` and commit `713d4aa`: a
+  medium-integrity picker survived dragging onto a high-integrity target and
+  no unsound title-based match occurred. Independent reruns remain desirable;
+  this matrix does not itself revalidate that row.
+- Tray-icon resolution currently understands the legacy notification-area
+  toolbar shape. Newer/unsupported shell layouts must produce a safe
+  unresolved state rather than Explorer attribution; live shell-variant
+  evidence remains required.

@@ -2162,10 +2162,60 @@ pub struct HunterInstallMatch {
     pub install_location: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HunterTargetKind {
+    Window,
+    DesktopShortcut,
+    TrayIcon,
+    DroppedFile,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HunterResolutionState {
+    Unresolved,
+    Matched,
+    Ambiguous,
+}
+
+/// Identity for a filesystem-backed hunter target (a desktop shortcut or a
+/// dropped file). The label and source path are display evidence only;
+/// product identity is derived exclusively from `target_path` matched against
+/// inventory install locations. All candidate matches are retained in
+/// deepest-first order so ambiguity is visible rather than guessed away.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct HunterPathIdentity {
+    pub target_kind: HunterTargetKind,
+    pub display_label: String,
+    pub source_path: String,
+    pub target_path: String,
+    /// The full shortcut evidence when the source was a `.lnk`: arguments and
+    /// working directory are display/audit evidence only — identity still
+    /// derives exclusively from `target_path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<ResolvedShortcut>,
+    pub install_matches: Vec<HunterInstallMatch>,
+    pub resolution_state: HunterResolutionState,
+    pub ambiguous: bool,
+}
+
+/// Point resolution is deliberately tri-state: no target, a live process
+/// target (a window or tray icon), or a filesystem target (a desktop
+/// shortcut). Unsupported shell layouts return an honest unresolved target
+/// instead of falling through to Explorer or guessing from a visible label.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HunterPointTarget {
+    Process(HunterWindowIdentity),
+    Path(HunterPathIdentity),
+    Unresolved { reason: String },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct HunterWindowIdentity {
     pub hwnd: isize,
     pub title: String,
+    pub target_kind: HunterTargetKind,
     pub process_id: u32,
     pub process_path: Option<String>,
     /// Process creation time as a Windows filetime: the second half of the
@@ -2183,6 +2233,42 @@ struct RawHunterWindow {
     process_id: u32,
 }
 
+/// Best-effort bounded window text for display evidence. A title is never
+/// identity evidence, so a hung or slow target must not be allowed to wedge
+/// inventory enumeration or picker resolution behind the synchronous
+/// `GetWindowTextW` cross-process contract.
+fn window_text_bounded(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT,
+    };
+
+    const WINDOW_TEXT_CAPACITY: usize = 512;
+    const WINDOW_TEXT_TIMEOUT_MS: u32 = 250;
+
+    let mut buffer = [0u16; WINDOW_TEXT_CAPACITY];
+    let mut message_result = 0usize;
+    // SAFETY: the output pointer and result pointer reference live stack
+    // storage for the bounded synchronous call. WM_GETTEXT is a system
+    // message whose text payload Windows marshals across processes; failure
+    // or timeout leaves an empty title rather than partial identity evidence.
+    let completed = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            buffer.len(),
+            buffer.as_mut_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            WINDOW_TEXT_TIMEOUT_MS,
+            &mut message_result,
+        )
+    };
+    if completed == 0 {
+        return String::new();
+    }
+    let copied = message_result.min(WINDOW_TEXT_CAPACITY.saturating_sub(1));
+    String::from_utf16_lossy(&buffer[..copied])
+}
+
 unsafe extern "system" fn enum_hunter_windows(
     hwnd: windows_sys::Win32::Foundation::HWND,
     state: windows_sys::Win32::Foundation::LPARAM,
@@ -2193,17 +2279,8 @@ unsafe extern "system" fn enum_hunter_windows(
         if windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) == 0 {
             return 1;
         }
-        let length = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(hwnd);
-        if length <= 0 {
-            return 1;
-        }
-        let mut buffer = vec![0u16; length as usize + 1];
-        let copied = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
-            hwnd,
-            buffer.as_mut_ptr(),
-            buffer.len() as i32,
-        );
-        if copied <= 0 {
+        let title = window_text_bounded(hwnd);
+        if title.is_empty() {
             return 1;
         }
         let mut process_id = 0u32;
@@ -2215,7 +2292,7 @@ unsafe extern "system" fn enum_hunter_windows(
         if !windows.is_null() {
             (*windows).push(RawHunterWindow {
                 hwnd: hwnd as isize,
-                title: String::from_utf16_lossy(&buffer[..copied as usize]),
+                title,
                 process_id,
             });
         }
@@ -2512,41 +2589,1297 @@ fn hunter_process_path(process_id: u32) -> Option<String> {
 }
 
 fn normalized_location(path: &str) -> String {
-    path.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    wcleaner_core::normalize_path(path)
 }
 
-fn hunter_matches_for_path(
-    process_path: &str,
-    entries: &[InstallEntry],
-) -> Vec<HunterInstallMatch> {
-    let process_path = normalized_location(process_path);
+/// Match a filesystem path against inventory install locations with
+/// conservative longest-location ordering. A location must either equal the
+/// target or contain it across a path-separator boundary; string-prefix
+/// sibling collisions never count. Matches sort deepest-first and are
+/// deduplicated by stable id. This is the single matching rule shared by live
+/// windows, shortcuts, dropped files, and tray owners.
+pub fn inventory_entries_matching_path<'a>(
+    entries: &'a [InstallEntry],
+    target_path: &str,
+) -> Vec<&'a InstallEntry> {
+    let target_path = normalized_location(target_path);
     let mut matches = entries
         .iter()
-        .filter_map(|entry| {
-            let location = entry.install_location.as_deref()?;
-            let root = normalized_location(location);
-            let contained = process_path == root
-                || process_path
-                    .strip_prefix(&root)
-                    .is_some_and(|rest| rest.starts_with('\\'));
-            contained.then(|| HunterInstallMatch {
-                stable_id: entry.stable_id.clone(),
-                display_name: entry.display_name.clone(),
-                install_location: location.to_string(),
+        .filter(|entry| {
+            entry.install_location.as_deref().is_some_and(|location| {
+                let root = normalized_location(location);
+                target_path == root
+                    || target_path
+                        .strip_prefix(&root)
+                        .is_some_and(|rest| rest.starts_with('\\'))
             })
         })
         .collect::<Vec<_>>();
     matches.sort_by(|left, right| {
         right
             .install_location
+            .as_deref()
+            .unwrap_or("")
             .len()
-            .cmp(&left.install_location.len())
+            .cmp(&left.install_location.as_deref().unwrap_or("").len())
             .then_with(|| left.stable_id.cmp(&right.stable_id))
     });
     matches.dedup_by(|left, right| left.stable_id == right.stable_id);
     matches
+}
+
+fn hunter_matches_for_path(
+    process_path: &str,
+    entries: &[InstallEntry],
+) -> Vec<HunterInstallMatch> {
+    inventory_entries_matching_path(entries, process_path)
+        .into_iter()
+        .map(|entry| HunterInstallMatch {
+            stable_id: entry.stable_id.clone(),
+            display_name: entry.display_name.clone(),
+            install_location: entry.install_location.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn hunter_resolution_state(matches: &[HunterInstallMatch]) -> HunterResolutionState {
+    match matches.len() {
+        0 => HunterResolutionState::Unresolved,
+        1 => HunterResolutionState::Matched,
+        _ => HunterResolutionState::Ambiguous,
+    }
+}
+
+/// Resolve a filesystem-backed hunter target to installed-product evidence.
+/// `.lnk` input resolves through the shortcut target; every other input must
+/// exist as written. Neither the file name nor any displayed shortcut label
+/// participates in identity matching. The result is `matched` only for exactly
+/// one inventory candidate, `ambiguous` when nested install locations produce
+/// several candidates, and `unresolved` when none do.
+pub fn resolve_hunter_path_target(
+    source_path: &str,
+    target_kind: HunterTargetKind,
+    entries: &[InstallEntry],
+) -> Result<HunterPathIdentity, String> {
+    if !matches!(
+        target_kind,
+        HunterTargetKind::DesktopShortcut | HunterTargetKind::DroppedFile
+    ) {
+        return Err(
+            "filesystem hunter resolution requires a shortcut or dropped-file target".into(),
+        );
+    }
+    let source = std::path::Path::new(source_path);
+    if !source.exists() {
+        return Err("hunter filesystem target does not exist".into());
+    }
+    let shortcut = if source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+    {
+        Some(resolve_shortcut_link(source_path)?)
+    } else {
+        None
+    };
+    let target_path = shortcut
+        .as_ref()
+        .map(|resolved| resolved.target_path.clone())
+        .unwrap_or_else(|| source_path.to_string());
+    let display_label = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| source_path.to_string());
+    let install_matches = hunter_matches_for_path(&target_path, entries);
+    let resolution_state = hunter_resolution_state(&install_matches);
+    Ok(HunterPathIdentity {
+        target_kind,
+        display_label,
+        source_path: source_path.to_string(),
+        target_path,
+        shortcut,
+        ambiguous: matches!(resolution_state, HunterResolutionState::Ambiguous),
+        install_matches,
+        resolution_state,
+    })
+}
+
+#[cfg(windows)]
+struct ComApartment;
+
+#[cfg(windows)]
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        // SAFETY: this guard is constructed only after a successful matching
+        // CoInitializeEx on the current thread, and it is dropped at most once.
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn com_apartment() -> Result<ComApartment, String> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+    // SAFETY: COM initialization affects only the current thread. The guard
+    // performs exactly one matching CoUninitialize when initialization succeeds.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|error| format!("failed to initialize COM: {error}"))?;
+    }
+    Ok(ComApartment)
+}
+
+fn window_class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: the buffer is live and writable for the synchronous call; the
+    // copied length returned by Windows bounds the UTF-16 slice read below.
+    let copied = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(
+            hwnd,
+            buffer.as_mut_ptr(),
+            buffer.len() as i32,
+        )
+    };
+    if copied <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buffer[..copied as usize])
+    }
+}
+
+fn parent_chain_classes(
+    mut hwnd: windows_sys::Win32::Foundation::HWND,
+    depth: usize,
+) -> Vec<String> {
+    let mut classes = Vec::new();
+    for _ in 0..depth {
+        if hwnd.is_null() {
+            break;
+        }
+        classes.push(window_class_name(hwnd));
+        // SAFETY: GetParent is a pure synchronous query.
+        hwnd = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd) };
+    }
+    classes
+}
+
+fn is_desktop_listview(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    let classes = parent_chain_classes(hwnd, 3);
+    classes.len() >= 3
+        && classes[0].eq_ignore_ascii_case("SysListView32")
+        && classes[1].eq_ignore_ascii_case("SHELLDLL_DefView")
+        && (classes[2].eq_ignore_ascii_case("Progman")
+            || classes[2].eq_ignore_ascii_case("WorkerW"))
+}
+
+fn strip_lnk_extension(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    let suffix_start = bytes.len().checked_sub(4)?;
+    bytes[suffix_start..]
+        .eq_ignore_ascii_case(b".lnk")
+        .then(|| &value[..suffix_start])
+}
+
+#[cfg(windows)]
+fn desktop_item_name_at_point(
+    x: i32,
+    y: i32,
+    desktop_listview: windows_sys::Win32::Foundation::HWND,
+    automation: &windows::Win32::UI::Accessibility::IUIAutomation,
+) -> Result<Option<String>, String> {
+    use windows::Win32::UI::Accessibility::UIA_ListItemControlTypeId;
+
+    // SAFETY: all UI Automation calls are synchronous queries on COM objects
+    // owned by this function. POINT is passed by value as the API requires.
+    let element =
+        unsafe { automation.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }) }
+            .map_err(|error| format!("desktop automation hit-test failed: {error}"))?;
+    // SAFETY: synchronous query on the live element.
+    let control_type = unsafe { element.CurrentControlType() }
+        .map_err(|error| format!("desktop automation control type unavailable: {error}"))?;
+    if control_type != UIA_ListItemControlTypeId {
+        return Ok(None);
+    }
+    let mut host_process_id = 0u32;
+    // SAFETY: host_process_id is a live stack out-parameter for the call.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            desktop_listview,
+            &mut host_process_id,
+        );
+    }
+    // SAFETY: synchronous query on the live element.
+    let element_process_id = unsafe { element.CurrentProcessId() }
+        .map_err(|error| format!("desktop automation process unavailable: {error}"))?;
+    if host_process_id == 0 || element_process_id as u32 != host_process_id {
+        return Err(
+            "desktop automation hit-test crossed a process boundary; refusing shortcut correlation"
+                .into(),
+        );
+    }
+    // SAFETY: synchronous query on the live element; the returned BSTR is
+    // owned and released by the windows crate wrapper.
+    let name = unsafe { element.CurrentName() }
+        .map_err(|error| format!("desktop item label unavailable: {error}"))?
+        .to_string();
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("desktop item label was empty; refusing shortcut correlation".into());
+    }
+    Ok(Some(name.to_string()))
+}
+
+#[cfg(windows)]
+fn desktop_shell_item_path_for_label(display_name: &str) -> Result<String, String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{IShellDispatch, Shell};
+
+    const SSF_DESKTOP: i32 = 0;
+    const DESKTOP_ITEM_LIMIT: i32 = 1024;
+
+    struct NamedShellItem {
+        name: String,
+        path: String,
+        is_link: bool,
+    }
+
+    // SAFETY: the Shell object and all interfaces derived from it are used
+    // synchronously on this apartment thread and released by their owned COM
+    // wrappers before the apartment guard drops.
+    let items = unsafe {
+        let shell: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| format!("Shell.Application creation failed: {error}"))?;
+        let folder = shell
+            .NameSpace(&VARIANT::from(SSF_DESKTOP))
+            .map_err(|error| format!("desktop shell folder unavailable: {error}"))?;
+        let items = folder
+            .Items()
+            .map_err(|error| format!("desktop shell items unavailable: {error}"))?;
+        let count = items
+            .Count()
+            .map_err(|error| format!("desktop shell item count unavailable: {error}"))?;
+        if !(0..=DESKTOP_ITEM_LIMIT).contains(&count) {
+            return Err(format!(
+                "desktop shell item count {count} exceeds the safe correlation limit"
+            ));
+        }
+        let mut result = Vec::new();
+        for index in 0..count {
+            let item = items
+                .Item(&VARIANT::from(index))
+                .map_err(|error| format!("desktop shell item {index} unavailable: {error}"))?;
+            let name = item
+                .Name()
+                .map_err(|error| format!("desktop shell item {index} name unavailable: {error}"))?
+                .to_string();
+            let path = item
+                .Path()
+                .map_err(|error| format!("desktop shell item {index} path unavailable: {error}"))?
+                .to_string();
+            let is_link = bool::from(item.IsLink().map_err(|error| {
+                format!("desktop shell item {index} kind unavailable: {error}")
+            })?);
+            result.push(NamedShellItem {
+                name,
+                path,
+                is_link,
+            });
+        }
+        result
+    };
+
+    let exact = items
+        .iter()
+        .filter(|item| item.name.eq_ignore_ascii_case(display_name))
+        .collect::<Vec<_>>();
+    let selected = match exact.len() {
+        1 => exact[0],
+        0 => {
+            // Some shell versions expose the hidden .lnk suffix in the shell
+            // object name even though the visible desktop label omits it. Use
+            // that fallback only when no exact item exists; multiple fallback
+            // links are ambiguity, not a guess.
+            let fallback = items
+                .iter()
+                .filter(|item| {
+                    item.is_link
+                        && item.path.to_lowercase().ends_with(".lnk")
+                        && strip_lnk_extension(&item.name)
+                            .is_some_and(|stem| stem.eq_ignore_ascii_case(display_name))
+                })
+                .collect::<Vec<_>>();
+            match fallback.len() {
+                1 => fallback[0],
+                0 => {
+                    return Err(
+                        "desktop item label could not be correlated with a filesystem entry".into(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "desktop label maps to multiple shortcuts across merged desktop folders"
+                            .into(),
+                    );
+                }
+            }
+        }
+        _ => {
+            return Err(
+                "desktop label maps to multiple items across merged desktop folders".into(),
+            );
+        }
+    };
+    if !selected.is_link || !selected.path.to_lowercase().ends_with(".lnk") {
+        return Err("desktop item is not a filesystem shortcut".into());
+    }
+    Ok(selected.path.clone())
+}
+
+/// Resolve the desktop shortcut at a physical screen point. `Ok(None)` means
+/// the point is not a desktop item; `Err` means it is one but correlation or
+/// identity resolution could not be made safe. Correlation uses UI Automation
+/// only to identify the visible item and Shell folder enumeration only to
+/// find its filesystem path. The label never participates in product identity.
+#[cfg(windows)]
+pub fn resolve_desktop_shortcut_at_point(
+    x: i32,
+    y: i32,
+    entries: &[InstallEntry],
+) -> Result<Option<HunterPathIdentity>, String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+
+    // SAFETY: WindowFromPoint is a pure query; the returned HWND is used only
+    // for further synchronous queries.
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hwnd.is_null() || !is_desktop_listview(hwnd) {
+        return Ok(None);
+    }
+    let _com = com_apartment()?;
+    // SAFETY: the UI Automation object is an owned in-process COM object used
+    // only on this apartment thread.
+    let automation: IUIAutomation = unsafe {
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| format!("UI Automation creation failed: {error}"))?
+    };
+    let Some(display_name) = desktop_item_name_at_point(x, y, hwnd, &automation)? else {
+        return Ok(None);
+    };
+    let path = desktop_shell_item_path_for_label(&display_name)?;
+    resolve_hunter_path_target(&path, HunterTargetKind::DesktopShortcut, entries).map(Some)
+}
+
+#[cfg(not(windows))]
+pub fn resolve_desktop_shortcut_at_point(
+    _x: i32,
+    _y: i32,
+    _entries: &[InstallEntry],
+) -> Result<Option<HunterPathIdentity>, String> {
+    Ok(None)
+}
+
+struct WindowClassEnumeration {
+    class_name: String,
+    windows: Vec<windows_sys::Win32::Foundation::HWND>,
+}
+
+unsafe extern "system" fn enum_windows_by_class(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    state: windows_sys::Win32::Foundation::LPARAM,
+) -> i32 {
+    // SAFETY: `state` is the live WindowClassEnumeration supplied by the
+    // synchronous EnumWindows/EnumChildWindows caller below. The callback
+    // copies only hwnd values and never retains the state pointer.
+    unsafe {
+        let enumeration = state as *mut WindowClassEnumeration;
+        if enumeration.is_null() {
+            return 0;
+        }
+        if window_class_name(hwnd).eq_ignore_ascii_case(&(*enumeration).class_name) {
+            (*enumeration).windows.push(hwnd);
+        }
+        1
+    }
+}
+
+fn enumerate_windows_by_class(
+    parent: Option<windows_sys::Win32::Foundation::HWND>,
+    class_name: &str,
+) -> Vec<windows_sys::Win32::Foundation::HWND> {
+    let mut enumeration = WindowClassEnumeration {
+        class_name: class_name.into(),
+        windows: Vec::new(),
+    };
+    // SAFETY: `enumeration` is live for the entire synchronous enumeration;
+    // the callback does not retain its address after the call returns.
+    unsafe {
+        if let Some(parent) = parent {
+            windows_sys::Win32::UI::WindowsAndMessaging::EnumChildWindows(
+                parent,
+                Some(enum_windows_by_class),
+                (&mut enumeration as *mut WindowClassEnumeration)
+                    as windows_sys::Win32::Foundation::LPARAM,
+            );
+        } else {
+            windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(
+                Some(enum_windows_by_class),
+                (&mut enumeration as *mut WindowClassEnumeration)
+                    as windows_sys::Win32::Foundation::LPARAM,
+            );
+        }
+    }
+    enumeration.windows
+}
+
+fn push_unique_window(
+    windows: &mut Vec<windows_sys::Win32::Foundation::HWND>,
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) {
+    if !hwnd.is_null() && !windows.contains(&hwnd) {
+        windows.push(hwnd);
+    }
+}
+
+fn window_rect(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Option<windows_sys::Win32::Foundation::RECT> {
+    let mut rect = windows_sys::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: rect is a live stack out-parameter for the synchronous call.
+    let ok = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) };
+    (ok != 0).then_some(rect)
+}
+
+fn rect_contains_point(rect: &windows_sys::Win32::Foundation::RECT, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+fn notification_area_contains_point(
+    x: i32,
+    y: i32,
+    point_hwnd: windows_sys::Win32::Foundation::HWND,
+) -> bool {
+    // Tray geometry is queried across every taskbar top-level window rather
+    // than FindWindow's first match: secondary monitors can each host a
+    // Shell_SecondaryTrayWnd at disjoint physical virtual-screen coordinates.
+    for taskbar_class in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        for taskbar in enumerate_windows_by_class(None, taskbar_class) {
+            for notify in enumerate_windows_by_class(Some(taskbar), "TrayNotifyWnd") {
+                if window_rect(notify).is_some_and(|rect| rect_contains_point(&rect, x, y)) {
+                    return true;
+                }
+            }
+        }
+    }
+    if point_hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: GetAncestor is a pure synchronous query.
+    let root = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetAncestor(
+            point_hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::GA_ROOT,
+        )
+    };
+    let root_class = window_class_name(root);
+    root_class.eq_ignore_ascii_case("NotifyIconOverflowWindow")
+        || root_class.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland")
+}
+
+fn legacy_tray_toolbars() -> Vec<windows_sys::Win32::Foundation::HWND> {
+    let mut result = Vec::new();
+    // Enumeration deliberately covers every taskbar instance, not only the
+    // primary one. The toolbar remains a legacy shell implementation detail;
+    // callers fail closed whenever this shape is absent.
+    for taskbar_class in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        for taskbar in enumerate_windows_by_class(None, taskbar_class) {
+            for notify in enumerate_windows_by_class(Some(taskbar), "TrayNotifyWnd") {
+                for pager in enumerate_windows_by_class(Some(notify), "SysPager") {
+                    for toolbar in enumerate_windows_by_class(Some(pager), "ToolbarWindow32") {
+                        push_unique_window(&mut result, toolbar);
+                    }
+                }
+            }
+        }
+    }
+    for overflow_class in [
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+    ] {
+        for overflow in enumerate_windows_by_class(None, overflow_class) {
+            for toolbar in enumerate_windows_by_class(Some(overflow), "ToolbarWindow32") {
+                push_unique_window(&mut result, toolbar);
+            }
+        }
+    }
+    result
+}
+
+fn process_pointer_width_matches(
+    process: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<bool, String> {
+    let mut remote_wow64 = 0;
+    // SAFETY: process is a live handle opened by the caller, and remote_wow64
+    // is a live stack out-parameter. IsWow64Process is a pure query.
+    let remote_ok = unsafe {
+        windows_sys::Win32::System::Threading::IsWow64Process(process, &mut remote_wow64)
+    };
+    if remote_ok == 0 {
+        return Err("could not determine tray host process architecture".into());
+    }
+    let mut current_wow64 = 0;
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid for this exact
+    // synchronous query; it is not closed. current_wow64 is a live stack
+    // out-parameter.
+    let current_ok = unsafe {
+        windows_sys::Win32::System::Threading::IsWow64Process(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            &mut current_wow64,
+        )
+    };
+    if current_ok == 0 {
+        return Err("could not determine picker process architecture".into());
+    }
+    // IsWow64Process(process)=false means either a native process on a 32-bit
+    // host or a native 64-bit process on a 64-bit host. The current process
+    // disambiguates the host: a 64-bit current process cannot exist on a
+    // 32-bit host, and a 32-bit current process under WOW64 proves a 64-bit
+    // host. Refuse mismatched widths rather than interpreting a TBBUTTON or
+    // tray-owner pointer with the wrong layout.
+    let host_is_64_bit = std::mem::size_of::<usize>() == 8 || current_wow64 != 0;
+    let remote_pointer_width = if remote_wow64 != 0 {
+        4
+    } else if host_is_64_bit {
+        8
+    } else {
+        4
+    };
+    Ok(remote_pointer_width == std::mem::size_of::<usize>())
+}
+
+fn read_remote_value<T: Copy>(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    address: usize,
+) -> Result<T, String> {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let mut bytes_read = 0usize;
+    // SAFETY: process is a live handle opened with PROCESS_VM_READ. The
+    // destination is a live, correctly sized MaybeUninit buffer, and the value
+    // is initialized only after Windows reports a complete exact-size read.
+    let ok = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            process,
+            address as *const core::ffi::c_void,
+            value.as_mut_ptr().cast(),
+            std::mem::size_of::<T>(),
+            &mut bytes_read,
+        )
+    };
+    if ok == 0 || bytes_read != std::mem::size_of::<T>() {
+        return Err("legacy tray ownership data could not be read".into());
+    }
+    // SAFETY: the exact-size read check above proves the whole value was
+    // initialized by ReadProcessMemory.
+    Ok(unsafe { value.assume_init() })
+}
+
+fn tray_identity_from_owner(
+    owner_hwnd: windows_sys::Win32::Foundation::HWND,
+    entries: &[InstallEntry],
+) -> Option<HunterWindowIdentity> {
+    if owner_hwnd.is_null() {
+        return None;
+    }
+    // SAFETY: IsWindow is a pure synchronous query.
+    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(owner_hwnd) } == 0 {
+        return None;
+    }
+    let mut process_id = 0u32;
+    // SAFETY: process_id is a live stack out-parameter for the synchronous call.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            owner_hwnd,
+            &mut process_id,
+        );
+    }
+    if process_id == 0 {
+        return None;
+    }
+    let identity = process_identity(process_id);
+    let process_path = identity.as_ref().map(|value| value.executable_path.clone());
+    let creation_filetime = identity.map(|value| value.creation_filetime);
+    let install_matches = process_path
+        .as_deref()
+        .map(|path| hunter_matches_for_path(path, entries))
+        .unwrap_or_default();
+    // Do not send WM_GETTEXT to the owner merely to decorate the row: a hung
+    // tray-owner process would otherwise wedge the resolver worker behind a
+    // synchronous cross-process message. The executable name is honest
+    // display evidence when available; identity still comes only from the
+    // exact process path below.
+    let title = process_path
+        .as_deref()
+        .and_then(|path| {
+            std::path::Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("tray icon owner pid {process_id}"));
+    Some(HunterWindowIdentity {
+        hwnd: owner_hwnd as isize,
+        title,
+        target_kind: HunterTargetKind::TrayIcon,
+        process_id,
+        process_path,
+        creation_filetime,
+        ambiguous: install_matches.len() > 1,
+        install_matches,
+    })
+}
+
+fn send_tray_message_timeout(
+    toolbar: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Result<isize, String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+
+    let mut message_result = 0usize;
+    // SAFETY: message_result is a live stack out-parameter. The timeout form
+    // is deliberate: the tray toolbar is owned by Explorer, and a hung shell
+    // must never wedge resolver worker threads behind a synchronous
+    // SendMessageW that cannot return.
+    let completed = unsafe {
+        SendMessageTimeoutW(
+            toolbar,
+            message,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG,
+            750,
+            &mut message_result,
+        )
+    };
+    if completed == 0 {
+        return Err("legacy tray toolbar did not answer within the safety timeout".into());
+    }
+    Ok(message_result as isize)
+}
+
+fn legacy_tray_hit_in_toolbar(
+    toolbar: windows_sys::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+    entries: &[InstallEntry],
+) -> Result<Option<HunterWindowIdentity>, String> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    };
+    use windows_sys::Win32::UI::Controls::{TB_BUTTONCOUNT, TB_GETBUTTON, TB_GETRECT, TBBUTTON};
+
+    let mut host_process_id = 0u32;
+    // SAFETY: host_process_id is a live stack out-parameter for the call.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            toolbar,
+            &mut host_process_id,
+        );
+    }
+    if host_process_id == 0 {
+        return Err("legacy tray toolbar process is unavailable".into());
+    }
+    // SAFETY: OpenProcess returns an owned kernel handle or null. The handle
+    // is closed exactly once after the scoped reads below, including errors.
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            host_process_id,
+        )
+    };
+    if process.is_null() {
+        return Err("legacy tray toolbar process cannot be queried".into());
+    }
+    let result = (|| {
+        if !process_pointer_width_matches(process)? {
+            return Err(
+                "picker and tray host architectures differ; refusing legacy tray interpretation"
+                    .into(),
+            );
+        }
+        // SAFETY: VirtualAllocEx reserves one small read/write block in the
+        // tray host solely as the documented cross-process output buffer for
+        // toolbar messages. The block is freed exactly once below. No code or
+        // persistent data is written by WCleaner; the toolbar control writes
+        // the response structure before WCleaner reads it back.
+        let remote = unsafe {
+            VirtualAllocEx(
+                process,
+                std::ptr::null(),
+                128,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        if remote.is_null() {
+            return Err("legacy tray response allocation failed".into());
+        }
+        let remote_result = (|| {
+            // The toolbar handle is queried only through bounded timeout
+            // messages. A nonpositive or implausibly large count is treated
+            // as an unsupported shell layout rather than trusted.
+            let count = send_tray_message_timeout(toolbar, TB_BUTTONCOUNT, 0, 0)?;
+            if !(0..=512).contains(&count) {
+                return Err("legacy tray toolbar reported an invalid button count".into());
+            }
+            for index in 0..count {
+                // `remote` points inside the tray host process, as
+                // TB_GETBUTTON requires for cross-process toolbar output, and
+                // remains allocated until after every read in this loop.
+                let got = send_tray_message_timeout(
+                    toolbar,
+                    TB_GETBUTTON,
+                    index as usize,
+                    remote as isize,
+                )?;
+                if got == 0 {
+                    continue;
+                }
+                let button: TBBUTTON = read_remote_value(process, remote as usize)?;
+                if button.dwData == 0
+                    || !button.dwData.is_multiple_of(std::mem::align_of::<usize>())
+                {
+                    continue;
+                }
+                // Same cross-process output contract as TB_GETBUTTON;
+                // TB_GETRECT writes a RECT into the allocated remote block.
+                let got_rect = send_tray_message_timeout(
+                    toolbar,
+                    TB_GETRECT,
+                    button.idCommand as usize,
+                    remote as isize,
+                )?;
+                if got_rect == 0 {
+                    continue;
+                }
+                let mut rect: windows_sys::Win32::Foundation::RECT =
+                    read_remote_value(process, remote as usize)?;
+                // SAFETY: rect is two contiguous POINT values in memory, the
+                // documented MapWindowPoints rectangle form. hwndto=0 converts
+                // toolbar client coordinates to physical screen coordinates.
+                unsafe {
+                    windows_sys::Win32::Graphics::Gdi::MapWindowPoints(
+                        toolbar,
+                        std::ptr::null_mut(),
+                        (&mut rect as *mut windows_sys::Win32::Foundation::RECT)
+                            .cast::<windows_sys::Win32::Foundation::POINT>(),
+                        2,
+                    );
+                }
+                if !rect_contains_point(&rect, x, y) {
+                    continue;
+                }
+                // The legacy notification toolbar stores a pointer to private
+                // tray data in dwData; its first pointer-sized field is the
+                // owner HWND. This layout is undocumented, so every derived
+                // value is validated as a live window with a live owning
+                // process before identity is offered. Any shape, architecture,
+                // or read failure is an unresolved target rather than a guess.
+                let owner_value: usize = read_remote_value(process, button.dwData)?;
+                let owner_hwnd = owner_value as windows_sys::Win32::Foundation::HWND;
+                return tray_identity_from_owner(owner_hwnd, entries)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        "legacy tray ownership data did not identify a live owner window".into()
+                    });
+            }
+            Ok(None)
+        })();
+        // SAFETY: `remote` is the live allocation returned above; size zero
+        // with MEM_RELEASE releases the whole allocation exactly once.
+        unsafe {
+            VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        }
+        remote_result
+    })();
+    // SAFETY: process is the owned handle opened above and is closed exactly
+    // once after all reads and the remote allocation are complete.
+    unsafe {
+        windows_sys::Win32::Foundation::CloseHandle(process);
+    }
+    result
+}
+
+const PICKER_TRAY_ICON_ID: u32 = 0x5743;
+const WM_PICKER_TRAY_CALLBACK: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 0x357;
+
+struct PickerTrayThreadToken {
+    hwnd: isize,
+    thread_id: u32,
+}
+
+thread_local! {
+    /// Set by the tray owner window's WM_DESTROY on its owning thread. The
+    /// worker uses it to preserve exactly-one destruction even if an outside
+    /// close path ever reaches the message-only window.
+    static PICKER_TRAY_WINDOW_DESTROYED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn destroy_picker_tray_window(hwnd: windows_sys::Win32::Foundation::HWND) {
+    if hwnd.is_null() || PICKER_TRAY_WINDOW_DESTROYED.with(std::cell::Cell::get) {
+        return;
+    }
+    // SAFETY: the caller is the tray worker thread that owns this window.
+    // DestroyWindow synchronously raises WM_DESTROY on that same thread, whose
+    // handler records destruction before any later cleanup path can repeat it.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+    }
+}
+
+struct PickerWindowSearch {
+    process_id: u32,
+    hwnd: windows_sys::Win32::Foundation::HWND,
+}
+
+unsafe extern "system" fn enum_current_process_picker_window(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    state: windows_sys::Win32::Foundation::LPARAM,
+) -> i32 {
+    // SAFETY: `state` is the live `PickerWindowSearch` supplied by the
+    // synchronous EnumWindows caller in restore_picker_window; the callback
+    // never retains it. Only metadata queries are used — deliberately no
+    // GetWindowText/WM_GETTEXT, which can synchronously wait on the picker UI
+    // thread while that same thread may be joining this tray thread during
+    // shutdown. The standalone picker process has exactly one visible
+    // top-level window, so process ownership plus visibility is the safe
+    // restoration identity here; it is never hunter target identity.
+    unsafe {
+        let search = state as *mut PickerWindowSearch;
+        if search.is_null() {
+            return 0;
+        }
+        let mut process_id = 0u32;
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            hwnd,
+            &mut process_id,
+        );
+        if process_id != (*search).process_id {
+            return 1;
+        }
+        if windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0
+            || windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd) != 0
+        {
+            (*search).hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+}
+
+fn restore_picker_window() {
+    let mut search = PickerWindowSearch {
+        process_id: std::process::id(),
+        hwnd: std::ptr::null_mut(),
+    };
+    // SAFETY: `search` is live for the whole synchronous enumeration and the
+    // callback does not retain its address.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(
+            Some(enum_current_process_picker_window),
+            (&mut search as *mut PickerWindowSearch) as windows_sys::Win32::Foundation::LPARAM,
+        );
+    }
+    if search.hwnd.is_null() {
+        return;
+    }
+    // SAFETY: the hwnd belongs to this process and was revalidated by the
+    // enumeration immediately before these best-effort window-placement
+    // requests. The restoring calls run on the tray worker while the picker
+    // window belongs to the UI thread, so the asynchronous placement forms
+    // are deliberate: the UI thread may already be joining this worker during
+    // shutdown, and a synchronous cross-thread placement could deadlock it.
+    // Failure only means the shell refused foregrounding; no target state is
+    // inferred from the return values.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+            search.hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+        );
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            search.hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_ASYNCWINDOWPOS,
+        );
+        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(search.hwnd);
+    }
+}
+
+unsafe extern "system" fn picker_tray_window_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    // SAFETY: this procedure only handles messages for the tray owner window
+    // created on its owning thread. It stores no raw state and every fallback
+    // is delegated to DefWindowProcW for the same live hwnd.
+    unsafe {
+        if message == WM_PICKER_TRAY_CALLBACK {
+            // Unversioned tray callbacks carry the mouse message in lParam.
+            // Masking the low word also accepts the versioned callback shape;
+            // either way clicks only ever restore the picker, never select a
+            // hunter target.
+            let mouse_message = (lparam as u32) & 0xffff;
+            if matches!(
+                mouse_message,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
+                    | windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK
+                    | windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP
+            ) {
+                restore_picker_window();
+            }
+            return 0;
+        }
+        if message == windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            return 0;
+        }
+        if message == windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY {
+            PICKER_TRAY_WINDOW_DESTROYED.with(|destroyed| destroyed.set(true));
+            windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+            return 0;
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+}
+
+fn picker_tray_tooltip() -> [u16; 128] {
+    let mut tip = [0u16; 128];
+    let text = "WCleaner Picker — click to return";
+    for (destination, source) in tip.iter_mut().zip(text.encode_utf16().take(127)) {
+        *destination = source;
+    }
+    tip
+}
+
+fn picker_tray_thread(started: std::sync::mpsc::Sender<Result<PickerTrayThreadToken, String>>) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW,
+        MSG, RegisterClassW, TranslateMessage, WNDCLASSW,
+    };
+
+    let class_name = wide_null("WCleanerPickerTrayReturn");
+    let window_name = wide_null("WCleaner Picker Tray Return");
+    let mut icon = NOTIFYICONDATAW::default();
+    let mut hwnd = std::ptr::null_mut();
+    let created = (|| -> Result<PickerTrayThreadToken, String> {
+        // SAFETY: all windowing objects in this block are created and owned on
+        // this thread. The class name and window name vectors outlive their
+        // synchronous registration/create calls; the tray icon is the shared
+        // system application icon and is never destroyed by WCleaner.
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            if instance.is_null() {
+                return Err("current module handle unavailable for tray window".into());
+            }
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(picker_tray_window_proc),
+                hInstance: instance,
+                lpszClassName: class_name.as_ptr(),
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0
+                && windows_sys::Win32::Foundation::GetLastError()
+                    != windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+            {
+                return Err(format!(
+                    "tray window class registration failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                window_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return Err(format!(
+                    "tray owner window creation failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let tray_icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            if tray_icon.is_null() {
+                return Err("system tray placeholder icon unavailable".into());
+            }
+            icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            icon.hWnd = hwnd;
+            icon.uID = PICKER_TRAY_ICON_ID;
+            icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            icon.uCallbackMessage = WM_PICKER_TRAY_CALLBACK;
+            icon.hIcon = tray_icon;
+            icon.szTip = picker_tray_tooltip();
+            if Shell_NotifyIconW(NIM_ADD, &icon) == 0 {
+                return Err("notification-area icon registration failed".into());
+            }
+            Ok(PickerTrayThreadToken {
+                hwnd: hwnd as isize,
+                thread_id: windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+            })
+        }
+    })();
+
+    let token = match created {
+        Ok(token) => token,
+        Err(error) => {
+            // SAFETY: deleting an icon that was never added is a harmless
+            // no-op and uses the same bounded icon data. Window destruction is
+            // delegated to the single-owner helper.
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &icon);
+            }
+            destroy_picker_tray_window(hwnd);
+            let _ = started.send(Err(error));
+            return;
+        }
+    };
+    if started.send(Ok(token)).is_err() {
+        // The picker went away before startup completed. Do not leave an
+        // orphaned icon behind merely because the startup channel closed.
+        // SAFETY: same single-owner cleanup invariant as above.
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &icon);
+        }
+        destroy_picker_tray_window(hwnd);
+        return;
+    }
+
+    // SAFETY: msg is a live stack structure reused only within this thread's
+    // synchronous message loop. GetMessage errors (-1) and WM_QUIT (0) both
+    // leave the loop so the tray icon is removed exactly once below.
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            let result = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if result == 0 || result == -1 {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Shell_NotifyIconW(NIM_DELETE, &icon);
+    }
+    destroy_picker_tray_window(hwnd);
+}
+
+/// The picker's notification-area return path. zgx intentionally has no tray
+/// API, so this narrow Windows adapter owns one message-only window, one tray
+/// icon and one dedicated UI thread. A click on the icon restores this
+/// process's picker window; it never participates in target resolution and
+/// exposes no shell command or arbitrary action surface.
+pub struct PickerTrayReturn {
+    owner_hwnd: isize,
+    thread_id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PickerTrayReturn {
+    pub fn start() -> Result<Self, String> {
+        let (started, wait) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || picker_tray_thread(started));
+        let token = wait
+            .recv()
+            .map_err(|_| "tray worker exited before reporting startup".to_string())??;
+        Ok(Self {
+            owner_hwnd: token.hwnd,
+            thread_id: token.thread_id,
+            thread: Some(thread),
+        })
+    }
+
+    /// Owner window identity as an integer for validation harnesses only. It
+    /// is not a stable public handle and must never be used as target identity.
+    pub fn owner_hwnd_for_validation(&self) -> isize {
+        self.owner_hwnd
+    }
+
+    /// The fixed icon id paired with the validation owner hwnd.
+    pub fn icon_id_for_validation(&self) -> u32 {
+        PICKER_TRAY_ICON_ID
+    }
+}
+
+impl Drop for PickerTrayReturn {
+    fn drop(&mut self) {
+        // SAFETY: this is a non-mutating quit request to the exact worker
+        // thread created by this guard. The worker alone destroys its window
+        // after leaving the loop, preserving single-owner cleanup; no handle
+        // is closed or destroyed here.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                self.thread_id,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                0,
+                0,
+            );
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+enum TrayPointLookup {
+    NotTray,
+    NoIcon,
+    Unsupported(String),
+    Resolved(HunterWindowIdentity),
+}
+
+fn resolve_tray_icon_at_point(
+    x: i32,
+    y: i32,
+    point_hwnd: windows_sys::Win32::Foundation::HWND,
+    entries: &[InstallEntry],
+) -> TrayPointLookup {
+    if !notification_area_contains_point(x, y, point_hwnd) {
+        return TrayPointLookup::NotTray;
+    }
+    let toolbars = legacy_tray_toolbars();
+    if toolbars.is_empty() {
+        return TrayPointLookup::Unsupported(
+            "notification-area icon ownership is unavailable for this shell layout; no target selected"
+                .into(),
+        );
+    }
+    let mut errors = Vec::new();
+    for toolbar in toolbars {
+        match legacy_tray_hit_in_toolbar(toolbar, x, y, entries) {
+            Ok(Some(identity)) => return TrayPointLookup::Resolved(identity),
+            Ok(None) => {}
+            Err(error) => errors.push(error),
+        }
+    }
+    if errors.is_empty() {
+        TrayPointLookup::NoIcon
+    } else {
+        TrayPointLookup::Unsupported(format!(
+            "tray icon ownership could not be established safely: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
+/// Resolve any hunter-supported surface at a physical virtual-screen point.
+/// Coordinates are the same physical coordinates returned by GetCursorPos in
+/// a per-monitor-DPI-aware process, so negative coordinates and differently
+/// scaled secondary monitors need no logical-pixel translation. Desktop
+/// shortcuts and tray icons are considered before ordinary windows; when a
+/// shell layout cannot establish ownership, the result fails closed instead
+/// of selecting Explorer's host process.
+///
+/// `exclude_process_id` refuses every window owned by that process. The
+/// exclusion is by process rather than hwnd because the floating picker
+/// cannot observe its own zgx native handles, and none of its windows are
+/// ever a target — a release over the picker is an aborted drag even when
+/// the picker overlaps the tray or the desktop.
+pub fn resolve_hunter_target_at_point(
+    x: i32,
+    y: i32,
+    exclude_process_id: u32,
+    entries: &[InstallEntry],
+) -> HunterPointTarget {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
+
+    // SAFETY: WindowFromPoint is a pure query used only to classify the drop
+    // surface before the detailed target-specific resolution below.
+    let point_hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    if point_hwnd.is_null() {
+        return HunterPointTarget::Unresolved {
+            reason: "no window at the drop point".into(),
+        };
+    }
+    let mut point_process_id = 0u32;
+    // SAFETY: point_process_id is a live stack out-parameter for the call.
+    unsafe {
+        GetWindowThreadProcessId(point_hwnd, &mut point_process_id);
+    }
+    if exclude_process_id != 0 && point_process_id == exclude_process_id {
+        return HunterPointTarget::Unresolved {
+            reason: "dropped on the picker itself — drag further".into(),
+        };
+    }
+    match resolve_tray_icon_at_point(x, y, point_hwnd, entries) {
+        TrayPointLookup::Resolved(identity) => {
+            // A tray icon owned by the picker's own process is not a target
+            // either; ownership crosses no process boundary here.
+            if exclude_process_id != 0 && identity.process_id == exclude_process_id {
+                return HunterPointTarget::Unresolved {
+                    reason: "dropped on the picker itself — drag further".into(),
+                };
+            }
+            return HunterPointTarget::Process(identity);
+        }
+        TrayPointLookup::NoIcon => {
+            return HunterPointTarget::Unresolved {
+                reason: "no notification-area icon at the drop point".into(),
+            };
+        }
+        TrayPointLookup::Unsupported(reason) => {
+            return HunterPointTarget::Unresolved { reason };
+        }
+        TrayPointLookup::NotTray => {}
+    }
+    match resolve_desktop_shortcut_at_point(x, y, entries) {
+        Ok(Some(identity)) => return HunterPointTarget::Path(identity),
+        Ok(None) => {}
+        Err(reason) => return HunterPointTarget::Unresolved { reason },
+    }
+    // The process exclusion above already covers the window leg: the window
+    // at the point is the same window this fallback resolves.
+    resolve_window_at_point(x, y, 0, entries)
+        .map(HunterPointTarget::Process)
+        .unwrap_or(HunterPointTarget::Unresolved {
+            reason: "no window at the drop point".into(),
+        })
 }
 
 /// Resolve the visible window at physical screen point `(x, y)` to its process
@@ -2579,19 +3912,7 @@ pub fn resolve_window_at_point(
     if process_id == 0 {
         return None;
     }
-    let mut title_buffer = vec![0u16; 512];
-    let copied = unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
-            hwnd,
-            title_buffer.as_mut_ptr(),
-            title_buffer.len() as i32,
-        )
-    };
-    let title = if copied > 0 {
-        String::from_utf16_lossy(&title_buffer[..copied as usize])
-    } else {
-        String::new()
-    };
+    let title = window_text_bounded(hwnd);
     let identity = process_identity(process_id);
     let process_path = identity.as_ref().map(|value| value.executable_path.clone());
     let creation_filetime = identity.map(|value| value.creation_filetime);
@@ -2603,6 +3924,7 @@ pub fn resolve_window_at_point(
     Some(HunterWindowIdentity {
         hwnd: hwnd as isize,
         title,
+        target_kind: HunterTargetKind::Window,
         process_id,
         process_path,
         creation_filetime,
@@ -2652,6 +3974,7 @@ pub fn enumerate_hunter_window_identities(entries: &[InstallEntry]) -> Vec<Hunte
             HunterWindowIdentity {
                 hwnd: window.hwnd,
                 title: window.title,
+                target_kind: HunterTargetKind::Window,
                 process_id: window.process_id,
                 process_path,
                 creation_filetime,
@@ -10451,7 +11774,7 @@ pub fn create_shortcut_link(
 /// link, not canonicalized), its arguments, and its working directory. A
 /// picker must never resolve by shortcut NAME — identity comes only from the
 /// resolved target path matched against inventory install locations.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize)]
 pub struct ResolvedShortcut {
     pub target_path: String,
     pub arguments: String,

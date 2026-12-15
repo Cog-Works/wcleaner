@@ -1,5 +1,18 @@
 import subprocess, ctypes, time, os, winreg, json
 u = ctypes.windll.user32
+
+# Hunter coordinates are physical virtual-screen coordinates. Make input-injection
+# harnesses per-monitor-aware-v2 as well so mixed-DPI validation clicks the
+# same points the picker resolves (fall back for older shell hosts).
+try:
+    u.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
 UN = r'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 EXE = r'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe'
 
@@ -81,14 +94,28 @@ ok = False
 amb = False
 if os.path.exists(env['WCPICKER_LOG']):
     lines = [json.loads(l) for l in open(env['WCPICKER_LOG'], encoding='utf-8') if l.strip()]
-    print('entries:', len(lines))
-    for e in lines:
-        print(' matched:', e['matched'], 'ambiguous:', e['ambiguous'], 'path:', (e.get('process_path') or '')[-40:])
-    amb = any(e.get('ambiguous') for e in lines)
-    ok = bool(lines)
+    # Tray-return readiness and action records share the JSONL file; the
+    # ambiguity result must be computed only from real hunter resolutions.
+    outcomes = [e for e in lines if e.get('resolution') in ('process', 'path', 'unresolved')]
+    print('entries:', len(lines), 'hunter resolution outcomes:', len(outcomes))
+    for e in outcomes:
+        print(' matched:', e.get('matched'), 'ambiguous:', e.get('ambiguous'),
+              'path:', (e.get('process_path') or '')[-40:])
+    amb = any(e.get('ambiguous') for e in outcomes)
+    ok = bool(outcomes)
+# Close the picker through its window lifecycle first so tray-return cleanup
+# removes its notification-area icon; terminate remains only a fallback.
+if picker.poll() is None:
+    if pwin:
+        u.PostMessageW(pwin[0], 0x0010, 0, 0)  # WM_CLOSE
+    try:
+        picker.wait(timeout=4)
+    except Exception:
+        pass
 for proc in (picker, target):
     try:
-        proc.terminate(); proc.wait(timeout=4)
+        if proc.poll() is None:
+            proc.terminate(); proc.wait(timeout=4)
     except Exception:
         try: proc.kill()
         except Exception: pass

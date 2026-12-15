@@ -1,8 +1,10 @@
 //! The floating application picker: a small always-on-top window carrying a
-//! crosshair. Pressing the crosshair starts a drag; releasing over any window
-//! resolves that window to its process and installed product through the
-//! hunter identity rules — executable-path matching only, never titles.
-//! Escape closes the picker at any time.
+//! crosshair. Pressing the crosshair starts a drag; releasing over a window,
+//! a desktop shortcut or a tray icon resolves it to its process or installed
+//! product through the hunter identity rules — executable/resolved-target
+//! path matching only, never titles or labels. Files dropped onto the picker
+//! resolve through the same filesystem-target rules. Escape closes the
+//! picker at any time.
 //!
 //! Actions (open location, confirmed close, confirmed uninstall) are shared
 //! by the buttons and the keyboard accelerators L/C/U. Close and uninstall
@@ -10,7 +12,9 @@
 //! process-termination contract (identity and termination share one handle,
 //! the creation filetime must match exactly), and uninstall runs the same
 //! journaled, approval-stamped engine path as the programs module — never a
-//! bare CLI shell-out without an approval context.
+//! bare CLI shell-out without an approval context. Close and process details
+//! exist only for live process targets (windows and tray icons); shortcut
+//! and dropped-file targets carry no process identity.
 
 use std::time::Duration;
 
@@ -21,13 +25,25 @@ enum PickerState {
     Idle,
     Dragging,
     Resolved {
+        target_kind: wcleaner_windows::HunterTargetKind,
         title: String,
-        process_path: Option<String>,
+        /// The identity evidence path: the process executable for window and
+        /// tray targets, the resolved filesystem target for shortcut and
+        /// dropped-file targets. `None` only for protected/elevated process
+        /// targets whose path cannot be queried — never a guess.
+        target_path: Option<String>,
+        /// For filesystem targets, the pointed-at or dropped source (the
+        /// `.lnk` or file as written); display evidence only.
+        source_path: Option<String>,
         matched: Option<String>,
         ambiguous: bool,
+        /// Every competing inventory display name, deepest-first. Ambiguity
+        /// must be visible in the picker itself, not only in validation logs.
+        candidates: Vec<String>,
         stable_id: Option<String>,
         install_location: Option<String>,
-        process_id: u32,
+        /// Live process identity, present only for window and tray targets.
+        process_id: Option<u32>,
         creation_filetime: Option<u64>,
     },
     /// A close request was armed: the next invocation confirms it. Carries
@@ -76,11 +92,11 @@ enum PickerState {
     },
 }
 
-pub fn picker_component() -> View {
-    component(picker_view)
+pub fn picker_component(window: zgx_desktop::WindowHandle) -> View {
+    component(move |cx| picker_view(cx, window))
 }
 
-fn picker_view(cx: &mut zgx::compose::Context) -> View {
+fn picker_view(cx: &mut zgx::compose::Context, window: zgx_desktop::WindowHandle) -> View {
     let runtime = cx.runtime();
     let state = runtime.signal(PickerState::Idle);
     let language: std::rc::Rc<str> = wcleaner_core::settings::load_settings().language.into();
@@ -90,9 +106,14 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
     // Drag tracking: once the crosshair press begins, poll the physical
     // cursor until the button releases — the drag crosses windows the picker
     // does not own, so capture-based delivery cannot follow it. On release,
-    // resolve the window under the cursor through hunter identity rules.
+    // resolution runs on a worker thread: tray and shortcut correlation uses
+    // cross-process shell queries that may block briefly, and the picker UI
+    // must never freeze. The drag generation discards stale outcomes when
+    // the user presses again before a slow resolution returns.
+    let drag_generation = std::rc::Rc::new(std::cell::Cell::new(0u64));
     {
         let state = state.clone();
+        let drag_generation = drag_generation.clone();
         cx.tasks().spawn(async move {
             loop {
                 while !matches!(state.with_untracked(Clone::clone), PickerState::Dragging) {
@@ -125,58 +146,38 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 loop {
                     let (x, y, held) = wcleaner_windows::cursor_position_and_button();
                     if !held {
-                        let entries =
-                            wcleaner_windows::discover_desktop_installs().unwrap_or_default();
-                        match wcleaner_windows::resolve_window_at_point(x, y, 0, &entries) {
-                            Some(identity) if identity.process_id == std::process::id() => {
-                                // The picker's own windows are never a target:
-                                // a release over the picker is an aborted drag,
-                                // not a resolution of the tool itself.
-                                state.set(PickerState::Unresolved {
-                                    reason: "dropped on the picker itself — drag further".into(),
-                                });
+                        let generation = drag_generation.get();
+                        let outcome: std::sync::Arc<std::sync::Mutex<Option<PickerState>>> =
+                            std::sync::Arc::new(std::sync::Mutex::new(None));
+                        let outcome_worker = outcome.clone();
+                        std::thread::spawn(move || {
+                            let entries =
+                                wcleaner_windows::discover_desktop_installs().unwrap_or_default();
+                            // Windows, desktop shortcuts and tray icons all
+                            // resolve through the one dispatcher; the picker's
+                            // own process is excluded inside it because zgx
+                            // does not expose the picker's native handles.
+                            let target = wcleaner_windows::resolve_hunter_target_at_point(
+                                x,
+                                y,
+                                std::process::id(),
+                                &entries,
+                            );
+                            *outcome_worker.lock().unwrap() =
+                                Some(apply_hunter_resolution(target, Some((x, y))));
+                        });
+                        loop {
+                            zgx::timer::sleep(Duration::from_millis(30)).await;
+                            if drag_generation.get() != generation {
+                                // A newer press superseded this release; the
+                                // stale outcome is discarded whenever the
+                                // worker finishes.
+                                break;
                             }
-                            Some(identity) => {
-                                let matched = identity
-                                    .install_matches
-                                    .first()
-                                    .map(|m| m.display_name.clone());
-                                // Validation hook: when WCPICKER_LOG names a file, every
-                                // resolution appends one JSON line so harnesses can assert
-                                // the identity outcome rather than mere survival.
-                                if let Ok(log) = std::env::var("WCPICKER_LOG") {
-                                    let line = serde_json::json!({
-                                        "title": identity.title,
-                                        "process_path": identity.process_path,
-                                        "matched": matched,
-                                        "ambiguous": identity.ambiguous,
-                                        "drop": [x, y],
-                                    });
-                                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                                        .create(true)
-                                        .append(true)
-                                        .open(&log)
-                                    {
-                                        use std::io::Write;
-                                        let _ = writeln!(f, "{line}");
-                                    }
-                                }
-                                let first = identity.install_matches.first();
-                                state.set(PickerState::Resolved {
-                                    title: identity.title,
-                                    process_path: identity.process_path.clone(),
-                                    matched,
-                                    ambiguous: identity.ambiguous,
-                                    stable_id: first.map(|m| m.stable_id.clone()),
-                                    install_location: first.map(|m| m.install_location.clone()),
-                                    process_id: identity.process_id,
-                                    creation_filetime: identity.creation_filetime,
-                                });
-                            }
-                            None => {
-                                state.set(PickerState::Unresolved {
-                                    reason: "no window at the drop point".into(),
-                                });
+                            let resolved = outcome.lock().unwrap().clone();
+                            if let Some(resolved) = resolved {
+                                state.set(resolved);
+                                break;
                             }
                         }
                         break;
@@ -198,28 +199,42 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                     wcleaner_core::resources::tr(&language, "picker.status-dragging")
                 }
                 PickerState::Resolved {
+                    target_kind,
                     title,
-                    process_path,
+                    target_path,
                     matched,
                     ambiguous,
+                    candidates,
                     ..
                 } => {
-                    let path = process_path.unwrap_or_else(|| {
+                    let kind_key = match target_kind {
+                        wcleaner_windows::HunterTargetKind::Window => "picker.kind-window",
+                        wcleaner_windows::HunterTargetKind::DesktopShortcut => {
+                            "picker.kind-shortcut"
+                        }
+                        wcleaner_windows::HunterTargetKind::TrayIcon => "picker.kind-tray",
+                        wcleaner_windows::HunterTargetKind::DroppedFile => "picker.kind-file",
+                    };
+                    let kind = wcleaner_core::resources::tr(language.as_ref(), kind_key);
+                    let title = format!("{kind}: {title}");
+                    let path = target_path.unwrap_or_else(|| {
                         wcleaner_core::resources::tr(language.as_ref(), "picker.path-unknown")
                     });
                     match matched {
-                        Some(name) if ambiguous => wcleaner_core::resources::trf(
+                        Some(_) if ambiguous => wcleaner_core::resources::trf(
                             &language,
                             "picker.matches-ambiguous",
-                            &[&title, &path, &name],
+                            &[&title, &path, &candidates.join(", ")],
                         ),
                         Some(name) => wcleaner_core::resources::trf(
                             &language,
                             "picker.matches",
                             &[&title, &path, &name],
                         ),
-                        None => format!(
-                            "{title}\n{path}\nNo installed product matches — safe unresolved state"
+                        None => wcleaner_core::resources::trf(
+                            &language,
+                            "picker.no-match",
+                            &[&title, &path],
                         ),
                     }
                 }
@@ -258,6 +273,8 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
     let state_for_press = state.clone();
     let tasks_for_keys = picker_tasks.clone();
     let cancel_for_keys = scan_cancel.clone();
+    let generation_for_press = drag_generation.clone();
+    let window_for_keys = window.clone();
     column()
         .gap(10.)
         .p(14.)
@@ -269,6 +286,7 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 return;
             }
             if matches!(cx.event, zgx::input::InputEvent::PointerDown { .. }) {
+                generation_for_press.set(generation_for_press.get() + 1);
                 state_for_press.set(PickerState::Dragging);
             }
             // Escape closes the picker: handled directly rather than through a
@@ -279,7 +297,78 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 ..
             } = cx.event
             {
-                std::process::exit(0);
+                // Close through the window lifecycle rather than exiting the
+                // process in place: tray-return cleanup and other on_closed
+                // ownership must run even when Escape is the exit path.
+                window_for_keys.close();
+            }
+            // Files dropped onto the picker resolve through the same
+            // filesystem-target rules as desktop shortcuts. zgx delivers one
+            // atomic FilesDrop batch per native drop on Windows (the per-file
+            // FileDrop events are not handled here, so a multi-file drop is
+            // one decision, never a sequence of overwritten resolutions).
+            // Several files at once are an honest unresolved state: picking
+            // one of them would be a guess.
+            if let zgx::input::InputEvent::FilesDrop { paths, .. } = &cx.event {
+                if paths.len() == 1 {
+                    // Shortcut parsing, shell inventory discovery and path
+                    // resolution may block briefly, so even a single file drop
+                    // is resolved off the UI thread. The shared drag
+                    // generation discards a stale outcome if the user starts
+                    // another drag/drop first.
+                    generation_for_press.set(generation_for_press.get() + 1);
+                    let generation = generation_for_press.get();
+                    let generation_cell = generation_for_press.clone();
+                    let source = paths[0].to_string_lossy().into_owned();
+                    let outcome: std::sync::Arc<std::sync::Mutex<Option<PickerState>>> =
+                        std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let outcome_worker = outcome.clone();
+                    std::thread::spawn(move || {
+                        let entries =
+                            wcleaner_windows::discover_desktop_installs().unwrap_or_default();
+                        let target = match wcleaner_windows::resolve_hunter_path_target(
+                            &source,
+                            wcleaner_windows::HunterTargetKind::DroppedFile,
+                            &entries,
+                        ) {
+                            Ok(identity) => wcleaner_windows::HunterPointTarget::Path(identity),
+                            Err(reason) => {
+                                wcleaner_windows::HunterPointTarget::Unresolved { reason }
+                            }
+                        };
+                        *outcome_worker.lock().unwrap() =
+                            Some(apply_hunter_resolution(target, None));
+                    });
+                    let state_for_drop = state_for_press.clone();
+                    tasks_for_keys.spawn(async move {
+                        loop {
+                            zgx::timer::sleep(Duration::from_millis(30)).await;
+                            if generation_cell.get() != generation {
+                                return;
+                            }
+                            let resolved = outcome.lock().unwrap().clone();
+                            if let Some(resolved) = resolved {
+                                state_for_drop.set(resolved);
+                                return;
+                            }
+                        }
+                    });
+                } else {
+                    let reason = format!(
+                        "{} files dropped at once — drop exactly one file or shortcut",
+                        paths.len()
+                    );
+                    append_picker_log(serde_json::json!({
+                        "resolution": "unresolved",
+                        "reason": reason,
+                        "title": Option::<String>::None,
+                        "target_kind": Option::<wcleaner_windows::HunterTargetKind>::None,
+                        "matched": Option::<String>::None,
+                        "ambiguous": false,
+                        "dropped_files": paths.len(),
+                    }));
+                    state_for_press.set(PickerState::Unresolved { reason });
+                }
             }
             if let zgx::input::InputEvent::KeyDown {
                 key: zgx::input::Key::Character(text),
@@ -366,16 +455,145 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
         )
 }
 
-fn log_action(event: &str, detail: &str) {
-    if let Ok(log) = std::env::var("WCPICKER_LOG") {
-        let line = serde_json::json!({"action": event, "detail": detail});
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+/// Validation hook: when WCPICKER_LOG names a file, every resolution and
+/// action appends one JSON line so harnesses can assert the identity outcome
+/// rather than mere survival.
+pub(crate) fn append_picker_log(line: serde_json::Value) {
+    if let Ok(log) = std::env::var("WCPICKER_LOG")
+        && let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log)
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "{line}");
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn log_action(event: &str, detail: &str) {
+    append_picker_log(serde_json::json!({"action": event, "detail": detail}));
+}
+
+/// Convert a hunter resolution outcome into picker state, logging the full
+/// identity evidence for validation harnesses. `drop` carries the physical
+/// screen coordinates for crosshair releases; dropped files pass `None`
+/// because their window-local points are not screen evidence.
+fn apply_hunter_resolution(
+    target: wcleaner_windows::HunterPointTarget,
+    drop: Option<(i32, i32)>,
+) -> PickerState {
+    match target {
+        wcleaner_windows::HunterPointTarget::Process(identity) => {
+            let first = identity.install_matches.first();
+            let matched = first.map(|m| m.display_name.clone());
+            append_picker_log(serde_json::json!({
+                "resolution": "process",
+                "target_kind": identity.target_kind,
+                "title": identity.title,
+                "process_path": identity.process_path,
+                "matched": matched,
+                "ambiguous": identity.ambiguous,
+                "drop": drop.map(|(x, y)| [x, y]),
+            }));
+            PickerState::Resolved {
+                target_kind: identity.target_kind,
+                title: identity.title,
+                target_path: identity.process_path.clone(),
+                source_path: None,
+                matched,
+                ambiguous: identity.ambiguous,
+                candidates: identity
+                    .install_matches
+                    .iter()
+                    .map(|m| m.display_name.clone())
+                    .collect(),
+                // Ambiguity is evidence, never a deepest-first guess: only a
+                // unique inventory candidate may bind product-scoped actions
+                // (open/uninstall/forced removal). Exact live-process actions
+                // such as close/details still use the process identity below.
+                stable_id: if identity.ambiguous {
+                    None
+                } else {
+                    first.map(|m| m.stable_id.clone())
+                },
+                install_location: if identity.ambiguous {
+                    None
+                } else {
+                    first.map(|m| m.install_location.clone())
+                },
+                process_id: Some(identity.process_id),
+                creation_filetime: identity.creation_filetime,
+            }
+        }
+        wcleaner_windows::HunterPointTarget::Path(identity) => {
+            let first = identity.install_matches.first();
+            let matched = first.map(|m| m.display_name.clone());
+            // Every candidate identity is logged deepest-first: ambiguity is
+            // evidence the review can inspect, never a hidden first-match
+            // guess.
+            append_picker_log(serde_json::json!({
+                "resolution": "path",
+                "target_kind": identity.target_kind,
+                "title": identity.display_label,
+                "process_path": Option::<String>::None,
+                "source_path": identity.source_path,
+                "target_path": identity.target_path,
+                "matched": matched,
+                "ambiguous": identity.ambiguous,
+                "resolution_state": identity.resolution_state,
+                "candidates": identity
+                    .install_matches
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "stable_id": m.stable_id,
+                            "display_name": m.display_name,
+                            "install_location": m.install_location,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                "drop": drop.map(|(x, y)| [x, y]),
+            }));
+            PickerState::Resolved {
+                target_kind: identity.target_kind,
+                title: identity.display_label,
+                target_path: Some(identity.target_path),
+                source_path: Some(identity.source_path),
+                matched,
+                ambiguous: identity.ambiguous,
+                candidates: identity
+                    .install_matches
+                    .iter()
+                    .map(|m| m.display_name.clone())
+                    .collect(),
+                // Same ambiguity boundary for filesystem targets: candidates
+                // stay visible in status/log evidence, but no product-scoped
+                // action receives a guessed first stable id or install root.
+                stable_id: if identity.ambiguous {
+                    None
+                } else {
+                    first.map(|m| m.stable_id.clone())
+                },
+                install_location: if identity.ambiguous {
+                    None
+                } else {
+                    first.map(|m| m.install_location.clone())
+                },
+                process_id: None,
+                creation_filetime: None,
+            }
+        }
+        wcleaner_windows::HunterPointTarget::Unresolved { reason } => {
+            append_picker_log(serde_json::json!({
+                "resolution": "unresolved",
+                "reason": reason,
+                "title": Option::<String>::None,
+                "target_kind": Option::<wcleaner_windows::HunterTargetKind>::None,
+                "matched": Option::<String>::None,
+                "ambiguous": false,
+                "drop": drop.map(|(x, y)| [x, y]),
+            }));
+            PickerState::Unresolved { reason }
         }
     }
 }
@@ -398,6 +616,26 @@ fn perform_action(
 ) {
     let current = state.with_untracked(Clone::clone);
     match (action, current) {
+        (
+            action @ ("open" | "uninstall" | "forced" | "autoruns"),
+            PickerState::Resolved {
+                ambiguous: true,
+                ref title,
+                ..
+            },
+        ) => {
+            // An ambiguous inventory correlation is never a deepest-first
+            // action selection. The candidates remain visible in status/log
+            // evidence, and the user receives explicit feedback instead of a
+            // dead button.
+            log_action(
+                "ambiguous_product_action_refused",
+                &format!("{action} on {title}"),
+            );
+            state.set(PickerState::ActionOutcome {
+                text: "Ambiguous product match — no product action selected".into(),
+            });
+        }
         (
             "open",
             PickerState::Resolved {
@@ -423,8 +661,8 @@ fn perform_action(
         (
             "close",
             PickerState::Resolved {
-                process_id,
-                process_path: Some(path),
+                process_id: Some(process_id),
+                target_path: Some(path),
                 creation_filetime: Some(creation),
                 ref title,
                 ..
@@ -701,16 +939,18 @@ fn perform_action(
         (
             "autoruns",
             PickerState::Resolved {
-                ref install_location,
+                install_location: Some(ref install_location),
                 ref title,
                 ..
             },
         ) => {
             // Startup controls handoff: opens the main shell's autoruns
-            // module pre-filtered to the resolved install's location, where
-            // the journaled reversible enable/disable operations live.
-            // Read-only here; mutation happens only in that reviewed surface.
-            let query = install_location.clone().unwrap_or_else(|| title.clone());
+            // module pre-filtered to the uniquely resolved install's
+            // location, where the journaled reversible enable/disable
+            // operations live. Read-only here; mutation happens only in that
+            // reviewed surface. Ambiguous targets carry no install location
+            // and never fall back to a title-derived startup query.
+            let query = install_location.clone();
             let exe = std::env::current_exe().map_err(|e| e.to_string());
             match exe {
                 Ok(exe) => {
@@ -786,7 +1026,7 @@ fn perform_action(
         (
             "details",
             PickerState::Resolved {
-                process_id,
+                process_id: Some(process_id),
                 ref title,
                 ..
             },
