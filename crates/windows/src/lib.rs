@@ -23,9 +23,11 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 
+mod recycle_bin;
 mod restore_point;
 mod store_app_inventory;
 mod store_app_operations;
+pub use recycle_bin::WindowsRecycleBinIo;
 pub use restore_point::*;
 pub use store_app_inventory::*;
 pub use store_app_operations::*;
@@ -8772,7 +8774,7 @@ impl wcleaner_backup::SecurityMetadataIo for WindowsSecurityMetadataIo {
 
         let security_information =
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-        let path_wide = registry_wide(&path.to_string_lossy());
+        let path_wide = wcleaner_backup::win32_path_wide(path);
         let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
         // SAFETY: `path_wide` is null-terminated UTF-16 and outlives the call.
         // `descriptor` is a valid output pointer. On success the descriptor is
@@ -8882,7 +8884,7 @@ impl wcleaner_backup::SecurityMetadataIo for WindowsSecurityMetadataIo {
             return Err(error.to_string());
         }
 
-        let path_wide = registry_wide(&path.to_string_lossy());
+        let path_wide = wcleaner_backup::win32_path_wide(path);
         // SAFETY: `path_wide` is null-terminated UTF-16 and owner/group/DACL
         // pointers borrow the still-live converted security descriptor. A null
         // DACL with dacl_present false is passed as None; otherwise the valid
