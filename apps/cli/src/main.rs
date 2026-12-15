@@ -199,8 +199,15 @@ enum WindowsAppsCommand {
         inventory_fixture: Option<PathBuf>,
     },
     PlanRemove {
-        #[arg(long, required = true)]
+        #[arg(
+            long,
+            required_unless_present = "package_name",
+            conflicts_with = "package_name"
+        )]
         package_full_name: Vec<String>,
+        /// Exact package display name as shown in inventory. Repeat for a batch.
+        #[arg(long = "package-name")]
+        package_name: Vec<String>,
         #[arg(long)]
         all_users: bool,
         #[arg(long, hide = true, value_name = "PATH")]
@@ -219,8 +226,15 @@ enum WindowsAppsCommand {
         database: PathBuf,
     },
     Remove {
-        #[arg(long, required = true)]
+        #[arg(
+            long,
+            required_unless_present = "package_name",
+            conflicts_with = "package_name"
+        )]
         package_full_name: Vec<String>,
+        /// Exact package display name as shown in inventory. Repeat for a batch.
+        #[arg(long = "package-name")]
+        package_name: Vec<String>,
         #[arg(long)]
         approve: bool,
         #[arg(long)]
@@ -911,6 +925,43 @@ fn resolve_exact_store_apps(
         return Err(target_invalid("at least one package identity is required"));
     }
     Ok(selected)
+}
+
+fn resolve_store_app_package_full_names(
+    entries: &[wcleaner_windows::StoreAppEntry],
+    package_full_names: &[String],
+    package_names: &[String],
+) -> anyhow::Result<Vec<String>> {
+    if package_names.is_empty() {
+        return Ok(package_full_names.to_vec());
+    }
+    if !package_full_names.is_empty() {
+        return Err(target_invalid(
+            "use either exact package full names or exact package names, not both",
+        ));
+    }
+    let mut seen_names = std::collections::BTreeSet::new();
+    let mut resolved = Vec::new();
+    for name in package_names {
+        let normalized = name.to_ascii_lowercase();
+        if !seen_names.insert(normalized) {
+            return Err(target_invalid(format!(
+                "duplicate exact package name in removal batch: {name}"
+            )));
+        }
+        let matches = entries
+            .iter()
+            .filter(|entry| entry.name.eq_ignore_ascii_case(name))
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(target_invalid(format!(
+                "exact package name must resolve to exactly one package in the approved account scope, found {}: {name}",
+                matches.len()
+            )));
+        }
+        resolved.push(matches[0].package_full_name.clone());
+    }
+    Ok(resolved)
 }
 
 #[derive(Debug)]
@@ -9161,12 +9212,66 @@ fn revo_regular_uninstall_compatibility_args(
     Some(translated)
 }
 
+fn invalid_revo_windows_app_args(program: std::ffi::OsString) -> Vec<std::ffi::OsString> {
+    vec![program, "revo-windows-app-syntax-error".into()]
+}
+
+fn revo_windows_app_compatibility_args(
+    args: &[std::ffi::OsString],
+) -> Option<Vec<std::ffi::OsString>> {
+    if !args
+        .get(1)
+        .is_some_and(|arg| arg.to_string_lossy().eq_ignore_ascii_case("/wa"))
+    {
+        return None;
+    }
+    let invalid = || invalid_revo_windows_app_args(args[0].clone());
+    let Some(names) = args.get(2) else {
+        return Some(invalid());
+    };
+    let names = names.to_string_lossy();
+    let names = names.split(';').map(str::trim).collect::<Vec<_>>();
+    if names.is_empty() || names.iter().any(|name| name.is_empty()) {
+        return Some(invalid());
+    }
+    let mut execute = false;
+    let mut passthrough = Vec::new();
+    for arg in args.iter().skip(3) {
+        if arg == "--execute" {
+            if execute {
+                return Some(invalid());
+            }
+            execute = true;
+        } else {
+            passthrough.push(arg.clone());
+        }
+    }
+    let mut translated = vec![
+        args[0].clone(),
+        "windows-apps".into(),
+        if execute {
+            "remove".into()
+        } else {
+            "plan-remove".into()
+        },
+    ];
+    for name in names {
+        translated.push("--package-name".into());
+        translated.push(name.into());
+    }
+    translated.extend(passthrough);
+    Some(translated)
+}
+
 fn compatibility_args() -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(translated) = revo_export_compatibility_args(&args) {
         return translated;
     }
     if let Some(translated) = revo_regular_uninstall_compatibility_args(&args) {
+        return translated;
+    }
+    if let Some(translated) = revo_windows_app_compatibility_args(&args) {
         return translated;
     }
     if args
@@ -12056,6 +12161,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command:
                 WindowsAppsCommand::PlanRemove {
                     package_full_name,
+                    package_name,
                     all_users,
                     inventory_fixture,
                 },
@@ -12075,6 +12181,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 )));
             }
             let entries = scoped_store_app_entries_for_removal(&inventory, all_users)?;
+            let package_full_name =
+                resolve_store_app_package_full_names(&entries, &package_full_name, &package_name)?;
             let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
             println!(
                 "{}",
@@ -12211,6 +12319,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command:
                 WindowsAppsCommand::Remove {
                     package_full_name,
+                    package_name,
                     approve,
                     all_users,
                     confirm_all_users,
@@ -12252,6 +12361,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 )));
             }
             let entries = scoped_store_app_entries_for_removal(&inventory, all_users)?;
+            let package_full_name =
+                resolve_store_app_package_full_names(&entries, &package_full_name, &package_name)?;
             let selected = resolve_removable_store_apps(&entries, &package_full_name)?;
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;

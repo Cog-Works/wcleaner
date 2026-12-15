@@ -239,6 +239,107 @@ fn history_details(database: &Path, operation_id: &str) -> serde_json::Value {
 }
 
 #[test]
+fn revo_windows_app_alias_plans_by_exact_names_and_executes_only_with_consent() {
+    let temp = tempfile::tempdir().unwrap();
+    let install = temp.path().join("shared-install");
+    std::fs::create_dir_all(&install).unwrap();
+    let fixture_document = operation_fixture(&install, "success", "success");
+    let fixture = write_fixture(&temp, "operations.json", &fixture_document);
+    let database = temp.path().join("history.db");
+
+    let plan = cli_json(&[
+        "/wa".into(),
+        "SharedApp;UnrelatedApp".into(),
+        "--inventory-fixture".into(),
+        fixture.clone(),
+    ]);
+    assert_eq!(plan["scan_only"].as_bool(), Some(true));
+    assert_eq!(plan["mutation_enabled"].as_bool(), Some(false));
+    assert_eq!(plan["batch_size"].as_u64(), Some(2));
+    let full_names = plan["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|package| package["package_full_name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(full_names.contains(&SHARED_APP), "{plan}");
+    assert!(full_names.contains(&UNRELATED_APP), "{plan}");
+    assert!(
+        !database.exists(),
+        "read-only /wa planning created a database"
+    );
+
+    let missing_consent = cli_error(&[
+        "/wa".into(),
+        "SharedApp".into(),
+        "--execute".into(),
+        "--inventory-fixture".into(),
+        fixture.clone(),
+        "--database".into(),
+        database.display().to_string(),
+    ]);
+    assert_eq!(missing_consent.0, 3, "{}", missing_consent.1);
+    assert_eq!(
+        missing_consent.1["error"]["class"].as_str(),
+        Some("approval_required")
+    );
+    assert!(!database.exists(), "missing consent created a database");
+
+    let output = cli_json(&[
+        "/wa".into(),
+        "SharedApp".into(),
+        "--execute".into(),
+        "--approve".into(),
+        "--inventory-fixture".into(),
+        fixture,
+        "--database".into(),
+        database.display().to_string(),
+    ]);
+    assert_eq!(output["removal"]["completed_items"].as_u64(), Some(1));
+    assert_eq!(output["fixture_backed_simulation"].as_bool(), Some(true));
+
+    let invalid = cli_error(&["/wa".into(), ";;".into()]);
+    assert_eq!(invalid.0, 2, "{}", invalid.1);
+    assert_eq!(invalid.1["error"]["class"].as_str(), Some("syntax_error"));
+}
+
+#[test]
+fn windows_app_exact_package_name_resolution_rejects_ambiguity() {
+    let temp = tempfile::tempdir().unwrap();
+    let install = temp.path().join("shared-install");
+    std::fs::create_dir_all(&install).unwrap();
+    let mut document = operation_fixture(&install, "success", "success");
+    let mut duplicate = package(
+        "SharedAppCopy_1.0.0.0_x64__fixturepub",
+        "SharedAppCopy_fixturepub",
+    );
+    duplicate["name"] = json!("SharedApp");
+    document["accounts"][0]["registrations"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    let fixture = write_fixture(&temp, "ambiguous.json", &document);
+    let (code, error, stdout) = cli_error(&[
+        "windows-apps".into(),
+        "plan-remove".into(),
+        "--package-name".into(),
+        "SharedApp".into(),
+        "--inventory-fixture".into(),
+        fixture,
+    ]);
+    assert_eq!(code, 4, "{error}");
+    assert_eq!(error["error"]["class"].as_str(), Some("target_invalid"));
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exactly one package"),
+        "{error}"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+}
+
+#[test]
 fn reset_requires_data_loss_confirmation_and_is_journaled_as_distinct_from_removal() {
     let temp = tempfile::tempdir().unwrap();
     let install = temp.path().join("shared-install");
