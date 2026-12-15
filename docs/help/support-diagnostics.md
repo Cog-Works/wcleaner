@@ -22,6 +22,10 @@ The diagnostic library recursively rewrites credential-like assignments, email a
 
 The implementation binds write approval to the exact reviewed bytes. This prevents integration code from silently changing the export after preparing the preview. It does not prove a person read the preview; CLI and desktop integrations must display it and require explicit confirmation.
 
+## Desktop review workflow
+
+The Settings module includes a Support diagnostics section. Preparing an export displays the complete redacted review text in a scrollable in-app surface; nothing is written or sent at that point. Only the explicit confirmation writes exactly the reviewed bytes to a local file under the application data root (`%LOCALAPPDATA%\WCleaner\exports`). Discarding the review abandons the export entirely. The write confirmation states the local path and that nothing was uploaded.
+
 ## Product CLI review workflow
 
 The product CLI can prepare a reviewed local export:
