@@ -130,6 +130,7 @@ impl Execution<'_> {
             }
             // A crash between the external mutation and the terminal checkpoint
             // is ambiguous. Never retry a possibly completed removal.
+            let reserved_id = wcleaner_backup::reviewed::backup_id(&plan.id, target)?;
             let result = if prior == Some("interrupted") {
                 Ok(Outcome::Skipped {
                     reason: "unknown outcome after interruption; inspect vault".into(),
@@ -139,12 +140,12 @@ impl Execution<'_> {
                     &plan.id,
                     target,
                     Item::InProgress,
-                    &json!({"resume":resume}),
+                    &json!({"resume":resume, "backup_id":reserved_id}),
                     self.now,
                 )?;
                 execute(index)
             };
-            let (checkpoint, payload) = match result {
+            let (checkpoint, mut payload) = match result {
                 Ok(Outcome::Applied { backup_id }) => {
                     report.completed_items += 1;
                     (Item::Completed, json!({"backup_id":backup_id}))
@@ -170,6 +171,9 @@ impl Execution<'_> {
                     (Item::Failed, json!({"error":error}))
                 }
             };
+            if prior == Some("interrupted") || checkpoint == Item::PendingRestart {
+                payload["backup_id"] = json!(reserved_id);
+            }
             store.record_item_checkpoint(&plan.id, target, checkpoint, &payload, self.now)?;
             if state == State::Failed {
                 break;

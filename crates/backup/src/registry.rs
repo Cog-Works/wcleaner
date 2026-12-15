@@ -87,6 +87,14 @@ pub trait RegistryBackupIo {
     }
 }
 
+pub(super) fn registry_backup_id(
+    operation_id: &str,
+    view: &RegistryView,
+    key_path: &str,
+) -> String {
+    stable_hex_digest(format!("registry:{operation_id}:{}:{key_path}", view_name(view)).as_bytes())
+}
+
 pub fn backup_registry_key(
     io: &dyn RegistryBackupIo,
     vault: &Path,
@@ -101,9 +109,7 @@ pub fn backup_registry_key(
     validate_snapshot_identity(&snapshot, view, key_path)?;
     let snapshot_json = serde_json::to_string_pretty(&snapshot)?;
     let snapshot_hash = sha256_hex(snapshot_json.as_bytes());
-    let backup_id = stable_hex_digest(
-        format!("registry:{operation_id}:{}:{key_path}", view_name(view)).as_bytes(),
-    );
+    let backup_id = registry_backup_id(operation_id, view, key_path);
     let root = registry_backup_root(vault, &backup_id);
     if root.exists() {
         let (existing, _) = verify_registry_backup_at(&root)?;

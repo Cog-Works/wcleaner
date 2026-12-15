@@ -165,6 +165,29 @@ fn remove_leaf(_file: fs::File, path: &Path) -> std::io::Result<()> {
     fs::remove_file(path)
 }
 
+/// Reserve the deterministic vault ID before dispatch, even if the worker
+/// disconnects after deletion and never returns its receipt.
+pub fn backup_id(
+    operation_id: &str,
+    target: &CleanupTarget,
+) -> Result<String, wcleaner_storage::StorageError> {
+    if let CleanupTarget::ReviewedLeftover {
+        source: ReviewedSource::RegistryKey { path, view, .. },
+        ..
+    } = target
+    {
+        return Ok(crate::registry::registry_backup_id(
+            operation_id,
+            view,
+            path,
+        ));
+    }
+    let key = wcleaner_storage::operation_item_key(target)?;
+    Ok(wcleaner_core::stable_hex_digest(
+        format!("{operation_id}:{key}").as_bytes(),
+    ))
+}
+
 pub struct Recovery<'a> {
     pub vault: &'a Path,
     pub operation_id: &'a str,

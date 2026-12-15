@@ -1399,11 +1399,19 @@ pub fn reconcile_startup(
                 continue;
             }
             let target: CleanupTarget = serde_json::from_str(&item.target_json)?;
+            let mut payload =
+                serde_json::json!({"reason":"process restarted while item was in progress"});
+            if matches!(target, CleanupTarget::ReviewedLeftover { .. }) {
+                payload["backup_id"] = serde_json::json!(wcleaner_backup::reviewed::backup_id(
+                    &operation_id,
+                    &target
+                )?);
+            }
             store.record_item_checkpoint(
                 &operation_id,
                 &target,
                 OperationItemState::Interrupted,
-                &serde_json::json!({"reason":"process restarted while item was in progress"}),
+                &payload,
                 now_epoch_seconds,
             )?;
             interrupted_items += 1;
