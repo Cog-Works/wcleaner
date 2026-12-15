@@ -1531,16 +1531,31 @@ fn execute_junk_cleanup(
     )
 }
 
-/// Restore one backup row through the same verified restore pipeline as the
-/// CLI. Corrupt rows are refused; restore overwrites the live target path or
-/// registry key with the backed-up bytes/values after SHA-256 verification.
-/// Runs unelevated like the CLI: machine-scope targets fail honestly with an
-/// access error rather than silently partial-restoring.
+/// Restore one backup row or its operation remainder through the shared
+/// operation-scoped Backup Manager pipeline. Corrupt rows are refused; file
+/// rollback restores only missing exact payload entries, and changed current
+/// files/registry values become explicit conflicts rather than overwrite
+/// targets. Runs unelevated like the CLI: machine-scope targets fail honestly
+/// with an access error rather than silently partial-restoring.
 fn execute_backup_restore(row: BackupRow) -> Result<String, String> {
+    execute_backup_rollback(row, false)
+}
+
+fn execute_backup_operation_rollback(row: BackupRow) -> Result<String, String> {
+    execute_backup_rollback(row, true)
+}
+
+fn execute_backup_rollback(row: BackupRow, operation_remainder: bool) -> Result<String, String> {
     if row.verification != "verified" {
         return Err(format!(
             "backup {} is not verified ({}); restore refused",
             row.backup_id, row.verification
+        ));
+    }
+    if row.operation_id == "unknown" {
+        return Err(format!(
+            "backup {} has no verified operation binding; rollback refused",
+            row.backup_id
         ));
     }
     let vault = std::env::var_os("WCLEANER_BACKUP_VAULT")
@@ -1550,32 +1565,61 @@ fn execute_backup_restore(row: BackupRow) -> Result<String, String> {
                 .join("WCleaner")
                 .join("BackupVault")
         });
-    match row.kind {
-        "file" => {
-            let manifest = wcleaner_backup::restore_backup_selective_with_security(
-                &vault,
-                &row.backup_id,
-                None,
-                Some(&wcleaner_windows::WindowsSecurityMetadataIo),
-                None,
-                false,
-            )
-            .map_err(|error| error.to_string())?;
-            Ok(format!(
-                "restored {} entr(y/ies) to {}",
-                manifest.entries.len(),
-                row.source
-            ))
-        }
-        "registry" => {
-            let mut io = wcleaner_windows::WindowsRegistryBackupIo::default();
-            let snapshot =
-                wcleaner_backup::registry::restore_registry_backup(&mut io, &vault, &row.backup_id)
-                    .map_err(|error| error.to_string())?;
-            Ok(format!("restored registry key {}", snapshot.key_path))
-        }
-        other => Err(format!("restore for backup kind {other} is not supported")),
+    let database = desktop_history_database();
+    if !database.is_file() {
+        return Err(format!(
+            "operation history database is missing: {}; rollback refused",
+            database.display()
+        ));
     }
+    let mut store = wcleaner_storage::Store::open(&database).map_err(|error| error.to_string())?;
+    let selected = (!operation_remainder).then(|| vec![row.backup_id.clone()]);
+    let mut registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let report = wcleaner_backup::manager::execute_operation_rollback(
+        &mut store,
+        &vault,
+        &row.operation_id,
+        selected.as_deref(),
+        Some(&wcleaner_windows::WindowsSecurityMetadataIo),
+        &mut registry_io,
+        now,
+    )
+    .map_err(|error| error.to_string())?;
+    let conflict_count = report.conflicted.len();
+    let conflict_detail = report
+        .conflicted
+        .first()
+        .map(|conflict| conflict.conflicts.join("; "))
+        .unwrap_or_default();
+    let mut message = format!(
+        "rollback for operation {}: {} restored, {} already present, {} conflicted, {} unavailable, {} remaining",
+        report.operation_id,
+        report.restored_backup_ids.len(),
+        report.already_restored_backup_ids.len(),
+        conflict_count,
+        report.skipped_unavailable_backup_ids.len(),
+        report.remaining_backup_ids.len()
+    );
+    if !conflict_detail.is_empty() {
+        message.push_str(&format!("; first conflict: {conflict_detail}"));
+    }
+    if !report.vendor_changes.is_empty() || !report.other_non_reversible_changes.is_empty() {
+        message.push_str(
+            "; vendor uninstall/package and other non-reversible changes were not rolled back",
+        );
+    }
+    if !report.errors.is_empty() {
+        return Err(format!(
+            "{message}; stopped after {} backup error(s): {}",
+            report.errors.len(),
+            report.errors[0].error
+        ));
+    }
+    Ok(message)
 }
 
 /// Execute the traced uninstall for one library log through the exact shared
@@ -3942,9 +3986,9 @@ fn backup_list(
                         .text_size(scaled_font(12.)),
                 )
                 .child({
-                    // Two-click destructive consent: restore overwrites the
-                    // live target with backed-up state, so the first click
-                    // arms the exact row and only the second executes.
+                    // Two-click destructive consent. Restore is conflict-safe
+                    // but still reintroduces removed leftover payload, so the
+                    // first click arms the exact row and only the second runs.
                     if let Some(exec) = exec.clone() {
                         let backup_id = backup.backup_id.clone();
                         let armed_now = armed_restore
@@ -3962,9 +4006,9 @@ fn backup_list(
                             .disabled(row_for_click.verification != "verified")
                             .child(
                                 text(if armed_now {
-                                    tr(language, "action.confirm-restore")
+                                    tr(language, "action.confirm-item-restore")
                                 } else {
-                                    tr(language, "action.restore")
+                                    tr(language, "action.restore-item")
                                 })
                                 .text_size(scaled_font(13.)),
                             )
@@ -3986,11 +4030,64 @@ fn backup_list(
                                 );
                             })
                     } else {
+                        button().px(10.).py(5.).disabled(true).child(
+                            text(tr(language, "action.restore-item")).text_size(scaled_font(13.)),
+                        )
+                    }
+                })
+                .child({
+                    // Operation restore uses the same journal and conflict
+                    // policy as the CLI remainder rollback. Its arming key is
+                    // the exact operation ID rather than a row backup ID.
+                    if let Some(exec) = exec.clone() {
+                        let operation_key = format!("operation:{}", backup.operation_id);
+                        let armed_now = armed_restore.with_untracked(|armed| {
+                            armed.as_deref() == Some(operation_key.as_str())
+                        });
+                        let armed_state = armed_restore.clone();
+                        let row_for_click = backup.clone();
+                        let restoring_text = wcleaner_core::resources::trf(
+                            language,
+                            "backup.restoring-operation",
+                            &[&backup.operation_id],
+                        );
                         button()
                             .px(10.)
                             .py(5.)
-                            .disabled(true)
-                            .child(text(tr(language, "action.restore")).text_size(scaled_font(13.)))
+                            .disabled(
+                                row_for_click.verification != "verified"
+                                    || row_for_click.operation_id == "unknown",
+                            )
+                            .child(
+                                text(if armed_now {
+                                    tr(language, "action.confirm-operation-restore")
+                                } else {
+                                    tr(language, "action.restore-operation")
+                                })
+                                .text_size(scaled_font(13.)),
+                            )
+                            .on_click(move || {
+                                let row_id = operation_key.clone();
+                                let is_armed = armed_state.with_untracked(|armed| {
+                                    armed.as_deref() == Some(row_id.as_str())
+                                });
+                                if !is_armed {
+                                    armed_state.set(Some(row_id));
+                                    return;
+                                }
+                                armed_state.set(None);
+                                let operation_row = row_for_click.clone();
+                                spawn_autoruns_operation(
+                                    &exec,
+                                    restoring_text.clone(),
+                                    move || execute_backup_operation_rollback(operation_row),
+                                );
+                            })
+                    } else {
+                        button().px(10.).py(5.).disabled(true).child(
+                            text(tr(language, "action.restore-operation"))
+                                .text_size(scaled_font(13.)),
+                        )
                     }
                 })
         })
@@ -4005,6 +4102,7 @@ fn backup_list(
             "backups.counts-note",
             &[&rows.len().to_string()],
         )))
+        .child(text(tr(language, "backups.rollback-note")).text_size(scaled_font(12.)))
         .children_vec(rows)
 }
 

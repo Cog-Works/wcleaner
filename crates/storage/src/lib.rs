@@ -82,6 +82,20 @@ pub struct OperationJournalEntryRecord {
     pub created_epoch_seconds: u64,
 }
 
+fn query_operation_ids_with_journal_transition(
+    conn: &Connection,
+    transition: &str,
+) -> Result<Vec<String>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT operation_id
+         FROM journal_entries
+         WHERE transition = ?1
+         ORDER BY operation_id",
+    )?;
+    let rows = stmt.query_map(params![transition], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 fn query_operation_journal_entries(
     conn: &Connection,
     operation_id: &str,
@@ -154,6 +168,42 @@ fn query_readonly_operation_items(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+fn query_operation_history_record(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Option<OperationHistoryRecord>, StorageError> {
+    let row = conn
+        .query_row(
+            "SELECT id, module, account_scope, state, created_epoch_seconds, updated_epoch_seconds
+             FROM operations
+             WHERE id = ?1",
+            params![operation_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?.max(0) as u64,
+                    row.get::<_, i64>(5)?.max(0) as u64,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((operation_id, module, account_scope, state, created, updated)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(OperationHistoryRecord {
+        items: query_readonly_operation_items(conn, &operation_id)?,
+        operation_id,
+        module,
+        account_scope,
+        state,
+        created_epoch_seconds: created,
+        updated_epoch_seconds: updated,
+    }))
+}
+
 /// Snapshot-only operation storage for diagnostics and reporting.
 ///
 /// This type intentionally has no migration, write, checkpoint, or recovery API.
@@ -202,6 +252,13 @@ impl ReadOnlyStore {
         operation_id: &str,
     ) -> Result<Vec<OperationJournalEntryRecord>, StorageError> {
         query_operation_journal_entries(&self.conn, operation_id)
+    }
+
+    pub fn operation_ids_with_journal_transition(
+        &self,
+        transition: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        query_operation_ids_with_journal_transition(&self.conn, transition)
     }
 
     pub fn operation_history(
@@ -261,37 +318,7 @@ impl ReadOnlyStore {
         &self,
         operation_id: &str,
     ) -> Result<Option<OperationHistoryRecord>, StorageError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT id, module, account_scope, state, created_epoch_seconds, updated_epoch_seconds
-                 FROM operations
-                 WHERE id = ?1",
-                params![operation_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?.max(0) as u64,
-                        row.get::<_, i64>(5)?.max(0) as u64,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((operation_id, module, account_scope, state, created, updated)) = row else {
-            return Ok(None);
-        };
-        Ok(Some(OperationHistoryRecord {
-            items: query_readonly_operation_items(&self.conn, &operation_id)?,
-            operation_id,
-            module,
-            account_scope,
-            state,
-            created_epoch_seconds: created,
-            updated_epoch_seconds: updated,
-        }))
+        query_operation_history_record(&self.conn, operation_id)
     }
 
     pub fn unfinished_operations(&self) -> Result<Vec<(String, String)>, StorageError> {
@@ -509,6 +536,13 @@ impl Store {
         operation_id: &str,
     ) -> Result<Vec<OperationJournalEntryRecord>, StorageError> {
         query_operation_journal_entries(&self.conn, operation_id)
+    }
+
+    pub fn operation_history_record(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<OperationHistoryRecord>, StorageError> {
+        query_operation_history_record(&self.conn, operation_id)
     }
 
     pub fn record_operation_evidence(
