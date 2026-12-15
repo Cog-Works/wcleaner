@@ -661,3 +661,17 @@ all rejected with distinct errors. Unsigned binaries are refused
 error, correct-signer packages pass verification and launch. Snapshot/restore
 round-trip verified: 35 files captured, 34 restored with the locked running
 image honestly deferred.
+
+`/update /silent` live negative validation on the same platform used the
+committed signed HTTPS fixture in `validation/update`. With an isolated
+`LOCALAPPDATA` settings profile containing the pinned public verifying key
+(not secret material), the product fetched and verified the signed manifest,
+selected the newer x64 package, downloaded exactly 3,523 bytes, and staged
+SHA-256 `490e7ff2c17e24a54aadc758f1c7d80c1de1a41671b2f22132a91530e9ad864b`.
+The payload is deliberately not a validly signed installer, so execution was
+refused with `staged package is not validly signed`; stdout stayed empty, no
+update journal was created, and no rollback entries appeared. This validates
+the silent command's network/manifest/staging/signature ordering without
+executing an installer. It is not successful-update, UAC, reboot-completion,
+or rollback evidence. Missing pinned settings were separately validated as
+machine-readable `blocked_by_state` exit 5 with no partial stdout.
