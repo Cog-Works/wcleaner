@@ -2708,6 +2708,9 @@ enum UninstallCommand {
         max_entries: usize,
         #[arg(long = "exclude")]
         exclusions: Vec<String>,
+        /// Additional first-level directory searched only for exact forced-removal name matches.
+        #[arg(long = "search-location")]
+        search_locations: Vec<PathBuf>,
         #[arg(long = "cleanup-target")]
         selected_cleanup_targets: Vec<String>,
         /// Search the local trace log library for installation logs related to this forced-removal target.
@@ -2733,6 +2736,9 @@ enum UninstallCommand {
         max_entries: usize,
         #[arg(long = "exclude")]
         exclusions: Vec<String>,
+        /// Must repeat every search location used by the reviewed forced scan so rescans cannot drift.
+        #[arg(long = "search-location")]
+        search_locations: Vec<PathBuf>,
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
         #[arg(long)]
@@ -7912,30 +7918,83 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn validate_forced_scan_path(path: &std::path::Path) -> anyhow::Result<()> {
-    let normalized = path
-        .display()
+fn normalized_forced_path_identity(path: &std::path::Path) -> String {
+    path.display()
         .to_string()
         .replace('/', "\\")
         .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    let user_profile = std::env::var("USERPROFILE")
-        .unwrap_or_default()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    let mut broad_roots = vec![
-        "c:".to_string(),
-        r"c:\users".to_string(),
+        .to_ascii_lowercase()
+}
+
+fn canonical_forced_path_identity(path: &std::path::Path) -> Option<String> {
+    let canonical = path.canonicalize().ok()?;
+    let text = canonical.display().to_string().replace('/', "\\");
+    let without_verbatim = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix(r"\??\"))
+        .unwrap_or(&text);
+    let normalized = if let Some(unc) = without_verbatim.strip_prefix(r"UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        without_verbatim.to_string()
+    };
+    Some(normalized.trim_end_matches('\\').to_ascii_lowercase())
+}
+
+fn forced_path_identity_is_drive_root(normalized: &str) -> bool {
+    normalized.len() == 2
+        && normalized.ends_with(':')
+        && normalized
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphabetic())
+}
+
+fn forced_env_path_identity(value: std::ffi::OsString) -> String {
+    normalized_forced_path_identity(&PathBuf::from(value))
+}
+
+fn forced_machine_root_identities() -> Vec<String> {
+    let mut roots = vec![
         r"c:\program files".to_string(),
         r"c:\program files (x86)".to_string(),
         r"c:\programdata".to_string(),
+        r"c:\users\public".to_string(),
         r"c:\windows".to_string(),
     ];
-    if !user_profile.is_empty() {
-        broad_roots.push(user_profile);
+    for variable in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "PROGRAMDATA",
+        "PUBLIC",
+        "WINDIR",
+        "SystemRoot",
+    ] {
+        if let Some(value) = std::env::var_os(variable) {
+            roots.push(forced_env_path_identity(value));
+        }
     }
-    if broad_roots.contains(&normalized) {
+    roots.retain(|root| !root.is_empty());
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn validate_forced_scan_path(path: &std::path::Path) -> anyhow::Result<()> {
+    let normalized = normalized_forced_path_identity(path);
+    let mut broad_roots = forced_machine_root_identities();
+    broad_roots.push(r"c:\users".to_string());
+    if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+        let user_profile = PathBuf::from(user_profile);
+        broad_roots.push(normalized_forced_path_identity(&user_profile));
+        if let Some(parent) = user_profile.parent() {
+            broad_roots.push(normalized_forced_path_identity(parent));
+        }
+    }
+    broad_roots.retain(|root| !root.is_empty());
+    broad_roots.sort();
+    broad_roots.dedup();
+    if forced_path_identity_is_drive_root(&normalized) || broad_roots.contains(&normalized) {
         return Err(target_invalid(format!(
             "forced scan path is too broad and must identify a specific application remnant: {}",
             path.display()
@@ -7946,22 +8005,208 @@ fn validate_forced_scan_path(path: &std::path::Path) -> anyhow::Result<()> {
             "forced scan path metadata unavailable before scan: {error}"
         ))
     })?;
-    if metadata.file_type().is_symlink() {
+    let reparse_point = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        }
+        #[cfg(not(windows))]
+        {
+            metadata.file_type().is_symlink()
+        }
+    };
+    if reparse_point {
         return Err(target_invalid(format!(
             "forced scan path must not be a link or reparse target: {}",
+            path.display()
+        )));
+    }
+    let canonical = canonical_forced_path_identity(path).ok_or_else(|| {
+        target_invalid(format!(
+            "forced scan path canonical identity unavailable before scan: {}",
+            path.display()
+        ))
+    })?;
+    if forced_path_identity_is_drive_root(&canonical) || broad_roots.contains(&canonical) {
+        return Err(target_invalid(format!(
+            "forced scan path is too broad after resolving path navigation and must identify a specific application remnant: {}",
             path.display()
         )));
     }
     Ok(())
 }
 
-fn normalized_forced_path_identity(path: &std::path::Path) -> String {
-    path.display()
-        .to_string()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+fn forced_path_account_scope(path: &std::path::Path) -> wcleaner_core::AccountScope {
+    let normalized = canonical_forced_path_identity(path)
+        .unwrap_or_else(|| normalized_forced_path_identity(path));
+    let machine_target = forced_machine_root_identities()
+        .iter()
+        .any(|root| normalized == *root || normalized.starts_with(&format!("{root}\\")));
+    if machine_target {
+        wcleaner_core::AccountScope::Machine
+    } else {
+        wcleaner_core::AccountScope::CurrentUser
+    }
 }
+
+struct ForcedExactPathRoot {
+    root: wcleaner_scanner::FileScanRoot,
+    input_kind: &'static str,
+    scan_root: PathBuf,
+    executable_parent_inferred: bool,
+}
+
+fn forced_exact_path_scan_root(path: &std::path::Path) -> ForcedExactPathRoot {
+    if path.is_dir() {
+        return ForcedExactPathRoot {
+            root: wcleaner_scanner::FileScanRoot {
+                path: path.to_path_buf(),
+                evidence: vec![wcleaner_core::OwnershipEvidence {
+                    kind: wcleaner_core::EvidenceKind::InstallPath,
+                    detail: "exact user-supplied forced-removal folder".into(),
+                    confidence: wcleaner_core::Confidence::High,
+                }],
+                similar_name_only: false,
+                shared_dependency: false,
+            },
+            input_kind: "folder",
+            scan_root: path.to_path_buf(),
+            executable_parent_inferred: false,
+        };
+    }
+
+    let is_executable = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    if is_executable
+        && let Some(parent) = wcleaner_scanner::forced::matching_executable_parent(path)
+    {
+        return ForcedExactPathRoot {
+            scan_root: parent.clone(),
+            root: wcleaner_scanner::FileScanRoot {
+                path: parent,
+                evidence: vec![wcleaner_core::OwnershipEvidence {
+                    kind: wcleaner_core::EvidenceKind::InstallPath,
+                    detail:
+                        "exact user-supplied executable whose stem matches its containing folder"
+                            .into(),
+                    confidence: wcleaner_core::Confidence::Medium,
+                }],
+                similar_name_only: false,
+                shared_dependency: false,
+            },
+            input_kind: "executable",
+            executable_parent_inferred: true,
+        };
+    }
+
+    ForcedExactPathRoot {
+        root: wcleaner_scanner::FileScanRoot {
+            path: path.to_path_buf(),
+            evidence: vec![wcleaner_core::OwnershipEvidence {
+                kind: wcleaner_core::EvidenceKind::InstallPath,
+                detail: if is_executable {
+                    "exact user-supplied forced-removal executable; containing folder was not inferred"
+                        .into()
+                } else {
+                    "exact user-supplied forced-removal file".into()
+                },
+                confidence: wcleaner_core::Confidence::Low,
+            }],
+            similar_name_only: false,
+            shared_dependency: false,
+        },
+        input_kind: if is_executable { "executable" } else { "file" },
+        scan_root: path.to_path_buf(),
+        executable_parent_inferred: false,
+    }
+}
+
+struct ForcedExactPathTarget {
+    root: wcleaner_scanner::FileScanRoot,
+    input_kind: &'static str,
+    scan_root: PathBuf,
+    executable_parent_inferred: bool,
+    account_scope: wcleaner_core::AccountScope,
+}
+
+fn resolve_forced_exact_path(path: &std::path::Path) -> anyhow::Result<ForcedExactPathTarget> {
+    if !path.exists() {
+        return Err(target_invalid(format!(
+            "forced scan path does not exist: {}",
+            path.display()
+        )));
+    }
+    validate_forced_scan_path(path)?;
+    let exact_root = forced_exact_path_scan_root(path);
+    validate_forced_scan_path(&exact_root.scan_root)?;
+    let account_scope = forced_path_account_scope(&exact_root.scan_root);
+    Ok(ForcedExactPathTarget {
+        root: exact_root.root,
+        input_kind: exact_root.input_kind,
+        scan_root: exact_root.scan_root,
+        executable_parent_inferred: exact_root.executable_parent_inferred,
+        account_scope,
+    })
+}
+
+fn forced_name_part_equals(name: Option<&std::ffi::OsStr>, exact_name: &str) -> bool {
+    name.is_some_and(|name| {
+        name.to_string_lossy().to_lowercase() == exact_name.trim().to_lowercase()
+    })
+}
+
+fn forced_path_corresponds_to_exact_name(path: &std::path::Path, exact_name: &str) -> bool {
+    let file_name_matches = forced_name_part_equals(path.file_name(), exact_name);
+    if path.is_dir() {
+        return file_name_matches;
+    }
+    file_name_matches
+        || forced_name_part_equals(path.file_stem(), exact_name)
+        || path
+            .parent()
+            .is_some_and(|parent| forced_name_part_equals(parent.file_name(), exact_name))
+}
+
+fn forced_orphan_search_locations(custom_locations: &[PathBuf]) -> Vec<PathBuf> {
+    let mut locations = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |path: PathBuf| {
+        if seen.insert(wcleaner_core::normalize_path(&path.to_string_lossy())) {
+            locations.push(path);
+        }
+    };
+    for location in wcleaner_windows::default_profile_search_locations() {
+        push(location);
+    }
+    for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(value) = std::env::var_os(variable) {
+            push(PathBuf::from(value));
+        }
+    }
+    for location in custom_locations {
+        push(location.clone());
+    }
+    locations
+}
+
+fn forced_filesystem_candidate_preview(
+    candidates: &[wcleaner_scanner::forced::ForcedRemovalNameMatch],
+) -> String {
+    let mut preview = candidates
+        .iter()
+        .take(10)
+        .map(|candidate| format!("{} ({:?})", candidate.path.display(), candidate.kind))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if candidates.len() > 10 {
+        preview.push_str(&format!("; ... {} more", candidates.len() - 10));
+    }
+    preview
+}
+
 fn exact_install_matches<'a>(
     entries: &'a [wcleaner_core::InstallEntry],
     exact_name: &str,
@@ -7986,6 +8231,7 @@ struct ForcedScanOptions<'a> {
     max_depth: usize,
     max_entries: usize,
     exclusions: &'a [String],
+    search_locations: &'a [PathBuf],
     cancel_requested: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -7994,6 +8240,7 @@ struct ForcedScanOutcome {
     target_identity: serde_json::Value,
     account_scope: wcleaner_core::AccountScope,
     catalog_match: serde_json::Value,
+    resolution: serde_json::Value,
     file_report: wcleaner_scanner::FileScanReport,
     registry_report: wcleaner_scanner::RegistryScanReport,
     automatic_cleanup_targets: Vec<wcleaner_core::CleanupTarget>,
@@ -8011,6 +8258,7 @@ fn scan_forced_removal_target(
         max_depth,
         max_entries,
         exclusions,
+        search_locations,
         cancel_requested,
     } = options;
     if exact_name.is_none() && path.is_none() {
@@ -8019,108 +8267,186 @@ fn scan_forced_removal_target(
         ));
     }
     let mut registry_roots = Vec::new();
-    let (target_kind, target_identity, account_scope, catalog_match, file_roots) = if let Some(
-        exact_name,
-    ) = exact_name
-    {
-        let discovered_entries = if entries_override.is_none() {
-            Some(wcleaner_windows::discover_desktop_installs()?)
-        } else {
-            None
-        };
-        let entries = entries_override
-            .or(discovered_entries.as_deref())
-            .expect("entries source selected");
-        let matches = exact_install_matches(entries, exact_name, bitness);
-        if matches.len() != 1 {
-            return Err(target_invalid(format!(
-                "exact install name must resolve to exactly one entry, found {}",
-                matches.len()
-            )));
-        }
-        let entry = matches[0];
-        if let Some(path) = path.as_ref() {
-            if !path.exists() {
-                return Err(target_invalid(format!(
-                    "forced scan path does not exist: {}",
-                    path.display()
-                )));
-            }
-            validate_forced_scan_path(path)?;
-            let install_location = entry.install_location.as_deref().ok_or_else(|| {
-                target_invalid(format!(
-                    "exact install '{}' has no install location for required path cross-check",
-                    entry.display_name
-                ))
-            })?;
-            let expected = normalized_forced_path_identity(std::path::Path::new(install_location));
-            let actual = normalized_forced_path_identity(path);
-            if actual != expected {
-                return Err(target_invalid(format!(
-                    "exact install path does not match inventory identity for '{}': expected {}, got {}",
-                    entry.display_name,
-                    install_location,
-                    path.display()
-                )));
-            }
-        }
-        registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
-        let catalog_match = catalog_match_evidence_for_entry(entry);
-        (
-            "registered-install",
-            serde_json::json!({
-                "display_name": entry.display_name,
-                "stable_id": entry.stable_id,
-                "registry_view": entry.registry_view,
-            }),
-            entry.account_scope.clone(),
-            catalog_match,
-            wcleaner_windows::file_scan_roots_for_install(entry),
-        )
-    } else {
-        let path = path.expect("path-only forced target validated");
-        if !path.exists() {
-            return Err(target_invalid(format!(
-                "forced scan path does not exist: {}",
-                path.display()
-            )));
-        }
-        validate_forced_scan_path(&path)?;
-        let confidence = if path.is_dir() {
-            wcleaner_core::Confidence::High
-        } else {
-            wcleaner_core::Confidence::Low
-        };
-        let normalized = path.display().to_string().replace('/', "\\").to_lowercase();
-        let machine_target = [
-            r"c:\program files",
-            r"c:\program files (x86)",
-            r"c:\programdata",
-            r"c:\windows",
-        ]
-        .iter()
-        .any(|root| normalized == *root || normalized.starts_with(&format!("{root}\\")));
-        (
-            "exact-path",
-            serde_json::json!({"path": path}),
-            if machine_target {
-                wcleaner_core::AccountScope::Machine
+    let (target_kind, target_identity, account_scope, catalog_match, file_roots, resolution) =
+        if let Some(untrimmed_exact_name) = exact_name {
+            wcleaner_scanner::forced::validate_forced_exact_name(untrimmed_exact_name)
+                .map_err(target_invalid)?;
+            let exact_name = untrimmed_exact_name.trim();
+            let discovered_entries = if entries_override.is_none() {
+                Some(wcleaner_windows::discover_desktop_installs()?)
             } else {
-                wcleaner_core::AccountScope::CurrentUser
-            },
-            serde_json::Value::Null,
-            vec![wcleaner_scanner::FileScanRoot {
-                path,
-                evidence: vec![wcleaner_core::OwnershipEvidence {
-                    kind: wcleaner_core::EvidenceKind::InstallPath,
-                    detail: "exact user-supplied forced-removal scan path".into(),
-                    confidence,
-                }],
-                similar_name_only: false,
-                shared_dependency: false,
-            }],
-        )
-    };
+                None
+            };
+            let entries = entries_override
+                .or(discovered_entries.as_deref())
+                .expect("entries source selected");
+            let unfiltered_matches = exact_install_matches(entries, exact_name, None);
+            let matches = exact_install_matches(entries, exact_name, bitness.clone());
+            if matches.len() > 1 {
+                return Err(target_invalid(format!(
+                    "exact install name must resolve to exactly one entry, found {}",
+                    matches.len()
+                )));
+            }
+            if matches.is_empty() {
+                if !unfiltered_matches.is_empty() {
+                    return Err(target_invalid(format!(
+                        "exact install name '{}' matches {} registered entries outside the selected registry view; review the registered identity instead of falling back to filesystem remnants",
+                        exact_name,
+                        unfiltered_matches.len()
+                    )));
+                }
+                if bitness.is_some() {
+                    return Err(target_invalid(
+                        "exact unregistered forced-removal targets cannot apply --bitness because filesystem remnants do not carry registry-view evidence; omit --bitness, or use --path alone after review",
+                    ));
+                }
+            }
+            if let Some(entry) = matches.first() {
+                if let Some(path) = path.as_ref() {
+                    if !path.exists() {
+                        return Err(target_invalid(format!(
+                            "forced scan path does not exist: {}",
+                            path.display()
+                        )));
+                    }
+                    validate_forced_scan_path(path)?;
+                    let install_location = entry.install_location.as_deref().ok_or_else(|| {
+                        target_invalid(format!(
+                            "exact install '{}' has no install location for required path cross-check",
+                            entry.display_name
+                        ))
+                    })?;
+                    let expected =
+                        normalized_forced_path_identity(std::path::Path::new(install_location));
+                    let actual = normalized_forced_path_identity(path);
+                    let containing_folder_matches = path.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+                        && path.parent().is_some_and(|parent| {
+                            normalized_forced_path_identity(parent) == expected
+                        });
+                    if actual != expected && !containing_folder_matches {
+                        return Err(target_invalid(format!(
+                            "exact install path does not match inventory identity for '{}': expected {}, got {}",
+                            entry.display_name,
+                            install_location,
+                            path.display()
+                        )));
+                    }
+                }
+                registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
+                let catalog_match = catalog_match_evidence_for_entry(entry);
+                let (file_roots, _, _, skipped_search_locations) =
+                    file_scan_roots_with_custom_locations(entry, false, search_locations);
+                (
+                    "registered-install",
+                    serde_json::json!({
+                        "display_name": entry.display_name,
+                        "stable_id": entry.stable_id,
+                        "registry_view": entry.registry_view,
+                    }),
+                    entry.account_scope.clone(),
+                    catalog_match,
+                    file_roots,
+                    serde_json::json!({
+                        "status": "resolved_registered_install",
+                        "exact_name": exact_name,
+                        "registered_candidate_count": 1,
+                        "skipped_search_locations": skipped_search_locations,
+                    }),
+                )
+            } else if let Some(path) = path.as_ref() {
+                let exact_path = resolve_forced_exact_path(path)?;
+                if !forced_path_corresponds_to_exact_name(path, exact_name) {
+                    return Err(target_invalid(format!(
+                        "exact name '{}' does not correspond to the supplied unregistered path '{}'; rerun with the intended exact folder/executable or use --path alone after review",
+                        exact_name,
+                        path.display()
+                    )));
+                }
+                (
+                    "exact-path",
+                    serde_json::json!({
+                        "path": path,
+                        "exact_name": exact_name,
+                        "input_kind": exact_path.input_kind,
+                        "scan_root": &exact_path.scan_root,
+                        "executable_parent_inferred": exact_path.executable_parent_inferred,
+                    }),
+                    exact_path.account_scope,
+                    serde_json::Value::Null,
+                    vec![exact_path.root],
+                    serde_json::json!({
+                        "status": "resolved_unregistered_exact_path",
+                        "exact_name": exact_name,
+                        "input_kind": exact_path.input_kind,
+                        "executable_parent_inferred": exact_path.executable_parent_inferred,
+                    }),
+                )
+            } else {
+                let locations = forced_orphan_search_locations(search_locations);
+                let search =
+                    wcleaner_scanner::forced::exact_name_filesystem_matches(exact_name, &locations)
+                        .map_err(target_invalid)?;
+                if search.matches.len() != 1 {
+                    let message = if search.matches.is_empty() {
+                        format!(
+                            "exact forced-removal name '{exact_name}' did not match a registered install or a unique bounded filesystem remnant; use --path for a known remnant or --search-location to bound an additional first-level search location"
+                        )
+                    } else {
+                        format!(
+                            "exact unregistered forced-removal name '{}' is ambiguous across {} filesystem candidates: {}; review the candidates and rerun with an exact --path",
+                            exact_name,
+                            search.matches.len(),
+                            forced_filesystem_candidate_preview(&search.matches)
+                        )
+                    };
+                    return Err(target_invalid(message));
+                }
+                let candidate = &search.matches[0];
+                validate_forced_scan_path(&candidate.path)?;
+                (
+                    "unregistered-exact-name",
+                    serde_json::json!({
+                        "exact_name": exact_name,
+                        "path": &candidate.path,
+                        "match_kind": candidate.kind,
+                    }),
+                    forced_path_account_scope(&candidate.path),
+                    serde_json::Value::Null,
+                    vec![candidate.root.clone()],
+                    serde_json::json!({
+                        "status": "resolved_unregistered_filesystem_candidate",
+                        "exact_name": exact_name,
+                        "filesystem_candidate_count": 1,
+                        "search_location_count": locations.len(),
+                        "skipped_search_locations": &search.skipped_locations,
+                    }),
+                )
+            }
+        } else {
+            let path = path.expect("path-only forced target validated");
+            let exact_path = resolve_forced_exact_path(&path)?;
+            (
+                "exact-path",
+                serde_json::json!({
+                    "path": &path,
+                    "input_kind": exact_path.input_kind,
+                    "scan_root": &exact_path.scan_root,
+                    "executable_parent_inferred": exact_path.executable_parent_inferred,
+                }),
+                exact_path.account_scope,
+                serde_json::Value::Null,
+                vec![exact_path.root],
+                serde_json::json!({
+                    "status": "resolved_exact_path",
+                    "input_kind": exact_path.input_kind,
+                    "executable_parent_inferred": exact_path.executable_parent_inferred,
+                }),
+            )
+        };
     let file_report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
         roots: file_roots,
         intensity: intensity.clone(),
@@ -8153,6 +8479,7 @@ fn scan_forced_removal_target(
         target_identity,
         account_scope,
         catalog_match,
+        resolution,
         file_report,
         registry_report,
         automatic_cleanup_targets,
@@ -10575,6 +10902,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     exclusions,
+                    search_locations,
                     database,
                     approve,
                     approve_automatic_cleanup,
@@ -10604,6 +10932,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     exclusions: &exclusions,
+                    search_locations: &search_locations,
                     cancel_requested: Some(cancel_requested),
                 },
             )?;
@@ -10625,6 +10954,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         "status": "no_automatic_candidates",
                         "target_kind": outcome.target_kind,
                         "target": outcome.target_identity,
+                        "account_scope": &outcome.account_scope,
+                        "resolution": &outcome.resolution,
                     }))?
                 );
                 return Ok(());
@@ -10642,7 +10973,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     )
                 ),
                 module: wcleaner_core::Module::ForcedRemoval,
-                account_scope: outcome.account_scope,
+                account_scope: outcome.account_scope.clone(),
                 scan_intensity: Some(scan_level),
                 targets,
                 requested_by_sid: user_sid.clone(),
@@ -10672,6 +11003,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             print_operation_output(&serde_json::json!({
                 "target_kind": outcome.target_kind,
                 "target": outcome.target_identity,
+                "account_scope": &outcome.account_scope,
+                "resolution": &outcome.resolution,
                 "selected_target_count": selected_target_count,
                 "cleanup": report,
             }))?;
@@ -10686,6 +11019,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     exclusions,
+                    search_locations,
                     selected_cleanup_targets,
                     trace_log_query,
                     trace_library,
@@ -10708,6 +11042,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     max_depth,
                     max_entries,
                     exclusions: &exclusions,
+                    search_locations: &search_locations,
                     cancel_requested: Some(cancel_requested),
                 },
             )?;
@@ -10742,6 +11077,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "mutation_enabled": false,
                     "target_kind": outcome.target_kind,
                     "target": outcome.target_identity,
+                    "account_scope": &outcome.account_scope,
+                    "resolution": &outcome.resolution,
                     "trace_log_lookup": trace_log_lookup,
                     "catalog_match": outcome.catalog_match,
                     "file_scan": {
