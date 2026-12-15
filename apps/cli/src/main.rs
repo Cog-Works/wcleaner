@@ -13569,18 +13569,24 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         let current = wcleaner_windows::volume_space_info(&drive)
                             .map_err(|error| error.to_string())?;
                         let headroom = current.free_bytes.saturating_sub(margin_bytes);
-                        if headroom < chunk.len() as u64 {
-                            return Ok("margin-reached".to_string());
-                        }
-                        if let Some(cap) = max_fill_mb
-                            && written >= cap.saturating_mul(1024 * 1024)
-                        {
+                        let cap_bytes = max_fill_mb.map(|cap| cap.saturating_mul(1024 * 1024));
+                        if cap_bytes.is_some_and(|cap| written >= cap) {
                             return Ok("test-cap-reached".to_string());
                         }
+                        if headroom == 0 {
+                            return Ok("margin-reached".to_string());
+                        }
+                        let remaining_cap = cap_bytes
+                            .map(|cap| cap.saturating_sub(written))
+                            .unwrap_or(u64::MAX);
+                        let write_len = headroom.min(remaining_cap).min(chunk.len() as u64);
+                        if write_len == 0 {
+                            return Ok("margin-reached".to_string());
+                        }
                         use std::io::Write;
-                        file.write_all(&chunk)
+                        file.write_all(&chunk[..usize::try_from(write_len).unwrap_or(chunk.len())])
                             .map_err(|error| format!("write failed: {error}"))?;
-                        written += chunk.len() as u64;
+                        written += write_len;
                     }
                 })();
                 // The fill file is always removed, including write-error and

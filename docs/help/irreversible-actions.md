@@ -6,7 +6,7 @@ Irreversible actions are different from routine cleanup. Routine cleanup is expe
 
 - permanent file or folder deletion;
 - evidence erasure or overwriting;
-- free-space wiping when implemented;
+- free-space wiping;
 - purging backups;
 - deleting trace logs or operation evidence needed for rollback;
 - any action whose confirmation says recovery is unavailable.
@@ -48,4 +48,4 @@ The operation intentionally creates no recoverable backup. Output states that re
 
 ## Current implementation state
 
-The current workflow is deliberately narrow. It is not a complete evidence-erasure product: free-space wiping, alternate-stream scrubbing, metadata scrubbing, thumbnail/index/cloud-copy removal, and physical media guarantees remain outside scope. Real destructive validation still requires disposable volumes and synthetic data; never test this workflow against production data.
+The current workflow is deliberately narrow. It is not a complete evidence-erasure product: alternate-stream scrubbing, metadata scrubbing, thumbnail/index/cloud-copy removal, and physical media guarantees remain outside scope. A narrow free-space wipe CLI exists, but it still lacks streaming progress, elevated-worker/journal integration, physical removable-media evidence, SSD/TRIM evidence, shadow-copy interaction evidence, and hard power-loss evidence. Real destructive validation still requires disposable volumes and synthetic data; never test this workflow against production data.

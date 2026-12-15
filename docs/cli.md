@@ -247,12 +247,25 @@ file, then removing it. Safeguards and honest semantics:
   backups, and journaling may retain copies; live files are never deleted —
   only unallocated space is overwritten.
 
-Live evidence (Windows Server 2022 x64, C: fixed volume): exit 3 without
-`--confirm-irreversible`, exit 4 for a nonexistent drive, a 16 MiB capped pass
-wrote exactly the cap and cleaned its workspace, and a synthetic stale fill
-file (4 MiB, prior naming) was recovered and reported on the next run.
-Disposable-volume multi-pass validation on truly disposable media remains
-outstanding per acceptance criteria.
+Live evidence (Windows Server 2022 x64): earlier C: fixed-volume validation
+covered exit 3 without `--confirm-irreversible`, exit 4 for a nonexistent
+drive, a 16 MiB capped pass, and recovery of a synthetic stale fill file. A
+later disposable 512 MiB virtual NTFS fixed volume validated the acceptance
+shape directly: exit 3 without confirmation; low-space exit 5 before mutation;
+two passes each wrote exactly 5 MiB for a non-multiple-of-the-8-MiB-chunk cap;
+a live file hash remained byte-identical; a synthetic 4 MiB stale fill file
+was recovered on the next run; Ctrl-Break exited 6 with the 511,705,088-byte
+in-flight fill file removed immediately; and a loopback mapped network drive
+was refused with exit 5 without creating the host workspace. Fill-file
+cleanup removed the temporary payload; one 4 KiB volume-free-space delta
+remained as filesystem metadata noise. Disposable virtual media, VHD files,
+network mappings, and mount state were removed after validation.
+
+Remaining WC-65 boundaries: there is no streaming progress surface or
+journaled elevated-worker operation yet; physical removable media, SSD/TRIM,
+shadow-copy/snapshot interaction, true full-volume margin behavior, and hard
+power loss remain unvalidated; and overwriting unallocated space is not an
+absolute erasure claim.
 
 ## Trace library management
 
