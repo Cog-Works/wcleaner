@@ -871,17 +871,33 @@ pub fn backup_registry_hives(
         .ensure_free_space(context.vault, 1)
         .map_err(RegistryBackupError::InsufficientSpace)?;
 
+    struct StagingCleanupGuard<'a> {
+        path: &'a Path,
+        active: bool,
+    }
+
+    impl Drop for StagingCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if self.active && self.path.exists() {
+                let _ = fs::remove_dir_all(self.path);
+            }
+        }
+    }
+
     let staging = context
         .vault
         .join(format!(".registry-hive-staging-{backup_id}"));
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
     }
+    let mut staging_guard = StagingCleanupGuard {
+        path: &staging,
+        active: true,
+    };
     let staging_hives = staging.join("hives");
     fs::create_dir_all(&staging_hives)?;
 
     let mut artifacts = Vec::with_capacity(normalized_targets.len());
-    let mut total_bytes = 0u64;
     for target in &normalized_targets {
         let relative_file = format!("hives/{}.hiv", target.hive_name.to_ascii_lowercase());
         let destination = staging.join(&relative_file);
@@ -891,7 +907,6 @@ pub fn backup_registry_hives(
         let bytes = fs::read(&destination)?;
         validate_hive_payload_format(exported.format, &bytes)?;
         let size_bytes = bytes.len() as u64;
-        total_bytes = total_bytes.saturating_add(size_bytes);
         artifacts.push(RegistryHiveArtifact {
             hive_name: target.hive_name.clone(),
             source_key_path: target.source_key_path.clone(),
@@ -915,14 +930,10 @@ pub fn backup_registry_hives(
         created_epoch_seconds: context.now_epoch_seconds,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
-    let required_bytes = total_bytes.saturating_add(manifest_json.len() as u64);
-    if let Err(error) = context
+    context
         .disk_space_probe
-        .ensure_free_space(context.vault, required_bytes)
-    {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(RegistryBackupError::InsufficientSpace(error));
-    }
+        .ensure_free_space(context.vault, manifest_json.len() as u64)
+        .map_err(RegistryBackupError::InsufficientSpace)?;
 
     fs::write(staging.join("manifest.json"), manifest_json)?;
     verify_registry_hive_backup_at(&staging)?;
@@ -930,6 +941,7 @@ pub fn backup_registry_hives(
         fs::create_dir_all(parent)?;
     }
     fs::rename(&staging, &root)?;
+    staging_guard.active = false;
     Ok(manifest)
 }
 
