@@ -292,13 +292,16 @@ Server 2022 x64 proved: two 5 MiB capped passes completed one journaled typed
 NDJSON events plus one result; Ctrl-Break after `pass_started` exited 6, stopped
 after 411,041,792 bytes, removed every fill file, journaled the item
 `interrupted` and operation `cancelled` rather than completed; and the live
-negative-control file hash remained unchanged. Disposable media and mount
+negative-control file hash remained unchanged. A separate disposable fixed
+512 MiB NTFS run reached the real full-volume margin rather than the test cap:
+it wrote 514,498,560 bytes, stopped with `margin-reached`, completed the
+journaled operation, and left no fill workspace. Disposable media and mount
 state were removed after validation.
 
 Remaining WC-65 boundaries: physical removable media, SSD/TRIM,
-shadow-copy/snapshot interaction, true full-volume margin behavior, hard power
-loss, and cancellation inside a single very large chunk/write syscall remain
-unvalidated; overwriting unallocated space is not an absolute erasure claim.
+shadow-copy/snapshot interaction, hard power loss, and cancellation inside a
+single very large chunk/write syscall remain unvalidated; overwriting
+unallocated space is not an absolute erasure claim.
 
 ## Trace library management
 
