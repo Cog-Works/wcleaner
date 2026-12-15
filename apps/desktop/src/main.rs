@@ -2065,6 +2065,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         println!("SMOKE inventory-list node missing");
                     }
+
+                    // Validation hook: with WCDESKTOP_DUMP_TREE set, print every
+                    // semantic label in the tree so harnesses can assert rendered
+                    // localized content rather than compile-time wiring alone.
+                    if std::env::var_os("WCDESKTOP_DUMP_TREE").is_some() {
+                        let scene = scene.borrow();
+                        let semantics = semantics.borrow();
+                        let mut labels = Vec::new();
+                        let mut stack = vec![scene.root()];
+                        while let Some(id) = stack.pop() {
+                            if let Some(node) = semantics.get(id) {
+                                if !node.label.is_empty() {
+                                    labels.push(node.label.clone());
+                                }
+                            }
+                            stack.extend(scene.children(id).iter().copied());
+                        }
+                        labels.sort();
+                        labels.dedup();
+                        println!("SMOKE tree_labels {}", labels.join(" | "));
+                    }
                 });
 
                 let window = cx.window.clone();
