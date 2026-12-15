@@ -501,10 +501,12 @@ impl Approval {
 pub struct PrivilegedSessionHello {
     pub protocol_version: u32,
     pub operation_id: OperationId,
+    pub plan_fingerprint: String,
+    pub requesting_user_sid: String,
     pub session_secret: String,
 }
 
-pub const PRIVILEGED_IPC_PROTOCOL_VERSION: u32 = 1;
+pub const PRIVILEGED_IPC_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PrivilegedOperation {

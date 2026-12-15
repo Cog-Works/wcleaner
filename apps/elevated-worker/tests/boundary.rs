@@ -1,4 +1,9 @@
+#![cfg(windows)]
+
 use std::io::Write;
+
+#[path = "support/ipc.rs"]
+mod ipc;
 use std::process::{Command, Stdio};
 use wcleaner_core::{
     AccountScope, Approval, CleanupTarget, Module, OperationPlan, PrivilegedOperation,
@@ -14,8 +19,8 @@ fn valid_request(path: &std::path::Path) -> PrivilegedRequest {
         targets: vec![CleanupTarget::File {
             path: path.display().to_string(),
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     PrivilegedRequest {
         approval: Approval {
@@ -23,13 +28,13 @@ fn valid_request(path: &std::path::Path) -> PrivilegedRequest {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::DeleteApprovedTargets {
             operation_id: plan.id.clone(),
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     }
 }
@@ -44,8 +49,8 @@ fn windows_tool_request(
         account_scope: AccountScope::Machine,
         scan_intensity: None,
         targets: vec![CleanupTarget::WindowsToolLaunch { spec: target_spec }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     PrivilegedRequest {
         approval: Approval {
@@ -53,14 +58,14 @@ fn windows_tool_request(
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::LaunchWindowsTool {
             operation_id: plan.id.clone(),
             spec: operation_spec,
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     }
 }
@@ -75,8 +80,8 @@ fn missing_registry_request() -> PrivilegedRequest {
             path: r"HKCU\Software\WCleanerMissingFixtureForIdempotence".into(),
             view: RegistryView::X64,
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     PrivilegedRequest {
         approval: Approval {
@@ -84,13 +89,13 @@ fn missing_registry_request() -> PrivilegedRequest {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::DeleteApprovedTargets {
             operation_id: plan.id.clone(),
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     }
 }
@@ -104,20 +109,7 @@ fn synthetic_target() -> (tempfile::TempDir, std::path::PathBuf, std::path::Path
 }
 
 fn worker_output(input: &str, vault: &std::path::Path) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"))
-        .env("WCLEANER_BACKUP_VAULT", vault)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    String::from_utf8(output.stdout).unwrap()
+    ipc::worker_output(input, vault, &[])
 }
 
 #[test]
@@ -131,14 +123,34 @@ fn worker_rejects_shell_command_shapes() {
 }
 
 #[test]
-fn worker_requires_authenticated_ipc_for_a_valid_windows_tool_plan() {
-    let temp = tempfile::tempdir().unwrap();
-    let spec = wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool("check-disk");
-    let request = windows_tool_request(spec.clone(), spec);
-    let input = serde_json::to_string(&request).unwrap() + "\n";
-    let output = worker_output(&input, &temp.path().join("vault"));
-    assert!(output.contains(r#""status":"rejected""#), "{output}");
-    assert!(output.contains("authenticated IPC"), "{output}");
+fn worker_rejects_unauthenticated_stdio_for_typed_operations() {
+    let (_temp, target, vault) = synthetic_target();
+    let input = serde_json::to_string(&valid_request(&target)).unwrap() + "\n";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"))
+        .env("WCLEANER_BACKUP_VAULT", &vault)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "unauthenticated stdio worker unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--ipc"),
+        "worker did not require authenticated IPC: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        target.exists(),
+        "unauthenticated worker input must not mutate the target"
+    );
 }
 
 #[test]
@@ -212,14 +224,59 @@ fn worker_rejects_unelevated_catalog_tools_in_typed_elevated_operation() {
 #[test]
 fn worker_rejects_wrong_user_requests() {
     let (_temp, target, vault) = synthetic_target();
+    let request = valid_request(&target);
+    let mut wrong_user = request.clone();
+    wrong_user.executing_user_sid = "S-1-5-21-1000000001-1000000002-1000000003-9999".into();
+
+    let secret_path = vault
+        .parent()
+        .expect("synthetic vault must have a parent")
+        .join("wrong-user-session.secret");
+    let secret = "correct-secret-012345678901234567890123456789";
+    let _worker = ipc::WorkerProcess::spawn(&secret_path, secret, &vault, &[]);
+    let port = ipc::wait_for_port(&secret_path);
+    let (mut stream, mut reader, hello_line) = ipc::connect_authenticated(
+        port,
+        secret,
+        &request.plan.id,
+        &request.plan.fingerprint(),
+        &ipc::current_user_sid(),
+    );
+    assert!(hello_line.contains("ready"), "{hello_line}");
+    stream
+        .write_all((serde_json::to_string(&wrong_user).unwrap() + "\n").as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    let mut output = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut output).unwrap();
+
+    assert!(output.contains(r#""status":"rejected""#), "{output}");
+    assert!(
+        output.contains("outside this authenticated session") || output.contains("WrongUser"),
+        "wrong-user request was not explicitly rejected: {output}"
+    );
+    assert!(
+        target.exists(),
+        "rejected request must not mutate the target"
+    );
+}
+
+#[test]
+fn worker_rejects_expired_approval_using_worker_clock() {
+    let (_temp, target, vault) = synthetic_target();
     let mut request = valid_request(&target);
-    request.executing_user_sid = "S-1-5-other-user".into();
+    request.approval.expires_epoch_seconds = 1;
+    request.now_epoch_seconds = 0;
     let input = serde_json::to_string(&request).unwrap() + "\n";
     let output = worker_output(&input, &vault);
     assert!(output.contains(r#""status":"rejected""#), "{output}");
     assert!(
+        output.contains("execution-time validation") && output.contains("Expired"),
+        "expired approval was not rejected by the worker clock: {output}"
+    );
+    assert!(
         target.exists(),
-        "rejected request must not mutate the target"
+        "expired approval must not mutate the target"
     );
 }
 
@@ -249,8 +306,8 @@ fn worker_rejects_process_close_when_pid_identity_differs() {
             executable_path: "fixture.exe".into(),
             creation_filetime: 99,
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -258,7 +315,7 @@ fn worker_rejects_process_close_when_pid_identity_differs() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::TerminateProcess {
             operation_id: plan.id.clone(),
@@ -267,7 +324,7 @@ fn worker_rejects_process_close_when_pid_identity_differs() {
             expected_creation_filetime: 99,
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
@@ -311,66 +368,41 @@ fn worker_treats_already_absent_individual_registry_key_as_noop() {
     assert!(output.contains("already_absent"), "{output}");
 }
 
-fn wait_for_port(secret_path: &std::path::Path) -> u16 {
-    for _ in 0..80 {
-        if let Ok(contents) = std::fs::read_to_string(secret_path)
-            && let Some(port) = contents.lines().nth(1).and_then(|line| line.parse().ok())
-        {
-            return port;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    panic!("worker did not publish an IPC port");
-}
-
-fn spawn_ipc_worker(
-    secret_path: &std::path::Path,
-    secret: &str,
-    vault: &std::path::Path,
-) -> std::process::Child {
-    std::fs::write(secret_path, format!("{secret}\n")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"))
-        .env("WCLEANER_BACKUP_VAULT", vault)
-        .args(["--ipc", &secret_path.to_string_lossy()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
-}
-
-fn connect_authenticated(
-    port: u16,
-    secret: &str,
-    operation_id: &str,
-) -> (std::net::TcpStream, std::io::BufReader<std::net::TcpStream>) {
-    let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-    let hello = wcleaner_core::PrivilegedSessionHello {
-        protocol_version: wcleaner_core::PRIVILEGED_IPC_PROTOCOL_VERSION,
-        operation_id: operation_id.into(),
-        session_secret: secret.into(),
-    };
-    stream
-        .write_all((serde_json::to_string(&hello).unwrap() + "\n").as_bytes())
-        .unwrap();
-    stream.flush().unwrap();
-    let reader = std::io::BufReader::new(stream.try_clone().unwrap());
-    (stream, reader)
-}
-
 #[test]
 fn ipc_rejects_wrong_session_secret() {
     let temp = tempfile::tempdir().unwrap();
     let secret_path = temp.path().join("session.secret");
     let secret = "correct-secret-012345678901234567890123456789";
-    let mut child = spawn_ipc_worker(&secret_path, secret, &temp.path().join("vault"));
-    let port = wait_for_port(&secret_path);
-    let (mut stream, mut reader) = connect_authenticated(port, "wrong-secret", "op-1");
-    let mut line = String::new();
-    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    let _worker = ipc::WorkerProcess::spawn(&secret_path, secret, &temp.path().join("vault"), &[]);
+    let port = ipc::wait_for_port(&secret_path);
+    let fingerprint = "0".repeat(64);
+    let (_stream, _reader, line) = ipc::connect_authenticated(
+        port,
+        "wrong-secret",
+        "op-1",
+        &fingerprint,
+        &ipc::current_user_sid(),
+    );
     assert!(line.contains("rejected"), "{line}");
-    stream.flush().unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
+}
+
+#[test]
+fn ipc_rejects_a_wrong_user_session_hello() {
+    let temp = tempfile::tempdir().unwrap();
+    let secret_path = temp.path().join("session.secret");
+    let secret = "correct-secret-012345678901234567890123456789";
+    let _worker = ipc::WorkerProcess::spawn(&secret_path, secret, &temp.path().join("vault"), &[]);
+    let port = ipc::wait_for_port(&secret_path);
+    let fingerprint = "0".repeat(64);
+    let (_stream, _reader, line) = ipc::connect_authenticated(
+        port,
+        secret,
+        "op-1",
+        &fingerprint,
+        "S-1-5-21-1000000001-1000000002-1000000003-9999",
+    );
+    assert!(line.contains("rejected"), "{line}");
+    assert!(line.contains("authentication failed"), "{line}");
 }
 
 #[test]
@@ -378,21 +410,25 @@ fn ipc_authenticates_and_binds_one_operation() {
     let temp = tempfile::tempdir().unwrap();
     let target = temp.path().join("fixture.txt");
     std::fs::write(&target, "fixture").unwrap();
+    let request = valid_request(&target);
     let secret_path = temp.path().join("session.secret");
     let secret = "correct-secret-012345678901234567890123456789";
-    let mut child = spawn_ipc_worker(&secret_path, secret, &temp.path().join("vault"));
-    let port = wait_for_port(&secret_path);
-    let (mut stream, mut reader) = connect_authenticated(port, secret, "op-1");
-    let mut line = String::new();
-    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-    assert!(line.contains("ready"), "{line}");
+    let _worker = ipc::WorkerProcess::spawn(&secret_path, secret, &temp.path().join("vault"), &[]);
+    let port = ipc::wait_for_port(&secret_path);
+    let (mut stream, mut reader, hello_line) = ipc::connect_authenticated(
+        port,
+        secret,
+        &request.plan.id,
+        &request.plan.fingerprint(),
+        &ipc::current_user_sid(),
+    );
+    assert!(hello_line.contains("ready"), "{hello_line}");
 
-    let request = valid_request(&target);
     stream
         .write_all((serde_json::to_string(&request).unwrap() + "\n").as_bytes())
         .unwrap();
     stream.flush().unwrap();
-    line.clear();
+    let mut line = String::new();
     std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
     assert!(line.contains("completed"), "{line}");
     assert!(
@@ -414,11 +450,44 @@ fn ipc_authenticates_and_binds_one_operation() {
         line.contains("outside this authenticated session"),
         "{line}"
     );
+}
 
-    drop(reader);
-    drop(stream);
-    let _ = child.kill();
-    let _ = child.wait();
+#[test]
+fn ipc_rejects_a_rebound_plan_even_with_a_recomputed_approval() {
+    let temp = tempfile::tempdir().unwrap();
+    let approved_target = temp.path().join("approved.txt");
+    let replacement_target = temp.path().join("replacement.txt");
+    std::fs::write(&approved_target, "approved").unwrap();
+    std::fs::write(&replacement_target, "replacement").unwrap();
+    let original = valid_request(&approved_target);
+    let mut rebound = valid_request(&replacement_target);
+    rebound.approval.plan_fingerprint = rebound.plan.fingerprint();
+
+    let secret_path = temp.path().join("session.secret");
+    let secret = "correct-secret-012345678901234567890123456789";
+    let _worker = ipc::WorkerProcess::spawn(&secret_path, secret, &temp.path().join("vault"), &[]);
+    let port = ipc::wait_for_port(&secret_path);
+    let (mut stream, mut reader, hello_line) = ipc::connect_authenticated(
+        port,
+        secret,
+        &original.plan.id,
+        &original.plan.fingerprint(),
+        &ipc::current_user_sid(),
+    );
+    assert!(hello_line.contains("ready"), "{hello_line}");
+
+    stream
+        .write_all((serde_json::to_string(&rebound).unwrap() + "\n").as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    assert!(
+        line.contains("outside this authenticated session"),
+        "{line}"
+    );
+    assert_eq!(std::fs::read(&approved_target).unwrap(), b"approved");
+    assert_eq!(std::fs::read(&replacement_target).unwrap(), b"replacement");
 }
 
 #[test]
@@ -437,8 +506,8 @@ fn worker_wires_typed_startup_state_operation_without_mutating_missing_entry() {
             registry_view: RegistryView::X64,
             enabled: false,
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -446,7 +515,7 @@ fn worker_wires_typed_startup_state_operation_without_mutating_missing_entry() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::SetStartupEntryEnabled {
             operation_id: plan.id.clone(),
@@ -458,7 +527,7 @@ fn worker_wires_typed_startup_state_operation_without_mutating_missing_entry() {
             enabled: false,
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
@@ -486,8 +555,8 @@ fn worker_wires_typed_startup_removal_without_mutating_missing_entry() {
             registry_view: RegistryView::X64,
             expected_enabled: true,
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -495,7 +564,7 @@ fn worker_wires_typed_startup_removal_without_mutating_missing_entry() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::RemoveStartupEntry {
             operation_id: plan.id.clone(),
@@ -507,7 +576,7 @@ fn worker_wires_typed_startup_removal_without_mutating_missing_entry() {
             expected_enabled: true,
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
@@ -534,8 +603,8 @@ fn worker_wires_typed_startup_folder_removal_without_mutating_missing_entry() {
             source: r"startup-folder:C:\FixtureStartup".into(),
             expected_enabled: true,
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -543,7 +612,7 @@ fn worker_wires_typed_startup_folder_removal_without_mutating_missing_entry() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::RemoveStartupFolderEntry {
             operation_id: plan.id.clone(),
@@ -554,7 +623,7 @@ fn worker_wires_typed_startup_folder_removal_without_mutating_missing_entry() {
             expected_enabled: true,
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
@@ -581,8 +650,8 @@ fn worker_rejects_startup_addition_outside_run_keys_before_mutation() {
             source: source.into(),
             registry_view: RegistryView::X64,
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -590,7 +659,7 @@ fn worker_rejects_startup_addition_outside_run_keys_before_mutation() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::AddStartupEntry {
             operation_id: plan.id.clone(),
@@ -600,7 +669,7 @@ fn worker_rejects_startup_addition_outside_run_keys_before_mutation() {
             registry_view: RegistryView::X64,
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
@@ -621,8 +690,8 @@ fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
             stable_id: "definitely-missing-msi-product".into(),
             expected_identity_sha256: "missing-identity".into(),
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -630,14 +699,14 @@ fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::RunForcedMsiUninstaller {
             operation_id: plan.id.clone(),
             stable_id: "definitely-missing-msi-product".into(),
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
@@ -664,8 +733,8 @@ fn worker_rejects_browser_cleanup_for_missing_profile_before_mutation() {
             category: "cache".into(),
             expected_paths: Vec::new(),
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -673,7 +742,7 @@ fn worker_rejects_browser_cleanup_for_missing_profile_before_mutation() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::CleanBrowserProfileCategory {
             operation_id: plan.id.clone(),
@@ -684,7 +753,7 @@ fn worker_rejects_browser_cleanup_for_missing_profile_before_mutation() {
             expected_paths: Vec::new(),
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
@@ -710,8 +779,8 @@ fn worker_rejects_secure_erasure_of_windows_paths_before_mutation() {
             allow_user_data: false,
             expected_fingerprint: "fingerprint".into(),
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -719,7 +788,7 @@ fn worker_rejects_secure_erasure_of_windows_paths_before_mutation() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::SecurelyDeletePath {
             operation_id: plan.id.clone(),
@@ -729,7 +798,7 @@ fn worker_rejects_secure_erasure_of_windows_paths_before_mutation() {
             expected_fingerprint: "fingerprint".into(),
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
@@ -754,8 +823,8 @@ fn worker_rejects_file_target_type_changes_before_batch_mutation() {
         targets: vec![CleanupTarget::Directory {
             path: target.display().to_string(),
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -763,13 +832,13 @@ fn worker_rejects_file_target_type_changes_before_batch_mutation() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::DeleteApprovedTargets {
             operation_id: plan.id.clone(),
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";
@@ -797,8 +866,8 @@ fn worker_rejects_secure_erasure_when_target_content_changes() {
             allow_user_data: false,
             expected_fingerprint: preview.fingerprint.clone(),
         }],
-        requested_by_sid: "S-1-5-user".into(),
-        created_epoch_seconds: 10,
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
     };
     let request = PrivilegedRequest {
         approval: Approval {
@@ -806,7 +875,7 @@ fn worker_rejects_secure_erasure_when_target_content_changes() {
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: 100,
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
         },
         operation: PrivilegedOperation::SecurelyDeletePath {
             operation_id: plan.id.clone(),
@@ -816,7 +885,7 @@ fn worker_rejects_secure_erasure_when_target_content_changes() {
             expected_fingerprint: preview.fingerprint,
         },
         executing_user_sid: plan.requested_by_sid.clone(),
-        now_epoch_seconds: 20,
+        now_epoch_seconds: ipc::now_epoch_seconds(),
         plan,
     };
     let input = serde_json::to_string(&request).unwrap() + "\n";

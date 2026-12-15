@@ -5036,78 +5036,95 @@ impl Drop for ElevatedIpcSession {
 }
 
 pub fn launch_authenticated_worker_session(
-    operation_id: &str,
+    plan: &wcleaner_core::OperationPlan,
 ) -> Result<ElevatedIpcSession, ElevatedIpcError> {
     use std::io::{BufRead, Write};
 
-    if operation_id.is_empty() {
+    if plan.id.is_empty() {
         return Err(ElevatedIpcError::Rejected(
             "operation id must not be empty".into(),
         ));
     }
+    let requesting_user_sid = current_user_sid().ok_or_else(|| {
+        ElevatedIpcError::Rejected("current user SID unavailable before worker launch".into())
+    })?;
+    if requesting_user_sid != plan.requested_by_sid {
+        return Err(ElevatedIpcError::Rejected(
+            "operation requester does not match the current user; worker launch refused".into(),
+        ));
+    }
+    let plan_fingerprint = plan.fingerprint();
     let secret = ipc_random_hex(32)?;
     let unique = ipc_random_hex(8)?;
     let secret_path = std::env::temp_dir().join(format!("wcleaner-ipc-{unique}.secret"));
     std::fs::write(&secret_path, format!("{secret}\n"))
         .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-    let worker = launch_bundled_elevated_worker(&secret_path).map_err(ElevatedIpcError::Launch)?;
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let port = loop {
-        if let Ok(contents) = std::fs::read_to_string(&secret_path)
-            && let Some(port) = contents
-                .lines()
-                .nth(1)
-                .and_then(|line| line.parse::<u16>().ok())
-        {
-            break port;
-        }
-        if std::time::Instant::now() >= deadline || !worker.is_running() {
-            let _ = std::fs::remove_file(&secret_path);
-            return Err(ElevatedIpcError::Timeout);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    };
+    let result = (|| {
+        let worker =
+            launch_bundled_elevated_worker(&secret_path).map_err(ElevatedIpcError::Launch)?;
 
-    let mut writer = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
-        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-    let reader_stream = writer
-        .try_clone()
-        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-    let mut reader = std::io::BufReader::new(reader_stream);
-    let hello = wcleaner_core::PrivilegedSessionHello {
-        protocol_version: wcleaner_core::PRIVILEGED_IPC_PROTOCOL_VERSION,
-        operation_id: operation_id.into(),
-        session_secret: secret,
-    };
-    let hello =
-        serde_json::to_string(&hello).map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-    writeln!(writer, "{hello}").map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-    writer
-        .flush()
-        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-    let mut response = String::new();
-    reader
-        .read_line(&mut response)
-        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-    let response_json: serde_json::Value =
-        serde_json::from_str(&response).map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-    if response_json.get("status").and_then(|value| value.as_str()) != Some("ready") {
-        let detail = response_json
-            .get("detail")
-            .and_then(|value| value.as_str())
-            .unwrap_or("worker rejected IPC session")
-            .to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let port = loop {
+            if let Ok(contents) = std::fs::read_to_string(&secret_path)
+                && let Some(port) = contents
+                    .lines()
+                    .nth(1)
+                    .and_then(|line| line.parse::<u16>().ok())
+            {
+                break port;
+            }
+            if std::time::Instant::now() >= deadline || !worker.is_running() {
+                return Err(ElevatedIpcError::Timeout);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+
+        let mut writer = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        let reader_stream = writer
+            .try_clone()
+            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        let mut reader = std::io::BufReader::new(reader_stream);
+        let hello = wcleaner_core::PrivilegedSessionHello {
+            protocol_version: wcleaner_core::PRIVILEGED_IPC_PROTOCOL_VERSION,
+            operation_id: plan.id.clone(),
+            plan_fingerprint,
+            requesting_user_sid,
+            session_secret: secret,
+        };
+        let hello = serde_json::to_string(&hello)
+            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        writeln!(writer, "{hello}").map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        writer
+            .flush()
+            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        let mut response = String::new();
+        reader
+            .read_line(&mut response)
+            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        let response_json: serde_json::Value = serde_json::from_str(&response)
+            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        if response_json.get("status").and_then(|value| value.as_str()) != Some("ready") {
+            let detail = response_json
+                .get("detail")
+                .and_then(|value| value.as_str())
+                .unwrap_or("worker rejected IPC session")
+                .to_string();
+            return Err(ElevatedIpcError::Rejected(detail));
+        }
+        Ok(ElevatedIpcSession {
+            reader,
+            writer,
+            secret_path: secret_path.clone(),
+            operation_id: plan.id.clone(),
+            worker,
+        })
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&secret_path);
-        return Err(ElevatedIpcError::Rejected(detail));
     }
-    Ok(ElevatedIpcSession {
-        reader,
-        writer,
-        secret_path,
-        operation_id: operation_id.into(),
-        worker,
-    })
+    result
 }
 
 fn ipc_random_hex(byte_count: usize) -> Result<String, ElevatedIpcError> {

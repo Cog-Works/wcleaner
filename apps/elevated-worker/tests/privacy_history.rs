@@ -120,7 +120,8 @@ fn operation_plan(
         account_scope: AccountScope::CurrentUser,
         scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
         targets,
-        requested_by_sid: "S-1-5-wcleaner-synthetic-user".into(),
+        requested_by_sid: wcleaner_windows::current_user_sid()
+            .expect("privacy-history tests require the current Windows user SID"),
         created_epoch_seconds: now,
     };
     let approval = Approval {
@@ -186,6 +187,8 @@ impl EngineWorkerSession {
         let hello = wcleaner_core::PrivilegedSessionHello {
             protocol_version: wcleaner_core::PRIVILEGED_IPC_PROTOCOL_VERSION,
             operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            requesting_user_sid: plan.requested_by_sid.clone(),
             session_secret: secret,
         };
         writer
@@ -461,8 +464,18 @@ fn engine_marks_locked_temp_file_failed_without_forcing_or_reporting_success() {
     std::fs::write(&deletable, "temporary cache").unwrap();
     let locked = category.join("zz-locked-worker.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_wcleaner-elevated-worker"), &locked).unwrap();
+    let ipc_secret = temp.path().join("locked-worker-ipc.secret");
+    std::fs::write(
+        &ipc_secret,
+        "locked-worker-test-secret-012345678901234567890\n",
+    )
+    .unwrap();
     let mut locked_child = Command::new(&locked)
-        .stdin(Stdio::piped())
+        .env(
+            "WCLEANER_BACKUP_VAULT",
+            temp.path().join("locked-worker-vault"),
+        )
+        .args(["--ipc", &ipc_secret.to_string_lossy()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

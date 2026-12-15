@@ -7327,7 +7327,7 @@ fn execute_worker_monitored_capture(
         executing_user_sid: plan.requested_by_sid.clone(),
         now_epoch_seconds: now,
     };
-    let mut session = wcleaner_windows::launch_authenticated_worker_session(&plan.id)
+    let mut session = wcleaner_windows::launch_authenticated_worker_session(&plan)
         .map_err(elevated_connect_failure)?;
     let response = session
         .send_request(&request)
