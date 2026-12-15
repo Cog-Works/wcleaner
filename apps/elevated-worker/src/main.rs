@@ -773,6 +773,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     CleanupTarget::ProcessTermination { .. } => {
                         Err("process termination requires the typed termination operation".into())
                     }
+                    CleanupTarget::StoreAppPackageSkipped { .. } => {
+                        Err("skipped packages cannot be executed".into())
+                    }
                     CleanupTarget::StoreAppPackage { .. } => {
                         Err("store app packages require the typed removal operation".into())
                     }

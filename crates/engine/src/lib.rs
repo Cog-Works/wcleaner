@@ -686,6 +686,9 @@ fn privileged_delete_operation_for_target(
             expected_identity_sha256: expected_identity_sha256.clone(),
             all_users: store_app_all_users,
         }),
+        CleanupTarget::StoreAppPackageSkipped { .. } => {
+            Err("skipped packages cannot be executed".into())
+        }
         CleanupTarget::StoreAppPackageReset {
             package_full_name,
             expected_identity_sha256,
@@ -797,6 +800,30 @@ pub fn execute_plan(
         .map_err(EngineError::Approval)?;
     store.record_operation(plan, OperationState::Running, now_epoch_seconds)?;
 
+    run_plan_items(store, plan, executor, should_cancel, now_epoch_seconds, &[])
+}
+
+fn is_app_removal_batch(plan: &OperationPlan) -> bool {
+    plan.module == wcleaner_core::Module::WindowsApps
+        && plan.targets.len() > 1
+        && plan.targets.iter().all(|target| {
+            matches!(
+                target,
+                CleanupTarget::StoreAppPackage { .. }
+                    | CleanupTarget::StoreAppPackageSkipped { .. }
+            )
+        })
+}
+
+fn run_plan_items(
+    store: &mut Store,
+    plan: &OperationPlan,
+    executor: &mut dyn ItemExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+    previous: &[wcleaner_storage::OperationItemRecord],
+) -> Result<ExecutionReport, EngineError> {
+    let app_batch = is_app_removal_batch(plan);
     let mut report = ExecutionReport {
         operation_id: plan.id.clone(),
         completed_items: 0,
@@ -805,7 +832,24 @@ pub fn execute_plan(
         pending_restart: false,
     };
 
+    // On app queue recovery, preserve terminal outcomes even if the process
+    // stopped before the aggregate operation state was committed.
+    let mut terminal = std::collections::BTreeSet::new();
+    let mut skipped_items = 0;
+    for item in previous {
+        match item.state.as_str() {
+            "completed" => report.completed_items += 1,
+            "failed" => report.failed_items += 1,
+            "skipped" => skipped_items += 1,
+            _ => continue,
+        }
+        terminal.insert(&item.item_key);
+    }
     for target in &plan.targets {
+        if !terminal.is_empty() && terminal.contains(&wcleaner_storage::operation_item_key(target)?)
+        {
+            continue;
+        }
         if should_cancel() {
             store.update_operation_state(
                 &plan.id,
@@ -817,6 +861,17 @@ pub fn execute_plan(
             return Ok(report);
         }
 
+        if let CleanupTarget::StoreAppPackageSkipped { reason, .. } = target {
+            store.record_item_checkpoint(
+                &plan.id,
+                target,
+                OperationItemState::Skipped,
+                &serde_json::json!({"reason": reason, "stage": "preflight"}),
+                now_epoch_seconds + 1,
+            )?;
+            skipped_items += 1;
+            continue;
+        }
         store.record_item_checkpoint(
             &plan.id,
             target,
@@ -836,29 +891,58 @@ pub fn execute_plan(
                 report.completed_items += 1;
             }
             Err(error) => {
+                let error = executor_error_value(target, &error);
+                let kind = error["store_app_error"]["kind"].as_str();
+                let blocked = app_batch
+                    && matches!(
+                        kind,
+                        Some("store_app_protected_target" | "store_app_dependency_cascade_risk")
+                    );
                 store.record_item_checkpoint(
                     &plan.id,
                     target,
-                    OperationItemState::Failed,
-                    &serde_json::json!({"error": executor_error_value(target, &error)}),
+                    if blocked {
+                        OperationItemState::Skipped
+                    } else {
+                        OperationItemState::Failed
+                    },
+                    &serde_json::json!({"error": error}),
                     now_epoch_seconds + 2,
                 )?;
+                if blocked {
+                    skipped_items += 1;
+                    continue;
+                }
+                report.failed_items += 1;
+                // Only a known per-package deployment failure permits continuing.
+                // Transport, approval and postcondition failures still stop the queue.
+                if app_batch && kind == Some("store_app_deployment_failure") {
+                    continue;
+                }
                 store.update_operation_state(
                     &plan.id,
                     OperationState::Failed,
                     &serde_json::json!({"reason":"target execution failed"}),
                     now_epoch_seconds + 3,
                 )?;
-                report.failed_items += 1;
                 return Ok(report);
             }
         }
     }
 
+    let mut summary = serde_json::json!({"completed_items": report.completed_items});
+    if app_batch {
+        summary["skipped_items"] = skipped_items.into();
+        summary["failed_items"] = report.failed_items.into();
+    }
     store.update_operation_state(
         &plan.id,
-        OperationState::Completed,
-        &serde_json::json!({"completed_items": report.completed_items}),
+        if report.failed_items == 0 {
+            OperationState::Completed
+        } else {
+            OperationState::Failed
+        },
+        &summary,
         now_epoch_seconds + 3,
     )?;
     Ok(report)
@@ -1114,6 +1198,22 @@ pub fn resume_interrupted_operation(
     let operation_items = store.all_operation_items(operation_id)?;
     if state == "pending_restart" {
         validate_pending_restart_booted(&operation_items)?;
+    }
+    if is_app_removal_batch(&plan) {
+        store.update_operation_state(
+            operation_id,
+            OperationState::Running,
+            &serde_json::json!({"reason":"approved restart resume"}),
+            now_epoch_seconds,
+        )?;
+        return run_plan_items(
+            store,
+            &plan,
+            executor,
+            should_cancel,
+            now_epoch_seconds,
+            &operation_items,
+        );
     }
     let completed_keys = operation_items
         .into_iter()

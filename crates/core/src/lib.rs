@@ -342,6 +342,12 @@ pub enum CleanupTarget {
         package_full_name: String,
         expected_identity_sha256: String,
     },
+    /// Review-only batch entry. Never grants removal or dependency cascade consent.
+    StoreAppPackageSkipped {
+        package_full_name: String,
+        expected_identity_sha256: String,
+        reason: String,
+    },
     StoreAppPackageReset {
         package_full_name: String,
         expected_identity_sha256: String,
