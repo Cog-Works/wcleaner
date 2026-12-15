@@ -4778,6 +4778,26 @@ fn windows_apps_list(
         .children_vec(rows)
 }
 
+/// Localize a journaled operation/item state when it is a known terminal or
+/// progress state; unknown future states pass through unchanged rather than
+/// being hidden.
+fn localized_state(language: &str, state: &str) -> String {
+    let key = match state {
+        "completed" => Some("history.state-completed"),
+        "failed" => Some("history.state-failed"),
+        "cancelled" => Some("history.state-cancelled"),
+        "running" => Some("history.state-running"),
+        "interrupted" => Some("history.state-interrupted"),
+        "pending" => Some("history.state-pending"),
+        "skipped" => Some("history.state-skipped"),
+        _ => None,
+    };
+    match key {
+        Some(key) => tr(language, key),
+        None => state.to_string(),
+    }
+}
+
 fn operation_history_list(
     entries: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
 
@@ -4806,7 +4826,7 @@ fn operation_history_list(
             }
             let state_summary = state_counts
                 .iter()
-                .map(|(state, count)| format!("{state}: {count}"))
+                .map(|(state, count)| format!("{}: {count}", localized_state(language, state)))
                 .collect::<Vec<_>>()
                 .join(" · ");
             let item_preview = entry
@@ -4817,7 +4837,7 @@ fn operation_history_list(
                     format!(
                         "{} [{}]",
                         &item.item_key[..item.item_key.len().min(12)],
-                        item.state
+                        localized_state(language, &item.state)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -4858,7 +4878,11 @@ fn operation_history_list(
                                 .text_size(scaled_font(11.)),
                         ),
                 )
-                .child(text(entry.state).w(120.).text_size(scaled_font(12.)))
+                .child(
+                    text(localized_state(language, &entry.state))
+                        .w(120.)
+                        .text_size(scaled_font(12.)),
+                )
                 .child(
                     text(format!(
                         "{} {}",
