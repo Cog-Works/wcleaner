@@ -48,6 +48,7 @@ pub fn captured_change_records_with_exclusions(
             exclusions: exclusions.clone(),
             process_scope: None,
             volume_device_map: None,
+            include_processes_with_images_under_scope_root: false,
         },
     )
     .records
@@ -128,6 +129,16 @@ pub fn captured_change_records_with_options(
     };
     let (resolution, root_instance_index, observed_root_instances) =
         process_instances.root_instance_resolution(process_scope.root_process_id);
+    let scoped_file_root_identity = if options.include_processes_with_images_under_scope_root {
+        scope.file_root.as_ref().map(|root| {
+            normalize_path_identity_with_volume_map(
+                &canonicalize_path_for_identity(root).display().to_string(),
+                &volume_map,
+            )
+        })
+    } else {
+        None
+    };
     let before_process_scope = records.len();
     let records = match root_instance_index {
         Some(root_instance_index) => records
@@ -137,7 +148,15 @@ pub fn captured_change_records_with_options(
                     &record.attribution,
                     root_instance_index,
                     process_scope.include_descendants,
-                )
+                ) || scoped_file_root_identity
+                    .as_deref()
+                    .is_some_and(|file_root_identity| {
+                        process_instances.attributed_image_is_within_root(
+                            &record.attribution,
+                            file_root_identity,
+                            &volume_map,
+                        )
+                    })
             })
             .collect(),
         None => Vec::new(),
@@ -1965,6 +1984,99 @@ mod tests {
             },
         );
         assert_eq!(records.len(), 1);
+    }
+
+    #[test]
+    fn post_install_scope_can_include_processes_by_image_root_without_opening_the_tree() {
+        let events = vec![
+            detailed_process_start(
+                42,
+                9,
+                7,
+                1,
+                r"C:\Fixture\installer.exe",
+                "2026-12-13T20:30:20.1+00:00",
+            ),
+            detailed_process_start(
+                50,
+                20,
+                7,
+                1,
+                r"C:\Apps\app.exe",
+                "2026-12-13T20:30:21.1+00:00",
+            ),
+            detailed_process_start(
+                51,
+                21,
+                7,
+                1,
+                r"C:\Windows\System32\cmd.exe",
+                "2026-12-13T20:30:22.1+00:00",
+            ),
+            scoped_file_event(42, "2026-12-13T20:30:23Z", r"C:\Apps\installed.txt"),
+            scoped_file_event(50, "2026-12-13T20:30:24Z", r"C:\Apps\first-run.txt"),
+            scoped_file_event(51, "2026-12-13T20:30:25Z", r"C:\Apps\system-write.txt"),
+        ];
+        let conversion = captured_change_records_with_options(
+            &events,
+            &CaptureRecordScope {
+                file_root: Some(std::path::PathBuf::from(r"C:\Apps")),
+                registry_root: None,
+            },
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: true,
+                }),
+                include_processes_with_images_under_scope_root: true,
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert_eq!(
+            scoped_file_paths(&conversion),
+            vec![r"c:\apps\installed.txt", r"c:\apps\first-run.txt"]
+        );
+        assert_eq!(conversion.process_scope_excluded_records, 1);
+    }
+
+    #[test]
+    fn post_install_image_scope_removes_first_run_records_when_disabled() {
+        let events = vec![
+            detailed_process_start(
+                42,
+                9,
+                7,
+                1,
+                r"C:\Fixture\installer.exe",
+                "2026-12-13T20:30:20.1+00:00",
+            ),
+            detailed_process_start(
+                50,
+                20,
+                7,
+                1,
+                r"C:\Apps\app.exe",
+                "2026-12-13T20:30:21.1+00:00",
+            ),
+            scoped_file_event(50, "2026-12-13T20:30:24Z", r"C:\Apps\first-run.txt"),
+        ];
+        let conversion = captured_change_records_with_options(
+            &events,
+            &CaptureRecordScope {
+                file_root: Some(std::path::PathBuf::from(r"C:\Apps")),
+                registry_root: None,
+            },
+            &CaptureRecordConversionOptions {
+                process_scope: Some(CaptureRecordProcessScope {
+                    root_process_id: 42,
+                    include_descendants: true,
+                }),
+                include_processes_with_images_under_scope_root: false,
+                ..CaptureRecordConversionOptions::default()
+            },
+        );
+        assert!(scoped_file_paths(&conversion).is_empty());
+        assert_eq!(conversion.process_scope_excluded_records, 1);
     }
 
     fn detailed_process_start(

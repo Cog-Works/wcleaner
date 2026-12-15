@@ -454,6 +454,12 @@ pub struct CaptureRecordConversionOptions {
     /// converting a `CaptureRecording` should always pass its snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_device_map: Option<BTreeMap<String, String>>,
+    /// Also include processes whose executable image is inside the requested
+    /// file scope. This is deliberately separate from installer ancestry: it
+    /// captures a first post-install application launch without weakening the
+    /// default installer-process-tree boundary.
+    #[serde(default)]
+    pub include_processes_with_images_under_scope_root: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

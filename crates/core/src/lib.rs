@@ -184,6 +184,11 @@ pub struct MonitoredInstallerCaptureSpec {
     pub scope_process_pid: Option<u32>,
     pub scope_to_installer: bool,
     pub include_descendants: bool,
+    /// Wall-clock seconds to keep capture active after installer exit so the
+    /// operator can launch the installed application once. Zero disables the
+    /// continuation window; values above one hour are invalid.
+    #[serde(default)]
+    pub post_install_capture_seconds: u64,
 }
 
 impl MonitoredInstallerCaptureSpec {
@@ -248,6 +253,7 @@ impl MonitoredInstallerCaptureSpec {
                 .exclude_process_name
                 .iter()
                 .all(|value| valid_text(value, 256))
+            && self.post_install_capture_seconds <= 3600
     }
 }
 
@@ -2260,6 +2266,7 @@ mod tests {
             scope_process_pid: None,
             scope_to_installer: true,
             include_descendants: true,
+            post_install_capture_seconds: 0,
         }
     }
 
@@ -2311,6 +2318,15 @@ mod tests {
             validate_privileged_request(&malformed_request),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
+    }
+
+    #[test]
+    fn monitored_capture_rejects_unbounded_post_install_window() {
+        let mut spec = monitored_capture_spec();
+        spec.post_install_capture_seconds = 3601;
+        assert!(!spec.has_valid_shape());
+        spec.post_install_capture_seconds = 3600;
+        assert!(spec.has_valid_shape());
     }
 
     #[test]

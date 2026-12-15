@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::paths::normalize_path_identity;
+use crate::paths::{
+    canonical_file_identity_with_volume_map, normalize_path_identity,
+    relative_path_identity_with_volume_map,
+};
 use crate::time::normalized_capture_system_time;
 use crate::types::{
     CaptureAttribution, CaptureEvent, CaptureInstanceCorrelation, CaptureProcessRootResolution,
@@ -238,6 +241,29 @@ impl ProcessInstanceTable {
                 count,
             ),
         }
+    }
+
+    pub(crate) fn attributed_image_is_within_root(
+        &self,
+        attribution: &CaptureAttribution,
+        file_root_identity: &str,
+        volume_map: &BTreeMap<String, String>,
+    ) -> bool {
+        let Some(index) = self.attributed_instance_index(attribution) else {
+            return false;
+        };
+        self.instances[index]
+            .image_path
+            .as_deref()
+            .map(|image| canonical_file_identity_with_volume_map(image, volume_map))
+            .is_some_and(|image_identity| {
+                relative_path_identity_with_volume_map(
+                    &image_identity,
+                    file_root_identity,
+                    volume_map,
+                )
+                .is_some()
+            })
     }
 
     pub(crate) fn is_in_process_scope(

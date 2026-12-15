@@ -334,6 +334,7 @@ MSI/package launch coverage.
 
 `trace capture-run --log-id <id> --display-name <name>
 [--scope-root <dir> | --broad-capture] [--registry-scope <hive\path>]
+[--artifact-root <dir>] [--post-install-capture-seconds <0..=3600>]
 [--product-id <id>] [--exclude-file-root <dir>]
 [--exclude-registry-root <hive\path>] [--exclude-process-name <name>]
 [--scope-process-pid <pid> | --scope-to-installer]
@@ -384,6 +385,20 @@ Conversion honesty rules:
   system-settings mutations are faithfully captured and can be filtered with
   the existing exclusion flags. External brokers or services outside the
   observed process tree remain unresolved capture-coverage gaps.
+- `--post-install-capture-seconds` keeps capture active for a bounded
+  wall-clock window after installer exit so the operator can launch the
+  installed application once. It requires an explicit `--scope-root` and is
+  rejected with broad capture because first-launch process inclusion needs an
+  install-location boundary. During that window, conversion additionally
+  includes processes whose executable image is inside the scope root; it does
+  not open the trace to unrelated system images merely because they write in
+  the same directory. The window is at most 3600 seconds.
+- `--artifact-root` chooses the capture artifact directory. While a capture is
+  running, `trace pause-capture --artifact-root <dir>` and
+  `trace resume-capture --artifact-root <dir>` write exactly one durable
+  pause/resume request after validating the active/paused session state. The
+  capture owner consumes the request so ETL segment accounting remains exact;
+  a second pending request fails instead of overwriting the first.
 - Installer arguments are trailing positional arguments. Put `--installer`
   last; values after it are passed directly to the installer argv without a
   shell, including hyphen-prefixed installer flags.

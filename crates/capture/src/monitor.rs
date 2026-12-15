@@ -102,6 +102,7 @@ pub struct MonitoredInstallerCaptureRequest {
     pub scope_process_pid: Option<u32>,
     pub scope_to_installer: bool,
     pub include_descendants: bool,
+    pub post_install_capture_seconds: u64,
 }
 
 struct PinnedArtifactDirectory(windows_sys::Win32::Foundation::HANDLE);
@@ -273,14 +274,32 @@ pub fn capture_monitored_installer(
     let mut child = child.map_err(|error| {
         CaptureError::InvalidInput(format!("monitored installer failed to launch: {error}"))
     })?;
-    let installer_exit_code = loop {
+    let mut installer_exit_code = None;
+    let mut installer_exit_time = None::<std::time::Instant>;
+    loop {
         process_capture_control_request(&request.artifact_root, &mut session)?;
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(_) => break None,
+        if installer_exit_code.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    installer_exit_code = Some(status.code());
+                    installer_exit_time = Some(std::time::Instant::now());
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(CaptureError::InvalidInput(format!(
+                        "monitored installer wait failed: {error}"
+                    )));
+                }
+            }
         }
-    };
+        if let Some(exit_time) = installer_exit_time
+            && exit_time.elapsed().as_secs() >= request.post_install_capture_seconds
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let installer_exit_code = installer_exit_code.flatten();
     process_capture_control_request(&request.artifact_root, &mut session)?;
     let recording = session.stop_and_parse()?;
 
@@ -315,6 +334,8 @@ pub fn capture_monitored_installer(
         &CaptureRecordConversionOptions {
             exclusions: request.exclusions.clone(),
             process_scope,
+            include_processes_with_images_under_scope_root: request.post_install_capture_seconds
+                > 0,
             ..recording.record_conversion_options()
         },
     );
@@ -373,6 +394,7 @@ mod tests {
             scope_process_pid: None,
             scope_to_installer: true,
             include_descendants: true,
+            post_install_capture_seconds: 0,
         };
         let error = capture_monitored_installer(&request).unwrap_err();
         assert!(

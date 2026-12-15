@@ -2174,6 +2174,9 @@ enum TraceCommand {
         /// Use an explicit artifact root so pause-capture/resume-capture can target this run.
         #[arg(long)]
         artifact_root: Option<PathBuf>,
+        /// Keep capture active this many seconds after installer exit for a first application launch (maximum 3600).
+        #[arg(long, default_value_t = 0)]
+        post_install_capture_seconds: u64,
         #[arg(long)]
         scope_root: Option<PathBuf>,
         #[arg(long)]
@@ -7649,6 +7652,7 @@ struct TraceCaptureRunOptions {
     log_id: String,
     display_name: String,
     artifact_root_override: Option<PathBuf>,
+    post_install_capture_seconds: u64,
     scope_root: Option<PathBuf>,
     registry_scope: Vec<String>,
     broad_capture: bool,
@@ -7843,6 +7847,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
         log_id,
         display_name,
         artifact_root_override,
+        post_install_capture_seconds,
         scope_root,
         registry_scope,
         broad_capture,
@@ -7891,9 +7896,20 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             "--scope-root is required unless --broad-capture is enabled",
         ));
     }
+    if broad_capture && post_install_capture_seconds > 0 {
+        return Err(target_invalid(
+            "--post-install-capture-seconds requires an explicit --scope-root because first-launch process inclusion needs an install-location boundary",
+        ));
+    }
     if registry_scope.len() > 1 {
         return Err(target_invalid(
             "multiple --registry-scope roots are not yet converted atomically; use --broad-capture for installer-wide monitoring or one explicit root",
+        ));
+    }
+
+    if post_install_capture_seconds > 3600 {
+        return Err(target_invalid(
+            "--post-install-capture-seconds must be at most 3600 seconds",
         ));
     }
 
@@ -7957,6 +7973,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             scope_process_pid,
             scope_to_installer,
             include_descendants: scope_include_descendants,
+            post_install_capture_seconds,
         };
         execute_worker_monitored_capture(spec)?
     } else {
@@ -7973,6 +7990,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             scope_process_pid,
             scope_to_installer,
             include_descendants: scope_include_descendants,
+            post_install_capture_seconds,
         };
         wcleaner_capture::capture_monitored_installer(&capture_request).map_err(|error| {
             blocked_by_state(format!(
@@ -8069,6 +8087,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             "skipped_unscoped_records": skipped_unscoped,
             "conversion_notes": conversion_notes,
             "installer_exit_code": bundle.installer_exit_code,
+            "post_install_capture_seconds": post_install_capture_seconds,
             "elevated_worker": use_worker,
             "next_step": format!("review with: wcleaner-cli trace plan-uninstall --log-id {log_id}"),
         }))?
@@ -12425,6 +12444,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 log_id,
                 display_name,
                 artifact_root_override: artifact_root,
+                post_install_capture_seconds: 0,
                 scope_root: None,
                 registry_scope: Vec::new(),
                 broad_capture: true,
@@ -12445,6 +12465,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     log_id,
                     display_name,
                     artifact_root,
+                    post_install_capture_seconds,
                     scope_root,
                     registry_scope,
                     broad_capture,
@@ -12463,6 +12484,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 log_id,
                 display_name,
                 artifact_root_override: artifact_root,
+                post_install_capture_seconds,
                 scope_root,
                 registry_scope,
                 broad_capture,

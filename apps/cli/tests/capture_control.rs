@@ -113,3 +113,54 @@ fn capture_control_refuses_missing_or_wrong_state_before_writing() {
         "wrong-state request wrote a control file"
     );
 }
+
+#[test]
+fn post_install_capture_window_is_bounded_and_requires_an_explicit_scope_root() {
+    let broad = cli_output(&[
+        "trace",
+        "capture-run",
+        "--log-id",
+        "post-window-fixture",
+        "--display-name",
+        "post-window-fixture",
+        "--broad-capture",
+        "--scope-to-installer",
+        "--post-install-capture-seconds",
+        "1",
+        "--installer",
+        "fixture.exe",
+    ]);
+    assert!(!broad.status.success());
+    let broad_stderr: serde_json::Value = serde_json::from_slice(&broad.stderr).unwrap();
+    assert_eq!(broad_stderr["error"]["exit_code"].as_u64(), Some(4));
+    assert!(
+        broad_stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("requires an explicit --scope-root")),
+        "unexpected broad-scope error: {broad_stderr}"
+    );
+
+    let unbounded = cli_output(&[
+        "trace",
+        "capture-run",
+        "--log-id",
+        "post-window-fixture",
+        "--display-name",
+        "post-window-fixture",
+        "--scope-root",
+        r"C:\Fixture",
+        "--post-install-capture-seconds",
+        "3601",
+        "--installer",
+        "fixture.exe",
+    ]);
+    assert!(!unbounded.status.success());
+    let unbounded_stderr: serde_json::Value = serde_json::from_slice(&unbounded.stderr).unwrap();
+    assert_eq!(unbounded_stderr["error"]["exit_code"].as_u64(), Some(4));
+    assert!(
+        unbounded_stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("at most 3600")),
+        "unexpected unbounded-window error: {unbounded_stderr}"
+    );
+}

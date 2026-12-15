@@ -306,6 +306,7 @@ fn run_monitored_installer_capture(
         scope_process_pid: spec.scope_process_pid,
         scope_to_installer: spec.scope_to_installer,
         include_descendants: spec.include_descendants,
+        post_install_capture_seconds: spec.post_install_capture_seconds,
     };
     let bundle = wcleaner_capture::capture_monitored_installer(&capture_request)
         .map_err(|error| format!("monitored installer capture failed: {error}"))?;
@@ -2726,6 +2727,7 @@ mod tests {
             scope_process_pid: None,
             scope_to_installer: true,
             include_descendants: true,
+            post_install_capture_seconds: 0,
         }
     }
 
