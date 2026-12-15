@@ -8616,18 +8616,22 @@ fn is_capture_artifact_file_name(name: &str) -> bool {
         })
 }
 
-fn conflicting_capture_artifact_entries(artifact_root: &std::path::Path) -> Vec<String> {
-    let mut conflicts = std::fs::read_dir(artifact_root)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().to_string())
-                .filter(|name| is_capture_artifact_file_name(name))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+fn conflicting_capture_artifact_entries(
+    artifact_root: &std::path::Path,
+) -> anyhow::Result<Vec<String>> {
+    let entries = std::fs::read_dir(artifact_root).with_context(|| {
+        format!(
+            "capture artifact root {} cannot be enumerated before capture",
+            artifact_root.display()
+        )
+    })?;
+    let mut conflicts = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| is_capture_artifact_file_name(name))
+        .collect::<Vec<_>>();
     conflicts.sort();
-    conflicts
+    Ok(conflicts)
 }
 
 /// Remove only the exact artifacts WCleaner is known to create after a
@@ -8909,7 +8913,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
         )
     })?;
     let artifact_root = canonical_path_for_monitoring(&artifact_root, "capture artifact root")?;
-    let artifact_conflicts = conflicting_capture_artifact_entries(&artifact_root);
+    let artifact_conflicts = conflicting_capture_artifact_entries(&artifact_root)?;
     if !artifact_conflicts.is_empty() {
         return Err(target_invalid(format!(
             "capture artifact root already contains artifact-reserved entries {}; choose a fresh directory or reconcile/remove prior capture artifacts explicitly",
@@ -16491,7 +16495,7 @@ mod tests {
         std::fs::write(root.join("operator-notes.txt"), "unrelated").unwrap();
         std::fs::write(root.join("capture.segment-abc.etl"), "unrelated").unwrap();
         assert_eq!(
-            conflicting_capture_artifact_entries(&root),
+            conflicting_capture_artifact_entries(&root).unwrap(),
             vec![
                 "capture-control.request".to_string(),
                 "capture.segment-12.etl".to_string()
