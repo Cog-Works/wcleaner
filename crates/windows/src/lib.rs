@@ -9894,6 +9894,11 @@ fn restrict_directory_to_system_and_administrators(
     };
     use windows::core::{PWSTR, w};
 
+    // Opening a user-owned preplanted directory for WRITE_OWNER can require
+    // the take-ownership privilege before any DACL/owner mutation is possible.
+    // Enable it before opening; systems where it is unavailable still fail
+    // closed at the open or SetSecurityInfo boundary rather than half-applying.
+    let _ = enable_process_privilege(windows::Win32::Security::SE_TAKE_OWNERSHIP_NAME);
     let (directory, identity) = open_directory_security_handle(path)?;
     let mut system_sid = windows::Win32::Security::PSID(std::ptr::null_mut());
     let mut administrators_sid = windows::Win32::Security::PSID(std::ptr::null_mut());

@@ -4775,22 +4775,34 @@ fn read_update_journal(path: &std::path::Path) -> Result<String, String> {
     read_update_journal_payload(&text, &key)
 }
 
-/// Machine provenance marker proving that at least one genuine elevated apply
-/// initialized the journal namespace. The marker is not secret and carries no
-/// journal authority by itself; its purpose is narrower and critical: recovery
-/// must not authenticate a preplanted first-use journal with a preplanted
-/// first-use key merely because both attacker-controlled files agree with each
-/// other. Standard users cannot fabricate this HKLM marker.
+/// Machine provenance marker proving that the current journal key was created
+/// by a genuine elevated apply. The marker is not secret and carries no journal
+/// authority by itself; its purpose is narrower and critical: recovery must not
+/// authenticate a preplanted journal with a preplanted key merely because both
+/// attacker-controlled files agree with each other. Standard users cannot bind
+/// that state to the write-protected HKLM fingerprint of the genuine key.
+fn update_journal_key_fingerprint(key: &[u8]) -> String {
+    use sha2::Digest;
+    hex_encode(&sha2::Sha256::digest(key))
+}
+
+/// Machine provenance must bind to the exact generated key, not merely prove
+/// that some historical apply occurred. A stale marker alone would otherwise
+/// remain useful after uninstall/reinstall or namespace deletion. The digest
+/// is safe to store in readable HKLM because the key is a random 256-bit
+/// secret; knowing its digest does not help fabricate it.
 fn update_journal_machine_initialized() -> Result<bool, String> {
-    wcleaner_windows::read_machine_wcleaner_marker("UpdateJournalInitialized")
-        .map(|value| value.as_deref() == Some("1"))
+    let key = load_journal_key()?;
+    let expected = update_journal_key_fingerprint(&key);
+    wcleaner_windows::read_machine_wcleaner_marker("UpdateJournalKeyFingerprint")
+        .map(|value| value.as_deref() == Some(expected.as_str()))
 }
 
 fn require_update_journal_machine_initialized() -> Result<(), String> {
     if update_journal_machine_initialized()? {
         Ok(())
     } else {
-        Err("update journal namespace has no machine provenance marker; refusing first-use preplanted state".into())
+        Err("update journal key has no matching machine provenance marker; refusing preplanted or stale state".into())
     }
 }
 
@@ -5232,13 +5244,15 @@ fn apply_staged_update(
     // Without this marker, recovery/completion must reject first-use file
     // state as potentially preplanted even if the attacker knows the key they
     // planted there themselves.
-    wcleaner_windows::write_machine_wcleaner_marker("UpdateJournalInitialized", "1").map_err(
-        |error| {
-            operational_trace_error(format!(
-                "update journal machine provenance marker write failed: {error}"
-            ))
-        },
-    )?;
+    wcleaner_windows::write_machine_wcleaner_marker(
+        "UpdateJournalKeyFingerprint",
+        &update_journal_key_fingerprint(&apply_key),
+    )
+    .map_err(|error| {
+        operational_trace_error(format!(
+            "update journal machine provenance marker write failed: {error}"
+        ))
+    })?;
     // Launch detached so the installer can replace this running binary; the
     // process must not be a child that dies with us.
     let lower = staged_package.to_ascii_lowercase();
@@ -15132,6 +15146,20 @@ mod tests {
             read_update_journal_payload(&envelope, &wrong_key)
                 .unwrap_err()
                 .contains("forged or tampered")
+        );
+    }
+
+    #[test]
+    fn journal_key_fingerprint_is_sha256_of_exact_key() {
+        use sha2::Digest;
+        let key = [7u8; 32];
+        assert_eq!(
+            update_journal_key_fingerprint(&key),
+            hex_encode(&sha2::Sha256::digest(key))
+        );
+        assert_ne!(
+            update_journal_key_fingerprint(&key),
+            update_journal_key_fingerprint(&[8u8; 32])
         );
     }
 
