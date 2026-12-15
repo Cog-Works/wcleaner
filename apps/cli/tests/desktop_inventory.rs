@@ -271,6 +271,33 @@ fn cli_output(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn cli_output_with_localappdata(args: &[&str], localappdata: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+        .args(args)
+        .env("LOCALAPPDATA", localappdata)
+        .output()
+        .unwrap()
+}
+
+fn cli_json_with_localappdata(args: &[&str], localappdata: &Path) -> serde_json::Value {
+    let output = cli_output_with_localappdata(args, localappdata);
+    assert!(
+        output.status.success(),
+        "CLI failed: status={:?}
+stdout={}
+stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "CLI stdout was not JSON: {error}; stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
 fn cli_json(args: &[&str]) -> serde_json::Value {
     let output = cli_output(args);
     assert!(
@@ -583,19 +610,33 @@ fn cli_forced_scan_fixture_covers_broken_apps_and_ambiguous_identities_read_only
     )]);
     let fixture = write_fixture(&temp, &single);
     let fixture_before = std::fs::read(&fixture).unwrap();
-    let scan = cli_json(&[
-        "uninstall",
-        "forced-scan",
-        "--exact-name",
-        "Broken App Fixture",
-        "--inventory-fixture",
-        &fixture.display().to_string(),
-        "--intensity",
-        "advanced",
-    ]);
+    let isolated_localappdata = temp.path().join("isolated-localappdata");
+    std::fs::create_dir_all(&isolated_localappdata).unwrap();
+    let scan = cli_json_with_localappdata(
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            "Broken App Fixture",
+            "--inventory-fixture",
+            &fixture.display().to_string(),
+            "--intensity",
+            "advanced",
+        ],
+        &isolated_localappdata,
+    );
     assert_eq!(scan["scan_only"].as_bool(), Some(true));
     assert_eq!(scan["mutation_enabled"].as_bool(), Some(false));
     assert_eq!(scan["target_kind"].as_str(), Some("registered-install"));
+    assert_eq!(scan["catalog_match"]["available"].as_bool(), Some(false));
+    assert_eq!(
+        scan["catalog_match"]["execution_authorized"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        scan["catalog_match"]["query"]["display_name"].as_str(),
+        Some("Broken App Fixture")
+    );
     assert!(scan["file_scan"]["candidates"].as_u64().unwrap() >= 3);
     assert!(
         scan["automatic_cleanup"]["candidate_count"]
@@ -925,4 +966,185 @@ fn cli_revo_export_compatibility_translates_installed_and_traced_exports() {
             "invalid compatibility shape unexpectedly succeeded: {invalid:?}"
         );
     }
+}
+
+fn install_catalog_match_fixture(localappdata: &Path) {
+    use std::collections::{BTreeMap, BTreeSet};
+    use wcleaner_catalog::{
+        CATALOG_SCHEMA_VERSION, CatalogBundle, CatalogCache, CatalogIndexPayload, CatalogRecord,
+        TRUSTED_KEY_STORE_SCHEMA_VERSION, TrustedKeyPin, TrustedKeyStore, TrustedKeys,
+        generate_signing_seed, sign_index_payload, signing_key_from_seed_hex, trusted_key_from_hex,
+    };
+    use wcleaner_tracing::{
+        NormalizedOperation, NormalizedTarget, NormalizedTrace, NormalizedTraceRecord,
+        ReplayDisposition, ReplaySummary, ScopedPath, TRACE_SCHEMA_VERSION, TraceArchitecture,
+        TraceBeforeState, TraceOs, TracePathScope,
+    };
+
+    let cache_dir = localappdata.join("WCleaner").join("CatalogCache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let normalized_trace = NormalizedTrace {
+        schema_version: TRACE_SCHEMA_VERSION,
+        trace_id: "trace-contoso-widget-1-0".into(),
+        architecture: TraceArchitecture::X64,
+        os: TraceOs {
+            product: "Windows".into(),
+            version: "10.0".into(),
+            build: 20348,
+        },
+        records: vec![NormalizedTraceRecord {
+            sequence: 1,
+            operation: NormalizedOperation::Create,
+            target: NormalizedTarget::File {
+                path: ScopedPath {
+                    scope: TracePathScope::ProgramFiles,
+                    placeholder: "<PROGRAMFILES>".into(),
+                    relative_path: "BenchmarkFixture/app.exe".into(),
+                },
+                is_dir: false,
+            },
+            before_state: Some(TraceBeforeState::Absent),
+            ownership_confidence: wcleaner_core::Confidence::High,
+            shared_resource: false,
+            metadata: BTreeMap::new(),
+            disposition: ReplayDisposition::Automatic,
+            review_reasons: Vec::new(),
+        }],
+        replay: ReplaySummary {
+            automatic: 1,
+            requires_review: 0,
+            blocked: 0,
+            can_auto_apply: true,
+        },
+    };
+    let bundle = CatalogBundle {
+        schema_version: CATALOG_SCHEMA_VERSION,
+        bundle_id: "planner-match-fixture-v1".into(),
+        created_epoch_seconds: 100,
+        records: vec![CatalogRecord {
+            record_id: "contoso-widget-1-0-0-en-us-x64".into(),
+            product_id: "contoso-widget".into(),
+            display_name: "Contoso Widget".into(),
+            version: "1.0".into(),
+            locale: "en-US".into(),
+            architecture: TraceArchitecture::X64,
+            normalized_trace,
+        }],
+    };
+    let cache = CatalogCache::new(&cache_dir);
+    let descriptor = cache.install_bundle(&bundle).unwrap();
+    let seed = generate_signing_seed().unwrap();
+    let seed_hex = seed
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let signing_key = signing_key_from_seed_hex(&seed_hex).unwrap();
+    let verifying_key_hex = signing_key
+        .verifying_key_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let trusted_key =
+        trusted_key_from_hex("planner-match-fixture", &verifying_key_hex, 0, None).unwrap();
+    let keys = TrustedKeys::try_new(vec![trusted_key]).unwrap();
+    let index = sign_index_payload(
+        CatalogIndexPayload {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            index_version: 1,
+            generated_epoch_seconds: 100,
+            expires_epoch_seconds: 4_000_000_000,
+            minimum_reader_schema_version: CATALOG_SCHEMA_VERSION,
+            bundles: vec![descriptor],
+            revoked_record_ids: BTreeSet::new(),
+        },
+        "planner-match-fixture",
+        &signing_key,
+    )
+    .unwrap();
+    cache.install_signed_index(&index, &keys, 101).unwrap();
+    let trust_path = localappdata
+        .join("WCleaner")
+        .join("catalog-trusted-keys.json");
+    std::fs::write(
+        &trust_path,
+        serde_json::to_vec_pretty(&TrustedKeyStore {
+            schema_version: TRUSTED_KEY_STORE_SCHEMA_VERSION,
+            keys: vec![TrustedKeyPin {
+                key_id: "planner-match-fixture".into(),
+                verifying_key_hex,
+                valid_from_epoch_seconds: 0,
+                valid_until_epoch_seconds: None,
+            }],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn cli_forced_scan_catalog_match_is_advisory_bounded_and_conservative() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("ContosoWidget");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("orphan.dat"), "payload").unwrap();
+    let localappdata = temp.path().join("catalog-localappdata");
+    std::fs::create_dir_all(&localappdata).unwrap();
+    install_catalog_match_fixture(&localappdata);
+
+    let mut record = forced_scan_record("Contoso Widget", "ContosoWidget", RegistryView::X64, &app);
+    if let DesktopInstallSourceRecord::UninstallRegistry { version, .. } = &mut record {
+        *version = Some("1.0".into());
+    }
+    let fixture = write_fixture(&temp, &DesktopInstallDiscoveryFixture::new(vec![record]));
+    let scan = cli_json_with_localappdata(
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            "Contoso Widget",
+            "--inventory-fixture",
+            &fixture.display().to_string(),
+        ],
+        &localappdata,
+    );
+
+    assert_eq!(scan["catalog_match"]["available"].as_bool(), Some(true));
+    assert_eq!(
+        scan["catalog_match"]["execution_authorized"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        scan["catalog_match"]["report"]["outcome"].as_str(),
+        Some("ambiguous"),
+        "missing locale/architecture evidence must not become silent exact replay authority: {scan}"
+    );
+    assert_eq!(
+        scan["catalog_match"]["report"]["recommendation"].as_str(),
+        Some("ReviewCatalogCandidates")
+    );
+    let candidates = scan["catalog_match"]["report"]["candidates"]
+        .as_array()
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0]["record_id"].as_str(),
+        Some("contoso-widget-1-0-0-en-us-x64")
+    );
+    assert!(
+        candidates[0]["missing_dimensions"]
+            .as_array()
+            .is_some_and(|dimensions| dimensions
+                .iter()
+                .any(|dimension| dimension.as_str() == Some("Locale"))
+                && dimensions
+                    .iter()
+                    .any(|dimension| dimension.as_str() == Some("Architecture"))),
+        "missing dimensions were not explicit: {scan}"
+    );
+    assert!(
+        !scan["catalog_match"]
+            .to_string()
+            .contains("trace-contoso-widget"),
+        "advisory planner evidence embedded the trace payload instead of a bounded summary"
+    );
 }

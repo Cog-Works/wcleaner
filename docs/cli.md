@@ -18,6 +18,9 @@ Explicit gaps:
 
 ## Standard uninstall planning
 
+
+`uninstall plan` and registered-install `uninstall forced-scan` now include read-only `catalog_match` evidence from the locally cached signed catalog. The field is advisory only (`execution_authorized: false`), degrades to `available: false` when no valid trust/cache exists, and carries bounded candidate metadata rather than embedded trace payloads. Registry bitness is not treated as product architecture evidence, so missing architecture/locale dimensions force review rather than exact replay authority.
+
 `wcleaner-cli uninstall plan --stable-id <id>` performs a read-only standard-uninstall preview. It resolves exactly one inventory entry, validates the vendor command conservatively, creates an approval fingerprint containing the install identity hash, and summarizes bounded file/registry scan roots without deleting anything. It also derives automatic cleanup target candidates only from policy-approved evidence, suppressing descendants already covered by selected parent directories/keys and counting manual-review items separately. The first 100 automatic targets include stable machine-readable `target_identity_preview` values such as `file:<path>`, `directory:<path>`, `registry-key:<view>:<key>`, and `registry-value:<view>:<key>::<value>`. Inventory list output now starts with the stable ID required by this command.
 
 Typed staged execution exists behind explicit approval and recovery preflight. `uninstall execute` accepts repeatable `--cleanup-target <identity>` selections copied from plan output; every selection must resolve to exactly one fresh automatic post-uninstall candidate or execution fails target-invalid before cleanup mutation. Omitting selection keeps the existing all-automatic-target behavior. Real destructive validation remains limited to disposable VMs; guided GUI review and interactive pause/cancellation are still incomplete.

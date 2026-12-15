@@ -1,3 +1,5 @@
+mod catalog_evidence;
+
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -6514,6 +6516,10 @@ fn catalog_trust_store_path() -> std::path::PathBuf {
         .join("catalog-trusted-keys.json")
 }
 
+fn catalog_match_evidence_for_entry(entry: &wcleaner_core::InstallEntry) -> serde_json::Value {
+    catalog_evidence::for_entry(entry, &catalog_trust_store_path(), &catalog_cache_root())
+}
+
 fn run_catalog_command(command: CatalogCommand) -> anyhow::Result<()> {
     match command {
         CatalogCommand::Refresh { config } => {
@@ -7314,6 +7320,7 @@ struct ForcedScanOutcome {
     target_kind: &'static str,
     target_identity: serde_json::Value,
     account_scope: wcleaner_core::AccountScope,
+    catalog_match: serde_json::Value,
     file_report: wcleaner_scanner::FileScanReport,
     registry_report: wcleaner_scanner::RegistryScanReport,
     automatic_cleanup_targets: Vec<wcleaner_core::CleanupTarget>,
@@ -7339,7 +7346,7 @@ fn scan_forced_removal_target(
         ));
     }
     let mut registry_roots = Vec::new();
-    let (target_kind, target_identity, account_scope, file_roots) =
+    let (target_kind, target_identity, account_scope, catalog_match, file_roots) =
         if let Some(exact_name) = exact_name {
             let discovered_entries = if entries_override.is_none() {
                 Some(wcleaner_windows::discover_desktop_installs()?)
@@ -7358,6 +7365,7 @@ fn scan_forced_removal_target(
             }
             let entry = matches[0];
             registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
+            let catalog_match = catalog_match_evidence_for_entry(entry);
             (
                 "registered-install",
                 serde_json::json!({
@@ -7366,6 +7374,7 @@ fn scan_forced_removal_target(
                     "registry_view": entry.registry_view,
                 }),
                 entry.account_scope.clone(),
+                catalog_match,
                 wcleaner_windows::file_scan_roots_for_install(entry),
             )
         } else {
@@ -7399,6 +7408,7 @@ fn scan_forced_removal_target(
                 } else {
                     wcleaner_core::AccountScope::CurrentUser
                 },
+                serde_json::Value::Null,
                 vec![wcleaner_scanner::FileScanRoot {
                     path,
                     evidence: vec![wcleaner_core::OwnershipEvidence {
@@ -7442,6 +7452,7 @@ fn scan_forced_removal_target(
         target_kind,
         target_identity,
         account_scope,
+        catalog_match,
         file_report,
         registry_report,
         automatic_cleanup_targets,
@@ -9493,6 +9504,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "target_kind": outcome.target_kind,
                     "target": outcome.target_identity,
                     "trace_log_lookup": trace_log_lookup,
+                    "catalog_match": outcome.catalog_match,
                     "file_scan": {
                         "candidates": file_report.candidates.len(),
                         "issues": file_report.issues.len(),
@@ -9665,12 +9677,14 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 granted_by_sid: user_sid,
                 expires_epoch_seconds: now + 900,
             };
+            let catalog_match = catalog_match_evidence_for_entry(entry);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "plan": plan,
                     "approval_preview": approval,
                     "vendor_invocation": invocation,
+                    "catalog_match": catalog_match,
                     "file_scan": {
                         "candidates": file_report.candidates.len(),
                         "issues": file_report.issues.len(),
