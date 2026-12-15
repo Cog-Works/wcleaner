@@ -70,6 +70,8 @@ pub enum DesktopInstallSourceRecord {
         version: Option<String>,
         publisher: Option<String>,
         install_location: Option<String>,
+        #[serde(default)]
+        local_package: Option<String>,
     },
 }
 
@@ -889,6 +891,7 @@ pub fn install_entry_from_source_record(
             version,
             publisher,
             install_location,
+            local_package: _,
         } => install_entry_from_msi_product_record(
             product_id,
             *context,
@@ -901,9 +904,9 @@ pub fn install_entry_from_source_record(
     }
 }
 
-pub fn load_desktop_install_discovery_fixture(
+pub fn load_desktop_install_discovery_fixture_document(
     path: &std::path::Path,
-) -> Result<Vec<InstallEntry>, String> {
+) -> Result<DesktopInstallDiscoveryFixture, String> {
     let bytes = std::fs::read(path).map_err(|error| {
         format!(
             "failed to read desktop install discovery fixture {}: {error}",
@@ -930,6 +933,12 @@ pub fn load_desktop_install_discovery_fixture(
             document.source_records.len()
         ));
     }
+    Ok(document)
+}
+
+pub fn install_entries_from_desktop_install_discovery_fixture(
+    document: &DesktopInstallDiscoveryFixture,
+) -> Result<Vec<InstallEntry>, String> {
     let entries = document
         .source_records
         .iter()
@@ -940,6 +949,13 @@ pub fn load_desktop_install_discovery_fixture(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(finalize_desktop_install_entries(entries))
+}
+
+pub fn load_desktop_install_discovery_fixture(
+    path: &std::path::Path,
+) -> Result<Vec<InstallEntry>, String> {
+    let document = load_desktop_install_discovery_fixture_document(path)?;
+    install_entries_from_desktop_install_discovery_fixture(&document)
 }
 
 fn scan_uninstall_view(
@@ -1176,15 +1192,13 @@ fn read_msi_source_record(
             context,
             INSTALLPROPERTY_INSTALLLOCATION,
         ),
+        local_package: msi_property(
+            product_pcwstr,
+            owner_pcwstr,
+            context,
+            INSTALLPROPERTY_LOCALPACKAGE,
+        ),
     })
-}
-
-fn raw_msi_context(context: MsiInstallContext) -> MSIINSTALLCONTEXT {
-    match context {
-        MsiInstallContext::Machine => MSIINSTALLCONTEXT_MACHINE,
-        MsiInstallContext::UserManaged => MSIINSTALLCONTEXT_USERMANAGED,
-        MsiInstallContext::UserUnmanaged => MSIINSTALLCONTEXT_USERUNMANAGED,
-    }
 }
 
 fn msi_property(
@@ -1318,6 +1332,10 @@ fn optional_string(key: &Key, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn msi_cached_package_exists(local_package: Option<&str>) -> Option<bool> {
+    local_package.and_then(|path| std::path::Path::new(path).try_exists().ok())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MsiProductInstallationInfo {
     pub product_id: String,
@@ -1381,21 +1399,9 @@ pub fn inspect_msi_product_installations(
                 version,
                 publisher,
                 install_location,
+                local_package,
             } if candidate.eq_ignore_ascii_case(&canonical) => {
-                let product_wide = wide_null(&candidate);
-                let owner_wide = owner_sid.as_deref().map(wide_null);
-                let owner_pcwstr = owner_wide
-                    .as_ref()
-                    .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr()));
-                let local_package = msi_property(
-                    PCWSTR(product_wide.as_ptr()),
-                    owner_pcwstr,
-                    raw_msi_context(context),
-                    INSTALLPROPERTY_LOCALPACKAGE,
-                );
-                let local_package_exists = local_package
-                    .as_deref()
-                    .and_then(|path| std::path::Path::new(path).try_exists().ok());
+                let local_package_exists = msi_cached_package_exists(local_package.as_deref());
                 Some(MsiProductInstallationInfo {
                     product_id: candidate,
                     context,
@@ -1405,6 +1411,44 @@ pub fn inspect_msi_product_installations(
                     publisher,
                     install_location,
                     local_package,
+                    local_package_exists,
+                })
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+pub fn inspect_msi_product_installations_from_fixture(
+    document: &DesktopInstallDiscoveryFixture,
+    product_id: &str,
+) -> Result<Vec<MsiProductInstallationInfo>, MsiProductInspectionError> {
+    let canonical = canonical_msi_product_code(product_id)
+        .ok_or_else(|| MsiProductInspectionError::InvalidProductCode(product_id.to_string()))?;
+    Ok(document
+        .source_records
+        .iter()
+        .filter_map(|record| match record {
+            DesktopInstallSourceRecord::MsiProduct {
+                product_id: candidate,
+                context,
+                owner_sid,
+                display_name,
+                version,
+                publisher,
+                install_location,
+                local_package,
+            } if candidate.eq_ignore_ascii_case(&canonical) => {
+                let local_package_exists = msi_cached_package_exists(local_package.as_deref());
+                Some(MsiProductInstallationInfo {
+                    product_id: canonical.clone(),
+                    context: *context,
+                    owner_sid: owner_sid.clone(),
+                    display_name: display_name.clone(),
+                    version: version.clone(),
+                    publisher: publisher.clone(),
+                    install_location: install_location.clone(),
+                    local_package: local_package.clone(),
                     local_package_exists,
                 })
             }
@@ -5687,6 +5731,8 @@ pub struct VendorUninstallInvocation {
     pub program: String,
     pub arguments: Vec<String>,
     pub windows_installer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msi_product_code: Option<String>,
     pub quiet_command: bool,
 }
 
@@ -5859,6 +5905,7 @@ fn resolve_vendor_uninstall_invocation_with_mode(
         program: parsed.program,
         arguments: parsed.arguments,
         windows_installer: parsed.windows_installer,
+        msi_product_code: None,
         quiet_command,
     })
 }
@@ -5923,6 +5970,7 @@ pub fn resolve_forced_msi_uninstall_invocation(
             "/norestart".into(),
         ],
         windows_installer: true,
+        msi_product_code: Some(product_code),
         quiet_command: true,
     })
 }

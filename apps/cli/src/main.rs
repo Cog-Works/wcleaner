@@ -8828,7 +8828,14 @@ fn failed_install_stable_ids(
                 .get("error")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            !error.contains("exit code 1602") && !error.contains("exit code 1223")
+            let structured_outcome =
+                vendor_payload_value(&payload, "outcome").and_then(serde_json::Value::as_str);
+            let exit_code =
+                vendor_payload_value(&payload, "exit_code").and_then(serde_json::Value::as_i64);
+            !matches!(structured_outcome, Some("cancelled" | "unknown"))
+                && !matches!(exit_code, Some(1602 | 1223))
+                && !error.contains("exit code 1602")
+                && !error.contains("exit code 1223")
         })
         .filter_map(|item| serde_json::from_str::<serde_json::Value>(&item.target_json).ok())
         .filter_map(|target| {
@@ -8854,6 +8861,16 @@ fn json_first_value<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a s
     }
 }
 
+fn vendor_payload_value<'a>(
+    payload: &'a serde_json::Value,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    payload
+        .get("observed_failure")
+        .and_then(|failure| failure.get(key))
+        .or_else(|| json_first_value(payload, key))
+}
+
 fn vendor_item_outcome(item: &wcleaner_storage::OperationItemRecord) -> serde_json::Value {
     let target = serde_json::from_str::<serde_json::Value>(&item.target_json).unwrap_or_default();
     let stable_id = target
@@ -8866,13 +8883,17 @@ fn vendor_item_outcome(item: &wcleaner_storage::OperationItemRecord) -> serde_js
         .get("error")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let vendor_cancelled = error.contains("exit code 1602") || error.contains("exit code 1223");
+    let structured_outcome =
+        vendor_payload_value(&payload, "outcome").and_then(serde_json::Value::as_str);
+    let vendor_cancelled = structured_outcome == Some("cancelled")
+        || error.contains("exit code 1602")
+        || error.contains("exit code 1223");
     let outcome = if vendor_cancelled || item.state == "skipped" {
         "cancelled"
     } else if item.state == "failed" {
         "failed"
     } else {
-        json_first_value(&payload, "outcome")
+        vendor_payload_value(&payload, "outcome")
             .and_then(serde_json::Value::as_str)
             .unwrap_or(item.state.as_str())
     };
@@ -8881,7 +8902,10 @@ fn vendor_item_outcome(item: &wcleaner_storage::OperationItemRecord) -> serde_js
         "stable_id": stable_id,
         "state": item.state,
         "outcome": outcome,
-        "exit_code": json_first_value(&payload, "exit_code").cloned().unwrap_or(serde_json::Value::Null),
+        "exit_code": vendor_payload_value(&payload, "exit_code").cloned().unwrap_or(serde_json::Value::Null),
+        "windows_installer": vendor_payload_value(&payload, "windows_installer").cloned().unwrap_or(serde_json::Value::Null),
+        "windows_installer_error": vendor_payload_value(&payload, "windows_installer_error").cloned().unwrap_or(serde_json::Value::Null),
+        "windows_installer_recovery": vendor_payload_value(&payload, "windows_installer_recovery").cloned().unwrap_or(serde_json::Value::Null),
         "error": if error.is_empty() { serde_json::Value::Null } else { serde_json::json!(error) },
     })
 }
@@ -11877,7 +11901,33 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     inventory_fixture,
                 },
         } => {
-            let entries = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?;
+            let (entries, fixture_document) = if let Some(path) = inventory_fixture.as_ref() {
+                let document =
+                    wcleaner_windows::load_desktop_install_discovery_fixture_document(path)
+                        .map_err(|error| {
+                            target_invalid(format!(
+                                "invalid desktop install discovery fixture {}: {error}",
+                                path.display()
+                            ))
+                        })?;
+                let entries =
+                    wcleaner_windows::install_entries_from_desktop_install_discovery_fixture(
+                        &document,
+                    )
+                    .map_err(|error| {
+                        target_invalid(format!(
+                            "invalid desktop install discovery fixture {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                (entries, Some(document))
+            } else {
+                (
+                    wcleaner_windows::discover_desktop_installs()
+                        .map_err(|error| anyhow::anyhow!(error))?,
+                    None,
+                )
+            };
             let matches = entries
                 .iter()
                 .filter(|entry| entry.stable_id == stable_id)
@@ -11889,7 +11939,12 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 )));
             }
             let entry = matches[0];
-            let metadata = wcleaner_windows::program_details_metadata(entry);
+            let fixture_evidence = fixture_document.is_some();
+            let metadata = if fixture_evidence {
+                wcleaner_windows::ProgramDetailsMetadata::default()
+            } else {
+                wcleaner_windows::program_details_metadata(entry)
+            };
             let change_reason = if metadata.no_modify == Some(true) {
                 "vendor registration sets NoModify; change is disabled"
             } else if metadata.modify_path.is_some() {
@@ -11936,7 +11991,14 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             };
             let (msi_installations, inspection_error) = match entry.product_id.as_deref() {
                 Some(product_id) => {
-                    match wcleaner_windows::inspect_msi_product_installations(product_id) {
+                    let inspection = if let Some(document) = fixture_document.as_ref() {
+                        wcleaner_windows::inspect_msi_product_installations_from_fixture(
+                            document, product_id,
+                        )
+                    } else {
+                        wcleaner_windows::inspect_msi_product_installations(product_id)
+                    };
+                    match inspection {
                         Ok(installations) => (installations, None),
                         Err(error) => (Vec::new(), Some(error.to_string())),
                     }
@@ -11947,40 +12009,53 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 ),
             };
             let registration_count = msi_installations.len();
-            let repair_supported = metadata.no_repair != Some(true)
-                && entry.kind == wcleaner_core::InstallKind::Msi
-                && entry.product_id.is_some()
-                && registration_count > 0;
-            let repair_reason = if metadata.no_repair != Some(true)
-                && entry.kind == wcleaner_core::InstallKind::Msi
-                && entry.product_id.is_some()
-                && registration_count == 0
-            {
-                "MSI product code is not enumerated in an install context; repair cannot be trusted as available"
-            } else {
-                repair_base_reason
-            };
-            let forced_msi_supported = entry.kind == wcleaner_core::InstallKind::Msi
-                && entry.product_id.is_some()
-                && registration_count > 0;
-            let forced_msi_reason = if forced_msi_supported {
-                "typed non-interactive recovery path is available after explicit approval"
-            } else if entry.kind == wcleaner_core::InstallKind::Msi && entry.product_id.is_some() {
-                "product code is valid but not enumerated in an install context"
-            } else {
-                "requires a Windows Installer entry with a product code"
-            };
             let missing_cached_packages = msi_installations
                 .iter()
                 .filter(|installation| installation.local_package_exists == Some(false))
                 .count();
             let unknown_cached_packages = msi_installations
                 .iter()
-                .filter(|installation| {
-                    installation.local_package.is_some()
-                        && installation.local_package_exists.is_none()
-                })
+                .filter(|installation| installation.local_package_exists.is_none())
                 .count();
+            let repair_supported = metadata.no_repair != Some(true)
+                && entry.kind == wcleaner_core::InstallKind::Msi
+                && entry.product_id.is_some()
+                && registration_count == 1;
+            let repair_reason = if metadata.no_repair == Some(true)
+                || entry.kind != wcleaner_core::InstallKind::Msi
+                || entry.product_id.is_none()
+            {
+                repair_base_reason
+            } else if registration_count == 0 {
+                "MSI product code is not enumerated in an install context; repair cannot be trusted as available"
+            } else if registration_count > 1 {
+                "multiple install contexts carry this product; product-code repair is ambiguous without exact context resolution"
+            } else if missing_cached_packages > 0 {
+                "MSI product-code repair path is available, but cached installer evidence is missing; original vendor media may be required"
+            } else if unknown_cached_packages > 0 {
+                "MSI product-code repair path is available, but cached installer evidence is unavailable or unreadable"
+            } else {
+                repair_base_reason
+            };
+            let forced_msi_supported = entry.kind == wcleaner_core::InstallKind::Msi
+                && entry.product_id.is_some()
+                && registration_count == 1;
+            let forced_msi_reason = if forced_msi_supported && missing_cached_packages > 0 {
+                "typed non-interactive recovery path is available after explicit approval, but missing cached-installer evidence means removal may require original vendor media or fail with package evidence"
+            } else if forced_msi_supported && unknown_cached_packages > 0 {
+                "typed non-interactive recovery path is available after explicit approval, but cached installer evidence is unavailable or unreadable"
+            } else if forced_msi_supported {
+                "typed non-interactive recovery path is available after explicit approval"
+            } else if entry.kind == wcleaner_core::InstallKind::Msi
+                && entry.product_id.is_some()
+                && registration_count > 1
+            {
+                "multiple install contexts carry this product; exact context-specific execution is required before removal"
+            } else if entry.kind == wcleaner_core::InstallKind::Msi && entry.product_id.is_some() {
+                "product code is valid but not enumerated in an install context"
+            } else {
+                "requires a Windows Installer entry with a product code"
+            };
             let mut recovery_options = Vec::new();
             if inspection_error.is_some() {
                 recovery_options.push(
@@ -12004,7 +12079,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             if unknown_cached_packages > 0 {
                 recovery_options.push(
-                    "cached installer package existence is unreadable; validate access before relying on repair".to_string(),
+                    "cached installer package evidence is unavailable or unreadable; validate access before relying on repair".to_string(),
                 );
             }
             if recovery_options.is_empty() {
@@ -12020,6 +12095,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "product_id": entry.product_id,
                 "read_only": true,
                 "mutation_enabled": false,
+                "evidence_source": if fixture_evidence { "discovery_fixture" } else { "live_windows_installer" },
                 "msi_installations": msi_installations,
                 "msi_registration_count": registration_count,
                 "multiple_install_contexts": registration_count > 1,
@@ -12047,10 +12123,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         "reason": forced_msi_reason,
                         "non_interactive": true,
                         "norestart": true,
+                        "shared_component_handling": "deferred to Windows Installer; WCleaner does not directly delete MSI component files in this path",
                     }
                 },
                 "recovery_options": recovery_options,
-                "safety_note": "this inspection is read-only; hiding or removing a listing is never represented as uninstalling the product or preserving shared MSI components",
+                "safety_note": "this inspection is read-only; hiding or removing a listing is never represented as uninstalling the product",
             }))?;
         }
         Command::Inventory {

@@ -213,6 +213,42 @@ fn windows_installer_exit_detail(exit_code: Option<i32>) -> Option<(&'static str
     }
 }
 
+fn validate_forced_msi_installation_context(
+    invocation: &wcleaner_windows::VendorUninstallInvocation,
+) -> Result<(), String> {
+    let product_code = invocation.msi_product_code.as_deref().ok_or_else(|| {
+        "forced MSI invocation is missing canonical product-code evidence".to_string()
+    })?;
+    let installations = wcleaner_windows::inspect_msi_product_installations(product_code)
+        .map_err(|error| error.to_string())?;
+    match installations.as_slice() {
+        [] => Err(format!(
+            "forced MSI removal refused: product code {product_code} is not enumerated in an install context; hiding or removing the listing is not uninstallation"
+        )),
+        [installation] => match installation.context {
+            wcleaner_windows::MsiInstallContext::Machine => Ok(()),
+            wcleaner_windows::MsiInstallContext::UserManaged
+            | wcleaner_windows::MsiInstallContext::UserUnmanaged => {
+                let current_user_sid = wcleaner_windows::current_user_sid().ok_or_else(|| {
+                    "forced MSI removal refused: current user SID is unavailable for context validation"
+                        .to_string()
+                })?;
+                if installation.owner_sid.as_deref() == Some(current_user_sid.as_str()) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "forced MSI removal refused: product code {product_code} resolves to a different user's install context; exact context-specific execution is required"
+                    ))
+                }
+            }
+        },
+        _ => Err(format!(
+            "forced MSI removal refused: product code {product_code} resolves to {} install contexts; exact context-specific execution is required",
+            installations.len()
+        )),
+    }
+}
+
 fn run_vendor_invocation(
     invocation: &wcleaner_windows::VendorUninstallInvocation,
 ) -> Result<serde_json::Value, String> {
@@ -2056,29 +2092,28 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     .map_err(|error| error.to_string())
                 });
             resolution.and_then(|invocations| {
+                if forced_msi {
+                    for invocation in &invocations {
+                        validate_forced_msi_installation_context(invocation)?;
+                    }
+                }
                 let mut results = Vec::new();
+                let mut stopped_after_failure = false;
                 for invocation in invocations {
                     let result = run_vendor_invocation(&invocation)?;
                     let failed = result
                         .get("success")
                         .and_then(serde_json::Value::as_bool)
                         == Some(false);
-                    let failing_exit_code = result.get("exit_code").cloned();
                     results.push(result);
                     if failed {
-                        return Err(format!(
-                            "vendor uninstaller failed with exit code {} after {} completed item(s)",
-                            failing_exit_code
-                                .as_ref()
-                                .map(|code| code.to_string())
-                                .unwrap_or_else(|| "unavailable".into()),
-                            results.len().saturating_sub(1)
-                        ));
+                        stopped_after_failure = true;
+                        break;
                     }
                 }
                 Ok(serde_json::json!({
                     "vendor_uninstallers": results,
-                    "stopped_after_failure": false
+                    "stopped_after_failure": stopped_after_failure
                 }))
             })
         }
@@ -2944,6 +2979,7 @@ mod tests {
                 script.into(),
             ],
             windows_installer: false,
+            msi_product_code: None,
             quiet_command: false,
         }
     }

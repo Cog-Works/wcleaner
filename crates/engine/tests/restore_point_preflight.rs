@@ -29,7 +29,9 @@ impl RestorePointExecutor for ScriptedExecutor {
 impl VendorUninstallExecutor for ScriptedExecutor {
     fn run_vendor_uninstaller(&mut self, _stable_id: &str) -> Result<serde_json::Value, String> {
         self.vendor_calls += 1;
-        Ok(serde_json::json!({"vendor": "completed"}))
+        Ok(
+            serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"completed","success":true}]}}),
+        )
     }
 }
 

@@ -302,6 +302,140 @@ fn json_contains_reboot_required(value: &serde_json::Value) -> bool {
     }
 }
 
+fn unknown_vendor_uninstall_failure(
+    exit_code: Option<i64>,
+    reason: &str,
+    installer_error: Option<String>,
+    installer_recovery: Option<String>,
+) -> serde_json::Value {
+    let exit_text = exit_code
+        .map(|code| format!("with exit code {code}"))
+        .unwrap_or_else(|| "without an exit code".into());
+    serde_json::json!({
+        "message": format!("vendor uninstaller outcome is unknown {exit_text}: {reason}; manual review is required before retrying removal or cleanup"),
+        "exit_code": exit_code,
+        "outcome": "unknown",
+        "windows_installer_error": installer_error,
+        "windows_installer_recovery": installer_recovery,
+    })
+}
+
+fn observed_vendor_uninstall_failure(result: &serde_json::Value) -> Option<serde_json::Value> {
+    let Some(uninstallers) = result
+        .get("result")
+        .and_then(|result| result.get("vendor_uninstallers"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Some(unknown_vendor_uninstall_failure(
+            None,
+            "structured execution evidence is missing",
+            None,
+            None,
+        ));
+    };
+    if uninstallers.is_empty() {
+        return Some(unknown_vendor_uninstall_failure(
+            None,
+            "structured execution evidence is empty",
+            None,
+            None,
+        ));
+    }
+    for uninstaller in uninstallers {
+        let success = uninstaller
+            .get("success")
+            .and_then(serde_json::Value::as_bool);
+        let outcome_value = uninstaller
+            .get("outcome")
+            .and_then(serde_json::Value::as_str);
+        let outcome = outcome_value.unwrap_or("unknown");
+        let exit_code = uninstaller
+            .get("exit_code")
+            .and_then(serde_json::Value::as_i64);
+        let installer_error = uninstaller
+            .get("windows_installer_error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let installer_recovery = uninstaller
+            .get("windows_installer_recovery")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if success == Some(false) || matches!(outcome, "failed" | "cancelled") {
+            let detail = installer_error
+                .as_deref()
+                .unwrap_or(if outcome == "cancelled" {
+                    "vendor uninstaller was cancelled"
+                } else {
+                    "vendor uninstaller failed"
+                });
+            let action = if outcome == "cancelled" {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            let exit_text = exit_code
+                .map(|code| format!("with exit code {code}"))
+                .unwrap_or_else(|| "without an exit code".into());
+            return Some(serde_json::json!({
+                "message": format!("vendor uninstaller {action} {exit_text}: {detail}"),
+                "exit_code": exit_code,
+                "outcome": outcome,
+                "windows_installer_error": installer_error,
+                "windows_installer_recovery": installer_recovery,
+            }));
+        }
+        let recognized_success = matches!(
+            outcome_value,
+            Some("completed" | "success" | "reboot_required")
+        ) || (success == Some(true) && outcome_value.is_none());
+        if !recognized_success {
+            return Some(unknown_vendor_uninstall_failure(
+                exit_code,
+                "the worker did not report a recognized success, failure, cancellation, or restart outcome",
+                installer_error,
+                installer_recovery,
+            ));
+        }
+    }
+    None
+}
+
+fn prepare_vendor_execution_checkpoint(
+    mut result: serde_json::Value,
+    forced_msi: bool,
+    prefer_quiet: bool,
+) -> (serde_json::Value, bool, bool) {
+    if let Some(object) = result.as_object_mut() {
+        object.insert("forced_msi".into(), serde_json::json!(forced_msi));
+        object.insert("prefer_quiet".into(), serde_json::json!(prefer_quiet));
+    }
+    if let Some(failure) = observed_vendor_uninstall_failure(&result) {
+        if let Some(object) = result.as_object_mut() {
+            object.insert(
+                "error".into(),
+                failure
+                    .get("message")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            object.insert("observed_failure".into(), failure);
+        }
+        return (result, true, false);
+    }
+    let reboot_required = json_contains_reboot_required(&result);
+    if reboot_required
+        && let Some(object) = result
+            .get_mut("result")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        object.insert(
+            "boot_time_epoch_seconds".into(),
+            serde_json::json!(wcleaner_windows::approximate_boot_time_epoch_seconds()),
+        );
+    }
+    (result, false, reboot_required)
+}
+
 pub trait VendorUninstallExecutor {
     fn run_vendor_uninstaller(&mut self, stable_id: &str) -> Result<serde_json::Value, String>;
 
@@ -874,27 +1008,22 @@ fn execute_vendor_uninstall_stage_with_mode_pausable(
         };
         match execution {
             Ok(result) => {
-                let mut result = result;
-                if let Some(object) = result.as_object_mut() {
-                    object.insert(
-                        "forced_msi".into(),
-                        serde_json::json!(stage_options.mode.forced_msi()),
+                let (result, execution_failed, reboot_required) =
+                    prepare_vendor_execution_checkpoint(
+                        result,
+                        stage_options.mode.forced_msi(),
+                        stage_options.mode.prefer_quiet(),
                     );
-                    object.insert(
-                        "prefer_quiet".into(),
-                        serde_json::json!(stage_options.mode.prefer_quiet()),
-                    );
-                }
-                let reboot_required = json_contains_reboot_required(&result);
-                if reboot_required
-                    && let Some(object) = result
-                        .get_mut("result")
-                        .and_then(serde_json::Value::as_object_mut)
-                {
-                    object.insert(
-                        "boot_time_epoch_seconds".into(),
-                        serde_json::json!(wcleaner_windows::approximate_boot_time_epoch_seconds()),
-                    );
+                if execution_failed {
+                    store.record_item_checkpoint(
+                        &plan.id,
+                        target,
+                        OperationItemState::Failed,
+                        &result,
+                        now_epoch_seconds + 2,
+                    )?;
+                    report.failed_items += 1;
+                    continue;
                 }
                 store.record_item_checkpoint(
                     &plan.id,
@@ -1683,21 +1812,18 @@ pub fn resume_vendor_uninstall_operation(
         };
         match execution {
             Ok(result) => {
-                let mut result = result;
-                if let Some(object) = result.as_object_mut() {
-                    object.insert("forced_msi".into(), serde_json::json!(forced_msi));
-                    object.insert("prefer_quiet".into(), serde_json::json!(prefer_quiet));
-                }
-                let reboot_required = json_contains_reboot_required(&result);
-                if reboot_required
-                    && let Some(object) = result
-                        .get_mut("result")
-                        .and_then(serde_json::Value::as_object_mut)
-                {
-                    object.insert(
-                        "boot_time_epoch_seconds".into(),
-                        serde_json::json!(wcleaner_windows::approximate_boot_time_epoch_seconds()),
-                    );
+                let (result, execution_failed, reboot_required) =
+                    prepare_vendor_execution_checkpoint(result, forced_msi, prefer_quiet);
+                if execution_failed {
+                    store.record_item_checkpoint(
+                        operation_id,
+                        target,
+                        OperationItemState::Failed,
+                        &result,
+                        now_epoch_seconds + 2,
+                    )?;
+                    report.failed_items += 1;
+                    continue;
                 }
                 store.record_item_checkpoint(
                     operation_id,
@@ -2059,10 +2185,12 @@ mod tests {
                 Err("vendor failed".into())
             } else if self.reboot_required {
                 Ok(
-                    serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"reboot_required"}]}}),
+                    serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"reboot_required","success":true}]}}),
                 )
             } else {
-                Ok(serde_json::json!({"vendor":"completed"}))
+                Ok(
+                    serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"completed","success":true}]}}),
+                )
             }
         }
 
@@ -2076,10 +2204,12 @@ mod tests {
                 Err("vendor failed".into())
             } else if self.reboot_required {
                 Ok(
-                    serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"reboot_required"}]}}),
+                    serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"reboot_required","success":true}]}}),
                 )
             } else {
-                Ok(serde_json::json!({"vendor":"completed-quiet"}))
+                Ok(
+                    serde_json::json!({"result":{"vendor_uninstallers":[{"outcome":"completed","success":true}]}}),
+                )
             }
         }
     }
