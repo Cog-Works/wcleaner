@@ -45,6 +45,9 @@ impl RegistryBackupIo for Registry {
     fn machine_fingerprint(&self) -> String {
         "disposable".into()
     }
+    fn account_identity(&self) -> Option<String> {
+        Some("fixture-user".into())
+    }
     fn key_exists(&self, _: &RegistryView, path: &str) -> Result<bool, String> {
         assert_eq!(path, KEY);
         Ok(!self.removed.get())

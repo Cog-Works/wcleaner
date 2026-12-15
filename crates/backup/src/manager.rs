@@ -56,6 +56,8 @@ pub enum RollbackBackupKind {
 pub enum RollbackJournalState {
     Unattempted,
     InProgress,
+    Conflicted,
+    Failed,
     Completed,
 }
 
@@ -261,7 +263,14 @@ pub fn active_recovery_backup_ids(
         ids.extend(
             states
                 .into_iter()
-                .filter(|(_, state)| *state == RollbackJournalState::InProgress)
+                .filter(|(_, state)| {
+                    matches!(
+                        state,
+                        RollbackJournalState::InProgress
+                            | RollbackJournalState::Conflicted
+                            | RollbackJournalState::Failed
+                    )
+                })
                 .map(|(backup_id, _)| backup_id),
         );
     }
@@ -398,7 +407,8 @@ fn rollback_states(
         let state = match evidence.event {
             RollbackEvent::Started => RollbackJournalState::InProgress,
             RollbackEvent::Completed => RollbackJournalState::Completed,
-            RollbackEvent::Conflicted | RollbackEvent::Failed => RollbackJournalState::Unattempted,
+            RollbackEvent::Conflicted => RollbackJournalState::Conflicted,
+            RollbackEvent::Failed => RollbackJournalState::Failed,
         };
         states.insert(evidence.backup_id, state);
     }

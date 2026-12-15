@@ -762,22 +762,34 @@ fn e2e_active_recovery_backup_survives_age_purge_until_operation_finishes() {
                 20,
             )
             .unwrap();
-        store
-            .record_operation_evidence(
-                "op-interrupted-rollback-retention",
-                "backup-rollback",
-                &serde_json::json!({
-                    "format_version": 1,
-                    "event": "started",
-                    "operation_id": "op-interrupted-rollback-retention",
-                    "backup_id": interrupted.backup_id,
-                    "backup_kind": "file",
-                    "detail": null,
-                    "created_epoch_seconds": 30
-                }),
-                30,
-            )
-            .unwrap();
+        for (event, at) in [("started", 30), ("failed", 40), ("conflicted", 50)] {
+            store
+                .record_operation_evidence(
+                    "op-interrupted-rollback-retention",
+                    "backup-rollback",
+                    &serde_json::json!({
+                        "format_version": 1,
+                        "event": event,
+                        "operation_id": "op-interrupted-rollback-retention",
+                        "backup_id": interrupted.backup_id,
+                        "backup_kind": "file",
+                        "detail": null,
+                        "created_epoch_seconds": at
+                    }),
+                    at,
+                )
+                .unwrap();
+            drop(store);
+            let readonly = ReadOnlyStore::open_existing(&database).unwrap();
+            assert!(
+                active_recovery_backup_ids(&readonly)
+                    .unwrap()
+                    .contains(&interrupted.backup_id),
+                "{event} rollback evidence must keep the incomplete recovery backup active"
+            );
+            drop(readonly);
+            store = Store::open(&database).unwrap();
+        }
     }
 
     let readonly = ReadOnlyStore::open_existing(&database).unwrap();

@@ -12494,7 +12494,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
-                    "backup is referenced by an unfinished operation; purge refused",
+                    "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
                 ));
             }
             let vault = resolve_backup_vault(vault)?;
@@ -12517,7 +12517,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
-                    "backup is referenced by an unfinished operation; purge refused",
+                    "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
                 ));
             }
             let vault = resolve_backup_vault(vault)?;
@@ -12538,7 +12538,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
-                    "backup is referenced by an unfinished operation; purge refused",
+                    "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
                 ));
             }
             let vault = resolve_backup_vault(vault)?;
@@ -12559,7 +12559,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
-                    "backup is referenced by an unfinished operation; purge refused",
+                    "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
                 ));
             }
             let vault = resolve_backup_vault(vault)?;
