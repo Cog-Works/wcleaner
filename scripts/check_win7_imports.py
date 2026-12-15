@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conservative Windows 7 loader-import qualification for PE binaries.
+"""Conservative legacy Windows loader-import qualification for PE binaries.
 
 The checker is intentionally small and dependency-free. It validates ordinary
 startup imports; delay-load imports are reported separately because they do not
@@ -18,17 +18,27 @@ PE32_MAGIC = 0x10B
 PE32_PLUS_MAGIC = 0x20B
 DELAY_IMPORT_ATTRIBUTES_RVA = 1
 
-STARTUP_BLOCKED_DLLS = {
-    "combase.dll",
+RUNTIME_BLOCKED_DLLS = {
     "ucrtbase.dll",
 }
-STARTUP_BLOCKED_DLL_PREFIXES = (
-    "api-ms-win-core-winrt",
+RUNTIME_BLOCKED_DLL_PREFIXES = (
     "api-ms-win-crt-",
     "msvcp",
     "vcruntime",
 )
-STARTUP_BLOCKED_FUNCTIONS = {
+WIN7_BLOCKED_DLLS = {
+    "combase.dll",
+}
+WIN7_BLOCKED_DLL_PREFIXES = ("api-ms-win-core-winrt",)
+
+# Microsoft-documented minimum-client versions for the functions below:
+# Windows 8: GetPointerType, DCompositionCreateDevice, RoInitialize,
+# RoGetActivationFactory, RoOriginateErrorW, GetSystemTimePreciseAsFileTime;
+# Windows 8.1: CreateDXGIFactory2; Windows 10 version 1607: GetDpiForWindow
+# and GetSystemMetricsForDpi. CoIncrementMTAUsage remains in the Win7 set
+# because the produced windows-crate import shape uses combase.dll and target
+# image availability still has to be proven.
+WIN7_BLOCKED_FUNCTIONS = {
     "CreateDXGIFactory2",
     "CoIncrementMTAUsage",
     "DCompositionCreateDevice",
@@ -39,6 +49,32 @@ STARTUP_BLOCKED_FUNCTIONS = {
     "RoGetActivationFactory",
     "RoInitialize",
     "RoOriginateErrorW",
+}
+WIN8_BLOCKED_FUNCTIONS = {
+    "CreateDXGIFactory2",
+    "GetDpiForWindow",
+    "GetSystemMetricsForDpi",
+}
+WIN81_BLOCKED_FUNCTIONS = {
+    "GetDpiForWindow",
+    "GetSystemMetricsForDpi",
+}
+OS_PROFILES = {
+    "win7": {
+        "dlls": WIN7_BLOCKED_DLLS,
+        "dll_prefixes": WIN7_BLOCKED_DLL_PREFIXES,
+        "functions": WIN7_BLOCKED_FUNCTIONS,
+    },
+    "win8": {
+        "dlls": set(),
+        "dll_prefixes": (),
+        "functions": WIN8_BLOCKED_FUNCTIONS,
+    },
+    "win8.1": {
+        "dlls": set(),
+        "dll_prefixes": (),
+        "functions": WIN81_BLOCKED_FUNCTIONS,
+    },
 }
 
 
@@ -150,28 +186,33 @@ class PEFile:
             offset += 32
 
 
-def import_report(path):
+def import_report(path, os_profile):
     pe = PEFile(path)
     ordinary = pe.ordinary_imports()
     delayed = pe.delay_imports()
     findings = []
+    profile = OS_PROFILES[os_profile]
+    blocked_dlls = RUNTIME_BLOCKED_DLLS | profile["dlls"]
+    blocked_dll_prefixes = RUNTIME_BLOCKED_DLL_PREFIXES + profile["dll_prefixes"]
+    blocked_functions = profile["functions"]
     for dll, names in ordinary:
         lowered = dll.lower()
-        if lowered in STARTUP_BLOCKED_DLLS or lowered.startswith(STARTUP_BLOCKED_DLL_PREFIXES):
+        if lowered in blocked_dlls or lowered.startswith(blocked_dll_prefixes):
             findings.append({
                 "kind": "startup-blocked-dll",
                 "dll": dll,
-                "detail": "ordinary import can prevent process startup on a Windows 7 image",
+                "detail": f"ordinary import can prevent process startup on a {os_profile} image",
             })
-        for function in sorted(set(names).intersection(STARTUP_BLOCKED_FUNCTIONS)):
+        for function in sorted(set(names).intersection(blocked_functions)):
             findings.append({
                 "kind": "startup-blocked-function",
                 "dll": dll,
                 "function": function,
-                "detail": "ordinary import is newer than Windows 7 or has unverified legacy availability",
+                "detail": f"ordinary import is newer than {os_profile} or has unverified legacy availability",
             })
     return {
         "path": str(path),
+        "os_profile": os_profile,
         "ordinary_imports": {dll: names for dll, names in ordinary},
         "delay_imports": {dll: names for dll, names in delayed},
         "findings": findings,
@@ -181,6 +222,12 @@ def import_report(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="+", type=Path)
+    parser.add_argument(
+        "--os-profile",
+        choices=sorted(OS_PROFILES),
+        default="win7",
+        help="legacy Windows API profile to qualify against (default: win7)",
+    )
     parser.add_argument(
         "--require-delayed",
         action="append",
@@ -195,7 +242,7 @@ def main():
     failures = []
     for binary in args.binaries:
         try:
-            report = import_report(binary)
+            report = import_report(binary, args.os_profile)
         except (OSError, PEFormatError, struct.error, ValueError) as error:
             failures.append(f"{binary}: import parse failed: {error}")
             continue
@@ -226,7 +273,7 @@ def main():
     if failures:
         return 1
     if not args.json:
-        print("win7 startup-import qualification passed")
+        print(f"{args.os_profile} startup-import qualification passed")
     return 0
 
 
