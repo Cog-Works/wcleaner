@@ -1,24 +1,86 @@
-# Windows apps inventory foundation
+# Windows apps inventory and operations
 
-Implemented:
+## Inventory model
 
-- Read-only inventory of Appx/MSIX packages visible to the current user through fixed-path, non-interactive PowerShell `Get-AppxPackage` output.
-- Stable package identity, version, publisher, install location, framework/resource flags, signature kind, non-removable flag, and SystemApps classification are emitted as JSON.
-- CLI wildcard filtering covers package names and full package identities.
+Windows Store, inbox, and preinstalled Appx/MSIX packages are inventoried separately from desktop programs. The primary enumerator is the native `Windows.Management.Deployment.PackageManager` API rather than a desktop-program uninstaller or arbitrary shell command.
 
-Explicit gaps:
+`wcleaner-cli windows-apps inventory` emits schema-versioned JSON with these separate sections:
 
-- This is a compatibility adapter, not the final native Windows.Management.Deployment implementation.
-- Inventory is current-user only; all-user package staging and per-user installation state are not separated.
-- No zgx Windows Apps reset/remove actions, protected-package execution policy UI, leftovers scan, or batch GUI flow exists yet.
-- CLI removal now uses a typed `RemoveStoreAppPackage` operation rather than arbitrary shell execution. It binds each target to a SHA-256 inventory identity, re-enumerates packages in the elevated worker immediately before mutation, rejects non-removable/SystemApps/framework/resource packages, and verifies post-removal absence. Batch removal accepts repeated `--package-full-name` values, rejects duplicates, is journaled per package, and checks Ctrl-C between packages. Removal is current-user only and fails if UAC elevation switches to a different user context.
+- `support`: Windows major/minor/build evidence plus `ProductName`, `EditionID`, and `InstallationType` when available. `package_manager_supported` requires the Windows 10 PackageManager device-family baseline. `provisioned_packages_supported` requires Windows 10 build 19041 or later because `FindProvisionedPackages` was introduced in Windows 10 version 2004. Unsupported version evidence is explicit rather than being treated as an empty inventory. If the runtime class or interface is absent despite the version evidence, the relevant query is marked `unsupported` or `error` with the HRESULT detail.
+- `accounts`: active per-user package registrations queried through `FindPackagesByUserSecurityId` (an empty SID for the current user). The current user is queried without elevation. `--user-sid` may be repeated for explicit accounts; `--all-users` enumerates local profile SIDs. Querying another user's registrations requires sufficient privileges (normally an elevated context). Access denial is recorded on that account as `query.state: "access_denied"` and does not fabricate registrations.
+- `provisioned`: machine/provisioned package state from `FindProvisionedPackages`, requested with `--include-provisioned`. This is deliberately separate from active registrations. The query normally requires administrator rights; unsupported OS, access denial, and operational failure are represented in `provisioned.query` instead of being silently treated as an empty machine-wide inventory.
+- `families`: package-family summaries grouping active registrations and provisioned package identities. Family rows include per-user registration records, framework/package/bundle identity lists, dependency edges, protected package identities, and identities whose protection evidence is incomplete.
+- `warnings`: non-fatal inventory limitations, especially incomplete protection evidence.
 
-A read-only searchable zgx Windows apps page now shows name, package identity, version, and protected/framework metadata with results capped at 200. Removal/reset actions remain absent.
-Non-mutating CLI evidence: omitting `--approve` exits `3` before inventory or worker launch; a missing exact package with approval exits `4` before worker launch. Real package removal, reboot interaction, all-user/staged package handling, and negative-control validation require a resettable disposable Windows VM and are not claimed here.
-`windows-apps remove --scan-leftovers` performs a read-only scan of the removed package install locations after every approved package completes. The scan is journaled only as output context, remains cancellable/read-only, and never automatically deletes post-removal leftovers because there is no interactive post-scan review yet.
-`windows-apps plan-remove --package-full-name <exact> [...]` is the read-only batch review companion to removal. It emits exact package identity hashes and explicitly states that provisioning is unchanged; duplicates, missing/ambiguous identities, frameworks, resource/system packages, and Windows-marked non-removable packages fail before elevation. Local negative evidence: the current `1527c705-839a-4832-9118-54d4Bd6a0c89...` package exited `4` because Windows marks it non-removable.
-Fixed a latent PowerShell path corruption in the typed package-removal adapter: the executable path is now literally `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`. A repository control-byte guard (`scripts/check_source_control_chars.py`) now runs in CI before format/clippy/tests; local result: `source control bytes ok`.
-`windows-apps plan-reset --package-full-name <exact> [...]` now provides read-only reset review before any data-loss mutation exists. It binds exact current-user package identity hashes, states that reset deletes only current-user app data while leaving the package and provisioning installed, checks `Reset-AppxPackage` availability through a fixed PowerShell command, and conservatively rejects protected/non-removable packages. Local negative evidence: the current `1527c705-839a-4832-9118-54d4Bd6a0c89...` package exited `4` before reset planning because Windows marks it non-removable. Actual reset execution and destructive reset-versus-removal validation remain unimplemented/pending disposable VM evidence.
-Typed reset execution now exists separately from removal: `windows-apps reset --package-full-name <exact> [...] --approve --confirm-data-loss` creates reset-specific plan targets, requires exact current-user identity hashes, runs only in the same-user elevated helper context, invokes fixed non-interactive `Reset-AppxPackage` with the package passed through `WCLEANER_STORE_APP_PACKAGE`, and post-validates that the package remains installed with unchanged identity/provisioning. Approval binding unit evidence proves a reset-approved target cannot be executed as removal. Local negative evidence: omitting `--confirm-data-loss` exits `3` before enumeration/elevation. No real reset was run on this machine; reset-versus-removal behavior, deployment failures, progress, leftovers, and current/all-user matrix validation remain disposable-VM evidence.
-Package inventory now includes direct dependency package identities, and those identities are part of the exact approval hash because dependency changes alter removal safety. Batch resolution topologically orders approved dependents before their dependencies and rejects a dependency package when an installed dependent outside the approved batch still references it; cyclic in-batch dependencies fail closed. Unit evidence covers dependent-before-framework ordering and external-dependent rejection. Read-only local evidence: `windows-apps list --match Microsoft*` returned 27 packages, one with direct dependencies, using fixed PowerShell inventory. Real mixed removable/in-use/protected batches and restart behavior remain disposable-VM validation.
-Dependency blocking is removal-specific: reset resolution still rejects protected/non-removable package shapes but does not reject a package merely because another installed package depends on it, since reset does not remove binaries. CLI unit evidence covers that separation.
+A package record models the package full name, family name, architecture, publisher and publisher ID, resource ID, version, install location, framework/resource/bundle/optional/development-mode flags, signature kind, direct dependency package identities, and package status (`status_ok` plus machine-readable `status_details` such as `partially-staged`, `disabled`, or `dependency-issue`).
+
+## Protection evidence
+
+The public WinRT `Windows.ApplicationModel.Package` type does not expose PowerShell's `NonRemovable` property. WCleaner therefore uses fixed-path, fixed-argument, non-interactive `Get-AppxPackage` output only as supplemental protection evidence for that property. PowerShell is no longer the package inventory enumerator. No operator-controlled text is interpolated into that command.
+
+The distinction is explicit in the schema:
+
+- `non_removable_known: true` means Windows evidence for the `non_removable` boolean was observed.
+- `non_removable_known: false` means the evidence is unavailable; it does not mean removable.
+- Removal/reset validation fails closed when this evidence is absent, and also rejects framework packages, resource packages, SystemApps packages, and packages Windows marks non-removable.
+- Family summaries separate positive `protected_package_full_names` from `protection_evidence_incomplete_package_full_names` so read-only inventory does not misrepresent unknown evidence as a positive protection decision.
+
+For multi-account inventory WCleaner first attempts all-user protection evidence and records a warning if only current-user evidence is available. Unknown evidence never authorizes mutation.
+
+## CLI surface
+
+Read-only inventory:
+
+```powershell
+wcleaner-cli windows-apps inventory
+wcleaner-cli windows-apps inventory --include-provisioned
+wcleaner-cli windows-apps inventory --all-users --include-provisioned
+wcleaner-cli windows-apps inventory --user-sid <LEFT_SID> --user-sid <RIGHT_SID>
+```
+
+Compare active registrations between two accounts:
+
+```powershell
+wcleaner-cli windows-apps compare-accounts --left-user-sid <LEFT_SID> --right-user-sid <RIGHT_SID>
+```
+
+The comparison is family-based and distinguishes `same_registrations`, `left_only`, `right_only`, and `different` (for example, different package versions in the same family). Comparison fails closed if either account inventory is incomplete or unsupported.
+
+`windows-apps list` remains the current-user compatibility view and now uses the native inventory path. `windows-apps export` retains filtering/paging and writes the expanded package metadata (including family, bundle, optional, architecture, status, and protection-evidence fields) in JSON, TXT, HTML, CSV, or SpreadsheetML XLS with the existing escaping rules.
+
+## Removal and reset scope
+
+Removal and reset remain intentionally narrower than inventory:
+
+- They operate only on exact current-user package registrations.
+- They do not deprovision machine packages, remove other users' registrations, or claim that provisioning changed.
+- Typed worker execution re-enumerates the live package immediately before mutation and binds the exact identity/safety metadata hash. Volatile package runtime status fields are not part of that hash.
+- `plan-remove` and `plan-reset` are read-only review commands. `remove` requires `--approve`; `reset` additionally requires `--confirm-data-loss`.
+- Batch removal is journaled per package, rejects duplicates, orders dependents before dependencies, refuses ambiguous dependency situations, and checks cancellation between packages.
+- `--scan-leftovers` after removal is read-only and never automatically deletes post-removal leftovers.
+
+A read-only searchable zgx Windows apps page continues to show the current-user inventory. It is not an all-user/provisioned package action UI.
+
+## Validation status
+
+Hermetic end-to-end CLI tests use schema-validated synthetic inventory fixtures and cover:
+
+- active registrations separated from provisioned packages;
+- two-account comparison outcomes (`same_registrations`, `left_only`, `right_only`, and `different`);
+- framework/resource/SystemApps/non-removable protection and fail-closed unknown protection evidence;
+- bundle and dependency modeling;
+- active inventory separated from unsupported pre-19041 provisioned inventory;
+- explicit unsupported-OS state and comparison failing closed;
+- incomplete/access-denied account inventory failing comparison closed;
+- malformed duplicate fixture identities rejected before package operations.
+
+The fixture seam is hidden test-only input to inventory/list/export/plan-remove commands; mutation commands do not accept fixture inventory. Tests write only temporary JSON and perform no real package, registry, or user-data mutation.
+
+Still requiring a resettable Windows VM or physical Windows validation matrix:
+
+- real `PackageManager` behavior and performance on supported Windows 10/11 installations;
+- actual two-account native registration queries, including elevated and unelevated access-denied behavior;
+- actual unsupported OS/edition behavior rather than fixture-driven state handling;
+- `FindProvisionedPackages` coverage and administrator requirements on real machines;
+- completeness of supplemental `NonRemovable` evidence for all-user inventories;
+- real removal/reset, in-use package, reboot, and negative-control behavior.

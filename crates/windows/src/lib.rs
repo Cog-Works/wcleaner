@@ -23,6 +23,9 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 
+mod store_app_inventory;
+pub use store_app_inventory::*;
+
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
 #[derive(Debug, Error)]
@@ -3584,7 +3587,14 @@ pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSign
     })
 }
 
-pub fn os_build_number() -> Option<u32> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WindowsOsVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+}
+
+fn rtl_os_version() -> Option<WindowsOsVersion> {
     #[repr(C)]
     struct RtlOsVersionInfo {
         os_version_info_size: u32,
@@ -3610,11 +3620,23 @@ pub fn os_build_number() -> Option<u32> {
         let mut info: RtlOsVersionInfo = std::mem::zeroed();
         info.os_version_info_size = std::mem::size_of::<RtlOsVersionInfo>() as u32;
         if rtl_get_version(&mut info as *mut _) == 0 && info.build_number > 0 {
-            Some(info.build_number)
+            Some(WindowsOsVersion {
+                major: info.major_version,
+                minor: info.minor_version,
+                build: info.build_number,
+            })
         } else {
             None
         }
     }
+}
+
+pub fn os_version() -> Option<WindowsOsVersion> {
+    rtl_os_version()
+}
+
+pub fn os_build_number() -> Option<u32> {
+    rtl_os_version().map(|version| version.build)
 }
 
 fn validate_registry_delete_path(key_path: &str) -> Result<(), RegistryDeleteError> {
@@ -6413,6 +6435,46 @@ fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
     Some(xml[start..end].trim().to_string())
 }
 
+fn query_windows_system_root() -> Option<String> {
+    let mut buffer = [0u16; 1024];
+    // SAFETY: `buffer` is valid writable UTF-16 storage for the length passed
+    // to GetSystemWindowsDirectoryW. The returned count is bounds-checked before use.
+    let written = unsafe {
+        windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(Some(&mut buffer))
+    } as usize;
+    if written == 0 || written >= buffer.len() {
+        return None;
+    }
+    String::from_utf16(&buffer[..written])
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+pub(crate) fn windows_system_root() -> Option<String> {
+    static ROOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(query_windows_system_root).clone()
+}
+
+pub(crate) fn is_system_apps_install_path(path: &str) -> bool {
+    let normalized_path = path
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if normalized_path.is_empty() {
+        return false;
+    }
+    let mut roots = vec![r"c:\windows".to_string()];
+    if let Some(root) = windows_system_root() {
+        roots.push(root.replace('/', "\\").trim_end_matches('\\').to_string());
+    }
+    roots.sort();
+    roots.dedup();
+    roots.into_iter().any(|root| {
+        let system_apps = format!("{}\\systemapps", root.to_ascii_lowercase());
+        normalized_path == system_apps || normalized_path.starts_with(&format!("{system_apps}\\"))
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoreAppEntry {
     pub name: String,
@@ -6426,10 +6488,35 @@ pub struct StoreAppEntry {
     pub system_app: bool,
     pub signature_kind: u32,
     pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub package_family_name: String,
+    #[serde(default)]
+    pub architecture: String,
+    #[serde(default)]
+    pub publisher_id: String,
+    #[serde(default)]
+    pub resource_id: String,
+    #[serde(default)]
+    pub bundle: bool,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default)]
+    pub development_mode: bool,
+    #[serde(default)]
+    pub status_ok: Option<bool>,
+    #[serde(default)]
+    pub status_details: Vec<String>,
+    /// Whether `non_removable` is positive evidence rather than an unknown
+    /// default. Removal and reset fail closed when this evidence is absent.
+    #[serde(default)]
+    pub non_removable_known: bool,
 }
 
 pub fn store_app_identity_sha256(entry: &StoreAppEntry) -> String {
-    let encoded = serde_json::to_vec(entry).unwrap_or_default();
+    let mut identity = entry.clone();
+    identity.status_ok = None;
+    identity.status_details.clear();
+    let encoded = serde_json::to_vec(&identity).unwrap_or_default();
     approval_fingerprint(&encoded)
 }
 
@@ -6441,6 +6528,12 @@ pub fn store_app_cleanup_target(entry: &StoreAppEntry) -> wcleaner_core::Cleanup
 }
 
 pub fn validate_store_app_removable(entry: &StoreAppEntry) -> Result<(), String> {
+    if !entry.non_removable_known {
+        return Err(
+            "Windows non-removable package evidence is unavailable; removal/reset is refused fail-closed"
+                .into(),
+        );
+    }
     if entry.non_removable {
         return Err("package is marked non-removable by Windows".into());
     }
@@ -7035,28 +7128,7 @@ pub fn reset_store_app_package(
     }))
 }
 
-pub fn discover_store_apps() -> Result<Vec<StoreAppEntry>, String> {
-    let output = std::process::Command::new(
-        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-    )
-    .args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        r#"Get-AppxPackage | Select-Object Name,PackageFullName,Version,Publisher,InstallLocation,IsFramework,IsResourcePackage,SignatureKind,NonRemovable,@{Name='Dependencies';Expression={@($_.Dependencies | ForEach-Object { $_.PackageFullName })}} | ConvertTo-Json -Compress -Depth 4"#,
-    ])
-    .output()
-    .map_err(|error| format!("failed to start PowerShell package inventory: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "PowerShell package inventory failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    parse_store_apps_json(&output.stdout)
-}
-
-fn parse_store_apps_json(bytes: &[u8]) -> Result<Vec<StoreAppEntry>, String> {
+pub(crate) fn parse_store_apps_json(bytes: &[u8]) -> Result<Vec<StoreAppEntry>, String> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|error| format!("invalid package JSON: {error}"))?;
     let values = match value {
@@ -7070,10 +7142,7 @@ fn parse_store_apps_json(bytes: &[u8]) -> Result<Vec<StoreAppEntry>, String> {
             let install_location = json_string(value, "InstallLocation");
             let system_app = install_location
                 .as_deref()
-                .map(|path| {
-                    let normalized = path.replace('/', "\\").to_ascii_lowercase();
-                    normalized.starts_with(r"c:\windows\systemapps")
-                })
+                .map(crate::is_system_apps_install_path)
                 .unwrap_or(false);
             Ok(StoreAppEntry {
                 name: json_string(value, "Name").unwrap_or_default(),
@@ -7090,6 +7159,19 @@ fn parse_store_apps_json(bytes: &[u8]) -> Result<Vec<StoreAppEntry>, String> {
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or_default() as u32,
                 dependencies: json_string_array(value, "Dependencies"),
+                package_family_name: String::new(),
+                architecture: String::new(),
+                publisher_id: String::new(),
+                resource_id: String::new(),
+                bundle: false,
+                optional: false,
+                development_mode: false,
+                status_ok: None,
+                status_details: Vec::new(),
+                non_removable_known: value
+                    .get("NonRemovable")
+                    .and_then(serde_json::Value::as_bool)
+                    .is_some(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -8399,6 +8481,16 @@ mod registry_encoding_tests {
             system_app: false,
             signature_kind: 3,
             dependencies: vec![],
+            package_family_name: "FixtureFamily_abc".into(),
+            architecture: "x64".into(),
+            publisher_id: "abc".into(),
+            resource_id: String::new(),
+            bundle: false,
+            optional: false,
+            development_mode: false,
+            status_ok: Some(true),
+            status_details: Vec::new(),
+            non_removable_known: true,
         };
         let mut changed = entry.clone();
         changed.version = "1.0.0.1".into();
@@ -8423,6 +8515,16 @@ mod registry_encoding_tests {
             system_app: false,
             signature_kind: 3,
             dependencies: vec![],
+            package_family_name: "FixtureFamily_abc".into(),
+            architecture: "x64".into(),
+            publisher_id: "abc".into(),
+            resource_id: String::new(),
+            bundle: false,
+            optional: false,
+            development_mode: false,
+            status_ok: Some(true),
+            status_details: Vec::new(),
+            non_removable_known: true,
         };
         for mutate in [
             (|entry: &mut StoreAppEntry| entry.non_removable = true) as fn(&mut StoreAppEntry),
@@ -8450,6 +8552,16 @@ mod registry_encoding_tests {
             system_app: false,
             signature_kind: 3,
             dependencies: vec![],
+            package_family_name: "FixtureFamily_abc".into(),
+            architecture: "x64".into(),
+            publisher_id: "abc".into(),
+            resource_id: String::new(),
+            bundle: false,
+            optional: false,
+            development_mode: false,
+            status_ok: Some(true),
+            status_details: Vec::new(),
+            non_removable_known: true,
         };
         let mut app = framework.clone();
         app.name = "App".into();
