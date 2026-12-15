@@ -53,6 +53,15 @@ enum PickerState {
         remnant_summary: String,
         target_fingerprint: String,
     },
+    /// A forced-removal scan is running on a background thread: the UI
+    /// stays responsive, and a second F cancels it without any mutation.
+    Scanning {
+        label: String,
+    },
+    /// The confirmed journaled execution is running off the UI thread.
+    Executing {
+        label: String,
+    },
     ActionOutcome {
         text: String,
     },
@@ -68,6 +77,8 @@ pub fn picker_component() -> View {
 fn picker_view(cx: &mut zgx::compose::Context) -> View {
     let runtime = cx.runtime();
     let state = runtime.signal(PickerState::Idle);
+    let picker_tasks = cx.tasks();
+    let scan_cancel: ScanCancel = std::rc::Rc::new(std::cell::RefCell::new(None));
 
     // Drag tracking: once the crosshair press begins, poll the physical
     // cursor until the button releases — the drag crosses windows the picker
@@ -206,12 +217,20 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
             } => {
                 format!("Press F again to confirm forced removal of {label} ({remnant_summary})")
             }
+            PickerState::Scanning { label } => {
+                format!("Scanning {label} in background — F cancels")
+            }
+            PickerState::Executing { label } => {
+                format!("Removing remnants of {label} — journaled, please wait")
+            }
             PickerState::ActionOutcome { text } => text,
             PickerState::Unresolved { reason } => format!("Unresolved: {reason}"),
         }
     };
 
     let state_for_press = state.clone();
+    let tasks_for_keys = picker_tasks.clone();
+    let cancel_for_keys = scan_cancel.clone();
     column()
         .gap(10.)
         .p(14.)
@@ -250,7 +269,7 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                     _ => None,
                 };
                 if let Some(action) = action {
-                    perform_action(&state_for_press, action);
+                    perform_action(&state_for_press, action, &tasks_for_keys, &cancel_for_keys);
                 }
             }
         })
@@ -267,27 +286,51 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                 .gap(6.)
                 .child({
                     let state = state.clone();
-                    action_button("open location", move || perform_action(&state, "open"))
+                    let tasks = picker_tasks.clone();
+                    let cancel = scan_cancel.clone();
+                    action_button("open location", move || {
+                        perform_action(&state, "open", &tasks, &cancel)
+                    })
                 })
                 .child({
                     let state = state.clone();
-                    action_button("close app", move || perform_action(&state, "close"))
+                    let tasks = picker_tasks.clone();
+                    let cancel = scan_cancel.clone();
+                    action_button("close app", move || {
+                        perform_action(&state, "close", &tasks, &cancel)
+                    })
                 })
                 .child({
                     let state = state.clone();
-                    action_button("uninstall", move || perform_action(&state, "uninstall"))
+                    let tasks = picker_tasks.clone();
+                    let cancel = scan_cancel.clone();
+                    action_button("uninstall", move || {
+                        perform_action(&state, "uninstall", &tasks, &cancel)
+                    })
                 })
                 .child({
                     let state = state.clone();
-                    action_button("details", move || perform_action(&state, "details"))
+                    let tasks = picker_tasks.clone();
+                    let cancel = scan_cancel.clone();
+                    action_button("details", move || {
+                        perform_action(&state, "details", &tasks, &cancel)
+                    })
                 })
                 .child({
                     let state = state.clone();
-                    action_button("search", move || perform_action(&state, "search"))
+                    let tasks = picker_tasks.clone();
+                    let cancel = scan_cancel.clone();
+                    action_button("search", move || {
+                        perform_action(&state, "search", &tasks, &cancel)
+                    })
                 })
                 .child({
                     let state = state.clone();
-                    action_button("forced scan", move || perform_action(&state, "forced"))
+                    let tasks = picker_tasks.clone();
+                    let cancel = scan_cancel.clone();
+                    action_button("forced scan", move || {
+                        perform_action(&state, "forced", &tasks, &cancel)
+                    })
                 }),
         )
 }
@@ -311,7 +354,17 @@ fn log_action(event: &str, detail: &str) {
 /// D = read-only process details).
 /// Keyboard invocation exists because the picker is a tool window: every
 /// action stays reachable even where pointer hit-testing is unreliable.
-fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
+type ScanCancel =
+    std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>;
+
+type SharedOutcome<T> = std::sync::Arc<std::sync::Mutex<Option<Result<T, String>>>>;
+
+fn perform_action(
+    state: &zgx::reactive::Signal<PickerState>,
+    action: &str,
+    tasks: &zgx::compose::Tasks,
+    scan_cancel: &ScanCancel,
+) {
     let current = state.with_untracked(Clone::clone);
     match (action, current) {
         (
@@ -402,69 +455,91 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
                 ..
             },
         ) => {
-            // Read-only forced-removal analysis, never a mutation: count the
-            // remnants a forced scan would review (install tree entries plus
-            // the registry uninstall key) and hand off to the journaled
-            // review surface. There is deliberately no shell-out and no
-            // execution path here — forced removal mutates only through the
-            // reviewed engine workflow with explicit approval.
-            let mut remnants = 0_usize;
-            let mut errors = Vec::new();
-            let root = std::path::Path::new(&loc);
-            if root.is_dir() {
-                let mut stack = vec![root.to_path_buf()];
-                while let Some(dir) = stack.pop() {
-                    match std::fs::read_dir(&dir) {
-                        Ok(entries) => {
-                            for entry in entries.flatten().take(10_000) {
-                                remnants += 1;
-                                if remnants > 50_000 {
-                                    break;
-                                }
-                                if let Ok(meta) = entry.metadata()
-                                    && meta.is_dir()
-                                {
-                                    stack.push(entry.path());
-                                }
+            // First step: run the shared forced scan off the UI thread
+            // with cancellation support — a several-thousand-entry scan
+            // must never freeze the picker. Arming happens only when the
+            // scan completes uncancelled.
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            *scan_cancel.borrow_mut() = Some(cancel.clone());
+            let outcome: SharedOutcome<(usize, String)> =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
+            let outcome_worker = outcome.clone();
+            let id_worker = id.clone();
+            std::thread::spawn(move || {
+                let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
+                let result = entries
+                    .iter()
+                    .find(|entry| entry.stable_id == id_worker)
+                    .map(|entry| {
+                        let targets = crate::forced_scan_targets(entry, Some(cancel.clone()));
+                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err("cancelled".to_string());
+                        }
+                        let fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&targets);
+                        Ok((targets.len(), fingerprint))
+                    })
+                    .unwrap_or_else(|| Err("install entry vanished".to_string()));
+                *outcome_worker.lock().unwrap() = Some(result);
+            });
+            let state_poll = state.clone();
+            let outcome_poll = outcome.clone();
+            let loc_label = loc.clone();
+            let id_armed = id.clone();
+            tasks.spawn(async move {
+                loop {
+                    zgx::timer::sleep(Duration::from_millis(100)).await;
+                    if !matches!(
+                        state_poll.with_untracked(Clone::clone),
+                        PickerState::Scanning { .. }
+                    ) {
+                        return;
+                    }
+                    let result = outcome_poll.lock().unwrap().clone();
+                    if let Some(result) = result {
+                        match result {
+                            Ok((count, fingerprint)) => {
+                                let detail =
+                                    format!("{count} approved targets fingerprint {fingerprint}");
+                                log_action("forced_targets", &detail);
+                                log_action(
+                                    "forced_scan_readonly",
+                                    &format!("scan of {loc_label} complete"),
+                                );
+                                state_poll.set(PickerState::ForcedArmed {
+                                    stable_id: id_armed.clone(),
+                                    label: loc_label.clone(),
+                                    remnant_summary: detail,
+                                    target_fingerprint: fingerprint,
+                                });
+                            }
+                            Err(error) => {
+                                log_action("forced_scan_error", &error);
+                                state_poll.set(PickerState::ActionOutcome {
+                                    text: if error == "cancelled" {
+                                        "Forced scan cancelled; nothing changed".into()
+                                    } else {
+                                        format!("Forced scan failed: {error}")
+                                    },
+                                });
                             }
                         }
-                        Err(error) => errors.push(error.to_string()),
+                        return;
                     }
                 }
+            });
+            log_action("forced_scan_started", &loc);
+            state.set(PickerState::Scanning { label: loc.clone() });
+        }
+        ("forced", PickerState::Scanning { .. }) => {
+            // Cancel the in-flight scan: the scan threads observe the flag
+            // between entries and the outcome is discarded — never a mutation.
+            if let Some(flag) = scan_cancel.borrow().as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
             }
-            let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
-            let entry = entries.iter().find(|entry| entry.stable_id == id);
-            let registry_note = match entry.and_then(|entry| entry.registry_key.as_deref()) {
-                Some(key) => format!("registry key {key} present"),
-                None => "no registry uninstall key".to_string(),
-            };
-            let detail = format!("{remnants} filesystem remnants under {loc}; {registry_note}");
-            log_action("forced_scan_readonly", &detail);
-            let summary = if errors.is_empty() {
-                detail.clone()
-            } else {
-                format!("{detail} (partial: {} read errors)", errors.len())
-            };
-            let entries2 = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
-            let scan_targets = entries2
-                .iter()
-                .find(|entry| entry.stable_id == id)
-                .map(crate::forced_scan_targets)
-                .unwrap_or_default();
-            let fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&scan_targets);
-            log_action(
-                "forced_targets",
-                &format!("{} targets fingerprint {fingerprint}", scan_targets.len()),
-            );
-            state.set(PickerState::ForcedArmed {
-                stable_id: id,
-                label: loc.clone(),
-                remnant_summary: format!(
-                    "{summary}; {} approved targets fingerprint {}",
-                    scan_targets.len(),
-                    fingerprint
-                ),
-                target_fingerprint: fingerprint,
+            scan_cancel.borrow_mut().take();
+            log_action("forced_scan_cancelled", "user pressed F during scan");
+            state.set(PickerState::ActionOutcome {
+                text: "Forced scan cancelled; nothing changed".into(),
             });
         }
         (
@@ -472,45 +547,61 @@ fn perform_action(state: &zgx::reactive::Signal<PickerState>, action: &str) {
             PickerState::ForcedArmed {
                 stable_id,
                 target_fingerprint,
+                label,
                 ..
             },
         ) => {
-            // The confirmed execution: scan-derived automatic cleanup
-            // candidates execute through the shared journaled engine with an
-            // approval-stamped plan, exactly as the CLI forced cleanup does.
-            let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
-            let entry = entries
-                .iter()
-                .find(|entry| entry.stable_id == stable_id)
-                .cloned();
-            match entry {
-                Some(entry) => {
-                    match crate::execute_journaled_forced_removal(&entry, &target_fingerprint) {
-                        Ok(detail) => {
-                            log_action("forced_confirm", &detail);
-                            state.set(PickerState::ActionOutcome { text: detail });
+            // The confirmed execution runs off the UI thread: deletion of a
+            // large remnant set legitimately takes minutes (each item is a
+            // journaled worker roundtrip) and must never freeze the picker.
+            let outcome: SharedOutcome<String> = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let outcome_worker = outcome.clone();
+            let fingerprint_worker = target_fingerprint.clone();
+            std::thread::spawn(move || {
+                let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.stable_id == stable_id)
+                    .cloned();
+                let result = match entry {
+                    Some(entry) => {
+                        crate::execute_journaled_forced_removal(&entry, &fingerprint_worker)
+                    }
+                    None => Err("Stale: install entry vanished — refused".into()),
+                };
+                *outcome_worker.lock().unwrap() = Some(result);
+            });
+            let state_poll = state.clone();
+            let outcome_poll = outcome.clone();
+            tasks.spawn(async move {
+                loop {
+                    zgx::timer::sleep(Duration::from_millis(150)).await;
+                    if !matches!(
+                        state_poll.with_untracked(Clone::clone),
+                        PickerState::Executing { .. }
+                    ) {
+                        return;
+                    }
+                    let result = outcome_poll.lock().unwrap().clone();
+                    if let Some(result) = result {
+                        match result {
+                            Ok(detail) => {
+                                log_action("forced_confirm", &detail);
+                                state_poll.set(PickerState::ActionOutcome { text: detail });
+                            }
+                            Err(error) => {
+                                log_action("forced_error", &error);
+                                state_poll.set(PickerState::ActionOutcome {
+                                    text: format!("Forced removal: {error}"),
+                                });
+                            }
                         }
-                        Err(error) => {
-                            log_action("forced_error", &error);
-                            state.set(PickerState::ActionOutcome {
-                                text: format!("Forced removal: {error}"),
-                            });
-                        }
+                        return;
                     }
                 }
-                None => {
-                    log_action("forced_stale_refused", &stable_id);
-                    state.set(PickerState::ActionOutcome {
-                        text: "Stale: install entry vanished — refused".into(),
-                    });
-                }
-            }
-        }
-        ("forced", PickerState::Resolved { .. }) => {
-            log_action("forced_scan_unmatched", "no install location");
-            state.set(PickerState::ActionOutcome {
-                text: "Forced scan needs a resolved install location".into(),
             });
+            log_action("forced_execution_started", &label);
+            state.set(PickerState::Executing { label });
         }
         (
             "search",

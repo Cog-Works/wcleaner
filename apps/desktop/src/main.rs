@@ -988,7 +988,10 @@ pub(crate) fn execute_journaled_process_termination(
 /// automatic cleanup candidates exactly as the CLI forced-scan workflow
 /// does, and executes them through the same shared engine path with a
 /// typed plan recorded in the operation journal. Never a shell-out.
-pub(crate) fn forced_scan_targets(entry: &InstallEntry) -> Vec<wcleaner_core::CleanupTarget> {
+pub(crate) fn forced_scan_targets(
+    entry: &InstallEntry,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Vec<wcleaner_core::CleanupTarget> {
     let file_roots = wcleaner_windows::file_scan_roots_for_install(entry);
     let registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
     let intensity = wcleaner_core::ScanIntensity::Safe;
@@ -999,7 +1002,7 @@ pub(crate) fn forced_scan_targets(entry: &InstallEntry) -> Vec<wcleaner_core::Cl
         max_depth: 64,
         max_entries: 200_000,
         cancel_after_entries: None,
-        cancel_requested: None,
+        cancel_requested: cancel.clone(),
     });
     let registry_report = if registry_roots.is_empty() {
         wcleaner_scanner::RegistryScanReport::default()
@@ -1013,7 +1016,7 @@ pub(crate) fn forced_scan_targets(entry: &InstallEntry) -> Vec<wcleaner_core::Cl
                 max_depth: 64,
                 max_entries: 200_000,
                 cancel_after_entries: None,
-                cancel_requested: None,
+                cancel_requested: cancel,
             },
         )
     };
@@ -1028,7 +1031,7 @@ pub(crate) fn execute_journaled_forced_removal(
     entry: &InstallEntry,
     reviewed_fingerprint: &str,
 ) -> Result<String, String> {
-    let targets = forced_scan_targets(entry);
+    let targets = forced_scan_targets(entry, None);
     let actual_fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&targets);
     if actual_fingerprint != reviewed_fingerprint {
         return Err(format!(
