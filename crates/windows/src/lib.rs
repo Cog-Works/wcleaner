@@ -3939,6 +3939,12 @@ fn windows_account_identity() -> String {
 }
 
 fn capture_registry_key_sddl(key: &Key) -> Result<String, String> {
+    capture_registry_key_sddl_raw(key.as_raw())
+}
+
+fn capture_registry_key_sddl_raw(
+    raw_key: windows_sys::Win32::System::Registry::HKEY,
+) -> Result<String, String> {
     use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_REGISTRY_KEY,
@@ -3952,11 +3958,11 @@ fn capture_registry_key_sddl(key: &Key) -> Result<String, String> {
     let security_information =
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
-    // SAFETY: `key.as_raw()` is a live open HKEY handle and `descriptor` is a
+    // SAFETY: `raw_key` is a live open HKEY handle and `descriptor` is a
     // valid output pointer for a LocalAlloc security descriptor freed below.
     let result = unsafe {
         GetSecurityInfo(
-            HANDLE(key.as_raw()),
+            HANDLE(raw_key),
             SE_REGISTRY_KEY,
             security_information,
             None,
@@ -4242,7 +4248,10 @@ fn enable_process_privilege(privilege_name: windows::core::PCWSTR) -> Result<(),
     Ok(())
 }
 
-fn open_hive_key_for_export(view: &RegistryView, key_path: &str) -> Result<Key, String> {
+fn open_hive_key_for_export(
+    view: &RegistryView,
+    key_path: &str,
+) -> Result<OwnedRegistryHkey, String> {
     let normalized = key_path.trim().replace('/', "\\");
     let lower = normalized.to_ascii_lowercase();
     let (root, relative) = if lower == "hkcu" || lower == "hkey_current_user" {
@@ -4272,13 +4281,30 @@ fn open_hive_key_for_export(view: &RegistryView, key_path: &str) -> Result<Key, 
     } else {
         return Err(format!("unsupported registry hive path: {key_path}"));
     };
-    let mut options = root.options();
-    options.read();
-    match view {
-        RegistryView::X64 => options.wow64_64(),
-        RegistryView::X86 => options.wow64_32(),
+    let relative_wide = registry_wide(relative);
+    let access = windows_sys::Win32::System::Registry::KEY_READ | registry_view_sam_flags(view);
+    let mut handle: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
+    // SAFETY: `SeBackupPrivilege` is enabled by the caller before opening;
+    // `REG_OPTION_BACKUP_RESTORE` opens protected hives (such as SAM/SECURITY)
+    // in backup mode without modifying the key. `handle` is owned and closed on
+    // drop via `OwnedRegistryHkey`.
+    let status = unsafe {
+        windows_sys::Win32::System::Registry::RegCreateKeyExW(
+            root.as_raw(),
+            relative_wide.as_ptr(),
+            0,
+            std::ptr::null(),
+            windows_sys::Win32::System::Registry::REG_OPTION_BACKUP_RESTORE,
+            access,
+            std::ptr::null(),
+            &mut handle,
+            std::ptr::null_mut(),
+        )
     };
-    options.open(relative).map_err(|error| error.to_string())
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+    }
+    Ok(OwnedRegistryHkey(handle))
 }
 
 #[derive(Default)]
@@ -4301,14 +4327,14 @@ impl wcleaner_backup::registry::RegistryHiveIo for WindowsRegistryHiveIo {
     ) -> Result<wcleaner_backup::registry::ExportedRegistryHive, String> {
         enable_process_privilege(windows::Win32::Security::SE_BACKUP_NAME)?;
         let key = open_hive_key_for_export(&target.view, &target.source_key_path)?;
-        let sddl = capture_registry_key_sddl(&key).ok();
+        let sddl = capture_registry_key_sddl_raw(key.0).ok();
         let dest_wide = registry_wide(&destination_file.to_string_lossy());
-        // SAFETY: `key.as_raw()` is an open HKEY handle, `dest_wide` is a
+        // SAFETY: `key.0` is an open HKEY handle, `dest_wide` is a
         // null-terminated UTF-16 path outliving the call, and security
         // attributes are null (default).
         let status = unsafe {
             windows_sys::Win32::System::Registry::RegSaveKeyExW(
-                key.as_raw(),
+                key.0,
                 dest_wide.as_ptr(),
                 std::ptr::null(),
                 windows_sys::Win32::System::Registry::REG_LATEST_FORMAT,
