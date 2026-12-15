@@ -4,7 +4,7 @@ Standard uninstall execution attempts to create a Windows System Restore point b
 
 ## How preflight behaves
 
-Creation happens through a typed elevated-worker operation, not an arbitrary elevated command. Failure, disabled System Protection, throttling, or an unsuccessful API status stops the uninstall by default.
+Creation happens through a typed elevated-worker operation, not an arbitrary elevated command. A successful API return is only a request: the worker independently checks System Restore inventory, and the default policy requires output classified as `verified_new`. Failure, disabled System Protection, throttled/reused points, or a point that cannot be verified as new stops the uninstall by default.
 
 If preflight fails and you understand the reduced protection, some uninstall commands allow:
 
