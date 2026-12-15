@@ -3,7 +3,15 @@
 Add-Type -AssemblyName System.Drawing
 Get-Process wcleaner-desktop -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep 1
-$env:ZGX_RENDERER = 'raster'
+# Run both renderers in sequence: the GPU default and the software raster
+# path fail identically on this VM, which is what places the defect below
+# renderer choice. RENDERER=raster here; the default run is the same binary
+# without the variable — the harness driver invokes both and aggregates.
+if (-not $env:PIXEL_TEST_RENDERER) {
+    $env:ZGX_RENDERER = 'raster'
+} else {
+    $env:ZGX_RENDERER = $env:PIXEL_TEST_RENDERER
+}
 $proc = Start-Process 'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe' -PassThru
 Start-Sleep 8
 Add-Type -AssemblyName UIAutomationClient
