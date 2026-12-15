@@ -7766,6 +7766,20 @@ fn probe_windows_tools_for_matrix(
     Ok(records)
 }
 
+fn matrix_path_identity(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    // Resolve junctions even when the output or database has yet to be created.
+    let absolute = std::path::absolute(path)?;
+    for ancestor in absolute.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(resolved) if ancestor == absolute => return Ok(resolved),
+            Ok(resolved) => return Ok(resolved.join(absolute.strip_prefix(ancestor).unwrap())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(absolute)
+}
+
 fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
     match command {
         ToolsCommand::Matrix {
@@ -7807,6 +7821,17 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
                     "matrix Check Disk volume/mode options require check-disk to be among the probed tools",
                 ));
             }
+            if matrix_path_identity(&output)?
+                .to_string_lossy()
+                .to_uppercase()
+                == matrix_path_identity(&database)?
+                    .to_string_lossy()
+                    .to_uppercase()
+            {
+                return Err(target_invalid(
+                    "matrix output must differ from the history database",
+                ));
+            }
             // Capture the inventory once, before any side effects. A concurrent
             // custom-store edit must not discard evidence after a probe starts.
             let inventory =
@@ -7819,19 +7844,6 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
             let probe_records = if probe_tool_ids.is_empty() {
                 Vec::new()
             } else {
-                if std::path::absolute(&output)?
-                    .as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(
-                        &std::path::absolute(&database)?
-                            .as_os_str()
-                            .to_string_lossy(),
-                    )
-                {
-                    return Err(target_invalid(
-                        "matrix output must differ from the history database",
-                    ));
-                }
                 probe_windows_tools_for_matrix(
                     &inventory,
                     probe_tool_ids,
