@@ -7950,8 +7950,11 @@ fn forced_path_identity_is_drive_root(normalized: &str) -> bool {
             .is_some_and(|character| character.is_ascii_alphabetic())
 }
 
-fn forced_env_path_identity(value: std::ffi::OsString) -> String {
-    normalized_forced_path_identity(&PathBuf::from(value))
+fn push_forced_path_identity_variants(roots: &mut Vec<String>, path: &std::path::Path) {
+    roots.push(normalized_forced_path_identity(path));
+    if let Some(canonical) = canonical_forced_path_identity(path) {
+        roots.push(canonical);
+    }
 }
 
 fn forced_machine_root_identities() -> Vec<String> {
@@ -7971,7 +7974,7 @@ fn forced_machine_root_identities() -> Vec<String> {
         "SystemRoot",
     ] {
         if let Some(value) = std::env::var_os(variable) {
-            roots.push(forced_env_path_identity(value));
+            push_forced_path_identity_variants(&mut roots, &PathBuf::from(value));
         }
     }
     roots.retain(|root| !root.is_empty());
@@ -7986,9 +7989,9 @@ fn validate_forced_scan_path(path: &std::path::Path) -> anyhow::Result<()> {
     broad_roots.push(r"c:\users".to_string());
     if let Some(user_profile) = std::env::var_os("USERPROFILE") {
         let user_profile = PathBuf::from(user_profile);
-        broad_roots.push(normalized_forced_path_identity(&user_profile));
+        push_forced_path_identity_variants(&mut broad_roots, &user_profile);
         if let Some(parent) = user_profile.parent() {
-            broad_roots.push(normalized_forced_path_identity(parent));
+            push_forced_path_identity_variants(&mut broad_roots, parent);
         }
     }
     broad_roots.retain(|root| !root.is_empty());
