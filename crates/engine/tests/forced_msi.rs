@@ -273,10 +273,23 @@ fn forced_msi_unknown_outcome_fails_closed_before_cleanup() {
             "stopped_after_failure": false,
         }
     });
+    let missing_success = serde_json::json!({
+        "status": "completed",
+        "result": {
+            "vendor_uninstallers": [{
+                "stable_id": "synthetic-msi-entry",
+                "exit_code": 0,
+                "outcome": "completed",
+                "windows_installer": true,
+            }],
+            "stopped_after_failure": false,
+        }
+    });
 
     for (case, response) in [
         ("unrecognized", unrecognized_outcome),
-        ("missing", missing_outcome),
+        ("missing-outcome", missing_outcome),
+        ("missing-success", missing_success),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::open(temp.path().join("history.db")).unwrap();

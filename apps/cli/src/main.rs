@@ -12022,8 +12022,9 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 ),
             };
             let registration_count = msi_installations.len();
-            let exact_context_resolution =
-                inspection_error.is_none() && msi_context_enumeration_complete;
+            let exact_context_resolution = inspection_error.is_none()
+                && msi_context_enumeration_complete
+                && registration_count == 1;
             let current_user_sid = fixture_document
                 .as_ref()
                 .and_then(|document| document.execution_user_sid.clone())
@@ -12203,7 +12204,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     }
                 },
                 "recovery_options": recovery_options,
-                "safety_note": "this inspection is read-only; hiding or removing a listing is never represented as uninstalling the product",
+                "safety_note": "this inspection is read-only; hiding or removing a listing is never represented as uninstalling the product or as evidence that shared MSI components were preserved",
             }))?;
         }
         Command::Inventory {

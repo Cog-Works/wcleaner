@@ -875,6 +875,11 @@ fn cli_msi_maintenance_fixture_keeps_unregistered_product_unsupported() {
 
     assert_eq!(operation["msi_registration_count"].as_u64(), Some(0));
     assert_eq!(
+        operation["exact_context_resolution"].as_bool(),
+        Some(false),
+        "an unregistered product must not be reported as exactly resolved: {operation}"
+    );
+    assert_eq!(
         operation["actions"]["repair"]["supported"].as_bool(),
         Some(false)
     );
@@ -1011,6 +1016,11 @@ fn cli_msi_maintenance_marks_foreign_user_context_unsupported() {
 
     assert_eq!(operation["msi_registration_count"].as_u64(), Some(1));
     assert_eq!(operation["foreign_user_context"].as_bool(), Some(true));
+    assert_eq!(
+        operation["exact_context_resolution"].as_bool(),
+        Some(true),
+        "a single foreign-user context is exact evidence even though this account must not use it: {operation}"
+    );
     assert_eq!(
         operation["actions"]["repair"]["supported"].as_bool(),
         Some(false)
@@ -1266,6 +1276,11 @@ fn cli_msi_maintenance_marks_multiple_contexts_ambiguous() {
 
     assert_eq!(operation["msi_registration_count"].as_u64(), Some(2));
     assert_eq!(operation["multiple_install_contexts"].as_bool(), Some(true));
+    assert_eq!(
+        operation["exact_context_resolution"].as_bool(),
+        Some(false),
+        "multiple install contexts must not be reported as exact resolution: {operation}"
+    );
     assert_eq!(
         operation["actions"]["repair"]["supported"].as_bool(),
         Some(false)
