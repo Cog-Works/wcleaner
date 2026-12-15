@@ -4176,10 +4176,6 @@ fn apply_registry_key_sddl_raw(
     final_result
 }
 
-fn apply_registry_key_sddl(key: &Key, sddl: &str) -> Result<(), String> {
-    apply_registry_key_sddl_raw(key.as_raw(), sddl)
-}
-
 fn apply_registry_snapshot_security(
     snapshot: &wcleaner_backup::registry::RegistryKeySnapshot,
 ) -> Result<(), String> {
@@ -4363,19 +4359,50 @@ impl wcleaner_backup::registry::RegistryHiveIo for WindowsRegistryHiveIo {
             .map_err(|error| error.to_string())?;
         enable_process_privilege(windows::Win32::Security::SE_RESTORE_NAME)?;
         let (root, relative) = registry_root_parts(rehearsal_key_path)?;
-        let mut options = root.options();
-        options.read().write().create();
-        match artifact.view {
-            RegistryView::X64 => options.wow64_64(),
-            RegistryView::X86 => options.wow64_32(),
+        let relative_wide = registry_wide(&relative);
+        let access = windows_sys::Win32::System::Registry::KEY_READ
+            | windows_sys::Win32::System::Registry::KEY_WRITE
+            | windows_sys::Win32::Storage::FileSystem::WRITE_DAC
+            | windows_sys::Win32::Storage::FileSystem::WRITE_OWNER
+            | registry_view_sam_flags(&artifact.view);
+        let mut handle: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
+        let mut disposition: u32 = 0;
+        // SAFETY: `root.as_raw()` is a predefined HKEY, `relative_wide` is a
+        // null-terminated UTF-16 subkey path, and `handle`/`disposition` are
+        // valid output pointers. `OwnedRegistryHkey` closes `handle` on drop.
+        let create_status = unsafe {
+            windows_sys::Win32::System::Registry::RegCreateKeyExW(
+                root.as_raw(),
+                relative_wide.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                access,
+                std::ptr::null(),
+                &mut handle,
+                &mut disposition,
+            )
         };
-        let key = options.open(&relative).map_err(|error| error.to_string())?;
+        if create_status != 0 {
+            return Err(format!(
+                "RegCreateKeyExW failed for disposable rehearsal key {}: {}",
+                rehearsal_key_path,
+                std::io::Error::from_raw_os_error(create_status as i32)
+            ));
+        }
+        let owned_key = OwnedRegistryHkey(handle);
+        if disposition != windows_sys::Win32::System::Registry::REG_CREATED_NEW_KEY {
+            return Err(format!(
+                "disposable rehearsal target already exists; refusing to overwrite: {rehearsal_key_path}"
+            ));
+        }
         let hive_wide = registry_wide(&hive_file.to_string_lossy());
-        // SAFETY: `key.as_raw()` is an open writable disposable HKEY handle and
-        // `hive_wide` is a null-terminated UTF-16 path outliving the call.
+        // SAFETY: `owned_key.0` is a newly created writable disposable HKEY
+        // handle and `hive_wide` is a null-terminated UTF-16 path outliving
+        // the call.
         let status = unsafe {
             windows_sys::Win32::System::Registry::RegRestoreKeyW(
-                key.as_raw(),
+                owned_key.0,
                 hive_wide.as_ptr(),
                 windows_sys::Win32::System::Registry::REG_FORCE_RESTORE as u32,
             )
@@ -4388,12 +4415,15 @@ impl wcleaner_backup::registry::RegistryHiveIo for WindowsRegistryHiveIo {
             ));
         }
         let permissions_restored = if let Some(sddl) = &artifact.security_descriptor_sddl {
-            apply_registry_key_sddl(&key, sddl).is_ok()
+            apply_registry_key_sddl_raw(owned_key.0, sddl).is_ok()
         } else {
             false
         };
-        let restored_value_count = key.values().map(|iter| iter.count()).unwrap_or(0);
-        let restored_subkey_count = key.keys().map(|iter| iter.count()).unwrap_or(0);
+        drop(owned_key);
+        let read_key = open_registry_path_raw(&artifact.view, rehearsal_key_path, false)
+            .map_err(|error| error.to_string())?;
+        let restored_value_count = read_key.values().map(|iter| iter.count()).unwrap_or(0);
+        let restored_subkey_count = read_key.keys().map(|iter| iter.count()).unwrap_or(0);
         Ok(wcleaner_backup::registry::RegistryHiveRehearsalItem {
             hive_name: artifact.hive_name.clone(),
             rehearsal_key_path: rehearsal_key_path.into(),
