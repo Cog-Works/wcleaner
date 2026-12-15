@@ -115,10 +115,11 @@ fn review_deselect_and_cancel_preserve_owned_excluded_and_unrelated_files() {
     let keep = owned.join("keep.txt");
     let selected = owned.join("selected.txt");
     let unrelated = folder.join("unrelated.txt");
-    for path in [&keep, &selected, &unrelated] {
+    for path in [&keep, &unrelated] {
         fs::write(path, b"intact").unwrap();
     }
 
+    fs::hard_link(&keep, &selected).unwrap();
     let mut review = review();
     let mut options = review.options().clone();
     options.exclusions.push(keep.display().to_string());
@@ -136,7 +137,14 @@ fn review_deselect_and_cancel_preserve_owned_excluded_and_unrelated_files() {
         .iter()
         .position(|i| i.name == "selected.txt")
         .unwrap();
-    assert_eq!(review.items(Tree::Files)[index].bytes, 6);
+    // Both names have a logical size even when the excluded link retains the data.
+    assert!(
+        review
+            .items(Tree::Files)
+            .iter()
+            .filter(|item| item.name.ends_with(".txt"))
+            .all(|item| item.logical_bytes == 6)
+    );
     review.select(Tree::Files, None, true);
     review.approve("files".into(), "fixture-user".into(), 100);
     assert_eq!(

@@ -423,13 +423,17 @@ impl DesktopExec {
         let registry = review.items(Tree::Registry);
         let selected_files = files.iter().filter(|i| i.selected()).count();
         let selected_keys = registry.iter().filter(|i| i.selected()).count();
-        let bytes: u64 = files.iter().filter(|i| i.selected()).map(|i| i.bytes).sum();
-        let total: u64 = files.iter().map(|i| i.bytes).sum();
+        let bytes: u64 = files
+            .iter()
+            .filter(|i| i.selected())
+            .map(|i| i.logical_bytes)
+            .sum();
+        let total: u64 = files.iter().map(|i| i.logical_bytes).sum();
         page = page.child(row().gap(6.).flex_wrap()
             .child(self.control(format!("Scope: {:?} · F4", options.scope), Command::Scope))
             .child(self.control(format!("Scan: {:?} · F6", options.intensity), Command::Intensity))
             .child(self.control(if screen.summary { "Back · F10" } else { "Review selection · F10" }, Command::Summary)))
-            .child(line(format!("Selected   Registry {selected_keys}/{}   Files {selected_files}/{}   Reclaimable {bytes}/{total} B",
+            .child(line(format!("Selected   Registry {selected_keys}/{}   Files {selected_files}/{}   Logical size {bytes}/{total} B",
                 registry.len(), files.len())))
             .child(line(format!("{} exclusions · {} scan notices · Review only. Backup and recovery pending.",
                 options.exclusions.len(), review.notices().len() + screen.notices.len())));
@@ -569,7 +573,7 @@ impl DesktopExec {
         )))
         .child(line(format!(
             "{} › {} · {} B · {:?}",
-            current.parent, current.name, current.bytes, current.assessment.disposition
+            current.parent, current.name, current.logical_bytes, current.assessment.disposition
         )))
         .child(line(
             current

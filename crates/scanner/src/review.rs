@@ -34,7 +34,7 @@ pub struct Item {
     pub name: String,
     pub assessment: CandidateAssessment,
     pub context: &'static str,
-    pub bytes: u64,
+    pub logical_bytes: u64,
     target: Option<CleanupTarget>,
     selected: bool,
 }
@@ -154,7 +154,7 @@ impl Review {
                 name,
                 context,
                 assessment: candidate.assessment,
-                bytes: candidate.reclaimable_bytes,
+                logical_bytes: candidate.logical_bytes,
                 target: eligible.then_some(CleanupTarget::File {
                     path: candidate.path,
                 }),
@@ -231,7 +231,7 @@ impl Review {
                 path,
                 parent,
                 name,
-                bytes: 0,
+                logical_bytes: 0,
                 context: if unreadable {
                     "Incomplete key · skipped"
                 } else {
