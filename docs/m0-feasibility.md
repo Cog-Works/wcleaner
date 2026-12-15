@@ -23,6 +23,42 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
 
+Follow-up evidence `2026-12-16.1`: the accessibility harness suite under
+`validation/accessibility/` now provides paint-independent evidence that was
+absent at the first measurement. All harnesses pass reproducibly on this VM
+against the current build and are committed in-repo:
+
+- **Screen-reader transaction**: NVDA 2024.4 (portable, debug speech logging)
+  announces the WCleaner window and narrates Programs, Hunter, and Windows
+  apps as buttons while focus moves (`uia_screenreader_test.ps1`). This is a
+  real screen reader consuming the AccessKit tree through Windows UIA, not a
+  simulation; it substitutes for Narrator on this audio-less host.
+- **Keyboard navigation**: all 11 navigation modules expose as properly
+  named UIA buttons (49 buttons, zero unnamed); UIA InvokePattern navigation
+  switches modules with correct content, and injected Ctrl+digit accelerators
+  reach the shell keymap (`uia_keyboard_test.ps1`).
+- **Tab focus order**: injected Tab walks the navigation in the exact
+  canonical order with 10 distinct programmatic focus stops tracked through
+  the system-wide focused element (`uia_tabfocus_test.ps1`).
+- **Font scaling**: nav button geometry measurably scales 151x34 to 188x54
+  at 2.0x font scale in the live shell (`uia_fontscale_test.ps1`). This is
+  application font-scale evidence, not OS DPI scaling, which this
+  single-display VM cannot vary.
+- **German runtime localization and dense layout**: the live shell renders
+  German module content with persisted `language=de`, and the dense-layout
+  harness requires zero in-viewport horizontal overflow, left-edge clipping,
+  or collapsed controls in both languages across all 11 modules
+  (`uia_german_test.ps1`, `uia_german_layout_test.ps1`).
+- **Settings round-trip through the UI**: invoking Settings -> Deutsch ->
+  English through the accessibility tree persists the language change each
+  way (`uia_settings_roundtrip_test.ps1`).
+
+Evidence boundaries unchanged: visible painted-pixel presentation remains
+blocked on this VM's display stack; Narrator itself, OS-level DPI scaling,
+and multi-monitor behavior still require a resettable Windows client VM;
+the harnesses measure UIA control geometry and screen-reader speech output,
+not rendered pixels.
+
 ## Implications
 
 - Do not close WC-02 or claim zgx rendering feasibility until a 10k-row virtual inventory and checked tree render visibly with keyboard and screen-reader evidence.
