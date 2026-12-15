@@ -17,6 +17,9 @@ pub enum Theme {
     Light,
     Dark,
     HighContrast,
+    /// Follow the operating system's light/dark application preference,
+    /// resolved once at startup from the Windows personalization key.
+    System,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

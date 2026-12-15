@@ -1481,7 +1481,23 @@ struct ShellPalette {
     card_bg: u32,
 }
 
+/// The OS light/dark application preference from the Windows personalization
+/// key. Absent or unreadable values mean light, matching the shell default.
+fn system_prefers_dark() -> bool {
+    wcleaner_windows::system_prefers_dark_theme()
+}
+
 fn palette_for(theme: wcleaner_core::settings::Theme) -> ShellPalette {
+    let theme = match theme {
+        wcleaner_core::settings::Theme::System => {
+            if system_prefers_dark() {
+                wcleaner_core::settings::Theme::Dark
+            } else {
+                wcleaner_core::settings::Theme::Light
+            }
+        }
+        other => other,
+    };
     match theme {
         wcleaner_core::settings::Theme::Light => ShellPalette {
             content_bg: 0xf4f6f8,
@@ -1501,6 +1517,11 @@ fn palette_for(theme: wcleaner_core::settings::Theme) -> ShellPalette {
             nav_text: 0xffffff,
             card_bg: 0x000000,
         },
+        // System is resolved to a concrete variant above; this arm only
+        // exists so the match stays exhaustive if resolution ever changes.
+        wcleaner_core::settings::Theme::System => {
+            unreachable!("system theme is resolved before palette selection")
+        }
     }
 }
 
@@ -2557,6 +2578,7 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
             wcleaner_core::settings::Theme::HighContrast,
             "High contrast",
         ),
+        (wcleaner_core::settings::Theme::System, "System"),
     ]
     .into_iter()
     .map(|(theme, label)| {
@@ -2700,6 +2722,26 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
                 };
             }),
     ];
+    let language_rows = [("en", "English"), ("de", "Deutsch")]
+        .into_iter()
+        .map(|(tag, label)| {
+            let status = status.clone();
+            button()
+                .px(8.)
+                .py(4.)
+                .child(text(label).text_size(scaled_font(11.)))
+                .on_click(move || {
+                    let mut settings = wcleaner_core::settings::load_settings();
+                    settings.language = tag.to_string();
+                    match wcleaner_core::settings::save_settings(&settings) {
+                        Ok(()) => status.set(format!(
+                            "Language set to {label}; takes effect on next launch"
+                        )),
+                        Err(error) => status.set(format!("Could not save settings: {error}")),
+                    };
+                })
+        })
+        .collect::<Vec<_>>();
     column()
         .w_full()
         .h_full()
@@ -2707,10 +2749,11 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
         .p(10.)
         .child(
             text(format!(
-                "Theme: {:?} · font scale {}% · start module {}",
+                "Theme: {:?} · font scale {}% · start module {} · language {}",
                 current.theme,
                 (current.font_scale * 100.0) as u32,
-                current.start_module
+                current.start_module,
+                current.language
             ))
             .text_size(scaled_font(14.)),
         )
@@ -2718,6 +2761,8 @@ fn settings_view(status: Signal<String>, status_text: &str) -> View {
         .child(row().gap(8.).children_vec(theme_rows))
         .child(text("Font scale").text_size(scaled_font(15.)))
         .child(row().gap(8.).children_vec(scale_rows))
+        .child(text("Language").text_size(scaled_font(15.)))
+        .child(row().gap(6.).children_vec(language_rows))
         .child(text("Import / export").text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(io_rows))
         .child(text("Start module").text_size(scaled_font(15.)))

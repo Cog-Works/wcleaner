@@ -6279,6 +6279,31 @@ pub fn write_registry_string_value(
     .map_err(|error| error.to_string())
 }
 
+/// The OS light/dark application preference from the per-user personalization
+/// key (`AppsUseLightTheme`). Absent or unreadable values mean light, matching
+/// the shell default; this is a cosmetic preference read, never an error.
+pub fn system_prefers_dark_theme() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::{HSTRING, PCWSTR};
+
+    let subkey = HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = HSTRING::from("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(subkey.as_ptr()),
+            PCWSTR::from_raw(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut data).cast()),
+            Some(&raw mut size),
+        )
+    };
+    status.is_ok() && data == 0
+}
+
 pub fn read_registry_string_value(
     view: &RegistryView,
     key_path: &str,
