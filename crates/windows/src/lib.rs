@@ -4419,11 +4419,33 @@ impl wcleaner_backup::registry::RegistryHiveIo for WindowsRegistryHiveIo {
         } else {
             false
         };
-        drop(owned_key);
-        let read_key = open_registry_path_raw(&artifact.view, rehearsal_key_path, false)
-            .map_err(|error| error.to_string())?;
-        let restored_value_count = read_key.values().map(|iter| iter.count()).unwrap_or(0);
-        let restored_subkey_count = read_key.keys().map(|iter| iter.count()).unwrap_or(0);
+        let mut subkey_count: u32 = 0;
+        let mut value_count: u32 = 0;
+        // SAFETY: `owned_key.0` is an open HKEY with KEY_READ access; all
+        // optional out-pointers are null and `subkey_count`/`value_count` are
+        // valid output pointers. Querying the already-open handle avoids
+        // reopening against a restored restrictive ACL.
+        let query_status = unsafe {
+            windows_sys::Win32::System::Registry::RegQueryInfoKeyW(
+                owned_key.0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut subkey_count,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut value_count,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        let (restored_value_count, restored_subkey_count) = if query_status == 0 {
+            (value_count as usize, subkey_count as usize)
+        } else {
+            (0, 0)
+        };
         Ok(wcleaner_backup::registry::RegistryHiveRehearsalItem {
             hive_name: artifact.hive_name.clone(),
             rehearsal_key_path: rehearsal_key_path.into(),
