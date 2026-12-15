@@ -278,10 +278,27 @@ cancelled `pass_finished` and `result`, exited 6, and left no workspace/fill
 files. The same fixture proved default stdout remains one final JSON object
 when `--progress` is absent.
 
-Remaining WC-65 boundaries: there is no journaled elevated-worker operation
-yet; physical removable media, SSD/TRIM, shadow-copy/snapshot interaction,
-true full-volume margin behavior, and hard power loss remain unvalidated; and
-overwriting unallocated space is not an absolute erasure claim.
+The free-space wipe now executes as a typed journaled elevated-worker
+operation instead of direct unjournaled CLI mutation. The approved plan carries
+the exact drive, pass count, fill cap, free-space margin, and removable-media
+permission; request validation rejects widened caps or wrong modules. The
+worker writes bounded newline progress events for the CLI bridge, polls a typed
+per-operation cancellation marker between chunks, always removes its fill file,
+and reports explicit `cancelled` results. The engine now treats worker-reported
+cancellation as an interrupted item plus cancelled operation rather than a
+completed success. Disposable 6 GiB expandable NTFS validation on Windows
+Server 2022 x64 proved: two 5 MiB capped passes completed one journaled typed
+`FreeSpaceWipe` item with the operation `completed`; progress emitted ordered
+NDJSON events plus one result; Ctrl-Break after `pass_started` exited 6, stopped
+after 411,041,792 bytes, removed every fill file, journaled the item
+`interrupted` and operation `cancelled` rather than completed; and the live
+negative-control file hash remained unchanged. Disposable media and mount
+state were removed after validation.
+
+Remaining WC-65 boundaries: physical removable media, SSD/TRIM,
+shadow-copy/snapshot interaction, true full-volume margin behavior, hard power
+loss, and cancellation inside a single very large chunk/write syscall remain
+unvalidated; overwriting unallocated space is not an absolute erasure claim.
 
 ## Trace library management
 

@@ -1182,6 +1182,20 @@ fn privileged_delete_operation_for_target(
             allow_user_data: *allow_user_data,
             expected_fingerprint: expected_fingerprint.clone(),
         }),
+        CleanupTarget::FreeSpaceWipe {
+            drive,
+            passes,
+            max_fill_bytes,
+            min_free_bytes,
+            allow_removable,
+        } => Ok(PrivilegedOperation::WipeFreeSpace {
+            operation_id: operation_id.into(),
+            drive: drive.clone(),
+            passes: *passes,
+            max_fill_bytes: *max_fill_bytes,
+            min_free_bytes: *min_free_bytes,
+            allow_removable: *allow_removable,
+        }),
         CleanupTarget::ProcessTermination {
             process_id,
             executable_path,
@@ -1381,6 +1395,30 @@ fn run_plan_items(
         )?;
         match executor.execute(target) {
             Ok(result) => {
+                let target_cancelled = result.get("cancelled").and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    || result
+                        .get("result")
+                        .and_then(|nested| nested.get("cancelled"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                if target_cancelled {
+                    store.record_item_checkpoint(
+                        &plan.id,
+                        target,
+                        OperationItemState::Interrupted,
+                        &serde_json::json!({"cancellation": result}),
+                        now_epoch_seconds + 2,
+                    )?;
+                    store.update_operation_state(
+                        &plan.id,
+                        OperationState::Cancelled,
+                        &serde_json::json!({"reason":"target reported cancellation"}),
+                        now_epoch_seconds + 3,
+                    )?;
+                    report.cancelled = true;
+                    return Ok(report);
+                }
                 store.record_item_checkpoint(
                     &plan.id,
                     target,
@@ -2368,6 +2406,45 @@ mod tests {
             store.operation_state("op-cancel").unwrap().as_deref(),
             Some("cancelled")
         );
+    }
+
+    #[test]
+    fn target_reported_cancellation_is_interrupted_not_completed() {
+        struct CancellingExecutor;
+        impl ItemExecutor for CancellingExecutor {
+            fn execute(&mut self, _target: &CleanupTarget) -> Result<serde_json::Value, String> {
+                Ok(
+                    serde_json::json!({"status": "completed", "result": {"cancelled": true, "detail": "synthetic stop"}}),
+                )
+            }
+        }
+
+        let mut store = Store::in_memory().unwrap();
+        let mut one_target_plan = plan("op-target-cancelled");
+        one_target_plan.targets.truncate(1);
+        let mut executor = CancellingExecutor;
+        let report = execute_plan(
+            &mut store,
+            &one_target_plan,
+            &approval(&one_target_plan),
+            &mut executor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.completed_items, 0);
+        assert_eq!(report.failed_items, 0);
+        assert_eq!(
+            store
+                .operation_state("op-target-cancelled")
+                .unwrap()
+                .as_deref(),
+            Some("cancelled")
+        );
+        let items = store.all_operation_items("op-target-cancelled").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "interrupted");
     }
 
     #[test]

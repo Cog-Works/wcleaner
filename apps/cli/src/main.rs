@@ -2032,6 +2032,8 @@ enum WipeCommand {
         /// Stream newline-delimited JSON progress events instead of only the final JSON document.
         #[arg(long)]
         progress: bool,
+        #[arg(long, default_value_os_t = default_history_database())]
+        database: PathBuf,
     },
 }
 
@@ -13895,6 +13897,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     min_free_mb,
                     allow_removable,
                     progress,
+                    database,
                 },
         } => {
             if !confirm_irreversible {
@@ -13925,177 +13928,134 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     info.free_bytes, margin_bytes
                 )));
             }
-            let wipe_dir = PathBuf::from(format!("{}\\", info.drive_root)).join("WCleanerWipeTemp");
-            std::fs::create_dir_all(&wipe_dir).map_err(|error| {
-                blocked_by_state(format!(
-                    "cannot create wipe workspace {}: {error}; elevation may be required for the volume root",
-                    wipe_dir.display()
-                ))
-            })?;
-            // Recover space abandoned by any interrupted earlier run before
-            // starting; only files matching this tool's own fill-file naming
-            // are removed.
-            let mut recovered_bytes = 0u64;
-            if let Ok(entries) = std::fs::read_dir(&wipe_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with("WipeFill-") && name.ends_with(".tmp") {
-                        recovered_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        let _ = std::fs::remove_file(entry.path());
+
+            let target = wcleaner_core::CleanupTarget::FreeSpaceWipe {
+                drive: drive.clone(),
+                passes,
+                max_fill_bytes: max_fill_mb.map(|cap| cap.saturating_mul(1024 * 1024)),
+                min_free_bytes: margin_bytes,
+                allow_removable,
+            };
+            let targets = vec![target];
+            let user_sid = wcleaner_windows::current_user_sid()
+                .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let module = wcleaner_core::Module::PermanentErasure;
+            let account_scope = wcleaner_core::AccountScope::Machine;
+            let plan = wcleaner_core::OperationPlan {
+                id: format!(
+                    "cli-free-space-wipe-{}",
+                    wcleaner_core::stable_hex_digest(
+                        format!(
+                            "{module:?}|{now}|{user_sid}|{}",
+                            serde_json::to_string(&targets)?
+                        )
+                        .as_bytes()
+                    )
+                ),
+                module,
+                account_scope: account_scope.clone(),
+                scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+                targets,
+                requested_by_sid: user_sid.clone(),
+                created_epoch_seconds: now,
+            };
+            let approval = wcleaner_core::Approval {
+                operation_id: plan.id.clone(),
+                plan_fingerprint: plan.fingerprint(),
+                account_scope,
+                granted_by_sid: user_sid,
+                expires_epoch_seconds: now + 300,
+            };
+            let (cancel_path, progress_path) =
+                wcleaner_windows::free_space_wipe_state_paths(&plan.id);
+            let _ = std::fs::remove_file(&cancel_path);
+            let _ = std::fs::remove_file(&progress_path);
+            let cancellation = cli_cancellation_token()?;
+            let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_handle = {
+                let finished = finished.clone();
+                let cancellation = cancellation.clone();
+                let cancel_path = cancel_path.clone();
+                std::thread::spawn(move || {
+                    while !finished.load(std::sync::atomic::Ordering::Acquire) {
+                        if cancellation.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = std::fs::write(&cancel_path, "cancelled\n");
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
                     }
-                }
-            }
-            let cancel = cli_cancellation_token()?;
-            let chunk = vec![0u8; 8 * 1024 * 1024];
-            let started = std::time::Instant::now();
-            emit_cli_stream_event(
-                progress,
-                &serde_json::json!({
-                    "type": "wipe_started",
-                    "drive": info.drive_root,
-                    "drive_type": info.drive_type,
-                    "passes": passes,
-                    "free_bytes": info.free_bytes,
-                    "minimum_free_bytes": margin_bytes,
-                    "recovered_stale_bytes": recovered_bytes,
-                }),
-            );
-            let mut pass_reports = Vec::new();
-            let mut cancelled = false;
-            'passes: for pass in 1..=passes {
-                let fill_path =
-                    wipe_dir.join(format!("WipeFill-{}-{pass}.tmp", std::process::id()));
-                emit_cli_stream_event(
-                    progress,
-                    &serde_json::json!({
-                        "type": "pass_started",
-                        "drive": info.drive_root,
-                        "pass": pass,
-                        "passes": passes,
-                    }),
-                );
-                let mut written = 0u64;
-                let mut last_progress = std::time::Instant::now();
-                let outcome = (|| -> Result<String, String> {
-                    let mut file = std::fs::File::create(&fill_path)
-                        .map_err(|error| format!("cannot create fill file: {error}"))?;
+                })
+            };
+            let progress_handle = progress.then(|| {
+                let finished = finished.clone();
+                let progress_path = progress_path.clone();
+                std::thread::spawn(move || {
+                    let mut seen_lines = 0usize;
                     loop {
-                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                            return Err("cancelled".to_string());
+                        if let Ok(contents) = std::fs::read_to_string(&progress_path) {
+                            let lines = contents.lines().collect::<Vec<_>>();
+                            if lines.len() > seen_lines {
+                                for line in &lines[seen_lines..] {
+                                    println!("{line}");
+                                }
+                                seen_lines = lines.len();
+                            }
                         }
-                        let current = wcleaner_windows::volume_space_info(&drive)
-                            .map_err(|error| error.to_string())?;
-                        let headroom = current.free_bytes.saturating_sub(margin_bytes);
-                        let cap_bytes = max_fill_mb.map(|cap| cap.saturating_mul(1024 * 1024));
-                        if cap_bytes.is_some_and(|cap| written >= cap) {
-                            return Ok("test-cap-reached".to_string());
+                        if finished.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
                         }
-                        if headroom == 0 {
-                            return Ok("margin-reached".to_string());
-                        }
-                        let remaining_cap = cap_bytes
-                            .map(|cap| cap.saturating_sub(written))
-                            .unwrap_or(u64::MAX);
-                        let write_len = headroom.min(remaining_cap).min(chunk.len() as u64);
-                        if write_len == 0 {
-                            return Ok("margin-reached".to_string());
-                        }
-                        use std::io::Write;
-                        file.write_all(&chunk[..usize::try_from(write_len).unwrap_or(chunk.len())])
-                            .map_err(|error| format!("write failed: {error}"))?;
-                        written += write_len;
-                        if written == write_len || last_progress.elapsed().as_millis() >= 250 {
-                            emit_cli_stream_event(
-                                progress,
-                                &serde_json::json!({
-                                    "type": "pass_progress",
-                                    "drive": info.drive_root,
-                                    "pass": pass,
-                                    "passes": passes,
-                                    "written_bytes": written,
-                                    "estimated_free_bytes": current.free_bytes.saturating_sub(write_len),
-                                }),
-                            );
-                            last_progress = std::time::Instant::now();
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    if let Ok(contents) = std::fs::read_to_string(&progress_path) {
+                        for line in contents.lines().skip(seen_lines) {
+                            println!("{line}");
                         }
                     }
-                })();
-                // The fill file is always removed, including write-error and
-                // cancellation paths: temporary space must be recovered on
-                // every interruption.
-                let _ = std::fs::remove_file(&fill_path);
-                match outcome {
-                    Ok(reason) => {
-                        emit_cli_stream_event(
-                            progress,
-                            &serde_json::json!({
-                                "type": "pass_finished",
-                                "drive": info.drive_root,
-                                "pass": pass,
-                                "passes": passes,
-                                "written_bytes": written,
-                                "stop_reason": reason,
-                            }),
-                        );
-                        pass_reports.push(serde_json::json!({
-                            "pass": pass,
-                            "written_bytes": written,
-                            "stop_reason": reason,
-                        }));
-                    }
-                    Err(error) if error == "cancelled" => {
-                        emit_cli_stream_event(
-                            progress,
-                            &serde_json::json!({
-                                "type": "pass_finished",
-                                "drive": info.drive_root,
-                                "pass": pass,
-                                "passes": passes,
-                                "written_bytes": written,
-                                "stop_reason": "cancelled",
-                            }),
-                        );
-                        pass_reports.push(serde_json::json!({
-                            "pass": pass,
-                            "written_bytes": written,
-                            "stop_reason": "cancelled",
-                        }));
-                        cancelled = true;
-                        break 'passes;
-                    }
-                    Err(error) => {
-                        emit_cli_stream_event(
-                            progress,
-                            &serde_json::json!({
-                                "type": "pass_failed",
-                                "drive": info.drive_root,
-                                "pass": pass,
-                                "passes": passes,
-                                "written_bytes": written,
-                                "error": error,
-                            }),
-                        );
-                        return Err(anyhow::anyhow!(format!(
-                            "pass {pass} failed after {written} bytes; fill file was removed: {error}"
-                        )));
-                    }
-                }
-            }
-            let _ = std::fs::remove_dir(&wipe_dir);
-            let output = serde_json::json!({
-                "drive": info.drive_root,
-                "drive_type": info.drive_type,
-                "cancelled": cancelled,
-                "passes": pass_reports,
-                "recovered_stale_bytes": recovered_bytes,
-                "duration_seconds": started.elapsed().as_secs(),
-                "honest_limitations": [
-                    "overwriting free space is not a physical erasure guarantee on SSD, flash, copy-on-write, or wear-leveled media",
-                    "volume snapshots, shadow copies, backups, and filesystem journaling may retain copies of previously deleted data",
-                    "this tool never deletes live files; it only allocates and overwrites currently unallocated space",
-                    "interrupted runs recover temporary space on the next invocation and immediately on cancellation"
-                ],
+                })
             });
+
+            let execution_result = (|| -> anyhow::Result<wcleaner_engine::ExecutionReport> {
+                let mut executor = connect_elevated_executor(&plan, &approval, now)?;
+                let mut store = wcleaner_storage::Store::open(&database)?;
+                Ok(wcleaner_engine::execute_plan(
+                    &mut store,
+                    &plan,
+                    &approval,
+                    &mut executor,
+                    &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
+                    now,
+                )?)
+            })();
+            finished.store(true, std::sync::atomic::Ordering::Release);
+            let _ = cancel_handle.join();
+            if let Some(handle) = progress_handle {
+                let _ = handle.join();
+            }
+            let execution = execution_result?;
+            let wipe_report = std::fs::read_to_string(&progress_path)
+                .ok()
+                .and_then(|contents| {
+                    contents
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .rfind(|event| {
+                            event.get("type").and_then(serde_json::Value::as_str)
+                                == Some("wipe_finished")
+                        })
+                        .and_then(|event| event.get("report").cloned())
+                });
+            let output = serde_json::json!({
+                "execution": execution,
+                "wipe": wipe_report,
+                "journaled_worker_operation": true,
+                "recoverable_backup_created": false,
+                "physical_erasure_guaranteed": false,
+            });
+            let _ = std::fs::remove_file(&cancel_path);
+            let _ = std::fs::remove_file(&progress_path);
             if progress {
                 emit_cli_stream_event(
                     true,
@@ -14105,9 +14065,9 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     }),
                 );
             } else {
-                println!("{}", serde_json::to_string_pretty(&output)?);
+                print_operation_output(&output)?;
             }
-            if cancelled {
+            if execution.cancelled {
                 return Err(operation_cancelled(
                     "free-space wipe cancelled; temporary fill space was recovered",
                 ));

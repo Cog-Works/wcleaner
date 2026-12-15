@@ -952,7 +952,8 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     | CleanupTarget::InstallListingRename { .. }
                     | CleanupTarget::BrowserProfileCategoryCleanup { .. }
                     | CleanupTarget::MonitoredInstallerCapture { .. }
-                    | CleanupTarget::SecureErasure { .. } => {
+                    | CleanupTarget::SecureErasure { .. }
+                    | CleanupTarget::FreeSpaceWipe { .. } => {
                         Err("startup entries require typed startup state operations".into())
                     }
                     CleanupTarget::WindowsToolLaunch { .. } => {
@@ -1247,6 +1248,52 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "recoverable_backup_created": false,
                 "physical_erasure_guaranteed": false,
             }))
+        })(),
+        PrivilegedOperation::WipeFreeSpace {
+            operation_id,
+            drive,
+            passes,
+            max_fill_bytes,
+            min_free_bytes,
+            allow_removable,
+        } => (|| -> Result<serde_json::Value, String> {
+            let (cancel_path, progress_path) =
+                wcleaner_windows::free_space_wipe_state_paths(operation_id);
+            let _ = std::fs::remove_file(&cancel_path);
+            let _ = std::fs::remove_file(&progress_path);
+            let mut emit_progress = |event: serde_json::Value| {
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&progress_path)
+                {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{event}");
+                }
+            };
+            let mut should_cancel = || cancel_path.exists();
+            let options = wcleaner_windows::FreeSpaceWipeOptions {
+                drive: drive.clone(),
+                passes: *passes,
+                max_fill_bytes: *max_fill_bytes,
+                min_free_bytes: *min_free_bytes,
+                allow_removable: *allow_removable,
+            };
+            let mut report = wcleaner_windows::wipe_free_space_volume(
+                &options,
+                &mut emit_progress,
+                &mut should_cancel,
+            )?;
+            report["irreversible_for_previously_deleted_data"] = serde_json::json!(true);
+            report["recoverable_backup_created"] = serde_json::json!(false);
+            report["physical_erasure_guaranteed"] = serde_json::json!(false);
+            report["journaled_worker_operation"] = serde_json::json!(true);
+            emit_progress(serde_json::json!({
+                "type": "wipe_finished",
+                "cancelled": report.get("cancelled").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                "report": report.clone(),
+            }));
+            Ok(report)
         })(),
         PrivilegedOperation::TerminateProcess {
             process_id,

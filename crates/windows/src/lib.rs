@@ -2987,6 +2987,201 @@ pub fn volume_space_info(drive_root: &str) -> Result<VolumeSpaceInfo, String> {
     })
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FreeSpaceWipeOptions {
+    pub drive: String,
+    pub passes: u32,
+    pub max_fill_bytes: Option<u64>,
+    pub min_free_bytes: u64,
+    pub allow_removable: bool,
+}
+
+pub fn wipe_free_space_volume(
+    options: &FreeSpaceWipeOptions,
+    emit_progress: &mut dyn FnMut(serde_json::Value),
+    should_cancel: &mut dyn FnMut() -> bool,
+) -> Result<serde_json::Value, String> {
+    if !(1..=3).contains(&options.passes) {
+        return Err("free-space wipe pass count must be between 1 and 3".into());
+    }
+    let info = volume_space_info(&options.drive)?;
+    match info.drive_type.as_str() {
+        "fixed" => {}
+        "removable" if options.allow_removable => {}
+        other => {
+            return Err(format!(
+                "free-space wiping is supported only on fixed volumes (or removable media with explicit approval); {} is {}",
+                options.drive, other
+            ));
+        }
+    }
+    if options.min_free_bytes == 0 {
+        return Err(
+            "minimum free margin must be positive so the volume is never filled completely".into(),
+        );
+    }
+    if info.free_bytes < options.min_free_bytes.saturating_mul(2) {
+        return Err(format!(
+            "insufficient free space: {} bytes free but at least twice the {} byte margin is required",
+            info.free_bytes, options.min_free_bytes
+        ));
+    }
+    let wipe_dir =
+        std::path::PathBuf::from(format!("{}\\", info.drive_root)).join("WCleanerWipeTemp");
+    std::fs::create_dir_all(&wipe_dir).map_err(|error| {
+        format!(
+            "cannot create wipe workspace {}: {error}; elevation may be required for the volume root",
+            wipe_dir.display()
+        )
+    })?;
+    let mut recovered_bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(&wipe_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("WipeFill-") && name.ends_with(".tmp") {
+                recovered_bytes += entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let chunk = vec![0u8; 8 * 1024 * 1024];
+    let started = std::time::Instant::now();
+    emit_progress(serde_json::json!({
+        "type": "wipe_started",
+        "drive": info.drive_root,
+        "drive_type": info.drive_type,
+        "passes": options.passes,
+        "free_bytes": info.free_bytes,
+        "minimum_free_bytes": options.min_free_bytes,
+        "recovered_stale_bytes": recovered_bytes,
+    }));
+    let mut pass_reports = Vec::new();
+    let mut cancelled = false;
+    'passes: for pass in 1..=options.passes {
+        let fill_path = wipe_dir.join(format!("WipeFill-{}-{pass}.tmp", std::process::id()));
+        emit_progress(serde_json::json!({
+            "type": "pass_started",
+            "drive": info.drive_root,
+            "pass": pass,
+            "passes": options.passes,
+        }));
+        let mut written = 0u64;
+        let mut last_progress = std::time::Instant::now();
+        let outcome = (|| -> Result<String, String> {
+            let mut file = std::fs::File::create(&fill_path)
+                .map_err(|error| format!("cannot create fill file: {error}"))?;
+            loop {
+                if should_cancel() {
+                    return Err("cancelled".to_string());
+                }
+                let current =
+                    volume_space_info(&info.drive_root).map_err(|error| error.to_string())?;
+                let headroom = current.free_bytes.saturating_sub(options.min_free_bytes);
+                if options.max_fill_bytes.is_some_and(|cap| written >= cap) {
+                    return Ok("test-cap-reached".to_string());
+                }
+                if headroom == 0 {
+                    return Ok("margin-reached".to_string());
+                }
+                let remaining_cap = options
+                    .max_fill_bytes
+                    .map(|cap| cap.saturating_sub(written))
+                    .unwrap_or(u64::MAX);
+                let write_len = headroom.min(remaining_cap).min(chunk.len() as u64);
+                if write_len == 0 {
+                    return Ok("margin-reached".to_string());
+                }
+                use std::io::Write;
+                file.write_all(&chunk[..usize::try_from(write_len).unwrap_or(chunk.len())])
+                    .map_err(|error| format!("write failed: {error}"))?;
+                written += write_len;
+                if written == write_len || last_progress.elapsed().as_millis() >= 250 {
+                    emit_progress(serde_json::json!({
+                        "type": "pass_progress",
+                        "drive": info.drive_root,
+                        "pass": pass,
+                        "passes": options.passes,
+                        "written_bytes": written,
+                        "estimated_free_bytes": current.free_bytes.saturating_sub(write_len),
+                    }));
+                    last_progress = std::time::Instant::now();
+                }
+            }
+        })();
+        let _ = std::fs::remove_file(&fill_path);
+        match outcome {
+            Ok(reason) => {
+                emit_progress(serde_json::json!({
+                    "type": "pass_finished",
+                    "drive": info.drive_root,
+                    "pass": pass,
+                    "passes": options.passes,
+                    "written_bytes": written,
+                    "stop_reason": reason,
+                }));
+                pass_reports.push(serde_json::json!({
+                    "pass": pass,
+                    "written_bytes": written,
+                    "stop_reason": reason,
+                }));
+            }
+            Err(error) if error == "cancelled" => {
+                emit_progress(serde_json::json!({
+                    "type": "pass_finished",
+                    "drive": info.drive_root,
+                    "pass": pass,
+                    "passes": options.passes,
+                    "written_bytes": written,
+                    "stop_reason": "cancelled",
+                }));
+                pass_reports.push(serde_json::json!({
+                    "pass": pass,
+                    "written_bytes": written,
+                    "stop_reason": "cancelled",
+                }));
+                cancelled = true;
+                break 'passes;
+            }
+            Err(error) => {
+                emit_progress(serde_json::json!({
+                    "type": "pass_failed",
+                    "drive": info.drive_root,
+                    "pass": pass,
+                    "passes": options.passes,
+                    "written_bytes": written,
+                    "error": error,
+                }));
+                return Err(format!(
+                    "pass {pass} failed after {written} bytes; fill file was removed: {error}"
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&wipe_dir);
+    Ok(serde_json::json!({
+        "drive": info.drive_root,
+        "drive_type": info.drive_type,
+        "cancelled": cancelled,
+        "passes": pass_reports,
+        "recovered_stale_bytes": recovered_bytes,
+        "duration_seconds": started.elapsed().as_secs(),
+        "honest_limitations": [
+            "overwriting free space is not a physical erasure guarantee on SSD, flash, copy-on-write, or wear-leveled media",
+            "volume snapshots, shadow copies, backups, and filesystem journaling may retain copies of previously deleted data",
+            "this tool never deletes live files; it only allocates and overwrites currently unallocated space",
+            "interrupted runs recover temporary space on the next invocation and immediately on cancellation"
+        ],
+    }))
+}
+
+pub fn free_space_wipe_state_paths(operation_id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let digest = wcleaner_core::stable_hex_digest(operation_id.as_bytes());
+    (
+        std::env::temp_dir().join(format!("wcleaner-wipe-{digest}-cancel")),
+        std::env::temp_dir().join(format!("wcleaner-wipe-{digest}-progress.ndjson")),
+    )
+}
+
 #[cfg(test)]
 #[test]
 fn service_addition_validation_rejects_bad_input() {

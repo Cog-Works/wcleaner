@@ -410,6 +410,13 @@ pub enum CleanupTarget {
         allow_user_data: bool,
         expected_fingerprint: String,
     },
+    FreeSpaceWipe {
+        drive: String,
+        passes: u32,
+        max_fill_bytes: Option<u64>,
+        min_free_bytes: u64,
+        allow_removable: bool,
+    },
     ProcessTermination {
         process_id: u32,
         executable_path: String,
@@ -674,6 +681,14 @@ pub enum PrivilegedOperation {
         allow_user_data: bool,
         expected_fingerprint: String,
     },
+    WipeFreeSpace {
+        operation_id: OperationId,
+        drive: String,
+        passes: u32,
+        max_fill_bytes: Option<u64>,
+        min_free_bytes: u64,
+        allow_removable: bool,
+    },
     TerminateProcess {
         operation_id: OperationId,
         process_id: u32,
@@ -741,6 +756,7 @@ impl PrivilegedOperation {
             | Self::CleanBrowserProfileCategory { operation_id, .. }
             | Self::LaunchWindowsTool { operation_id, .. }
             | Self::SecurelyDeletePath { operation_id, .. }
+            | Self::WipeFreeSpace { operation_id, .. }
             | Self::TerminateProcess { operation_id, .. }
             | Self::RunMonitoredInstallerCapture { operation_id, .. }
             | Self::RunVendorUninstaller { operation_id, .. }
@@ -1323,6 +1339,35 @@ pub fn validate_privileged_request(
                 )
             });
             if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::WipeFreeSpace {
+            drive,
+            passes,
+            max_fill_bytes,
+            min_free_bytes,
+            allow_removable,
+            ..
+        } => {
+            let approved = request.plan.module == Module::PermanentErasure
+                && request.plan.targets.iter().any(|target| {
+                    matches!(
+                        target,
+                        CleanupTarget::FreeSpaceWipe {
+                            drive: approved_drive,
+                            passes: approved_passes,
+                            max_fill_bytes: approved_cap,
+                            min_free_bytes: approved_margin,
+                            allow_removable: approved_removable,
+                        } if approved_drive.eq_ignore_ascii_case(drive)
+                            && approved_passes == passes
+                            && approved_cap == max_fill_bytes
+                            && approved_margin == min_free_bytes
+                            && approved_removable == allow_removable
+                    )
+                });
+            if !approved || !(1..=3).contains(passes) || *min_free_bytes == 0 {
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
         }
@@ -2398,6 +2443,68 @@ mod tests {
         );
         assert_eq!(
             validate_privileged_request(&fingerprint_mismatch),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+    }
+
+    #[test]
+    fn free_space_wipe_requires_exact_permanent_erasure_target() {
+        let mut plan = plan(AccountScope::Machine);
+        plan.module = Module::PermanentErasure;
+        plan.targets = vec![CleanupTarget::FreeSpaceWipe {
+            drive: "D:".into(),
+            passes: 1,
+            max_fill_bytes: Some(1024),
+            min_free_bytes: 4096,
+            allow_removable: false,
+        }];
+        let valid = request_for(
+            &plan,
+            PrivilegedOperation::WipeFreeSpace {
+                operation_id: plan.id.clone(),
+                drive: "D:".into(),
+                passes: 1,
+                max_fill_bytes: Some(1024),
+                min_free_bytes: 4096,
+                allow_removable: false,
+            },
+            100,
+        );
+        validate_privileged_request(&valid).unwrap();
+
+        let widened = request_for(
+            &plan,
+            PrivilegedOperation::WipeFreeSpace {
+                operation_id: plan.id.clone(),
+                drive: "D:".into(),
+                passes: 1,
+                max_fill_bytes: Some(2048),
+                min_free_bytes: 4096,
+                allow_removable: false,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&widened),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+
+        let mut wrong_module_plan = plan.clone();
+        wrong_module_plan.module = Module::DesktopUninstall;
+        let wrong_module = request_for(
+            &wrong_module_plan,
+            PrivilegedOperation::WipeFreeSpace {
+                operation_id: wrong_module_plan.id.clone(),
+                drive: "D:".into(),
+                passes: 1,
+                max_fill_bytes: Some(1024),
+                min_free_bytes: 4096,
+                allow_removable: false,
+            },
+            100,
+        );
+        assert_eq!(
+            validate_privileged_request(&wrong_module),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
     }
