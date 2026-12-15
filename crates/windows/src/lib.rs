@@ -9809,8 +9809,25 @@ mod registry_encoding_tests {
         entry.uninstall_command =
             Some("msiexec.exe /i {00000000-0000-0000-0000-000000000000}".into());
         assert!(matches!(
-            resolve_vendor_uninstall_invocation(&[entry], "fixture"),
+            resolve_vendor_uninstall_invocation(&[entry.clone()], "fixture"),
             Err(VendorUninstallPlanError::UnsafeCommand(_))
+        ));
+        entry.uninstall_command =
+            Some(r#""C:\WCleanerDefinitelyMissing\uninstall.exe" /uninstall"#.into());
+        let missing_program =
+            resolve_vendor_uninstall_invocation(&[entry.clone()], "fixture").unwrap_err();
+        assert!(
+            matches!(
+                missing_program,
+                VendorUninstallPlanError::UnsafeCommand(ref message)
+                    if message.contains("does not exist")
+            ),
+            "unexpected missing-program error: {missing_program}"
+        );
+        entry.uninstall_command = None;
+        assert!(matches!(
+            resolve_vendor_uninstall_invocation(&[entry], "fixture"),
+            Err(VendorUninstallPlanError::MissingCommand)
         ));
     }
 

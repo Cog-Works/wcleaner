@@ -2786,4 +2786,77 @@ mod tests {
             normalized_path_text(std::path::Path::new(r"C:\foo\bar"))
         );
     }
+
+    fn powershell_invocation(script: &str) -> wcleaner_windows::VendorUninstallInvocation {
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        wcleaner_windows::VendorUninstallInvocation {
+            stable_id: "fixture-vendor".into(),
+            display_name: "Fixture Vendor".into(),
+            program: root
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+                .display()
+                .to_string(),
+            arguments: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script.into(),
+            ],
+            windows_installer: false,
+            quiet_command: false,
+        }
+    }
+
+    #[test]
+    fn vendor_invocation_waits_for_detached_process_tree() {
+        let invocation = powershell_invocation(
+            "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 3' -WindowStyle Hidden; exit 0",
+        );
+        let started = std::time::Instant::now();
+        let result = run_vendor_invocation(&invocation).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.get("outcome").and_then(serde_json::Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            result
+                .get("process_tree_observation")
+                .and_then(serde_json::Value::as_str),
+            Some("job-object")
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(2400),
+            "detached process tree was not awaited: elapsed {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn vendor_invocation_maps_reboot_and_cancellation_exit_codes() {
+        let reboot = run_vendor_invocation(&powershell_invocation("exit 3010")).unwrap();
+        assert_eq!(
+            reboot.get("outcome").and_then(serde_json::Value::as_str),
+            Some("reboot_required")
+        );
+        assert_eq!(
+            reboot.get("success").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        let cancelled = run_vendor_invocation(&powershell_invocation("exit 1602")).unwrap();
+        assert_eq!(
+            cancelled.get("outcome").and_then(serde_json::Value::as_str),
+            Some("cancelled")
+        );
+        assert_eq!(
+            cancelled
+                .get("success")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+    }
 }
