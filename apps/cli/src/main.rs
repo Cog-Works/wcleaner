@@ -2038,12 +2038,44 @@ enum BrowserCommand {
     Profiles,
     Extensions,
     ExtensionPlan {
+        #[arg(
+            long = "stable-id",
+            required_unless_present = "extension_name",
+            conflicts_with = "extension_name"
+        )]
+        stable_id: Vec<String>,
+        /// Exact extension display name. Repeat for a reviewed batch.
+        #[arg(long = "extension-name")]
+        extension_name: Vec<String>,
+        /// Browser filter used with --extension-name: chrome, edge, opera, firefox, or internet-explorer.
         #[arg(long)]
-        stable_id: String,
+        browser: Option<String>,
+        /// Exact profile name or profile id used with --extension-name.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Restrict exact-name resolution to the browser's default profile (compatibility use).
+        #[arg(long, hide = true)]
+        default_profile: bool,
     },
     ExtensionRemove {
+        #[arg(
+            long = "stable-id",
+            required_unless_present = "extension_name",
+            conflicts_with = "extension_name"
+        )]
+        stable_id: Vec<String>,
+        /// Exact extension display name. Repeat for a reviewed batch.
+        #[arg(long = "extension-name")]
+        extension_name: Vec<String>,
+        /// Browser filter used with --extension-name: chrome, edge, opera, firefox, or internet-explorer.
         #[arg(long)]
-        stable_id: String,
+        browser: Option<String>,
+        /// Exact profile name or profile id used with --extension-name.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Restrict exact-name resolution to the browser's default profile (compatibility use).
+        #[arg(long, hide = true)]
+        default_profile: bool,
         #[arg(long)]
         approve: bool,
         #[arg(long, default_value_os_t = default_history_database())]
@@ -2982,19 +3014,20 @@ fn execute_privileged_file_targets(
     )?)
 }
 
-fn completed_operation_detail(
+fn completed_operation_details(
     database: &std::path::Path,
     operation_id: &str,
     detail_key: &str,
-) -> Result<Option<serde_json::Value>, anyhow::Error> {
+) -> Result<Vec<serde_json::Value>, anyhow::Error> {
     let store = wcleaner_storage::ReadOnlyStore::open_existing(database)
         .map_err(|error| anyhow::anyhow!("operation history unavailable: {error}"))?;
     let Some(record) = store
         .operation_history_record(operation_id)
         .map_err(|error| anyhow::anyhow!("operation history record unavailable: {error}"))?
     else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
+    let mut details = Vec::new();
     for item in record.items {
         if item.state != "completed" {
             continue;
@@ -3004,10 +3037,312 @@ fn completed_operation_detail(
             .get("result")
             .and_then(|result| result.get(detail_key))
         {
-            return Ok(Some(detail.clone()));
+            details.push(detail.clone());
         }
     }
-    Ok(None)
+    Ok(details)
+}
+
+#[cfg(test)]
+fn completed_operation_detail(
+    database: &std::path::Path,
+    operation_id: &str,
+    detail_key: &str,
+) -> Result<Option<serde_json::Value>, anyhow::Error> {
+    Ok(
+        completed_operation_details(database, operation_id, detail_key)?
+            .into_iter()
+            .next(),
+    )
+}
+
+fn parse_browser_kind_filter(value: &str) -> anyhow::Result<wcleaner_browser::BrowserKind> {
+    match value.to_ascii_lowercase().as_str() {
+        "chrome" => Ok(wcleaner_browser::BrowserKind::Chrome),
+        "edge" => Ok(wcleaner_browser::BrowserKind::Edge),
+        "opera" => Ok(wcleaner_browser::BrowserKind::Opera),
+        "firefox" => Ok(wcleaner_browser::BrowserKind::Firefox),
+        "ie" | "internet-explorer" | "internet_explorer" => {
+            Ok(wcleaner_browser::BrowserKind::InternetExplorer)
+        }
+        _ => Err(target_invalid(format!(
+            "unsupported browser filter '{value}'; expected chrome, edge, opera, firefox, or internet-explorer"
+        ))),
+    }
+}
+
+fn default_browser_profile_id(
+    roots: &[wcleaner_browser::BrowserProfileRoot],
+    browser: &wcleaner_browser::BrowserKind,
+) -> anyhow::Result<Option<String>> {
+    if matches!(browser, wcleaner_browser::BrowserKind::InternetExplorer) {
+        return Ok(None);
+    }
+    let candidates = roots
+        .iter()
+        .filter(|root| root.browser == *browser)
+        .filter(|root| match browser {
+            wcleaner_browser::BrowserKind::Chrome | wcleaner_browser::BrowserKind::Edge => {
+                root.profile_id == "Default"
+            }
+            wcleaner_browser::BrowserKind::Opera => true,
+            wcleaner_browser::BrowserKind::Firefox => {
+                let id = root.profile_id.to_ascii_lowercase();
+                id == "default" || id.ends_with(".default") || id.ends_with(".default-release")
+            }
+            wcleaner_browser::BrowserKind::InternetExplorer => false,
+        })
+        .collect::<Vec<_>>();
+    if candidates.len() > 1 {
+        return Err(target_invalid(format!(
+            "default {} profile is ambiguous across {} profile roots",
+            format!("{browser:?}").to_ascii_lowercase(),
+            candidates.len()
+        )));
+    }
+    Ok(candidates.first().map(|root| root.profile_id.clone()))
+}
+
+fn resolve_browser_extension_selections(
+    report: &wcleaner_browser::BrowserInventoryReport,
+    roots: &[wcleaner_browser::BrowserProfileRoot],
+    stable_ids: &[String],
+    extension_names: &[String],
+    browser_filter: Option<&str>,
+    profile_filter: Option<&str>,
+    default_profile: bool,
+) -> anyhow::Result<Vec<wcleaner_browser::BrowserExtension>> {
+    if stable_ids.is_empty() && extension_names.is_empty() {
+        return Err(target_invalid(
+            "at least one stable extension ID or exact extension name is required",
+        ));
+    }
+    if !stable_ids.is_empty() && !extension_names.is_empty() {
+        return Err(target_invalid(
+            "use either stable extension IDs or exact extension names, not both",
+        ));
+    }
+    if !stable_ids.is_empty()
+        && (browser_filter.is_some() || profile_filter.is_some() || default_profile)
+    {
+        return Err(target_invalid(
+            "browser/profile name-resolution filters cannot be combined with stable extension IDs",
+        ));
+    }
+    let browser = browser_filter.map(parse_browser_kind_filter).transpose()?;
+    let default_profile_id = if default_profile {
+        browser
+            .as_ref()
+            .map(|browser| default_browser_profile_id(roots, browser))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let profile_matches = |extension: &wcleaner_browser::BrowserExtension| {
+        if let Some(profile) = profile_filter {
+            extension.profile_id.eq_ignore_ascii_case(profile)
+                || extension
+                    .profile_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(profile))
+        } else if let Some(default_id) = default_profile_id.as_deref() {
+            extension.profile_id == default_id
+        } else {
+            !default_profile
+                || matches!(
+                    browser,
+                    Some(wcleaner_browser::BrowserKind::InternetExplorer)
+                )
+        }
+    };
+    let browser_matches = |extension: &wcleaner_browser::BrowserExtension| {
+        browser
+            .as_ref()
+            .is_none_or(|browser| extension.browser == *browser)
+    };
+    let mut selected = Vec::new();
+    if !stable_ids.is_empty() {
+        let mut seen = std::collections::BTreeSet::new();
+        for stable_id in stable_ids {
+            if !seen.insert(stable_id.clone()) {
+                return Err(target_invalid(format!(
+                    "duplicate stable extension ID in removal batch: {stable_id}"
+                )));
+            }
+            let matches = report
+                .extensions
+                .iter()
+                .filter(|extension| extension.stable_id == *stable_id)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(target_invalid(format!(
+                    "stable extension ID must resolve to exactly one extension, found {}: {stable_id}",
+                    matches.len()
+                )));
+            }
+            selected.push((*matches[0]).clone());
+        }
+        return Ok(selected);
+    }
+    let mut seen_names = std::collections::BTreeSet::new();
+    for name in extension_names {
+        let normalized = name.to_ascii_lowercase();
+        if !seen_names.insert(normalized) {
+            return Err(target_invalid(format!(
+                "duplicate exact extension name in removal batch: {name}"
+            )));
+        }
+        let matches = report
+            .extensions
+            .iter()
+            .filter(|extension| {
+                extension
+                    .name
+                    .as_deref()
+                    .is_some_and(|extension_name| extension_name.eq_ignore_ascii_case(name))
+                    && browser_matches(extension)
+                    && profile_matches(extension)
+            })
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(target_invalid(format!(
+                "exact extension name must resolve to exactly one extension in the selected browser/profile scope, found {}: {name}",
+                matches.len()
+            )));
+        }
+        selected.push((*matches[0]).clone());
+    }
+    Ok(selected)
+}
+
+fn browser_extension_plan_value(
+    extension: &wcleaner_browser::BrowserExtension,
+    roots: &[wcleaner_browser::BrowserProfileRoot],
+) -> serde_json::Value {
+    let removal_assessment = wcleaner_browser::assess_browser_extension_removal(extension);
+    let (running, process_state_error) =
+        match wcleaner_windows::try_browser_processes_running(&extension.browser) {
+            Ok(running) => (running, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+    let browser_running = if process_state_error.is_some() {
+        None
+    } else {
+        Some(!running.is_empty())
+    };
+    let mut blockers = Vec::new();
+    if process_state_error.is_some() {
+        blockers.push("browser-process-state-unavailable");
+    }
+    if extension.managed_or_policy {
+        blockers.push("managed-or-policy-controlled");
+    }
+    if !running.is_empty() {
+        blockers.push("browser-running");
+    }
+    if matches!(
+        removal_assessment.support,
+        wcleaner_browser::BrowserExtensionRemovalSupport::Unsupported
+    ) {
+        blockers.push("unsupported-browser");
+    }
+    if extension.path.is_none() {
+        blockers.push("extension-path-unavailable");
+    }
+    let preferences_file = match extension.browser {
+        wcleaner_browser::BrowserKind::Chrome
+        | wcleaner_browser::BrowserKind::Edge
+        | wcleaner_browser::BrowserKind::Opera => roots
+            .iter()
+            .find(|root| {
+                root.browser == extension.browser && root.profile_id == extension.profile_id
+            })
+            .map(|root| {
+                let secure = root.root.join("Secure Preferences");
+                if secure.is_file() {
+                    secure
+                } else {
+                    root.root.join("Preferences")
+                }
+            }),
+        wcleaner_browser::BrowserKind::Firefox => roots
+            .iter()
+            .find(|root| {
+                root.browser == extension.browser && root.profile_id == extension.profile_id
+            })
+            .map(|root| root.root.join("extensions.json")),
+        wcleaner_browser::BrowserKind::InternetExplorer => None,
+    };
+    serde_json::json!({
+        "extension": extension,
+        "removal_assessment": removal_assessment,
+        "browser_running": browser_running,
+        "browser_process_state_error": process_state_error,
+        "running_process_ids": running.iter().map(|process| process.process_id).collect::<Vec<_>>(),
+        "blockers": blockers,
+        "proposed_scope": {
+            "preference_file": preferences_file,
+            "preference_record_id": extension.extension_id,
+            "extension_path": extension.path,
+            "profile_id": extension.profile_id,
+            "other_profiles_out_of_scope": true,
+            "other_extensions_out_of_scope": true,
+        },
+    })
+}
+
+fn ensure_distinct_extension_removal_profiles(
+    extensions: &[wcleaner_browser::BrowserExtension],
+) -> anyhow::Result<()> {
+    let mut profiles = std::collections::BTreeSet::new();
+    if extensions.iter().any(|extension| {
+        !profiles.insert((extension.browser.clone(), extension.profile_id.clone()))
+    }) {
+        return Err(target_invalid(
+            "batch removal of multiple extensions in one Firefox profile is not implemented because each removal rewrites the same extensions.json; plan/remove one extension at a time until batch metadata mutation is implemented",
+        ));
+    }
+    Ok(())
+}
+
+fn firefox_extension_cleanup_target(
+    extension: &wcleaner_browser::BrowserExtension,
+    roots: &[wcleaner_browser::BrowserProfileRoot],
+) -> anyhow::Result<wcleaner_core::CleanupTarget> {
+    if extension.browser != wcleaner_browser::BrowserKind::Firefox {
+        return Err(target_invalid(
+            "only Firefox extension removal is currently supported; Chromium Secure Preferences is tamper-signed, package-backed Edge uninstall is not implemented, and IE removal is unvalidated",
+        ));
+    }
+    if extension.managed_or_policy {
+        return Err(target_invalid(
+            "extension is managed or policy-controlled; removal is refused",
+        ));
+    }
+    let root = roots
+        .iter()
+        .find(|root| {
+            root.browser == wcleaner_browser::BrowserKind::Firefox
+                && root.profile_id == extension.profile_id
+        })
+        .ok_or_else(|| target_invalid("firefox profile root for the extension is unavailable"))?;
+    let extensions_json_path = root.root.join("extensions.json");
+    let current_text = std::fs::read_to_string(&extensions_json_path).map_err(|error| {
+        target_invalid(format!(
+            "extensions.json unreadable before approval: {error}"
+        ))
+    })?;
+    wcleaner_browser::plan_firefox_extension_removal(&current_text, &extension.extension_id)
+        .map_err(target_invalid)?;
+    let expected_hash = wcleaner_core::approval_fingerprint(current_text.as_bytes());
+    Ok(wcleaner_core::CleanupTarget::FirefoxExtensionRemoval {
+        browser: "firefox".into(),
+        profile_id: extension.profile_id.clone(),
+        profile_root: root.root.display().to_string(),
+        extension_id: extension.extension_id.clone(),
+        expected_extensions_json_sha256: expected_hash,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9263,6 +9598,114 @@ fn revo_windows_app_compatibility_args(
     Some(translated)
 }
 
+fn invalid_revo_browser_extension_args(program: std::ffi::OsString) -> Vec<std::ffi::OsString> {
+    vec![program, "revo-browser-extension-syntax-error".into()]
+}
+
+fn revo_browser_extension_compatibility_args(
+    args: &[std::ffi::OsString],
+) -> Option<Vec<std::ffi::OsString>> {
+    if !args
+        .get(1)
+        .is_some_and(|arg| arg.to_string_lossy().eq_ignore_ascii_case("/be"))
+    {
+        return None;
+    }
+    let invalid = || invalid_revo_browser_extension_args(args[0].clone());
+    let Some(names) = args.get(2) else {
+        return Some(invalid());
+    };
+    let names = names.to_string_lossy();
+    let names = names.split(';').map(str::trim).collect::<Vec<_>>();
+    if names.is_empty() || names.iter().any(|name| name.is_empty()) {
+        return Some(invalid());
+    }
+    let mut browser = None::<&'static str>;
+    let mut profile = None::<std::ffi::OsString>;
+    let mut execute = false;
+    let mut passthrough = Vec::new();
+    let mut index = 3;
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_string_lossy();
+        let browser_flag = if text.eq_ignore_ascii_case("/ie") {
+            Some("internet-explorer")
+        } else if text.eq_ignore_ascii_case("/edge") {
+            Some("edge")
+        } else if text.eq_ignore_ascii_case("/chrome") {
+            Some("chrome")
+        } else if text.eq_ignore_ascii_case("/firefox") {
+            Some("firefox")
+        } else if text.eq_ignore_ascii_case("/opera") {
+            Some("opera")
+        } else {
+            None
+        };
+        if let Some(browser_flag) = browser_flag {
+            if browser.is_some() {
+                return Some(invalid());
+            }
+            browser = Some(browser_flag);
+            if index + 1 < args.len() {
+                let next = args[index + 1].to_string_lossy();
+                if !next.starts_with('/') && !next.starts_with("--") {
+                    if profile.is_some() {
+                        return Some(invalid());
+                    }
+                    profile = Some(args[index + 1].clone());
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
+        } else if text == "--execute" {
+            if execute {
+                return Some(invalid());
+            }
+            execute = true;
+            index += 1;
+        } else if !text.starts_with('/') && !text.starts_with("--") {
+            let database_value = index > 0 && args[index - 1] == "--database";
+            if !database_value {
+                return Some(invalid());
+            }
+            passthrough.push(arg.clone());
+            index += 1;
+        } else {
+            passthrough.push(arg.clone());
+            index += 1;
+        }
+    }
+    let Some(browser) = browser else {
+        return Some(invalid());
+    };
+    let mut translated = vec![
+        args[0].clone(),
+        "browser".into(),
+        if execute {
+            "extension-remove".into()
+        } else {
+            "extension-plan".into()
+        },
+    ];
+    for name in names {
+        translated.push("--extension-name".into());
+        translated.push(name.into());
+    }
+    translated.push("--browser".into());
+    translated.push(browser.into());
+    if let Some(profile) = profile {
+        translated.push("--profile".into());
+        translated.push(profile);
+    } else {
+        translated.push("--default-profile".into());
+    }
+    translated.extend(passthrough);
+    Some(translated)
+}
+
 fn compatibility_args() -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(translated) = revo_export_compatibility_args(&args) {
@@ -9272,6 +9715,9 @@ fn compatibility_args() -> Vec<std::ffi::OsString> {
         return translated;
     }
     if let Some(translated) = revo_windows_app_compatibility_args(&args) {
+        return translated;
+    }
+    if let Some(translated) = revo_browser_extension_compatibility_args(&args) {
         return translated;
     }
     if args
@@ -11232,6 +11678,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command:
                 BrowserCommand::ExtensionRemove {
                     stable_id,
+                    extension_name,
+                    browser,
+                    profile,
+                    default_profile,
                     approve,
                     database,
                 },
@@ -11243,28 +11693,32 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
             let report = wcleaner_windows::browser_inventory_for_roots(&roots);
-            let matches = report
-                .extensions
+            let extensions = resolve_browser_extension_selections(
+                &report,
+                &roots,
+                &stable_id,
+                &extension_name,
+                browser.as_deref(),
+                profile.as_deref(),
+                default_profile,
+            )?;
+            if extensions
                 .iter()
-                .filter(|extension| extension.stable_id == stable_id)
-                .collect::<Vec<_>>();
-            if matches.len() != 1 {
-                return Err(target_invalid(format!(
-                    "stable extension ID must resolve to exactly one extension, found {}",
-                    matches.len()
-                )));
-            }
-            let extension = matches[0];
-            if extension.browser != wcleaner_browser::BrowserKind::Firefox {
+                .any(|extension| extension.browser != wcleaner_browser::BrowserKind::Firefox)
+            {
                 return Err(target_invalid(
                     "only Firefox extension removal is currently supported; Chromium Secure Preferences is tamper-signed, package-backed Edge uninstall is not implemented, and IE removal is unvalidated",
                 ));
             }
-            if extension.managed_or_policy {
+            if extensions
+                .iter()
+                .any(|extension| extension.managed_or_policy)
+            {
                 return Err(target_invalid(
-                    "extension is managed or policy-controlled; removal is refused",
+                    "one or more extensions are managed or policy-controlled; removal is refused",
                 ));
             }
+            ensure_distinct_extension_removal_profiles(&extensions)?;
             let running = wcleaner_windows::try_browser_processes_running(
                 &wcleaner_browser::BrowserKind::Firefox,
             )
@@ -11279,51 +11733,27 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     running.len()
                 )));
             }
-            let root = roots
-                .iter()
-                .find(|root| {
-                    root.browser == wcleaner_browser::BrowserKind::Firefox
-                        && root.profile_id == extension.profile_id
-                })
-                .ok_or_else(|| {
-                    target_invalid("firefox profile root for the extension is unavailable")
-                })?;
-            let extensions_json_path = root.root.join("extensions.json");
-            let current_text = std::fs::read_to_string(&extensions_json_path).map_err(|error| {
-                target_invalid(format!(
-                    "extensions.json unreadable before approval: {error}"
-                ))
-            })?;
-            wcleaner_browser::plan_firefox_extension_removal(
-                &current_text,
-                &extension.extension_id,
-            )
-            .map_err(target_invalid)?;
-            let expected_hash = wcleaner_core::approval_fingerprint(current_text.as_bytes());
-            let target = wcleaner_core::CleanupTarget::FirefoxExtensionRemoval {
-                browser: "firefox".into(),
-                profile_id: extension.profile_id.clone(),
-                profile_root: root.root.display().to_string(),
-                extension_id: extension.extension_id.clone(),
-                expected_extensions_json_sha256: expected_hash,
-            };
+            let mut targets = Vec::new();
+            for extension in &extensions {
+                targets.push(firefox_extension_cleanup_target(extension, &roots)?);
+            }
             let report = execute_privileged_file_targets(
                 wcleaner_core::Module::BrowserExtensions,
-                vec![target],
+                targets,
                 &database,
                 "firefox-extension-removal",
                 wcleaner_core::AccountScope::CurrentUser,
             )?;
-            let removal_result = match completed_operation_detail(
+            let removal_details = match completed_operation_details(
                 &database,
                 &report.operation_id,
                 "firefox_extension_removal",
             ) {
-                Ok(Some(detail)) => serde_json::json!({
+                Ok(details) if !details.is_empty() => serde_json::json!({
                     "status": "recorded",
-                    "detail": detail,
+                    "details": details,
                 }),
-                Ok(None) => serde_json::json!({
+                Ok(_) => serde_json::json!({
                     "status": "unavailable",
                     "detail": "no completed firefox_extension_removal worker payload was found in local history"
                 }),
@@ -11332,112 +11762,67 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "error": error.to_string(),
                 }),
             };
+            let single = extensions.first().filter(|_| extensions.len() == 1);
             print_operation_output(&serde_json::json!({
-                "stable_id": stable_id,
-                "extension_id": extension.extension_id,
-                "profile_id": extension.profile_id,
-                "profile_isolation": "only the exact approved profile record and payload paths are in scope; other profiles and extensions are unchanged",
+                "stable_id": single.map(|extension| extension.stable_id.clone()),
+                "stable_ids": extensions.iter().map(|extension| extension.stable_id.clone()).collect::<Vec<_>>(),
+                "extension_id": single.map(|extension| extension.extension_id.clone()),
+                "extension_ids": extensions.iter().map(|extension| extension.extension_id.clone()).collect::<Vec<_>>(),
+                "profile_id": single.map(|extension| extension.profile_id.clone()),
+                "profile_ids": extensions.iter().map(|extension| extension.profile_id.clone()).collect::<Vec<_>>(),
+                "extension_count": extensions.len(),
+                "profile_isolation": "only the exact approved profile records and payload paths are in scope; other profiles and extensions are unchanged",
                 "execution": report,
-                "removal_result": removal_result,
+                "removal_results": removal_details,
             }))?;
         }
         Command::Browser {
-            command: BrowserCommand::ExtensionPlan { stable_id },
+            command:
+                BrowserCommand::ExtensionPlan {
+                    stable_id,
+                    extension_name,
+                    browser,
+                    profile,
+                    default_profile,
+                },
         } => {
             let roots = wcleaner_windows::browser_profile_roots_for_current_user();
             let report = wcleaner_windows::browser_inventory_for_roots(&roots);
-            let matches = report
-                .extensions
+            let extensions = resolve_browser_extension_selections(
+                &report,
+                &roots,
+                &stable_id,
+                &extension_name,
+                browser.as_deref(),
+                profile.as_deref(),
+                default_profile,
+            )?;
+            let plans = extensions
                 .iter()
-                .filter(|extension| extension.stable_id == stable_id)
+                .map(|extension| browser_extension_plan_value(extension, &roots))
                 .collect::<Vec<_>>();
-            if matches.len() != 1 {
-                return Err(target_invalid(format!(
-                    "browser extension stable ID must resolve to exactly one extension, found {}",
-                    matches.len()
-                )));
+            let mut output = serde_json::json!({
+                "read_only": true,
+                "mutation_enabled": false,
+                "extension_count": extensions.len(),
+                "extensions": plans,
+                "uncertainty": [
+                    "browser sync or extension-store policy may reinstall managed items",
+                    "browser-native uninstall completion is not yet brokered",
+                    "residue cleanup requires separate review"
+                ]
+            });
+            if extensions.len() == 1 {
+                let first = output["extensions"][0].clone();
+                if let (Some(output_object), Some(plan_object)) =
+                    (output.as_object_mut(), first.as_object())
+                {
+                    for (key, value) in plan_object {
+                        output_object.insert(key.clone(), value.clone());
+                    }
+                }
             }
-            let extension = matches[0];
-            let removal_assessment = wcleaner_browser::assess_browser_extension_removal(extension);
-            let (running, process_state_error) =
-                match wcleaner_windows::try_browser_processes_running(&extension.browser) {
-                    Ok(running) => (running, None),
-                    Err(error) => (Vec::new(), Some(error)),
-                };
-            let browser_running = if process_state_error.is_some() {
-                None
-            } else {
-                Some(!running.is_empty())
-            };
-            let mut blockers = Vec::new();
-            if process_state_error.is_some() {
-                blockers.push("browser-process-state-unavailable");
-            }
-            if extension.managed_or_policy {
-                blockers.push("managed-or-policy-controlled");
-            }
-            if !running.is_empty() {
-                blockers.push("browser-running");
-            }
-            if matches!(
-                removal_assessment.support,
-                wcleaner_browser::BrowserExtensionRemovalSupport::Unsupported
-            ) {
-                blockers.push("unsupported-browser");
-            }
-            if extension.path.is_none() {
-                blockers.push("extension-path-unavailable");
-            }
-            let preferences_file = match extension.browser {
-                wcleaner_browser::BrowserKind::Chrome
-                | wcleaner_browser::BrowserKind::Edge
-                | wcleaner_browser::BrowserKind::Opera => roots
-                    .iter()
-                    .find(|root| {
-                        root.browser == extension.browser && root.profile_id == extension.profile_id
-                    })
-                    .map(|root| {
-                        let secure = root.root.join("Secure Preferences");
-                        if secure.is_file() {
-                            secure
-                        } else {
-                            root.root.join("Preferences")
-                        }
-                    }),
-                wcleaner_browser::BrowserKind::Firefox => roots
-                    .iter()
-                    .find(|root| {
-                        root.browser == extension.browser && root.profile_id == extension.profile_id
-                    })
-                    .map(|root| root.root.join("extensions.json")),
-                wcleaner_browser::BrowserKind::InternetExplorer => None,
-            };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "read_only": true,
-                    "mutation_enabled": false,
-                    "extension": extension,
-                    "removal_assessment": removal_assessment,
-                    "browser_running": browser_running,
-                    "browser_process_state_error": process_state_error,
-                    "running_process_ids": running.iter().map(|process| process.process_id).collect::<Vec<_>>(),
-                    "blockers": blockers,
-                    "proposed_scope": {
-                        "preference_file": preferences_file,
-                        "preference_record_id": extension.extension_id,
-                        "extension_path": extension.path,
-                        "profile_id": extension.profile_id,
-                        "other_profiles_out_of_scope": true,
-                        "other_extensions_out_of_scope": true,
-                    },
-                    "uncertainty": [
-                        "browser sync or extension-store policy may reinstall managed items",
-                        "browser-native uninstall completion is not yet brokered",
-                        "residue cleanup requires separate review"
-                    ]
-                }))?
-            );
+            println!("{}", serde_json::to_string_pretty(&output)?);
         }
         Command::Browser {
             command: BrowserCommand::Profiles,
@@ -15263,6 +15648,35 @@ mod tests {
         let second = cli_cancellation_token().unwrap();
         assert!(!first.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!second.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn same_profile_extension_batch_execution_is_refused_before_hash_invalidation() {
+        let extension = |id: &str| wcleaner_browser::BrowserExtension {
+            stable_id: format!("firefox|profile-one|{id}"),
+            browser: wcleaner_browser::BrowserKind::Firefox,
+            profile_id: "profile-one".into(),
+            profile_name: Some("profile-one".into()),
+            extension_id: id.into(),
+            name: Some(id.into()),
+            version: None,
+            enabled: true,
+            managed_or_policy: false,
+            install_location: Some("app-profile".into()),
+            path: None,
+        };
+        let error = ensure_distinct_extension_removal_profiles(&[
+            extension("one@example.invalid"),
+            extension("two@example.invalid"),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CliExitError>().unwrap().code,
+            EXIT_TARGET_INVALID
+        );
+        assert!(
+            ensure_distinct_extension_removal_profiles(&[extension("one@example.invalid")]).is_ok()
+        );
     }
 
     #[test]
