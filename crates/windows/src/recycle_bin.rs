@@ -13,7 +13,8 @@ use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, OPEN_EXISTING,
+    GetDriveTypeW, GetLongPathNameW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NO_UI, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
@@ -46,6 +47,7 @@ impl RecycleBinIo for WindowsRecycleBinIo {
             ));
         }
         let size_bytes = preflight_tree(&path)?;
+        let long_original = long_path_name(&path).unwrap_or_else(|| original.clone());
         let volume_root = volume_root(&path)?;
         ensure_recycle_bin_accepts(&volume_root, size_bytes)?;
         let sid = crate::current_user_sid().ok_or("current user SID unavailable")?;
@@ -69,7 +71,7 @@ impl RecycleBinIo for WindowsRecycleBinIo {
                 operation.fAnyOperationsAborted != 0
             ));
         }
-        find_receipt(&bin, &existing, &original).ok_or_else(|| {
+        find_receipt(&bin, &existing, &[&original, &long_original]).ok_or_else(|| {
             format!(
                 "{original}: no Recycle Bin record found after shell delete; check the Recycle Bin before retrying"
             )
@@ -217,6 +219,23 @@ fn ensure_recycle_bin_accepts(volume_root: &Path, size_bytes: u64) -> Result<(),
     Ok(())
 }
 
+/// Expands 8.3 short components (e.g. `RUNNER~1` from `%TEMP%`), because the
+/// shell records the long form of the original path in the `$I` record.
+fn long_path_name(path: &Path) -> Option<String> {
+    let wide = wcleaner_backup::win32_path_wide(path);
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: `wide` is null-terminated and `buffer` is writable for the
+    // length passed; both outlive the call.
+    let length =
+        unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+            as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    let text = String::from_utf16(&buffer[..length]).ok()?;
+    Some(text.strip_prefix(r"\\?\").unwrap_or(&text).to_string())
+}
+
 fn info_record_names(bin: &Path) -> std::collections::BTreeSet<OsString> {
     std::fs::read_dir(bin)
         .into_iter()
@@ -230,15 +249,18 @@ fn info_record_names(bin: &Path) -> std::collections::BTreeSet<OsString> {
 fn find_receipt(
     bin: &Path,
     existing: &std::collections::BTreeSet<OsString>,
-    original: &str,
+    originals: &[&str],
 ) -> Option<RecycleBinReceipt> {
-    let wanted = original.to_lowercase();
+    let wanted = originals
+        .iter()
+        .map(|original| original.to_lowercase())
+        .collect::<Vec<_>>();
     info_record_names(bin)
         .difference(existing)
         .find_map(|name| {
             let info_path = bin.join(name);
             let (size_bytes, recorded) = parse_info_record(&std::fs::read(&info_path).ok()?)?;
-            if recorded.to_lowercase() != wanted {
+            if !wanted.contains(&recorded.to_lowercase()) {
                 return None;
             }
             let recycled_path = bin.join(format!("$R{}", &name.to_string_lossy()[2..]));
