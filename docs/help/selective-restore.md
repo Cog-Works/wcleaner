@@ -21,7 +21,26 @@ Use selective restore when a cleanup removed files that should be returned, but 
 
 4. Identify the exact vault-relative paths you need. Restore the smallest useful subset first. A broad directory restore can conflict with files that now exist.
 
-## Restore a selected path
+## Review operation-scoped rollback first
+
+For leftovers removed by a journaled cleanup operation, prefer the operation-scoped Backup Manager review before using a low-level backup restore command:
+
+```powershell
+wcleaner-cli backup rollback-plan --operation-id <OPERATION_ID>
+```
+
+The plan is read-only. It separates recoverable file/registry leftover backups from vendor uninstaller or package changes, registry hive disaster-recovery snapshots, Recycle Bin receipts, and copy-only database backups. Repeat `--backup-id <BACKUP_ID>` or `--item-key <ITEM_KEY>` to review a subset. After reviewing the exact operation and conflicts, restore either the incomplete remainder or the reviewed subset:
+
+```powershell
+wcleaner-cli backup rollback --operation-id <OPERATION_ID> --confirm
+wcleaner-cli backup rollback --operation-id <OPERATION_ID> --backup-id <BACKUP_ID> --confirm
+```
+
+Rollback is restart-safe and journals per-backup recovery evidence. It restores missing file entries and missing approved registry values without overwriting changed or vendor/user-recreated current state. Conflicted or unavailable backups remain explicit rather than being treated as successful. Restoring leftovers does not reinstall the program or undo a vendor uninstaller.
+
+## Restore a selected file path directly
+
+Use the lower-level file restore command when you intentionally want paths from one verified file backup rather than the operation remainder:
 
 ```powershell
 wcleaner-cli backup restore-file --backup-id <BACKUP_ID> --select <VAULT_RELATIVE_PATH>
@@ -37,7 +56,7 @@ Registry rollback is operation-scoped and can affect application or system state
 wcleaner-cli backup verify-registry --backup-id <BACKUP_ID>
 ```
 
-Then use:
+The operation-scoped rollback command is the conservative default because it compares current values, preserves siblings, and reports conflicts. The direct command below is an explicit low-level full-key or reviewed-value restore and can be broader than the operation-scoped workflow:
 
 ```powershell
 wcleaner-cli backup restore-registry --backup-id <BACKUP_ID>

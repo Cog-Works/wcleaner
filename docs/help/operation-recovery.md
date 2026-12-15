@@ -24,13 +24,22 @@ wcleaner-cli diagnostics export --database wcleaner-history.db --output diagnost
 
 The preview command does not write the file. After reviewing every line, repeat it with `--confirm-reviewed` to write the exact reviewed export locally. Do not share it until you are satisfied with the redaction.
 
-## 3. Reconcile before resuming
+## 3. Reconcile before resuming or rolling back
 
 ```powershell
 wcleaner-cli recover reconcile --database wcleaner-history.db
+wcleaner-cli backup recovery-help --database wcleaner-history.db
 ```
 
-Reconciliation inspects interrupted or restart-pending operations. It does not mean the machine has returned to its pre-operation state.
+Reconciliation inspects interrupted or restart-pending operations. It does not mean the machine has returned to its pre-operation state. Backup recovery help is read-only and lists unfinished operations, protected recovery backup IDs, and the safest next commands.
+
+For a completed or interrupted leftover cleanup, review rollback separately before deciding whether to resume cleanup or restore leftovers:
+
+```powershell
+wcleaner-cli backup rollback-plan --database wcleaner-history.db --operation-id <OPERATION_ID>
+```
+
+The rollback plan is read-only. It identifies pending, already-restored, conflicted, and unavailable backups and states that vendor uninstaller or package changes require separate reinstall/recovery. Do not use rollback and cleanup resume as substitutes for each other: resuming an approved cleanup can remove restored leftovers again.
 
 Resume only the exact intended unfinished operation:
 

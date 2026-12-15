@@ -22,7 +22,7 @@ A backup reported missing, corrupt, or invalid must not be restored. Do not dele
 
 ## Understand retention protection
 
-Backups referenced by unfinished recovery operations are protected from manual and age-based purge. If you use a non-default history database, pass the same `--database` path to purge commands so active recovery records can be found. An unreadable database fails closed rather than allowing protected backups to be purged by mistake.
+Backups referenced by unfinished recovery operations or unresolved rollback recovery evidence are protected from manual and age-based purge. If you use a non-default history database, pass the same `--database` path to purge commands so active recovery records can be found. An unreadable database fails closed rather than allowing protected backups to be purged by mistake. Use `wcleaner-cli backup recovery-help` for a read-only list of unfinished operations, protected backup IDs, and the safest next recovery commands.
 
 Age-based retention is explicit:
 
@@ -30,10 +30,10 @@ Age-based retention is explicit:
 wcleaner-cli backup purge-older-than --days <DAYS> --confirm
 ```
 
-Omitting `--confirm` fails before vault mutation. Purging removes recovery ability for the selected backups and should be treated as destructive.
+Omitting `--confirm` fails before vault mutation. Purging removes recovery ability for the selected backups and should be treated as destructive. `wcleaner-cli backup storage-info` reports the effective vault source, catalog counts, corrupt backup counts, vault bytes, and the current read-only retention policy surface before you choose a purge command.
 
 ## Current limits
 
 - Vendor uninstaller changes are not reversible through these backups.
-- GUI restore, purge, retention, and storage-settings controls are not implemented yet.
+- The desktop Backup Manager can restore verified item backups or an operation remainder with two-click confirmation, but desktop purge, retention, and editable storage-settings controls are not implemented yet.
 - Restore currently runs in the invoking security context; elevated ACL and ownership restoration still require the production elevated-worker path.
