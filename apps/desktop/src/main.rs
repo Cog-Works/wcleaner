@@ -1771,6 +1771,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let search_seed = std::env::args()
                 .skip_while(|arg| arg != "--programs-search")
                 .nth(1);
+            let autoruns_seed = std::env::args()
+                .skip_while(|arg| arg != "--autoruns-search")
+                .nth(1);
             // Validation hook: WCDESKTOP_START_MODULE overrides the start
             // module so harnesses can open surfaces that have no keyboard
             // shortcut (settings is beyond the ctrl+digit range).
@@ -1781,12 +1784,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let initial_module = if search_seed.is_some() {
                 DesktopModule::Programs
+            } else if autoruns_seed.is_some() {
+                DesktopModule::Autoruns
             } else {
                 initial_module
             };
             let module = cx.ui.signal(initial_module);
 
-            let query = cx.ui.signal(search_seed.clone().unwrap_or_default());
+            let query = cx.ui.signal(
+                search_seed
+                    .clone()
+                    .or(autoruns_seed.clone())
+                    .unwrap_or_default(),
+            );
 
             let desktop_data = cx.ui.signal(DesktopData::empty());
 

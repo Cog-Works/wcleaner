@@ -265,6 +265,7 @@ fn picker_view(cx: &mut zgx::compose::Context) -> View {
                     "u" | "U" => Some("uninstall"),
                     "d" | "D" => Some("details"),
                     "s" | "S" => Some("search"),
+                    "a" | "A" => Some("autoruns"),
                     "f" | "F" => Some("forced"),
                     _ => None,
                 };
@@ -602,6 +603,49 @@ fn perform_action(
             });
             log_action("forced_execution_started", &label);
             state.set(PickerState::Executing { label });
+        }
+        (
+            "autoruns",
+            PickerState::Resolved {
+                ref install_location,
+                ref title,
+                ..
+            },
+        ) => {
+            // Startup controls handoff: opens the main shell's autoruns
+            // module pre-filtered to the resolved install's location, where
+            // the journaled reversible enable/disable operations live.
+            // Read-only here; mutation happens only in that reviewed surface.
+            let query = install_location.clone().unwrap_or_else(|| title.clone());
+            let exe = std::env::current_exe().map_err(|e| e.to_string());
+            match exe {
+                Ok(exe) => {
+                    let spawned = std::process::Command::new(exe)
+                        .arg("--autoruns-search")
+                        .arg(&query)
+                        .spawn();
+                    match spawned {
+                        Ok(_) => {
+                            log_action("autoruns_jump", &query);
+                            state.set(PickerState::ActionOutcome {
+                                text: format!("Startup entries opened for {title}"),
+                            });
+                        }
+                        Err(error) => {
+                            log_action("autoruns_error", &error.to_string());
+                            state.set(PickerState::ActionOutcome {
+                                text: format!("Startup controls jump failed: {error}"),
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    log_action("autoruns_error", &error);
+                    state.set(PickerState::ActionOutcome {
+                        text: format!("Startup controls jump failed: {error}"),
+                    });
+                }
+            }
         }
         (
             "search",
