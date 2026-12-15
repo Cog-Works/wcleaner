@@ -886,3 +886,43 @@ fn cli_inventory_list_revo_pager_waits_for_input_between_pages() {
     let status = child.wait().unwrap();
     assert!(status.success(), "pager failed: {status}");
 }
+
+#[test]
+fn cli_revo_export_compatibility_translates_installed_and_traced_exports() {
+    let temp = tempfile::tempdir().unwrap();
+
+    for (list_flag, format_flag, extension, required_header) in [
+        ("/all", "/txt", "txt", "Stable ID"),
+        ("/traced", "/html", "html", "Log ID"),
+    ] {
+        let output_path = temp.path().join(format!(
+            "revo-export-{}.{extension}",
+            list_flag.trim_start_matches('/')
+        ));
+        let output_arg = output_path.display().to_string();
+        let output = cli_output(&["/export", &output_arg, list_flag, format_flag]);
+        assert!(
+            output.status.success(),
+            "/export {list_flag} {format_flag} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let exported = std::fs::read_to_string(&output_path).unwrap();
+        assert!(
+            exported.contains(required_header),
+            "export missing {required_header}: {exported}"
+        );
+    }
+
+    for invalid in [
+        vec!["/export", "out.txt", "/txt"],
+        vec!["/export", "out.txt", "/all", "/traced", "/txt"],
+        vec!["/export", "out.txt", "/all", "/txt", "/html"],
+    ] {
+        let output = cli_output(&invalid);
+        assert!(
+            !output.status.success(),
+            "invalid compatibility shape unexpectedly succeeded: {invalid:?}"
+        );
+    }
+}

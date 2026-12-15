@@ -8760,8 +8760,77 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn revo_export_compatibility_args(args: &[std::ffi::OsString]) -> Option<Vec<std::ffi::OsString>> {
+    if !args
+        .get(1)
+        .is_some_and(|arg| arg.to_string_lossy().eq_ignore_ascii_case("/export"))
+    {
+        return None;
+    }
+    let mut output = None::<std::ffi::OsString>;
+    let mut all = false;
+    let mut traced = false;
+    let mut format = None::<&'static str>;
+    for arg in args.iter().skip(2) {
+        let text = arg.to_string_lossy();
+        if text.eq_ignore_ascii_case("/all") {
+            if all {
+                return None;
+            }
+            all = true;
+        } else if text.eq_ignore_ascii_case("/traced") {
+            if traced {
+                return None;
+            }
+            traced = true;
+        } else if text.eq_ignore_ascii_case("/txt")
+            || text.eq_ignore_ascii_case("/html")
+            || text.eq_ignore_ascii_case("/xls")
+        {
+            if format.is_some() {
+                return None;
+            }
+            format = Some(if text.eq_ignore_ascii_case("/txt") {
+                "txt"
+            } else if text.eq_ignore_ascii_case("/html") {
+                "html"
+            } else {
+                "xls"
+            });
+        } else if text.starts_with('/') || output.is_some() {
+            return None;
+        } else {
+            output = Some(arg.clone());
+        }
+    }
+    if all == traced {
+        return None;
+    }
+    let output = output?;
+    let format = format?;
+    let mut translated = vec![args[0].clone()];
+    if all {
+        translated.extend(
+            ["inventory", "export", "--format", format, "--output"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+    } else {
+        translated.extend(
+            ["trace", "logs", "--export", format, "--output"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+    }
+    translated.push(output);
+    Some(translated)
+}
+
 fn compatibility_args() -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(translated) = revo_export_compatibility_args(&args) {
+        return translated;
+    }
     if args.get(1).is_some_and(|arg| {
         let text = arg.to_string_lossy();
         text.eq_ignore_ascii_case("/help") || text == "/?"
