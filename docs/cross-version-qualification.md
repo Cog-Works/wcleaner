@@ -97,7 +97,7 @@ cargo run -p wcleaner-qualification --bin wcleaner-qualification -- evaluate `
 python scripts/check_cross_version_qualification.py
 ```
 
-Multiple `--evidence` arguments are accepted for organization by platform or lab. Duplicate evidence IDs or duplicate suite/platform records fail closed. The CI checker currently validates the one committed baseline evidence set and verifies that both committed reports match a fresh regeneration; it does not treat the incomplete baseline as acceptance.
+Multiple `--evidence` arguments are accepted for organization by platform or lab. Duplicate evidence IDs or duplicate suite/platform records fail closed. The manual local checker validates the one committed baseline evidence set and verifies that both committed reports match a fresh regeneration; it does not treat the incomplete baseline as acceptance.
 
 ## Current evidence boundary
 

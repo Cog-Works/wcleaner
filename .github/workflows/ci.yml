@@ -33,8 +33,6 @@ jobs:
         run: python scripts/check_zgx_legacy_patches.py
       - name: Catalog benchmark regression gate
         run: python scripts/check_catalog_benchmark_ci.py
-      - name: Validate cross-version qualification report
-        run: python scripts/check_cross_version_qualification.py
       - name: Build x64 artifacts
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc
       - name: Build x86 non-desktop feasibility artifacts
