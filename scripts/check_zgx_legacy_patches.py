@@ -112,6 +112,19 @@ def git_file_bytes(checkout, relative):
     return result.stdout
 
 
+def validate_patch_attributes(root):
+    for patch in PATCHES:
+        code, stdout, stderr = git_output(["check-attr", "text", "eol", "whitespace", "--", patch], cwd=root)
+        if code != 0:
+            raise ValueError(f"cannot read git attributes for {patch}: {stderr or stdout}")
+        attrs = {}
+        for line in stdout.splitlines():
+            _, key, value = line.rsplit(": ", 2)
+            attrs[key] = value
+        if attrs.get("text") != "set" or attrs.get("eol") != "lf" or attrs.get("whitespace") != "unset":
+            raise ValueError(f"{patch} must have git attributes: text eol=lf -whitespace")
+
+
 def validate_checkout(path, pin):
     checkout = Path(path)
     if not checkout.is_dir():
@@ -219,6 +232,7 @@ def main():
                 raise ValueError(f"missing patch artifact: {relative}")
             files.update(patched_files(patch))
             patches.append(patch)
+        validate_patch_attributes(root)
         pin = cargo_zgx_pin(root)
         checkout = find_checkout(args.zgx_checkout, pin)
         manifest = None if args.write_manifest else load_manifest(root, pin)
