@@ -31,6 +31,38 @@ class InstallerAuthoringTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_wxs(io.BytesIO(ET.tostring(root)))
 
+    def test_rejects_changed_repair_identities(self):
+        for node in ET.parse(WXS).getroot().findall(".//wix:Component", NS):
+            with self.subTest(component=node.get("Id")):
+                root = ET.parse(WXS).getroot()
+                component = root.find(f".//wix:Component[@Id='{node.get('Id')}']", NS)
+                component.set("Guid", "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB")
+                with self.assertRaisesRegex(ValueError, "component identities"):
+                    validate_wxs(io.BytesIO(ET.tostring(root)))
+
+    def test_rejects_missing_retargeted_or_extra_registry_authoring(self):
+        for mutation in ("missing", "profile", "key", "name", "key_path", "extra", "key_removal"):
+            with self.subTest(mutation=mutation):
+                root = ET.parse(WXS).getroot()
+                menu = root.find(".//wix:Component[@Id='StartMenuShortcut']", NS)
+                value = menu.find("wix:RegistryValue", NS)
+                if mutation == "missing":
+                    menu.remove(value)
+                elif mutation == "extra":
+                    ET.SubElement(menu, value.tag, value.attrib)
+                elif mutation == "key_removal":
+                    ET.SubElement(menu, f"{{{NS['wix']}}}RegistryKey", ForceDeleteOnUninstall="yes")
+                else:
+                    field, new = {
+                        "profile": ("Root", "HKCU"),
+                        "key": ("Key", r"Software\OtherProduct"),
+                        "name": ("Name", "settings"),
+                        "key_path": ("KeyPath", "no"),
+                    }[mutation]
+                    value.set(field, new)
+                with self.assertRaisesRegex(ValueError, "registry entry"):
+                    validate_wxs(io.BytesIO(ET.tostring(root)))
+
     def test_rejects_swapped_executables_even_with_identical_payload_set(self):
         root = ET.parse(WXS).getroot()
         cli = root.find(".//wix:File[@Id='CliFile']", NS)

@@ -156,6 +156,18 @@ def validate_wxs(path):
 
     # Check identity and ownership, not just an unordered source set: the
     # completion action references CliFile and repair relies on fixed key paths.
+    expected_guids = {
+        "CliExe": "B1A2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C01",
+        "DesktopExe": "B1A2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C02",
+        "WorkerExe": "B1A2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C03",
+        "StartMenuShortcut": "B1A2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C04",
+    }
+    components = root.findall(".//wix:Component", NS)
+    require(
+        len(components) == len(expected_guids)
+        and {node.get("Id"): node.get("Guid") for node in components} == expected_guids,
+        "component identities must remain unique and stable for repair and removal",
+    )
     binaries = root.find(".//wix:ComponentGroup[@Id='Binaries']", NS)
     require(binaries is not None and binaries.get("Directory") == "INSTALLFOLDER", "binary group is misplaced")
     payloads = {
@@ -182,6 +194,16 @@ def validate_wxs(path):
         menu is not None and menu.get("Permanent", "no") == "no"
         and menu.get("Directory", "ApplicationProgramsFolder") == "ApplicationProgramsFolder",
         "Start Menu component must be removable and scoped to WCleaner",
+    )
+    registry = root.findall(".//wix:RegistryValue", NS)
+    require(
+        len(registry) == 1 and menu.find("wix:RegistryValue", NS) is registry[0]
+        and registry[0].attrib == {
+            "Root": "HKLM", "Key": r"Software\WCleaner", "Name": "installed",
+            "Type": "integer", "Value": "1", "KeyPath": "yes",
+        }
+        and not root.findall(".//wix:RegistryKey", NS),
+        "the only registry entry must be the WCleaner shortcut's HKLM installed key path",
     )
     shortcut = menu.find("wix:Shortcut[@Id='WCleanerStartMenu']", NS)
     require(
