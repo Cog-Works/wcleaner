@@ -1,9 +1,9 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.31`
+Evidence version: `2026-12-16.32`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
-zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
+zgx: `c968d019a086c375b345ebcec71b0d2d85b5cc93` (0.3.0)
 
 ## Current evidence
 
@@ -17,8 +17,8 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Checked-tree keyboard and rendering | Pass at 100% DPI | `wc02_checked_tree_test.ps1`: 9/9 ordered real-keystroke transitions observed for active-descendant movement, open, child entry, End, typeahead, second open, Home, and two Space checkbox toggles; final painted capture showed the expanded tree and checked boxes. |
 | Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build and x64-host smoke | Pass (compile/link plus WOW64 runtime smoke) | Rust 1.100.1 on Windows Server 2022 x64: x86 `cargo check` and `cargo build` pass for CLI/worker. `scripts/check_x86_wow64_smoke.ps1` verifies both outputs are I386 PE binaries, launches `wcleaner-cli.exe --help` successfully with exit 0, runs a read-only fixture-backed inventory-list workflow that emits the expected JSON entry, and confirms `wcleaner-elevated-worker.exe` reaches its argument validator with the expected usage error. `cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc` also passes under WOW64: 129 tests passed and one opt-in synthetic-process termination test remained ignored. Together these prove loader/entrypoint execution, core/domain behavior, Windows-adapter behavior, and basic CLI fixture processing under WOW64 on an x64 host; it is still not launch evidence on an actual 32-bit Windows OS. |
-| x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with a small upstream zgx/wgpu/windows-rs patch set; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. The upstream-upgrade experiment additionally needed the text-layout assertion patch below plus the windows-rs `UiaRect` repair, after which it passed the same current-host harnesses in GPU and raster modes. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
-| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop passes current-host checked-tree evidence. Import analysis showed that CLI/worker loader compatibility is much easier than desktop compatibility. After the experimental zgx DPI, DXGI, pointer, WinRT, and dynamic-DirectComposition patch series plus static CRT/WinRT delay-load linker flags, the exact Win7-target desktop prototype now passes the conservative known-startup-import checker for Windows 7, Windows 8, and Windows 8.1: zero measured blockers, 27 ordinary DLLs/455 imports, and 3 delay-load DLLs/7 imports. This is loader evidence only, not actual legacy launch/runtime evidence. Experimental raster/Auto-fallback and Direct3D 11 direct-HWND bitblt prototypes now have current-host painted-pixel/UIA evidence on x64 and i686, but the committed zgx dependency pin is unchanged and real Windows 7 graphics remain unvalidated. |
+| x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with a small upstream zgx/wgpu/windows-rs patch set; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. The upstream-upgrade experiment additionally needed the text-layout assertion patch below plus the windows-rs `UiaRect` repair, after which it passed the same current-host harnesses in GPU and raster modes. Actual 32-bit Windows remains untested; the dependency is now upstream `c968d019`, while the x86/windows-rs repairs remain unintegrated patch artifacts. |
+| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop passes current-host checked-tree evidence. Import analysis showed that CLI/worker loader compatibility is much easier than desktop compatibility. After the experimental zgx DPI, DXGI, pointer, WinRT, and dynamic-DirectComposition patch series plus static CRT/WinRT delay-load linker flags, the exact Win7-target desktop prototype now passes the conservative known-startup-import checker for Windows 7, Windows 8, and Windows 8.1: zero measured blockers, 27 ordinary DLLs/455 imports, and 3 delay-load DLLs/7 imports. This is loader evidence only, not actual legacy launch/runtime evidence. Experimental raster/Auto-fallback and Direct3D 11 direct-HWND bitblt prototypes now have current-host painted-pixel/UIA evidence on x64 and i686, but the legacy zgx patch series remains experimental rather than integrated product dependency behavior, and real Windows 7 graphics remain unvalidated. |
 | Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT Win7-target desktop prototype now passes the conservative known-import checker for all three legacy profiles after the experimental zgx patch series; CLI/worker also pass the conservative startup-import checker. This is not launch evidence. Forced current-host evidence exercises the DPI, factory/interface, chain-1, and missing-DirectComposition branches, but none of it proves actual legacy COM behavior, throttling, occlusion behavior, signing, installer behavior, or OS SKU coverage. Current-host prototypes now exercise direct-HWND swap-chain creation, basic resize, raster presentation, 10k rows, and UIA, without proving them on real legacy systems. Resettable VM lab evidence remains absent. |
 
 
@@ -76,7 +76,7 @@ The default 10k-row harness also passed with 151 frames, 60.0 fps, a
 16.67 ms maximum frame gap, approximately 124.56/127.57/140.97 MiB
 before/after/peak, `size_of_set=10001`, 65.86% content background, 9.20%
 navigation background, and 0.667% lower-content dark ink. The experiment
-was then reverted; the committed pin remains unchanged.
+was then reverted; `70143c2` later made `c968d019` the committed pin.
 
 The same upstream revision is not x86-ready. Unmodified i686
 `cargo check -p wcleaner-desktop --target i686-pc-windows-msvc` fails in
@@ -104,8 +104,8 @@ and 0.707% lower-content dark ink. Thus an upstream upgrade removes neither
 the x86 repair set nor the windows-rs repair, but once those small repairs
 are applied the upstream current-host x86 runtime path is no longer blocked.
 This remains WOW64 evidence on Server 2022 x64, not actual 32-bit OS
-runtime evidence; the experiment was reverted and the committed pin remains
-unchanged.
+runtime evidence; the experiment was reverted at the time, and `70143c2` later made
+upstream `c968d019` the committed pin without integrating those repairs.
 
 Effort consequence: x64 upstream upgrade compatibility is now measured and
 looks low-friction compile/API-wise, but it is still a product-wide desktop
@@ -119,6 +119,41 @@ builds, and (4) provision resettable Windows 7/8/8.1 x64/x86 client VMs
 with real vendor-driver and raster cases. Without those decisions and VMs,
 every legacy row remains experimental and unsupported regardless of how
 much current-host prototype evidence accumulates.
+
+Follow-up evidence `2026-12-16.32`: `70143c2` re-pinned WCleaner to upstream
+zgx `c968d019`, so the upgrade experiment above is now the committed baseline.
+The legacy patch artifacts have been rebased onto that baseline rather than
+left as a misleading old-pin series:
+
+- `docs/zgx-upstream-x86-text-compact.patch` joined the ordered series for
+  the upstream `zgx-text` i686 layout assertion.
+- `docs/zgx-legacy-window-surface.patch` now composes with upstream's
+  `raster_first` design instead of replacing it blindly: raster-first windows
+  keep their surface, while opaque Auto/raster windows and the experimental
+  Direct3D 11 path also keep one for fallback/direct-HWND presentation.
+- `docs/zgx-legacy-bitblt-hwnd.patch` now compiles whether or not zgx's
+  optional `d3d11` feature is enabled by routing the owner test through a
+  cfg-aware helper. This fixes the first upstream compile error found in the
+  rebased series; without that guard, non-`d3d11` builds referenced the
+  cfg-disabled `Owner::D3d11` variant.
+- `scripts/check_zgx_legacy_patches.py` now reads the zgx revision from
+  `Cargo.toml` instead of hard-coding the old pin. This prevents a stale
+  `a8acdd7` Cargo checkout from producing a false green after the upgrade.
+  The regenerated manifest validates 14 ordered patches reproducing 17
+  hashed paths against Cargo-pinned `c968d019`.
+- Compile evidence for the rebased series passed in the upstream checkout:
+  `cargo check -p zgx-desktop --target x86_64-pc-windows-msvc` and
+  `cargo check -p zgx-desktop --target i686-pc-windows-msvc` both pass with
+  all 14 patches applied. The i686 check completed in 48.23s after its
+  dependency rebuild.
+
+This is still patch-series compile/reproducibility evidence, not integration
+or runtime acceptance. WCleaner does not currently enable zgx-desktop's
+optional `d3d11` feature, so the Direct3D 11 direct-HWND branch is compiled
+out in the normal product dependency shape even though the patch is now
+feature-safe. Product runtime, forced legacy branches, Win7-target linker
+flags, and actual legacy OS validation all remain to be re-measured against
+the new pinned baseline.
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
@@ -771,22 +806,23 @@ was not changed.
   windows still need another answer; fullscreen, popups/native views,
   readbacks, power/performance, live occlusion transitions, and real
   application rendering remain unvalidated; and WCleaner still forces `gpu`
-  when `ZGX_RENDERER` is unset. The ordered zgx artifact series is now 13
-  patches reproducing 17 hashed paths.
+  when `ZGX_RENDERER` is unset. The rebased ordered zgx artifact series is now 14
+  patches reproducing 17 hashed paths against current pinned `c968d019`.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
-  validation repeatable: it locates the exact pinned zgx checkout, verifies
-  `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
-  reads pristine files from the checkout's `HEAD` objects rather than mutable
-  working-tree files, copies only files touched by the patches into a
-  temporary directory, applies all thirteen zgx patches in order, and compares the resulting file
-  set byte-for-byte through SHA-256 entries in
-  `docs/zgx-legacy-patch-hashes.json`. `git apply` is run with
-  `core.autocrlf=false` so hashes cannot depend on host line-ending policy.
-  Positive validation passed locally (13 patches, 17 hashed paths), and a
-  deliberately corrupted manifest digest failed with the exact differing
-  path. The checker is wired into CI after Cargo has fetched the dependency.
-  This is a reproducibility gate only; compile and runtime evidence remain
-  the separate measurements above.
+  validation repeatable against the current product pin: it reads the zgx
+  revision from `Cargo.toml`, locates a checkout whose `rev-parse HEAD`
+  matches that revision, reads pristine files from the checkout's `HEAD`
+  objects rather than mutable working-tree files, copies only files touched
+  by the patches into a temporary directory, applies all fourteen zgx
+  patches in order, and compares the resulting file set byte-for-byte
+  through SHA-256 entries in `docs/zgx-legacy-patch-hashes.json`. `git apply`
+  is run with `core.autocrlf=false` so hashes cannot depend on host
+  line-ending policy. Positive validation passed locally against `c968d019`
+  (14 patches, 17 hashed paths). Earlier positive/negative manifest control
+  evidence remains valid for the same checking method, but the old 13-patch
+  `a8acdd7` output is historical rather than current-pin evidence. The
+  checker is wired into CI after Cargo has fetched the dependency. This is a
+  reproducibility gate only; compile and runtime evidence remain separate.
 - Applying the four startup-import patches and rebuilding the Win7-target
   desktop with the same linker flags passed in 1m40s, plus a 10.03-second
   incremental rebuild after the final pointer patch. The 79,563,264-byte

@@ -1,7 +1,8 @@
 {
   "schema": 1,
-  "zgx_revision": "a8acdd717cf6ab8dbc9510875bda1fe337113c69",
+  "zgx_revision": "c968d019a086c375b345ebcec71b0d2d85b5cc93",
   "patches": [
+    "docs/zgx-upstream-x86-text-compact.patch",
     "docs/zgx-x86-window-long.patch",
     "docs/zgx-x86-d3d12-stream-alignment.patch",
     "docs/zgx-legacy-dpi-fallback.patch",
@@ -17,22 +18,22 @@
     "docs/zgx-legacy-bitblt-hwnd.patch"
   ],
   "files": {
-    "crates/zgx-desktop/src/application.rs": "90bb2db35c1b0cbf1fdc9e2220bec46d5a32dc0b7d48ddc4eba23c1d44ae5352",
+    "crates/zgx-desktop/src/application.rs": "407fac11f0b55d803ff8ffef2db24f9c3d278eab576494c027509eec655499cf",
     "crates/zgx-desktop/src/dcomp_compat.rs": "0ce437fb7074387bda4b4448615cb461d261df213df581edce0612fa41a8a1e5",
     "crates/zgx-desktop/src/dpi_compat.rs": "405cd541bb78baa186ad517dbbd9d2a8529570f73fd37a675c73e28dcf93b548",
-    "crates/zgx-desktop/src/lib.rs": "a81167b558315a948ef590481ade3f9962cad5d3a8f51c8a5cac82882ecf967e",
+    "crates/zgx-desktop/src/lib.rs": "e5ef7f3fd99d5e8d77fd9ed4098db31a9a2981fe49c46d89ea1142752395f6ec",
     "crates/zgx-desktop/src/native_host/dcomp.rs": "58e585ab29e6a0840ef61adeabca4df935875c60577f6f12a7b0afdf07b92fe9",
     "crates/zgx-desktop/src/notify.rs": "91d012215edffd9a7e201c7326a59848cc41825761c397d35e5c56cc02f7b592",
     "crates/zgx-desktop/src/popup_window/win32.rs": "79b01589abeb7d34cc2aa8d8917af280969949c97d7ccf65a3d2094dfc0ffa09",
-    "crates/zgx-desktop/src/system_colors.rs": "4ad9d721b8f98ea2ca0675befc322c3b92ecc9dc4462212f2a15c23f5cf5f5da",
-    "crates/zgx-desktop/src/touch.rs": "3c56720742fdd88a9469b841e553f913c560b8987ce378d228ceb89cd6a6e3f6",
-    "crates/zgx-desktop/src/window_chrome.rs": "4072ca68dcab1d1a435558a9d5d471772b2f0a65ae0fafdcc672d37adeacc313",
-    "crates/zgx-desktop/src/window_info.rs": "ead183897558bba8f21b211dd248532d9a7ee9a614dd74eba2581a7035aea305",
+    "crates/zgx-desktop/src/system_colors.rs": "fcdb0a35cbb9744079e6ba84de56f5b30d873f3a08ebeab9f3ca7c0d2c8054c5",
+    "crates/zgx-desktop/src/touch.rs": "038f73e86722d68f1dd7f34307170dc1d31f7acb37a5a9ac7a7504eae598e9ef",
+    "crates/zgx-desktop/src/window_chrome.rs": "cb1ff711e8eb22af29c9f42dd8ad46b86eb19e2e5b6214ad7256ccf4cf3bb801",
+    "crates/zgx-desktop/src/window_info.rs": "5d0372c48f0132275139282401cf534cfd22f642a21362efc4ca32c9dc54f246",
     "crates/zgx-desktop/src/window_place/win32.rs": "3c6c573ddd9143931c9647efd413a25c5986ec127bd870020fcb719f3c05ea91",
     "crates/zgx-gpu/src/d3d11_frame.rs": "f25c984761dc825da19d6f771deceb005c1cad59a961ce0445175d939b46d1a5",
-    "crates/zgx-gpu/src/dxgi_present.rs": "10b3d9f38f09d40ecb3d708514581e517feb721859db8197018a5f4add4d64cc",
-    "crates/zgx-gpu/src/lib.rs": "3729d7b916b878857757bf534fe4cd464013ade91568748e260d95f8e2060e35",
-    "crates/zgx-gpu/src/planes.rs": "15aef056f9532d454b18adc8219aaaa71940c046165c8b4f3ab0fd999727b0cc",
+    "crates/zgx-gpu/src/dxgi_present.rs": "870baf40a36138a450e0b5da727046346a74cef999e4cc37839d9103549e12d2",
+    "crates/zgx-gpu/src/lib.rs": "d2a718587f6509c41e7247c92f5565810cabc028ebbb602f988a9141bbbbb4c2",
+    "crates/zgx-text/src/prepared.rs": "359fc7705fdd76f3a7fa49bb95e45a0428ef9540f27a7f081a80a61e833e7b9a",
     "vendor/wgpu-hal/src/dx12/pipeline_desc.rs": "b01f272b9f7f2822b13d4ad2372ec1edee910f7b218a8ef409a9cb956ee814a0"
   }
 }

@@ -13,13 +13,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
-ZGX_PIN = "a8acdd717cf6ab8dbc9510875bda1fe337113c69"
 PATCHES = [
+    "docs/zgx-upstream-x86-text-compact.patch",
     "docs/zgx-x86-window-long.patch",
     "docs/zgx-x86-d3d12-stream-alignment.patch",
     "docs/zgx-legacy-dpi-fallback.patch",
@@ -71,6 +72,20 @@ def patched_files(patch_path):
     return files
 
 
+def cargo_zgx_pin(root):
+    text = (root / "Cargo.toml").read_text(encoding="utf-8")
+    pins = set()
+    for line in text.splitlines():
+        if "github.com/zeronsh/zgx" not in line:
+            continue
+        match = re.search(r'rev\s*=\s*"([0-9a-f]{40})"', line)
+        if match:
+            pins.add(match.group(1))
+    if len(pins) != 1:
+        raise ValueError(f"Cargo.toml must name exactly one zgx revision, found {len(pins)}")
+    return next(iter(pins))
+
+
 def git_output(args, cwd=None):
     result = subprocess.run(
         ["git", *args],
@@ -97,7 +112,7 @@ def git_file_bytes(checkout, relative):
     return result.stdout
 
 
-def validate_checkout(path):
+def validate_checkout(path, pin):
     checkout = Path(path)
     if not checkout.is_dir():
         raise ValueError(f"zgx checkout does not exist: {checkout}")
@@ -106,14 +121,14 @@ def validate_checkout(path):
     code, stdout, stderr = git_output(["-C", str(checkout), "rev-parse", "HEAD"])
     if code != 0:
         raise ValueError(f"cannot read zgx checkout revision: {stderr}")
-    if stdout != ZGX_PIN:
-        raise ValueError(f"zgx checkout is {stdout}, not pinned {ZGX_PIN}")
+    if stdout != pin:
+        raise ValueError(f"zgx checkout is {stdout}, not Cargo-pinned {pin}")
     return checkout
 
 
-def find_checkout(explicit):
+def find_checkout(explicit, pin):
     if explicit:
-        return validate_checkout(explicit)
+        return validate_checkout(explicit, pin)
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
     checkouts = cargo_home / "git" / "checkouts"
     errors = []
@@ -121,7 +136,7 @@ def find_checkout(explicit):
         for zgx_dir in sorted(checkouts.glob("zgx-*")):
             for candidate in sorted(path for path in zgx_dir.iterdir() if path.is_dir()):
                 try:
-                    return validate_checkout(candidate)
+                    return validate_checkout(candidate, pin)
                 except ValueError as error:
                     errors.append(str(error))
     detail = "; ".join(errors[-3:])
@@ -135,7 +150,7 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def load_manifest(root):
+def load_manifest(root, pin):
     path = root / MANIFEST
     if not path.is_file():
         raise ValueError(f"missing patch hash manifest: {MANIFEST}")
@@ -145,7 +160,7 @@ def load_manifest(root):
         raise ValueError(f"invalid patch hash manifest JSON: {error}") from error
     if data.get("schema") != SCHEMA:
         raise ValueError("patch hash manifest has an unsupported schema")
-    if data.get("zgx_revision") != ZGX_PIN:
+    if data.get("zgx_revision") != pin:
         raise ValueError("patch hash manifest names the wrong zgx revision")
     if data.get("patches") != PATCHES:
         raise ValueError("patch hash manifest does not match the ordered patch list")
@@ -163,10 +178,10 @@ def load_manifest(root):
     return data
 
 
-def write_manifest(root, files):
+def write_manifest(root, files, pin):
     data = {
         "schema": SCHEMA,
-        "zgx_revision": ZGX_PIN,
+        "zgx_revision": pin,
         "patches": PATCHES,
         "files": {relative: files[relative] for relative in sorted(files)},
     }
@@ -204,8 +219,9 @@ def main():
                 raise ValueError(f"missing patch artifact: {relative}")
             files.update(patched_files(patch))
             patches.append(patch)
-        checkout = find_checkout(args.zgx_checkout)
-        manifest = None if args.write_manifest else load_manifest(root)
+        pin = cargo_zgx_pin(root)
+        checkout = find_checkout(args.zgx_checkout, pin)
+        manifest = None if args.write_manifest else load_manifest(root, pin)
     except ValueError as error:
         return fail(str(error))
 
@@ -230,7 +246,7 @@ def main():
             actual[relative] = sha256(path) if path.is_file() else None
 
     if args.write_manifest:
-        write_manifest(root, actual)
+        write_manifest(root, actual, pin)
         print(f"wrote {MANIFEST} for {len(actual)} patched paths")
         return 0
 
@@ -241,7 +257,7 @@ def main():
 
     print(
         "zgx legacy patch series ok: "
-        f"{len(patches)} patches apply to pinned {ZGX_PIN[:7]} "
+        f"{len(patches)} patches apply to Cargo-pinned {pin[:7]} "
         f"and reproduce {len(actual)} hashed paths"
     )
     return 0

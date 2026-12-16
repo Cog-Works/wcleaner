@@ -1,8 +1,8 @@
+diff --git a/crates/zgx-gpu/src/dxgi_present.rs b/crates/zgx-gpu/src/dxgi_present.rs
+index 696527d..eaaa03e 100644
 --- a/crates/zgx-gpu/src/dxgi_present.rs
 +++ b/crates/zgx-gpu/src/dxgi_present.rs
-@@ -36,11 +36,12 @@
-                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-                 },
+@@ -38,7 +38,8 @@ use windows::{
                  CreateDXGIFactory1, DXGI_PRESENT,
                  DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
                  DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
@@ -12,11 +12,7 @@
                  DXGI_USAGE_SHADER_INPUT, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
              },
          },
-         System::{
-             LibraryLoader::{GetProcAddress, LoadLibraryW},
-@@ -143,11 +144,11 @@
-     /// buffer index (`current`); `views` are the two buffers', made with
-     /// `buffers`.
+@@ -145,11 +146,23 @@ enum Owner {
      #[cfg(d3d11)]
      D3d11 {
          device: std::rc::Rc<crate::d3d11_frame::Device>,
@@ -26,10 +22,22 @@
      },
  }
  
++impl Owner {
++    /// Whether this owner is the optional Direct3D 11 renderer in builds
++    /// that include it.
++    fn is_d3d11(&self) -> bool {
++        #[cfg(d3d11)]
++        let is = matches!(self, Self::D3d11 { .. });
++        #[cfg(not(d3d11))]
++        let is = false;
++        is
++    }
++}
++
  /// The window's swap chain and the composition visual showing it.
-@@ -164,19 +165,22 @@
-     /// owner counts presents instead.
-     back_buffer_chain: Option<IDXGISwapChain3>,
+ pub(crate) struct Chain {
+     device: wgpu::Device,
+@@ -166,15 +179,18 @@ pub(crate) struct Chain {
      /// Signalled when a frame may start without queueing more than
      /// `LATENCY` frames ahead of the compositor.
      waitable: Option<HANDLE>,
@@ -51,11 +59,7 @@
  }
  
  impl Chain {
-     /// A swap chain `width` by `height` for `hwnd`, opaque unless
-     /// `transparent`, on `device`'s queue.
-@@ -239,50 +243,79 @@
-         width: u32,
-         height: u32,
+@@ -241,6 +257,23 @@ impl Chain {
          transparent: bool,
      ) -> Result<Self, GpuError> {
          let fail = |what: &str, error: windows::core::Error| GpuError(format!("{what}: {error}"));
@@ -66,7 +70,7 @@
 +        let composition = match create_dcomp_device() {
 +            Ok(device) => Some(device),
 +            Err(error)
-+                if !transparent && matches!(owner, Owner::D3d11 { .. }) =>
++                if !transparent && owner.is_d3d11() =>
 +            {
 +                eprintln!(
 +                    "zgx: DirectComposition unavailable ({error}); using direct-HWND presentation"
@@ -79,10 +83,7 @@
          let desc = DXGI_SWAP_CHAIN_DESC1 {
              Width: width,
              Height: height,
-             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-             Stereo: false.into(),
-             SampleDesc: DXGI_SAMPLE_DESC {
-                 Count: 1,
+@@ -251,15 +284,23 @@ impl Chain {
                  Quality: 0,
              },
              BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
@@ -110,8 +111,7 @@
          };
          // SAFETY: Plain DXGI and DirectComposition calls on objects made
          // here; `hwnd` is the live window the renderer presents to.
-         unsafe {
-             let factory: IDXGIFactory2 = CreateDXGIFactory1()
+@@ -268,19 +309,23 @@ impl Chain {
                  .map_err(|e| fail("CreateDXGIFactory1", e))?;
              let mut fallback_desc = desc;
              fallback_desc.Flags = 0;
@@ -146,11 +146,7 @@
                  None
              } else {
                  swap_chain.cast().ok()
-             };
-             if chain2.is_none() && matches!(owner, Owner::D3d12 { .. }) {
-@@ -314,26 +347,30 @@
-                     .map_err(|e| fail("SetMaximumFrameLatency", e))?;
-                 Some(chain2.GetFrameLatencyWaitableObject())
+@@ -316,22 +361,26 @@ impl Chain {
              } else {
                  None
              };
@@ -188,11 +184,7 @@
                  chain2,
                  back_buffer_chain,
                  waitable,
-                 whole: true,
-                 wrapped: false,
-@@ -370,15 +407,22 @@
-             let surface = |index: u32| {
-                 // SAFETY: A buffer of the swap chain, released before it
+@@ -372,11 +421,18 @@ impl Chain {
                  // resizes or goes (`release`).
                  let texture = unsafe { self.swap_chain.GetBuffer(index) }
                      .map_err(|e| GpuError(format!("swap chain buffer {index}: {e}")))?;
@@ -214,11 +206,7 @@
                  let texture = crate::texture(device, width, height, "window buffer");
                  let view = texture.create_view(&Default::default());
                  buffers.push(Buffer {
-                     texture,
-                     view,
-@@ -461,24 +505,26 @@
-         }
-     }
+@@ -463,11 +519,13 @@ impl Chain {
      /// Direct3D 11: the views of the buffer to draw and the one shown
      /// (`Owner::D3d11`), once `buffers` made them.
      #[cfg(d3d11)]
@@ -234,8 +222,7 @@
      }
      /// Resize the buffers, once every wrapper of them was `release`d; take
      /// the new ones from `buffers`.
-     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
-         self.wait_idle();
+@@ -476,7 +534,7 @@ impl Chain {
          // SAFETY: No reference to the old buffers remains (`release`).
          unsafe {
              self.swap_chain.ResizeBuffers(
@@ -244,11 +231,7 @@
                  width,
                  height,
                  DXGI_FORMAT_B8G8R8A8_UNORM,
-                 DXGI_SWAP_CHAIN_FLAG(if self.waitable.is_some() {
-                     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0
-@@ -495,10 +541,13 @@
-         }
-         Ok(())
+@@ -497,6 +555,9 @@ impl Chain {
      }
      /// The buffer the next frame draws into.
      pub fn current(&self) -> usize {
@@ -258,37 +241,3 @@
          #[cfg(d3d11)]
          if let Owner::D3d11 { presents, .. } = &self.owner {
              return presents.get() % BUFFERS as usize;
-         }
-         // SAFETY: Reads the swap chain's index. Direct3D 12 requires this
---- a/crates/zgx-gpu/src/lib.rs
-+++ b/crates/zgx-gpu/src/lib.rs
-@@ -21214,11 +21214,13 @@
-             let present = self.layer_present.as_ref();
-             let views = (present.and_then(|present| present.chain.as_ref()))
-                 .and_then(|chain| chain.d3d11_views());
-             let drawing = present.is_some_and(|present| present.current.is_some());
-             *pixels = match (&views, &state.target) {
--                (Some(views), _) => state.device.read(&views[usize::from(!drawing)])?,
-+                (Some(views), _) => state.device.read(
-+                    &views[usize::from(!drawing).min(views.len() - 1)],
-+                )?,
-                 (None, Some(target)) => state.device.read(target)?,
-                 // Nothing drawn: what wgpu's target holds, cleared.
-                 (None, None) => vec![0; (self.width * self.height * 4) as usize],
-             };
-             return Ok(());
---- a/crates/zgx-gpu/src/planes.rs
-+++ b/crates/zgx-gpu/src/planes.rs
-@@ -292,11 +292,11 @@
-         let device = state.device.clone();
-         let shown = (window.layer_present.as_ref())
-             .and_then(|present| present.chain.as_ref())
-             .and_then(|chain| chain.d3d11_views());
-         let source = match &shown {
--            Some(views) => &views[1],
-+            Some(views) => &views[usize::from(views.len() > 1)],
-             None => match window.d3d11.as_ref().and_then(|w| w.target.as_ref()) {
-                 Some(target) => target,
-                 None => return,
-             },
-         };
