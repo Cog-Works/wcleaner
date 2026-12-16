@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const NO_RUNNING_PROCESSES: &str = ";";
+
 fn non_verbatim_path(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy();
     let bs = char::from(92);
@@ -27,6 +29,20 @@ fn cli_output_with_browser_roots(
     local_app_data: &Path,
     roaming_app_data: &Path,
 ) -> std::process::Output {
+    cli_output_with_browser_roots_and_processes(
+        args,
+        local_app_data,
+        roaming_app_data,
+        NO_RUNNING_PROCESSES,
+    )
+}
+
+fn cli_output_with_browser_roots_and_processes(
+    args: &[String],
+    local_app_data: &Path,
+    roaming_app_data: &Path,
+    running_processes: &str,
+) -> std::process::Output {
     let local_app_data = canonical_fixture_path(local_app_data);
     let roaming_app_data = canonical_fixture_path(roaming_app_data);
     Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
@@ -36,6 +52,10 @@ fn cli_output_with_browser_roots(
         .env(
             "WCLEANER_BACKUP_VAULT",
             local_app_data.join("fixture-vault"),
+        )
+        .env(
+            wcleaner_windows::TEST_RUNNING_PROCESSES_ENV,
+            running_processes,
         )
         .output()
         .unwrap()
@@ -251,6 +271,86 @@ fn revo_browser_extension_alias_plans_exact_default_profile_batch_read_only() {
     assert_eq!(malformed.status.code(), Some(2));
     let stderr: serde_json::Value = serde_json::from_slice(&malformed.stderr).unwrap();
     assert_eq!(stderr["error"]["class"].as_str(), Some("syntax_error"));
+}
+
+#[test]
+fn browser_extension_batch_removal_fails_closed_when_simulated_firefox_is_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = temp.path().join("local");
+    let roaming = temp.path().join("roaming");
+    write_firefox_profile(
+        &roaming,
+        "abc.default-release",
+        &[
+            ("tabmix@example.invalid", "Tab Mix"),
+            ("builtwith@example.invalid", "BuiltWith"),
+            ("control@example.invalid", "Control"),
+        ],
+    );
+    let selected_profile = roaming
+        .join("Mozilla")
+        .join("Firefox")
+        .join("Profiles")
+        .join("abc.default-release");
+    let extensions_json = selected_profile.join("extensions.json");
+    let extensions_json_before = std::fs::read_to_string(&extensions_json).unwrap();
+    let payload_dir = selected_profile.join("extensions");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    let tabmix_payload = payload_dir.join("tabmix@example.invalid.xpi");
+    let builtwith_payload = payload_dir.join("builtwith@example.invalid.xpi");
+    let control_payload = payload_dir.join("control@example.invalid.xpi");
+    std::fs::write(&tabmix_payload, b"tabmix payload").unwrap();
+    std::fs::write(&builtwith_payload, b"builtwith payload").unwrap();
+    std::fs::write(&control_payload, b"control payload").unwrap();
+
+    let database = temp.path().join("history.db");
+    let output = cli_output_with_browser_roots_and_processes(
+        &[
+            "/be".into(),
+            "Tab Mix;BuiltWith".into(),
+            "/firefox".into(),
+            "--execute".into(),
+            "--approve".into(),
+            "--database".into(),
+            database.display().to_string(),
+        ],
+        &local,
+        &roaming,
+        "424242:firefox.exe;424243:firefox.exe",
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "running-browser removal did not fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stderr["error"]["class"].as_str(), Some("blocked_by_state"));
+    assert_eq!(stderr["error"]["exit_code"].as_u64(), Some(5));
+    assert!(
+        stderr["error"]["message"].as_str().is_some_and(|message| {
+            message
+                .contains("firefox is running in 2 process(es); close it before extension removal")
+        }),
+        "unexpected running-browser error: {stderr}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&extensions_json).unwrap(),
+        extensions_json_before,
+        "blocked removal changed extensions.json"
+    );
+    assert_eq!(std::fs::read(&tabmix_payload).unwrap(), b"tabmix payload");
+    assert_eq!(
+        std::fs::read(&builtwith_payload).unwrap(),
+        b"builtwith payload"
+    );
+    assert_eq!(std::fs::read(&control_payload).unwrap(), b"control payload");
+    assert!(
+        !database.exists(),
+        "blocked removal created a history database"
+    );
 }
 
 #[test]
