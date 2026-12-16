@@ -66,6 +66,21 @@ these harnesses validate both visible output and assistive-technology state.
   expansion/selection and checkbox toggle states, and captures the visibly
   painted expanded tree and checked boxes.
 
+## Controlled DPI runs (WC-02 / WC-72)
+
+Set the display scale in a disposable interactive Windows session, then pass
+`-ExpectedDpi 96`, `120`, `144`, `168` or `192` for 100%, 125%, 150%, 175%
+or 200% to both WC-02 harnesses, one run per scale. This parameter **checks**
+the observed scale; it never changes display settings. The render harness
+checks the visible and settled frames; the tree harness samples before input
+and at capture. Each sample must have the requested effective DPI on a
+per-monitor-aware fixture HWND. A [system-aware or unaware window](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getdpiforwindow)
+can report the system DPI or 96 regardless of monitor, so it cannot qualify.
+On older systems missing the APIs, ordinary smoke runs report unavailable
+instead of substituting desktop DPI; an explicit scale check fails closed.
+This tests sampled windows, not a live mixed-monitor transition or Narrator.
+`wc02_window_dpi_test.ps1` checks the policy with synthetic inputs only.
+
 ## NVDA prerequisite
 
 `uia_screenreader_test.ps1` expects NVDA 2024.4 portable at
