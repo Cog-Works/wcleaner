@@ -133,7 +133,7 @@ fn column_width(column: InventoryColumn) -> f32 {
     }
 }
 
-fn format_size(size_bytes: Option<u64>) -> String {
+pub(super) fn format_size(size_bytes: Option<u64>) -> String {
     let Some(bytes) = size_bytes else {
         return String::new();
     };
@@ -284,6 +284,9 @@ impl DesktopExec {
             return None;
         }
         self.data.with_untracked(|data| {
+            if data.inventory_error.is_some() {
+                return None;
+            }
             let state = self.inventory_view.with_untracked(Clone::clone);
             let query = self.query.with_untracked(Clone::clone);
             let projection = project_inventory(
@@ -1054,6 +1057,422 @@ pub(super) fn inventory_list_filtered(
     )
 }
 
+pub(super) struct Workbench {
+    pub data: super::DesktopData,
+    pub query: Signal<String>,
+    pub state: Signal<InventoryViewState>,
+    pub offset: Signal<f32>,
+    pub status: String,
+    pub exec: Option<Rc<DesktopExec>>,
+    pub armed: Signal<Option<String>>,
+    pub table: Signal<bool>,
+    pub language: Rc<str>,
+    pub ink: super::workbench::Ink,
+    pub busy: bool,
+}
+
+/// Keep the edit control mounted while filtering. Both panes consume the same
+/// projection; inspecting a scan result never rebuilds the inventory index.
+pub(super) fn workbench(w: Workbench) -> View {
+    component(move |cx| {
+        let w = Rc::new(w);
+        let ink = w.ink;
+        let query = w.query.clone();
+        let language = &w.language;
+        let state = w.state.with_untracked(Clone::clone);
+        let entries = w.data.entries.clone();
+        let metadata = w.data.entries_metadata.clone();
+        let project = move |q: &str| {
+            Rc::new(project_inventory(
+                &state,
+                &entries,
+                &metadata,
+                q,
+                now_epoch_seconds(),
+            ))
+        };
+        let mut last = query.with_untracked(Clone::clone);
+        let rows = cx.state(project(&last));
+        let update = rows.clone();
+        let offset = w.offset.clone();
+        let armed = w.armed.clone();
+        cx.retain(cx.runtime().effect_now(move || {
+            let q = query.get();
+            if q != last {
+                last = q;
+                armed.set(None);
+                offset.set(0.);
+                update.set(project(&last));
+            }
+        }));
+        let count = rows.clone();
+        let left = w.clone();
+        let index = rows.clone();
+        let advanced = w.clone();
+        let refresh = w.clone();
+        let reviewing = w.exec.as_ref().is_some_and(|exec| exec.review.is_open());
+        let sidebar = column()
+            .w(scaled_font(258.).min(334.))
+            .max_w_percent(40.)
+            .h_full()
+            .bg(rgb(ink.sidebar))
+            .child(
+                column()
+                    .px(14.)
+                    .pt(18.)
+                    .gap(12.)
+                    .child(
+                        row()
+                            .gap(6.)
+                            .items_center()
+                            .child(
+                                ink.title(tr(language, "nav.programs"))
+                                    .grow()
+                                    .flex_basis(0.)
+                                    .truncate(),
+                            )
+                            .child(
+                                text_signal(move || count.with(|p| p.visible_entries.to_string()))
+                                    .text_color(rgb(ink.muted))
+                                    .text_size(scaled_font(12.)),
+                            ),
+                    )
+                    .child(
+                        text_input(tr(language, "workbench.find"), w.query.clone())
+                            .id("workbench-search")
+                            .w_full()
+                            .h(scaled_font(34.))
+                            .bg(rgb(ink.tray))
+                            .border(1.)
+                            .rounded(6.)
+                            .border_color(rgb(ink.edge))
+                            .focus(move |style| style.border_color(rgb(ink.accent)))
+                            .disabled(reviewing),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .justify_between()
+                            .child(w.sort_button(InventoryColumn::Name))
+                            .child(w.sort_button(InventoryColumn::Size)),
+                    ),
+            )
+            .child(ink.line())
+            .child(
+                switch(
+                    move || index.get(),
+                    move |projection, _| left.list(projection),
+                )
+                .w_full()
+                .grow()
+                .flex_basis(0.)
+                .overflow_hidden(),
+            )
+            .child(ink.line())
+            .child(
+                column()
+                    .p(10.)
+                    .gap(6.)
+                    .child(
+                        ink.action(tr(language, "workbench.table"))
+                            .w_full()
+                            .disabled(reviewing)
+                            .on_click(move || {
+                                advanced.armed.set(None);
+                                advanced.table.set(true);
+                            }),
+                    )
+                    .child(
+                        ink.action(if w.busy {
+                            tr(language, "action.cancel-scan")
+                        } else {
+                            format!("{}   F5", tr(language, "action.refresh"))
+                        })
+                        .w_full()
+                        .disabled(w.exec.is_none())
+                        .on_click(move || {
+                            if let Some(exec) = &refresh.exec {
+                                if refresh.busy {
+                                    exec.cancel_inventory(&refresh.language);
+                                } else {
+                                    exec.refresh_inventory();
+                                }
+                            }
+                        }),
+                    ),
+            );
+        let right = w.clone();
+        let revision = w.exec.as_ref().map(|e| e.review.revision.clone());
+        row()
+            .w_full()
+            .h_full()
+            .bg(rgb(ink.paper))
+            .text_color(rgb(ink.fg))
+            .child(sidebar)
+            .child(div().w(1.).h_full().shrink_0().bg(rgb(ink.edge)))
+            .child(
+                switch(
+                    move || (rows.get(), revision.as_ref().map(Signal::get)),
+                    move |(projection, _), cx| {
+                        if let Some(exec) = &right.exec
+                            && let Some(page) = exec.review_view(ink, &right.language, cx)
+                        {
+                            return page;
+                        }
+                        right.preview(&projection, cx)
+                    },
+                )
+                .grow()
+                .flex_basis(0.)
+                .min_w(0.)
+                .h_full()
+                .overflow_hidden(),
+            )
+    })
+}
+
+impl Workbench {
+    fn sort_button(&self, column: InventoryColumn) -> View {
+        let view_state = self.state.clone();
+        let ink = self.ink;
+        let marker = view_state.with_untracked(|state| {
+            if state.sort_column != column {
+                ""
+            } else if state.sort_direction == InventorySortDirection::Ascending {
+                " ↑"
+            } else {
+                " ↓"
+            }
+        });
+        let Some(exec) = &self.exec else {
+            return text(column_label(column, &self.language));
+        };
+        let offset = self.offset.clone();
+        state_button(
+            format!("{}{marker}", column_label(column, &self.language)),
+            view_state,
+            exec.status.clone(),
+            move |state| {
+                offset.set(0.);
+                state.sort_direction = if state.sort_column == column
+                    && state.sort_direction == InventorySortDirection::Ascending
+                {
+                    InventorySortDirection::Descending
+                } else {
+                    InventorySortDirection::Ascending
+                };
+                state.sort_column = column;
+            },
+        )
+        .bg(rgb(ink.sidebar))
+        .text_color(rgb(ink.muted))
+        .hover(move |s| s.bg(rgb(ink.selected)))
+    }
+
+    fn list(&self, projection: Rc<InventoryProjection>) -> View {
+        let ink = self.ink;
+        if projection.visible_entries == 0 {
+            return ink.hint(self.empty_text(&projection)).p(16.);
+        }
+        let count = projection.rows.len();
+        let keys = projection.clone();
+        let state = self.state.clone();
+        let exec = self.exec.clone();
+        let armed = self.armed.clone();
+        let active = detail_candidate(&projection, &state.with_untracked(Clone::clone))
+            .map(|r| r.entry.stable_id);
+        virtual_list(
+            self.offset.clone(),
+            scaled_font(53.),
+            4,
+            move || count,
+            move |index| keys.rows[index].key(),
+            move |index, _, _| {
+                let idx = index.with_untracked(|i| *i);
+                let Some(item) = projection.rows.get(idx) else {
+                    return div();
+                };
+                let record = match item {
+                    InventoryListRow::GroupHeader { name, count } => {
+                        return column()
+                            .w_full()
+                            .h_full()
+                            .px(14.)
+                            .justify_center()
+                            .child(ink.hint(format!("{name}  ·  {count}")).truncate());
+                    }
+                    InventoryListRow::Entry(item) => item,
+                };
+                let selected = active.as_ref() == Some(&record.entry.stable_id);
+                let entry = &record.entry;
+                let stable_id = entry.stable_id.clone();
+                let exec = exec.clone();
+                let state = state.clone();
+                let armed = armed.clone();
+                let fill = if selected { ink.selected } else { ink.sidebar };
+                let border = if selected { ink.accent } else { fill };
+                let publisher = entry.publisher.clone().unwrap_or_default();
+                let size = format_size(entry.size_bytes);
+                column().w_full().h_full().px(8.).py(2.).child(
+                    button()
+                        .w_full()
+                        .h_full()
+                        .p(0.)
+                        .rounded(7.)
+                        .bg(rgb(fill))
+                        .border(1.)
+                        .border_color(rgb(if ink.contrast { border } else { fill }))
+                        .hover(move |s| s.bg(rgb(ink.selected)))
+                        .focus(move |s| s.border_color(rgb(ink.accent)))
+                        .accessible_label(format!("{} · {publisher} · {size}", entry.display_name))
+                        .child(
+                            row()
+                                .w_full()
+                                .h_full()
+                                .items_center()
+                                .gap(8.)
+                                .pr(8.)
+                                .child(div().w(3.).h_percent(75.).bg(rgb(border)).rounded(2.))
+                                .child(ink.tile(&entry.display_name, scaled_font(27.)))
+                                .child(
+                                    column()
+                                        .grow()
+                                        .flex_basis(0.)
+                                        .min_w(0.)
+                                        .gap(3.)
+                                        .child(
+                                            text(entry.display_name.clone())
+                                                .text_size(scaled_font(13.))
+                                                .font_weight(600)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(publisher)
+                                                .text_size(scaled_font(11.))
+                                                .text_color(rgb(ink.muted))
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    text(size)
+                                        .text_size(scaled_font(11.))
+                                        .font_weight(600)
+                                        .text_color(rgb(ink.muted)),
+                                ),
+                        )
+                        .on_click(move || {
+                            if exec
+                                .as_ref()
+                                .is_some_and(|e| !e.review.leave_for_inventory())
+                            {
+                                return;
+                            }
+                            armed.set(None);
+                            state.update(|state| {
+                                state.clear_selection();
+                                state.toggle_selected(&stable_id);
+                            });
+                        }),
+                )
+            },
+        )
+        .w_full()
+        .h_full()
+        .keyboard_navigation(true)
+        .id("inventory-list")
+    }
+
+    fn empty_text(&self, projection: &InventoryProjection) -> String {
+        inventory_empty_state_message(
+            self.data.inventory_error.as_deref(),
+            projection.total_entries,
+            projection.visible_entries,
+            &self.query.with_untracked(Clone::clone),
+            &self.state.with_untracked(Clone::clone),
+        )
+        .unwrap_or_else(|| tr(&self.language, "workbench.pick"))
+    }
+
+    fn preview(&self, projection: &InventoryProjection, cx: &Context) -> View {
+        let ink = self.ink;
+        let l = &self.language;
+        let mut body = column()
+            .w_full()
+            .h_full()
+            .text_color(rgb(ink.fg))
+            .bg(rgb(ink.paper));
+        let Some(target) = detail_candidate(projection, &self.state.with_untracked(Clone::clone))
+        else {
+            let hint = self.empty_text(projection);
+            let mut info = column()
+                .w_full()
+                .gap(16.)
+                .p(24.)
+                .child(ink.title(tr(l, "workbench.evidence")))
+                .child(ink.line())
+                .child(ink.hint(hint));
+            if !self.status.is_empty() {
+                info = info.child(ink.hint(&self.status));
+            }
+            return body.child(scroll(cx.state(0.)).w_full().h_full().child(info));
+        };
+        let blocked = self.busy || self.data.inventory_error.is_some();
+        let uninstall = if let Some(exec) = &self.exec {
+            uninstall_action(&target, exec.clone(), self.armed.clone(), l)
+                .disabled(blocked)
+                .bg(rgb(ink.card))
+                .border(1.)
+                .rounded(6.)
+                .border_color(rgb(ink.edge))
+        } else {
+            div()
+        };
+        let entry = target.entry;
+        body = body.child(ink.header(&entry, l, tr(l, "workbench.ready"), uninstall, false));
+        let mut info = column()
+            .w_full()
+            .gap(14.)
+            .p(22.)
+            .child(ink.title(tr(l, "workbench.evidence")))
+            .child(ink.line())
+            .child(ink.tile("✓", scaled_font(35.)).mt(20.))
+            .child(ink.title(tr(l, "workbench.no-results")))
+            .child(ink.hint(tr(l, "workbench.scan-intro")))
+            .child(ink.hint(format!(
+                "{} · {}",
+                tr(l, "programs.location"),
+                entry.install_location.as_deref().unwrap_or("—")
+            )));
+        if let Some(error) = &self.data.inventory_error {
+            info = info.child(ink.hint(error));
+        }
+        if !self.status.is_empty() {
+            info = info.child(ink.hint(&self.status));
+        }
+        let armed = self.armed.clone();
+        let exec = self.exec.clone();
+        body.child(
+            scroll(cx.state(0.))
+                .w_full()
+                .grow()
+                .flex_basis(0.)
+                .child(info),
+        )
+        .child(
+            ink.tray(
+                ink.hint(tr(l, "workbench.read-only")),
+                ink.primary(tr(l, "workbench.scan"))
+                    .disabled(blocked || exec.is_none())
+                    .on_click(move || {
+                        if let Some(exec) = &exec {
+                            exec.review_target(&entry, &armed);
+                        }
+                    }),
+            ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,5 +1523,38 @@ mod tests {
         assert_eq!(vendor_step(false, true), VendorStep::Ignore);
         assert_eq!(vendor_step(true, false), VendorStep::Ignore);
         assert_eq!(vendor_step(true, true), VendorStep::Confirm);
+    }
+
+    #[test]
+    fn live_filter_keeps_the_search_control_and_virtual_list_in_the_split_shell() {
+        use zgx::widgets::Ui;
+        let mut ui = Ui::new(1028., 720.);
+        let mut data = super::super::DesktopData::empty();
+        data.entries = Rc::new(vec![app("Alpha"), app("Beta")]);
+        let query = ui.signal(String::new());
+        let page = workbench(Workbench {
+            data,
+            query: query.clone(),
+            state: ui.signal(InventoryViewState::default()),
+            offset: ui.signal(0.),
+            status: String::new(),
+            exec: None,
+            armed: ui.signal(None),
+            table: ui.signal(false),
+            language: "en".into(),
+            busy: false,
+            ink: super::super::palette_for(wcleaner_core::settings::Theme::Dark).into(),
+        });
+        let view = ui.mount(page);
+        ui.prepare_frame();
+        let search = view.find("workbench-search").unwrap();
+        for q in ["Beta", "Alpha", ""] {
+            query.set(q.into());
+            ui.prepare_frame();
+            assert_eq!(view.find("workbench-search"), Some(search));
+            let list = view.find("inventory-list").unwrap();
+            let rect = ui.scene.borrow().visible_bounds(list).unwrap();
+            assert!(rect.width >= 210. && rect.height >= 250., "{rect:?}");
+        }
     }
 }
