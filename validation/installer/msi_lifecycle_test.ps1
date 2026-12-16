@@ -122,7 +122,7 @@ function File-Hash {
 
 function Signature-Summary {
     param([Parameter(Mandatory=$true)][string]$Path)
-    $signature = Get-AuthenticodeSignature -Path $Path
+    $signature = Get-AuthenticodeSignature -FilePath $Path
     $certificate = $signature.SignerCertificate
     return [ordered]@{
         status = [string]$signature.Status
@@ -376,7 +376,9 @@ try {
         failures = $failures.ToArray()
         cleanup = $cleanupNotes.ToArray()
     }
-    ($report | ConvertTo-Json -Depth 8) | Set-Content -Path $reportFullPath -Encoding UTF8
+    $reportJson = $report | ConvertTo-Json -Depth 8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($reportFullPath, $reportJson, $utf8NoBom)
 }
 
 if ($failures.Count -ne 0) {

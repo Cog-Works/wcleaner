@@ -125,6 +125,7 @@ def validate_lifecycle_harness(text):
         "Start Menu directory already exists",
         "installed marker already exists",
         "WCleaner processes are already running",
+        "Get-AuthenticodeSignature -FilePath",
         "function Invoke-MsiExec",
         "function Get-WCleanerRegistration",
         "function Assert-InstalledVersion",
@@ -136,6 +137,7 @@ def validate_lifecycle_harness(text):
         "WCleaner processes survived uninstall",
         "cleanup uninstall succeeded",
         "schema = 1",
+        "System.Text.UTF8Encoding($false)",
     ]
     for fragment in required_fragments:
         require(fragment in text, f"MSI lifecycle harness missing invariant: {fragment}")
