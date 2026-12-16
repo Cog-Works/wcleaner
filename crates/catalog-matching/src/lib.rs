@@ -473,6 +473,7 @@ mod tests {
                     can_auto_apply: true,
                 },
             },
+            provenance: None,
         }
     }
 

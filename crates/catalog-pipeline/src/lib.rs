@@ -12,8 +12,24 @@ use wcleaner_catalog::{
 };
 use wcleaner_tracing::{NormalizedTrace, TraceArchitecture, validate_normalized_trace};
 
+mod production;
+
+pub use production::{
+    CleanRoomVm, CleanupAttestation, PRODUCTION_RUN_REPORT_SCHEMA_VERSION,
+    PRODUCTION_RUN_SCHEMA_VERSION, ProductionCommand, ProductionRunFailurePhase,
+    ProductionRunOutcome, ProductionRunPlan, ProductionRunReport, ProductionStage,
+    ProductionStageCommands, ProductionStageOutcome, ProductionStageReport,
+    RedactionReviewAttestation, ReplayAttestation, STAGE_ATTESTATION_SCHEMA_VERSION,
+    execute_production_run, validate_production_run_plan, validate_production_run_target,
+};
+pub use wcleaner_catalog::{
+    CaptureDetails, CaptureVariant, CatalogRecordProvenance, CleanupStatus, EvidenceArtifact,
+    EvidenceReference, ReplayDetails, ReplayStatus, ReviewDetails, VmBuild,
+};
+
 pub const PIPELINE_SCHEMA_VERSION: u32 = 1;
 pub const REQUIRED_TARGET_COUNT: usize = 25;
+pub const CAPTURE_VERSION_PLACEHOLDER: &str = "pinned-at-capture";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -23,13 +39,6 @@ pub enum LicenseModel {
     Freeware,
     OpenSource,
     Trial,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CaptureVariant {
-    pub version: String,
-    pub locale: String,
-    pub architecture: TraceArchitecture,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -47,78 +56,6 @@ pub struct CatalogTarget {
 pub struct CatalogTargetMatrix {
     pub schema_version: u32,
     pub targets: Vec<CatalogTarget>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EvidenceArtifact {
-    InstallerInput,
-    RawTraceCapture,
-    NormalizedTrace,
-    RedactionReview,
-    ReplayLog,
-    CleanupReport,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct EvidenceReference {
-    pub artifact: EvidenceArtifact,
-    pub sha256: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct VmBuild {
-    pub name: String,
-    pub os_product: String,
-    pub os_version: String,
-    pub os_build: u32,
-    pub architecture: TraceArchitecture,
-    pub image_sha256: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CaptureDetails {
-    pub captured_epoch_seconds: u64,
-    pub variant: CaptureVariant,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ReviewDetails {
-    pub reviewer_id: String,
-    pub reviewed_epoch_seconds: u64,
-    pub approved: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ReplayStatus {
-    Passed,
-    Failed,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CleanupStatus {
-    Complete,
-    ResidualsFound,
-    Failed,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ReplayDetails {
-    pub independent_clean_room_vm: bool,
-    pub replayed_epoch_seconds: u64,
-    pub status: ReplayStatus,
-    pub cleanup_status: CleanupStatus,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CatalogRecordProvenance {
-    pub vm_build: VmBuild,
-    pub capture: CaptureDetails,
-    pub review: ReviewDetails,
-    pub replay: ReplayDetails,
-    pub evidence: Vec<EvidenceReference>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -170,6 +107,14 @@ pub enum PipelineError {
     InvalidTargetMatrix(String),
     #[error("invalid catalog production record {record_id}: {detail}")]
     InvalidRecord { record_id: String, detail: String },
+    #[error("invalid production run plan: {0}")]
+    InvalidProductionRunPlan(String),
+    #[error("production run stage {stage} failed: {detail}")]
+    ProductionRunStageFailed { stage: String, detail: String },
+    #[error("production run output already exists: {0}")]
+    ProductionRunOutputExists(String),
+    #[error("production run workspace is not empty: {0}")]
+    ProductionRunWorkspaceNotEmpty(String),
     #[error("immutable catalog object already exists with different content: {0}")]
     ImmutableConflict(String),
 }
@@ -307,9 +252,18 @@ pub fn validate_record(record: &CatalogProductionRecord) -> Result<(), PipelineE
             "record version and locale must match the capture variant",
         ));
     }
+    if record.normalized_trace.os.product != provenance.vm_build.os_product
+        || record.normalized_trace.os.version != provenance.vm_build.os_version
+        || record.normalized_trace.os.build != provenance.vm_build.os_build
+    {
+        return Err(invalid(
+            "normalized trace OS product, version, and build must match the VM build",
+        ));
+    }
     if provenance.vm_build.name.trim().is_empty()
         || provenance.vm_build.os_product.trim().is_empty()
         || provenance.vm_build.os_version.trim().is_empty()
+        || provenance.vm_build.os_build == 0
         || !is_sha256_hex(&provenance.vm_build.image_sha256)
     {
         return Err(invalid("VM build provenance is incomplete"));
@@ -391,7 +345,7 @@ pub fn validate_record(record: &CatalogProductionRecord) -> Result<(), PipelineE
 }
 
 pub fn normalized_trace_sha256(trace: &NormalizedTrace) -> Result<String, PipelineError> {
-    Ok(sha256_hex(&serde_json::to_vec(trace)?))
+    Ok(wcleaner_catalog::normalized_trace_sha256(trace)?)
 }
 
 pub fn publish_static_catalog(
@@ -422,6 +376,7 @@ pub fn publish_static_catalog_with_compression(
             locale: record.locale.clone(),
             architecture: record.architecture.clone(),
             normalized_trace: record.normalized_trace.clone(),
+            provenance: Some(record.provenance.clone()),
         })
         .collect::<Vec<_>>();
     records.sort_by(|left, right| left.record_id.cmp(&right.record_id));
@@ -558,99 +513,7 @@ fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
 }
 
 fn reject_sensitive_json<T: Serialize>(value: &T) -> Result<(), String> {
-    let value = serde_json::to_value(value).map_err(|error| error.to_string())?;
-    reject_sensitive_value(&value)
-}
-
-fn reject_sensitive_value(value: &serde_json::Value) -> Result<(), String> {
-    match value {
-        serde_json::Value::String(text) => reject_sensitive_text(text),
-        serde_json::Value::Array(values) => {
-            for value in values {
-                reject_sensitive_value(value)?;
-            }
-            Ok(())
-        }
-        serde_json::Value::Object(values) => {
-            for (key, value) in values {
-                reject_sensitive_text(key)?;
-                reject_sensitive_value(value)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn reject_sensitive_text(text: &str) -> Result<(), String> {
-    let lower = text.to_ascii_lowercase();
-    if contains_unredacted_user_profile(&lower) {
-        return Err("unredacted user profile path".into());
-    }
-    if lower.contains("s-1-5-21-") {
-        return Err("unredacted user security identifier".into());
-    }
-    if [
-        "password=",
-        "passphrase=",
-        "token=",
-        "api_key=",
-        "apikey=",
-        "secret=",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-    {
-        return Err("possible credential material".into());
-    }
-    if lower.contains("data:") && lower.contains(";base64,") {
-        return Err("embedded base64 payload".into());
-    }
-    if contains_email(&lower) {
-        return Err("email address or personal identifier".into());
-    }
-    if contains_long_base64_token(text) {
-        return Err("embedded base64 payload".into());
-    }
-    Ok(())
-}
-
-fn contains_unredacted_user_profile(lower: &str) -> bool {
-    let normalized = lower.replace('/', "\\");
-    let bytes = normalized.as_bytes();
-    bytes.iter().enumerate().any(|(index, _)| {
-        index + 10 <= bytes.len()
-            && bytes[index].is_ascii_lowercase()
-            && bytes[index + 1] == b':'
-            && bytes[index + 2..].starts_with(b"\\users\\")
-    })
-}
-
-fn contains_email(lower: &str) -> bool {
-    lower
-        .split(|character: char| {
-            character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | ',' | ';')
-        })
-        .any(|token| {
-            let token = token.trim_matches(|character: char| {
-                matches!(character, '(' | ')' | '[' | ']' | '{' | '}' | '.' | ':')
-            });
-            let Some((local, domain)) = token.split_once('@') else {
-                return false;
-            };
-            !local.is_empty()
-                && domain.contains('.')
-                && domain.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || matches!(character, '.' | '-')
-                })
-        })
-}
-
-fn contains_long_base64_token(text: &str) -> bool {
-    text.split(|character: char| {
-        !(character.is_ascii_alphanumeric() || matches!(character, '+' | '/' | '='))
-    })
-    .any(|token| token.len() > 256)
+    wcleaner_catalog::reject_sensitive_json(value)
 }
 
 fn safe_identifier(value: &str) -> bool {
