@@ -686,9 +686,12 @@ and the stamped WiX source is removed even when compilation or validation
 fails. The MSI version is derived from the numeric three-part workspace crate
 version.
 `python scripts/check_installer_authoring.py` validates these authoring and
-failure-propagation invariants in CI. CI also installs the pinned WiX tool and
-builds an unsigned smoke MSI without installing or publishing it; that is
-compile evidence only, not resettable-VM install/upgrade/remove qualification.
+failure-propagation invariants in CI, and `python scripts/test_installer_authoring.py`
+runs mutation negative controls for unsafe downgrade, ownership, repair,
+registry, payload, and broad-removal authoring changes. CI also installs the
+pinned WiX tool and builds an unsigned smoke MSI without installing or
+publishing it; that is compile evidence only, not resettable-VM
+install/upgrade/remove qualification.
 
 ## Update trust chain
 
