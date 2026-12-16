@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.21`
+Evidence version: `2026-12-16.22`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -552,6 +552,26 @@ was not changed.
   vendor supplies a Windows-7-compatible Vulkan driver; it is not a universal
   Windows 7 rendering solution and does not remove the need for a raster or
   Direct3D 11 non-composition fallback decision.
+- Microsoft's legacy DXGI documentation defines the remaining Direct3D 11
+  non-composition design precisely. The [Platform Update for Windows 7](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/platform-update-for-windows-7)
+  adds partial Direct3D 11.1/DXGI 1.2 but explicitly not DirectComposition.
+  DXGI 1.2 includes [`CreateSwapChainForHwnd`](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd),
+  so direct-HWND presentation is the plausible GPU path on updated Windows 7.
+  However flip presentation is Windows 8+. [`DXGI_SWAP_EFFECT_SEQUENTIAL`](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ne-dxgi-dxgi_swap_effect)
+  is the Windows 7 bitblt model that preserves back-buffer contents, but
+  [`IDXGISwapChain::GetBuffer`](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-getbuffer)
+  says only the zero-index buffer can be written; higher-index buffers are
+  read-only. Therefore zgx's current two-buffer flip-owner model cannot be
+  reused unchanged. A Windows 7 direct-HWND adapter must either use a single
+  persistent writable buffer/current-index-0 model or copy a retained frame
+  into the writable buffer each frame. Dirty rectangles can be supplied
+  through `Present1` even for bitblt presentation, while scrolling metadata
+  requires flip presentation; zgx currently uses plain `Present` whenever
+  the Windows 8.1 chain-2 interface is absent, so dirty-rect optimization is
+  optional rather than a correctness requirement. Unupdated Windows 7 lacks
+  even this DXGI 1.2 path, so either the Platform Update becomes a required
+  adapter or a separate DXGI 1.1 fallback is required. This is a concrete
+  design boundary, not yet prototype evidence.
 - An eleventh experimental zgx patch,
   `docs/zgx-auto-raster-fallback.patch`, makes `Auto` renderer selection use
   the software raster when GPU renderer construction itself fails, but only
