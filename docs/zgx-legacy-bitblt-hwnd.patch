@@ -241,3 +241,84 @@ index 696527d..eaaa03e 100644
          #[cfg(d3d11)]
          if let Owner::D3d11 { presents, .. } = &self.owner {
              return presents.get() % BUFFERS as usize;
+diff --git a/crates/zgx-gpu/src/lib.rs b/crates/zgx-gpu/src/lib.rs
+index 78c4bc324..9ce709340 100644
+--- a/crates/zgx-gpu/src/lib.rs
++++ b/crates/zgx-gpu/src/lib.rs
+@@ -15961,6 +15967,11 @@ impl GpuRenderer {
+         if !effect_jobs.is_empty() {
+             self.d3d11_effects(effect_jobs, effect_first, &vertices, &mut stats)?;
+         }
++        let persistent_single_buffer = !self.in_layer
++            && (self.layer_present.as_ref())
++                .and_then(|present| present.chain.as_ref())
++                .and_then(|chain| chain.d3d11_views())
++                .is_some_and(|views| views.len() == 1);
+         let state = self.d3d11.as_mut().expect("checked by the caller");
+         // Offscreen, the retained target is the renderer's own (and its
+         // spare, for scroll copies), made at its size.
+@@ -15984,7 +15995,7 @@ impl GpuRenderer {
+         {
+             state.target = Some(device.surface(width, height, true)?);
+         }
+-        if shown.is_none()
++        if (shown.is_none() || persistent_single_buffer)
+             && !copies.is_empty()
+             && state
+                 .spare
+@@ -16075,15 +16086,21 @@ impl GpuRenderer {
+             Some(views) => &views[0],
+             None => state.target.as_ref().expect("made above"),
+         };
+-        // Scrolled without a shown surface to draw them from, the copies are
+-        // made in place, as wgpu's path makes them.
+-        if shown.is_none() && !copies.is_empty() {
++        // Scrolled without a distinct shown surface to draw them from, the
++        // copies are made in place, as wgpu's path makes them. The legacy
++        // direct-HWND bitblt chain has one persistent buffer: it is both the
++        // draw target and the previously shown contents, so in-place copies
++        // are likewise correct and no catch-up from a second flip buffer is
++        // needed or possible.
++        if (shown.is_none() || persistent_single_buffer) && !copies.is_empty() {
+             device.scroll(target, state.spare.as_ref().expect("made above"), copies);
+             stats.scroll_copies += copies.len();
+         }
+         let mut frame = device.begin(state, target, &vertices);
+-        if let (Some(instances), Some(views)) = (catch_up, &views) {
+-            frame.texture(views[1].srv.as_ref().expect("sampled"));
++        if let (Some(instances), Some(views)) = (catch_up, &views)
++            && let Some(shown_surface) = views.get(1)
++        {
++            frame.texture(shown_surface.srv.as_ref().expect("sampled"));
+             frame.copies(instances);
+             stats.draw_calls += 1;
+         }
+@@ -22459,7 +22476,14 @@ impl GpuRenderer {
+                 .and_then(|chain| chain.d3d11_views());
+             let drawing = present.is_some_and(|present| present.current.is_some());
+             *pixels = match (&views, &state.target) {
+-                (Some(views), _) => state.device.read(&views[usize::from(!drawing)])?,
++                (Some(views), _) => {
++                    let index = if views.len() == 1 {
++                        0
++                    } else {
++                        usize::from(!drawing)
++                    };
++                    state.device.read(&views[index])?
++                }
+                 (None, Some(target)) => state.device.read(target)?,
+                 // Nothing drawn: what wgpu's target holds, cleared.
+                 (None, None) => vec![0; (self.width * self.height * 4) as usize],
+diff --git a/crates/zgx-gpu/src/planes.rs b/crates/zgx-gpu/src/planes.rs
+index 192c7319b..dd3ba3178 100644
+--- a/crates/zgx-gpu/src/planes.rs
++++ b/crates/zgx-gpu/src/planes.rs
+@@ -294,7 +294,7 @@ impl GpuRenderer {
+             .and_then(|present| present.chain.as_ref())
+             .and_then(|chain| chain.d3d11_views());
+         let source = match &shown {
+-            Some(views) => &views[1],
++            Some(views) => views.last().expect("at least one swap-chain view"),
+             None => match window.d3d11.as_ref().and_then(|w| w.target.as_ref()) {
+                 Some(target) => target,
+                 None => return,

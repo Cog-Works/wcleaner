@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.38`
+Evidence version: `2026-12-16.39`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `c968d019a086c375b345ebcec71b0d2d85b5cc93` (0.3.0)
@@ -319,6 +319,44 @@ upstream patch integration, real 32-bit OS/runtime evidence, driver variation,
 signing, installer behavior, and resettable VM qualification rather than a
 measured WOW64 rendering-performance deficit. Future legacy runtime evidence
 should state and control the optimization profile explicitly.
+
+Follow-up evidence `2026-12-16.39`: the release-shaped x64 direct-HWND
+failure has now been separated into a measurement artifact and one real
+renderer defect. The dark/transparent-looking captures were not valid proof of
+window transparency: `CopyFromScreen` records whatever window is foremost at
+those screen coordinates. In an affected run the WCleaner HWND was visible,
+uncloaked, unminimized, and did not have `WS_EX_NOREDIRECTIONBITMAP`, while
+`WindowFromPoint` at the client-center coordinates returned the overlapping
+Chrome root window instead. `ZGX_PRESENT_LOG` also showed successful
+direct-HWND `Present` calls. Making the test window `HWND_TOPMOST` made
+`WindowFromPoint` return the WCleaner HWND, and the capture then showed the
+populated fixture shell. Visual harnesses therefore need explicit
+foreground/occlusion control, not only final-capture selection.
+
+The real renderer defect was the bitblt adapter's persistent single-buffer
+chain meeting zgx's two-flip-buffer assumptions. DXGI's Windows 7 bitblt model
+preserves the writable zero-index back buffer, but the Direct3D 11 renderer
+indexed a nonexistent second view for catch-up, panicked, and skipped frames;
+the first correction then exposed that no spare surface had been allocated for
+in-place scroll copies. `docs/zgx-legacy-bitblt-hwnd.patch` now treats a
+one-view chain as persistent: it allocates the scroll spare, performs scroll
+copies in place because the target already contains the previously shown
+contents, skips second-buffer catch-up, and uses the persistent view for
+readbacks/popup backdrops. The ordered artifact series remains 14 patches but
+now reproduces 18 hashed paths.
+
+The amended x64 `x86_64-win7-windows-msvc` release prototype built as a
+39,127,040-byte `0x8664` binary with SHA-256
+`9c35a70c919b0f51ed880f0059188a8115c4876c081e7457a42dc5e469884bee`.
+With overlapping Chrome minimized before launch so the frame clock was not
+occlusion-paused, the direct-HWND smoke run exited 0 in 6.58 seconds with 151
+frames, 60.0 fps, a 16.67 ms maximum frame gap,
+`size_of_set=10001`, and approximately 86.54/91.76/113.28 MiB
+before/after/peak. This is the first valid release-shaped current-host
+rendering/pacing pass for the direct-HWND prototype. It remains experimental
+current-host evidence only: it does not validate actual Windows 7 behavior,
+and the committed product still neither vendors the patch series nor enables
+zgx's optional `d3d11` feature.
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
@@ -972,7 +1010,7 @@ was not changed.
   readbacks, power/performance, live occlusion transitions, and real
   application rendering remain unvalidated; and WCleaner still forces `gpu`
   when `ZGX_RENDERER` is unset. The rebased ordered zgx artifact series is now 14
-  patches reproducing 17 hashed paths against current pinned `c968d019`.
+  patches reproducing 18 hashed paths against current pinned `c968d019`.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable against the current product pin: it reads the zgx
   revision from `Cargo.toml`, locates a checkout whose `rev-parse HEAD`
@@ -983,7 +1021,7 @@ was not changed.
   through SHA-256 entries in `docs/zgx-legacy-patch-hashes.json`. `git apply`
   is run with `core.autocrlf=false` so hashes cannot depend on host
   line-ending policy. Positive validation passed locally against `c968d019`
-  (14 patches, 17 hashed paths). Earlier positive/negative manifest control
+  (14 patches, 18 hashed paths). Earlier positive/negative manifest control
   evidence remains valid for the same checking method, but the old 13-patch
   `a8acdd7` output is historical rather than current-pin evidence. The
   checker is wired into CI after Cargo has fetched the dependency. This is a

@@ -32,7 +32,8 @@
     "crates/zgx-desktop/src/window_place/win32.rs": "3c6c573ddd9143931c9647efd413a25c5986ec127bd870020fcb719f3c05ea91",
     "crates/zgx-gpu/src/d3d11_frame.rs": "f25c984761dc825da19d6f771deceb005c1cad59a961ce0445175d939b46d1a5",
     "crates/zgx-gpu/src/dxgi_present.rs": "870baf40a36138a450e0b5da727046346a74cef999e4cc37839d9103549e12d2",
-    "crates/zgx-gpu/src/lib.rs": "d2a718587f6509c41e7247c92f5565810cabc028ebbb602f988a9141bbbbb4c2",
+    "crates/zgx-gpu/src/lib.rs": "4d5b3178b6f3cede13398b8f2de4f0545e7427f0cf1bc4a0799361a9703aaa28",
+    "crates/zgx-gpu/src/planes.rs": "4e7ca93c21af8a6b86222fb47a0e7bf62b6e824acb628c60c21548808df5f734",
     "crates/zgx-text/src/prepared.rs": "359fc7705fdd76f3a7fa49bb95e45a0428ef9540f27a7f081a80a61e833e7b9a",
     "vendor/wgpu-hal/src/dx12/pipeline_desc.rs": "b01f272b9f7f2822b13d4ad2372ec1edee910f7b218a8ef409a9cb956ee814a0"
   }
