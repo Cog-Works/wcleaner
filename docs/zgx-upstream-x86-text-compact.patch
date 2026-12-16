@@ -1,0 +1,26 @@
+diff --git a/crates/zgx-text/src/prepared.rs b/crates/zgx-text/src/prepared.rs
+index ee88856bc..37c17afbe 100644
+--- a/crates/zgx-text/src/prepared.rs
++++ b/crates/zgx-text/src/prepared.rs
+@@ -425,7 +425,10 @@ struct Compact {
+ /// items and heap pointer in one union (smallvec's `union`, which this
+ /// crate asks for itself). Without it, a build not linking wgpu (whose
+ /// wgpu-hal asks for it) tagged each, and a compact was 72 bytes there.
++#[cfg(target_pointer_width = "64")]
+ const _: () = assert!(std::mem::size_of::<Compact>() == 64);
++#[cfg(target_pointer_width = "32")]
++const _: () = assert!(std::mem::size_of::<Compact>() <= 64);
+ impl Compact {
+     /// `chunk`'s top bits: whether its words' heights were looked at
+     /// (`HEIGHTS_FOUND`), and found one (`ONE_HEIGHT`) or differing.
+@@ -3490,7 +3493,10 @@ mod tests {
+     /// field added changes this only where it must: say so, measured.
+     #[test]
+     fn a_compact_is_no_larger() {
++        #[cfg(target_pointer_width = "64")]
+         assert_eq!(size_of::<Compact>(), 64);
++        #[cfg(target_pointer_width = "32")]
++        assert!(size_of::<Compact>() <= 64);
+     }
+     /// Where every word of a text sets one line height, its broken lines
+     /// take that one without looking at their words: the size looking at

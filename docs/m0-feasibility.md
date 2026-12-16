@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.30`
+Evidence version: `2026-12-16.31`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -17,7 +17,7 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Checked-tree keyboard and rendering | Pass at 100% DPI | `wc02_checked_tree_test.ps1`: 9/9 ordered real-keystroke transitions observed for active-descendant movement, open, child entry, End, typeahead, second open, Home, and two Space checkbox toggles; final painted capture showed the expanded tree and checked boxes. |
 | Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build and x64-host smoke | Pass (compile/link plus WOW64 runtime smoke) | Rust 1.100.1 on Windows Server 2022 x64: x86 `cargo check` and `cargo build` pass for CLI/worker. `scripts/check_x86_wow64_smoke.ps1` verifies both outputs are I386 PE binaries, launches `wcleaner-cli.exe --help` successfully with exit 0, runs a read-only fixture-backed inventory-list workflow that emits the expected JSON entry, and confirms `wcleaner-elevated-worker.exe` reaches its argument validator with the expected usage error. `cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc` also passes under WOW64: 129 tests passed and one opt-in synthetic-process termination test remained ignored. Together these prove loader/entrypoint execution, core/domain behavior, Windows-adapter behavior, and basic CLI fixture processing under WOW64 on an x64 host; it is still not launch evidence on an actual 32-bit Windows OS. |
-| x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with two small upstream zgx patches; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
+| x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with a small upstream zgx/wgpu/windows-rs patch set; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. The upstream-upgrade experiment additionally needed the text-layout assertion patch below plus the windows-rs `UiaRect` repair, after which it passed the same current-host harnesses in GPU and raster modes. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
 | Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop passes current-host checked-tree evidence. Import analysis showed that CLI/worker loader compatibility is much easier than desktop compatibility. After the experimental zgx DPI, DXGI, pointer, WinRT, and dynamic-DirectComposition patch series plus static CRT/WinRT delay-load linker flags, the exact Win7-target desktop prototype now passes the conservative known-startup-import checker for Windows 7, Windows 8, and Windows 8.1: zero measured blockers, 27 ordinary DLLs/455 imports, and 3 delay-load DLLs/7 imports. This is loader evidence only, not actual legacy launch/runtime evidence. Experimental raster/Auto-fallback and Direct3D 11 direct-HWND bitblt prototypes now have current-host painted-pixel/UIA evidence on x64 and i686, but the committed zgx dependency pin is unchanged and real Windows 7 graphics remain unvalidated. |
 | Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT Win7-target desktop prototype now passes the conservative known-import checker for all three legacy profiles after the experimental zgx patch series; CLI/worker also pass the conservative startup-import checker. This is not launch evidence. Forced current-host evidence exercises the DPI, factory/interface, chain-1, and missing-DirectComposition branches, but none of it proves actual legacy COM behavior, throttling, occlusion behavior, signing, installer behavior, or OS SKU coverage. Current-host prototypes now exercise direct-HWND swap-chain creation, basic resize, raster presentation, 10k rows, and UIA, without proving them on real legacy systems. Resettable VM lab evidence remains absent. |
 
@@ -83,18 +83,37 @@ The same upstream revision is not x86-ready. Unmodified i686
 `zgx-text` on the compile-time assertion `size_of::<Compact>() == 64`.
 Experimentally loosening only that performance-layout assertion to `<= 64`
 advanced compilation to exactly two `SetWindowLongPtrW`/`isize` type errors
-in upstream `popup_window/win32.rs` (lines 476 and 601). Thus an upstream
-upgrade removes neither the x86 pointer-width repair nor the x86 runtime
-work: the D3D12 8-byte pipeline-stream assumption and windows-rs `UiaRect`
-defect remain separate. This is compile evidence only; no patched i686
-binary was produced in the upstream experiment.
+in upstream `popup_window/win32.rs` (lines 476 and 601).
+
+The complete patched i686 upstream boundary is now measured. Applying
+`docs/zgx-upstream-x86-text-compact.patch` (a target-conditional form of the
+layout assertion), the existing `docs/zgx-x86-window-long.patch` and
+`docs/zgx-x86-d3d12-stream-alignment.patch` to upstream zgx, plus
+`docs/windows-rs-uia-rect-unaligned-x86.patch` to the windows-rs registry
+copy, made the final `cargo build -p wcleaner-desktop --target
+i686-pc-windows-msvc` pass in 1m00s. The resulting 64,357,376-byte I386
+binary had SHA-256
+`304b8d98dbce2e2d7f0cc5e91f509ae1b4d019dc40ce4fd706de7bb28a39af51`. Under
+WOW64 it passed checked-tree in both the default product GPU mode and
+explicit raster mode: each run had 9/9 transitions, exact 1120x720 geometry,
+96.96% fixture background, and 0.540% dark ink. The default 10k-row harness
+also passed with 149 frames, 59.6 fps, a 33.33 ms maximum frame gap,
+approximately 109.57/111.76/116.17 MiB before/after/peak,
+`size_of_set=10001`, 65.81% content background, 9.20% navigation background,
+and 0.707% lower-content dark ink. Thus an upstream upgrade removes neither
+the x86 repair set nor the windows-rs repair, but once those small repairs
+are applied the upstream current-host x86 runtime path is no longer blocked.
+This remains WOW64 evidence on Server 2022 x64, not actual 32-bit OS
+runtime evidence; the experiment was reverted and the committed pin remains
+unchanged.
 
 Effort consequence: x64 upstream upgrade compatibility is now measured and
 looks low-friction compile/API-wise, but it is still a product-wide desktop
 behavior change requiring full regression review. The legacy decision is
 therefore (1) choose and validate an upstream zgx upgrade versus a
 fork/vendor patch series, (2) upstream or otherwise resolve the zgx x86
-layout/pointer-width repairs plus windows-rs `UiaRect` repair, (3) decide
+layout/pointer-width repairs, the vendored-wgpu D3D12 stream-alignment
+repair, and the windows-rs `UiaRect` repair, (3) decide
 whether a nightly custom-std toolchain is acceptable for production legacy
 builds, and (4) provision resettable Windows 7/8/8.1 x64/x86 client VMs
 with real vendor-driver and raster cases. Without those decisions and VMs,
