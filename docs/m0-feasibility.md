@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.25`
+Evidence version: `2026-12-16.26`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -12,14 +12,14 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Rust/zgx Windows x64 build | Pass | `cargo check`, tests, and release build complete locally. |
 | Desktop process startup | Pass at 100% DPI | `wcleaner-desktop.exe` starts, reaches stable geometry, presents painted content, and remains responsive in the fixture measurements below. |
 | Accessibility tree | Partial | The smoke inventory node is a `ScrollView` with `size_of_set=10001` and non-empty bounds in the 10k-row fixture. Keyboard focus/order and NVDA speech transactions pass at 96 DPI; Narrator itself and controlled OS DPI remain untested. |
-| Visual presentation on this VM | Pass through the default GPU path at 100% DPI | The default presentation path paints the shell through Microsoft Basic Render Driver (`Cpu, Dx12`). The software raster path remains transparent/unpainted on this display stack and is a documented fallback failure. |
+| Visual presentation on this VM | Pass through the default GPU path at 100% DPI; experimental raster/direct prototypes also pass | The default presentation path paints the shell through Microsoft Basic Render Driver (`Cpu, Dx12`). Unmodified zgx raster remains transparent because it unconditionally uses `WS_EX_NOREDIRECTIONBITMAP`; the experimental conditional-surface patch makes explicit raster and Auto GPU-fallback paint. Experimental Direct3D 11 direct-HWND bitblt also paints when DirectComposition is forced missing. |
 | 10k-row virtual list performance | Pass at 100% DPI with visible rendering | `wc02_10k_render_test.ps1`: 151 paced frames over 2.5 s, 60.0 fps, max frame gap 16.67 ms, working set 132.41 MiB before / 132.84 MiB after / 147.31 MiB peak, painted shell palette plus row ink, `size_of_set=10001`. |
 | Checked-tree keyboard and rendering | Pass at 100% DPI | `wc02_checked_tree_test.ps1`: 9/9 ordered real-keystroke transitions observed for active-descendant movement, open, child entry, End, typeahead, second open, Home, and two Space checkbox toggles; final painted capture showed the expanded tree and checked boxes. |
 | Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build and x64-host smoke | Pass (compile/link plus WOW64 runtime smoke) | Rust 1.100.1 on Windows Server 2022 x64: x86 `cargo check` and `cargo build` pass for CLI/worker. `scripts/check_x86_wow64_smoke.ps1` verifies both outputs are I386 PE binaries, launches `wcleaner-cli.exe --help` successfully with exit 0, runs a read-only fixture-backed inventory-list workflow that emits the expected JSON entry, and confirms `wcleaner-elevated-worker.exe` reaches its argument validator with the expected usage error. `cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc` also passes under WOW64: 129 tests passed and one opt-in synthetic-process termination test remained ignored. Together these prove loader/entrypoint execution, core/domain behavior, Windows-adapter behavior, and basic CLI fixture processing under WOW64 on an x64 host; it is still not launch evidence on an actual 32-bit Windows OS. |
 | x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with two small upstream zgx patches; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
-| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop passes current-host checked-tree evidence. Import analysis showed that CLI/worker loader compatibility is much easier than desktop compatibility. After the experimental zgx DPI, DXGI, pointer, WinRT, and dynamic-DirectComposition patch series plus static CRT/WinRT delay-load linker flags, the exact Win7-target desktop prototype now passes the conservative known-startup-import checker for Windows 7, Windows 8, and Windows 8.1: zero measured blockers, 27 ordinary DLLs/455 imports, and 3 delay-load DLLs/7 imports. This is loader evidence only, not actual legacy launch/runtime evidence; zgx rendering on Windows 7 remains architecturally unproven, and the committed zgx dependency pin is unchanged. |
-| Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT Win7-target desktop prototype now passes the conservative known-import checker for all three legacy profiles after the experimental zgx patch series; CLI/worker also pass the conservative startup-import checker. This is not launch evidence. Forced current-host evidence exercises the DPI, factory/interface, chain-1, and missing-DirectComposition branches, but none of it proves actual legacy COM behavior, swap-chain creation, throttling, resize/occlusion behavior, graphics correctness, signing, installer behavior, or OS SKU coverage. Resettable VM lab evidence remains absent. |
+| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop passes current-host checked-tree evidence. Import analysis showed that CLI/worker loader compatibility is much easier than desktop compatibility. After the experimental zgx DPI, DXGI, pointer, WinRT, and dynamic-DirectComposition patch series plus static CRT/WinRT delay-load linker flags, the exact Win7-target desktop prototype now passes the conservative known-startup-import checker for Windows 7, Windows 8, and Windows 8.1: zero measured blockers, 27 ordinary DLLs/455 imports, and 3 delay-load DLLs/7 imports. This is loader evidence only, not actual legacy launch/runtime evidence. Experimental raster/Auto-fallback and Direct3D 11 direct-HWND bitblt prototypes now have current-host painted-pixel/UIA evidence on x64 and i686, but the committed zgx dependency pin is unchanged and real Windows 7 graphics remain unvalidated. |
+| Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT Win7-target desktop prototype now passes the conservative known-import checker for all three legacy profiles after the experimental zgx patch series; CLI/worker also pass the conservative startup-import checker. This is not launch evidence. Forced current-host evidence exercises the DPI, factory/interface, chain-1, and missing-DirectComposition branches, but none of it proves actual legacy COM behavior, throttling, occlusion behavior, signing, installer behavior, or OS SKU coverage. Current-host prototypes now exercise direct-HWND swap-chain creation, basic resize, raster presentation, 10k rows, and UIA, without proving them on real legacy systems. Resettable VM lab evidence remains absent. |
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
@@ -85,14 +85,20 @@ fail" claim never actually tested the GPU path.
 
 What stands after the correction:
 
-- The software raster presentation path genuinely does not present on
-  this VM (transparent to the background) — a raster-path boundary, not
-  a universal one.
+- With unmodified zgx, the software raster presentation path genuinely does
+  not present on this VM (transparent to the background). At that point it
+  was misattributed to a display-stack boundary; the later root cause was
+  zgx's unconditional `WS_EX_NOREDIRECTIONBITMAP`, described below.
 - The GPU path presents correctly here through the CPU/Dx12 adapter, so
   painted-pixel evidence IS obtainable on this VM and the harness now
   defaults to it (`pixel_paint_test.ps1` exit 0).
 - Text legibility/contrast and visual truncation quality remain open
   evidence questions, but they are now investigable in principle.
+
+Correction `2026-12-16.23`: the remaining raster-specific boundary in that
+summary was itself wrong. `WS_EX_NOREDIRECTIONBITMAP` was the root cause;
+with the experimental conditional-surface patch, explicit raster and forced
+Auto raster fallback paint correctly on this VM.
 
 Follow-up evidence `2026-12-16.4`: the missing WC-02 visible-rendering
 fixtures are now committed and passing as read-only validation harnesses:
