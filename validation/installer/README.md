@@ -16,13 +16,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File validation/installer/msi_lif
 ```
 
 The harness refuses to run when WCleaner is already registered, the install or
-Start Menu directory already exists, the installer registry marker exists, a
-product process is running, or a prior sentinel exists. It creates one
-synthetic `BackupVault` retention sentinel, verifies it survives upgrade and
-uninstall, records MSI logs under the report directory, attempts cleanup
-uninstall after failures, and writes a schema-one JSON report. `-PlanOnly`
-validates inputs and writes the planned evidence shape without install,
-repair, uninstall, registry, or product-data mutation.
+Start Menu directory already exists, the installer registry marker exists, any
+`ProgramData\WCleaner` state exists, a product process is running, or a prior
+sentinel exists. It creates one synthetic `BackupVault` retention sentinel and
+one product-generated HKCU registry-hive backup, verifies both survive upgrade,
+repair, and uninstall by exact manifest/payload hash, records MSI logs under
+the report directory, attempts cleanup uninstall after failures, removes only
+the exact synthetic artifacts it created after evidence capture, and writes a
+schema-one JSON report. `-PlanOnly` validates inputs and writes the planned
+evidence shape without install, repair, uninstall, registry, or product-data
+mutation.
 
 Repair intentionally uses `msiexec /fams`: reinstall all files, rewrite
 machine-registry entries, and overwrite shortcuts. This is heavier than a

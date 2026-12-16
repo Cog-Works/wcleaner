@@ -132,6 +132,42 @@ function Signature-Summary {
     }
 }
 
+
+function Assert-RealHiveBackupRetention {
+    param(
+        [Parameter(Mandatory=$true)][string]$VaultDir,
+        [Parameter(Mandatory=$true)][string]$BackupId,
+        [Parameter(Mandatory=$true)][string]$ExpectedManifestHash
+    )
+    $root = Join-Path $VaultDir "registry-hive-backups\$BackupId"
+    $manifestPath = Join-Path $root 'manifest.json'
+    if (-not (Test-Path $manifestPath -PathType Leaf)) {
+        throw "registry-hive backup manifest is missing: $manifestPath"
+    }
+    if ((File-Hash $manifestPath) -ne $ExpectedManifestHash) {
+        throw "registry-hive backup manifest hash changed: $manifestPath"
+    }
+    $manifest = (Get-Content -Raw -Path $manifestPath | ConvertFrom-Json)
+    if ($manifest.backup_id -ne $BackupId) {
+        throw "registry-hive backup manifest ID mismatch: $($manifest.backup_id), expected $BackupId"
+    }
+    $artifacts = @($manifest.hives)
+    if ($artifacts.Count -eq 0) {
+        throw 'registry-hive backup manifest has no payload artifacts'
+    }
+    foreach ($artifact in $artifacts) {
+        $payloadPath = Join-Path $root ([string]$artifact.relative_file)
+        if (-not (Test-Path $payloadPath -PathType Leaf)) {
+            throw "registry-hive backup payload is missing: $payloadPath"
+        }
+        $actualHash = File-Hash $payloadPath
+        if ($actualHash -ne ([string]$artifact.sha256).ToLowerInvariant()) {
+            throw "registry-hive backup payload hash mismatch: $payloadPath"
+        }
+    }
+    return $artifacts.Count
+}
+
 if (-not $PlanOnly -and -not $ConfirmDisposableVM) {
     throw 'real MSI lifecycle validation requires -ConfirmDisposableVM inside a disposable Windows VM; use -PlanOnly for a read-only plan'
 }
@@ -185,6 +221,9 @@ $uninstallCompleted = $false
 $activeMsi = $olderPath
 $sentinelPath = Join-Path $vaultDir 'installer-lifecycle-retention-sentinel.txt'
 $sentinelHash = ''
+$hiveBackupId = ''
+$hiveBackupManifestHash = ''
+$hiveBackupCreated = $false
 $olderHash = ''
 $newerHash = ''
 $olderSignature = $null
@@ -216,6 +255,9 @@ try {
             if (Test-Path $installDir) {
                 throw "install directory already exists: $installDir"
             }
+            if (Test-Path $programDataWcleaner) {
+                throw "WCleaner ProgramData state already exists: $programDataWcleaner"
+            }
             if (Test-Path $sentinelPath) {
                 throw "retention sentinel already exists: $sentinelPath"
             }
@@ -230,7 +272,7 @@ try {
             if ($processes.Count -ne 0) {
                 throw "WCleaner processes are already running: $(($processes | Select-Object -ExpandProperty Id) -join ', ')"
             }
-            'no registered product, install/menu/marker state, prior sentinel, or running product process'
+            'no registered product, install/menu/marker/ProgramData state, prior sentinel, or running product process'
         }
 
         Invoke-Step 'create synthetic backup-retention sentinel' {
@@ -256,6 +298,37 @@ try {
             "$versionOutput; registration=$($registration | ConvertTo-Json -Compress)"
         }
 
+
+        Invoke-Step 'create real registry-hive backup' {
+            $cli = Join-Path $installDir 'wcleaner-cli.exe'
+            $stdoutPath = Join-Path $logDir 'create-hive-backup.stdout.log'
+            $stderrPath = Join-Path $logDir 'create-hive-backup.stderr.log'
+            $process = Start-Process -FilePath $cli `
+                -ArgumentList 'backup create-hives --operation-id installer-lifecycle-retention --hive HKCU' `
+                -Wait -PassThru -NoNewWindow `
+                -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+            $json = if (Test-Path $stdoutPath) { (Get-Content -Raw -Path $stdoutPath).Trim() } else { '' }
+            if ($process.ExitCode -ne 0) {
+                $stderr = if (Test-Path $stderrPath) { (Get-Content -Raw -Path $stderrPath).Trim() } else { '' }
+                throw "backup create-hives failed with exit code $($process.ExitCode): $stderr $json"
+            }
+            $manifest = $json | ConvertFrom-Json
+            $script:hiveBackupId = [string]$manifest.backup_id
+            if ($script:hiveBackupId -notmatch '^[0-9a-f]{16}$') {
+                throw "unexpected registry-hive backup id: $script:hiveBackupId"
+            }
+            $artifacts = @($manifest.hives)
+            if ($artifacts.Count -ne 1 -or $artifacts[0].hive_name -ne 'HKCU') {
+                throw 'registry-hive backup did not contain exactly the requested HKCU artifact'
+            }
+            $root = Join-Path $vaultDir "registry-hive-backups\$script:hiveBackupId"
+            $manifestPath = Join-Path $root 'manifest.json'
+            $script:hiveBackupManifestHash = File-Hash $manifestPath
+            $artifactCount = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $script:hiveBackupId -ExpectedManifestHash $script:hiveBackupManifestHash
+            $script:hiveBackupCreated = $true
+            "backup_id=$script:hiveBackupId; artifacts=$artifactCount; manifest_sha256=$script:hiveBackupManifestHash"
+        }
+
         Invoke-Step 'upgrade to newer MSI' {
             $script:installAttempted = $true
             $script:activeMsi = $newerPath
@@ -270,11 +343,18 @@ try {
             if ((File-Hash $sentinelPath) -ne $sentinelHash) {
                 throw 'backup-retention sentinel hash changed during upgrade'
             }
-            $recoverOutput = (& (Join-Path $installDir 'wcleaner-cli.exe') update recover 2>&1 | Out-String).Trim()
-            if ($LASTEXITCODE -ne 0) {
-                throw "update recover failed after upgrade with exit code ${LASTEXITCODE}: $recoverOutput"
+            $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
+            $recoverStdoutPath = Join-Path $logDir 'update-recover.stdout.log'
+            $recoverStderrPath = Join-Path $logDir 'update-recover.stderr.log'
+            $recoverProcess = Start-Process -FilePath (Join-Path $installDir 'wcleaner-cli.exe') `
+                -ArgumentList 'update recover' -Wait -PassThru -NoNewWindow `
+                -RedirectStandardOutput $recoverStdoutPath -RedirectStandardError $recoverStderrPath
+            $recoverOutput = if (Test-Path $recoverStdoutPath) { (Get-Content -Raw -Path $recoverStdoutPath).Trim() } else { '' }
+            if ($recoverProcess.ExitCode -ne 0) {
+                $recoverError = if (Test-Path $recoverStderrPath) { (Get-Content -Raw -Path $recoverStderrPath).Trim() } else { '' }
+                throw "update recover failed after upgrade with exit code $($recoverProcess.ExitCode): $recoverError $recoverOutput"
             }
-            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); recovery=exit0"
+            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); hive_artifacts=$hiveArtifacts; recovery=exit0"
         }
 
         Invoke-Step 'repair newer installation' {
@@ -286,7 +366,8 @@ try {
         Invoke-Step 'verify repaired installation' {
             $versionOutput = Assert-InstalledVersion -InstallDir $installDir -ExpectedVersion $NewerVersion
             Assert-Registration -ExpectedVersion $NewerVersion -ExpectedCount 1 | Out-Null
-            $versionOutput
+            $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
+            "$versionOutput; hive_artifacts=$hiveArtifacts"
         }
 
         Invoke-Step 'uninstall newer MSI' {
@@ -312,11 +393,12 @@ try {
             if ((File-Hash $sentinelPath) -ne $sentinelHash) {
                 throw 'backup-retention sentinel hash changed during uninstall'
             }
+            $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
             $processes = @(Get-Process -Name wcleaner-cli, wcleaner-desktop, wcleaner-elevated-worker -ErrorAction SilentlyContinue)
             if ($processes.Count -ne 0) {
                 throw "WCleaner processes survived uninstall: $(($processes | Select-Object -ExpandProperty Id) -join ', ')"
             }
-            'registration/payload/menu/marker absent; sentinel retained; no product process running'
+            "registration/payload/menu/marker absent; sentinel plus $hiveArtifacts hive artifact(s) retained; no product process running"
         }
     }
 } catch {
@@ -345,6 +427,40 @@ try {
                 $cleanupNotes.Add('synthetic retention sentinel removed after evidence capture') | Out-Null
             } catch {
                 $cleanupNotes.Add("synthetic retention sentinel cleanup failed: $($_.Exception.Message)") | Out-Null
+            }
+        }
+        if ($hiveBackupCreated -and $hiveBackupId -match '^[0-9a-f]{16}$') {
+            try {
+                $hiveRoot = Join-Path $vaultDir "registry-hive-backups\$hiveBackupId"
+                $hiveManifestPath = Join-Path $hiveRoot 'manifest.json'
+                if (Test-Path $hiveManifestPath -PathType Leaf) {
+                    $hiveManifest = Get-Content -Raw -Path $hiveManifestPath | ConvertFrom-Json
+                    foreach ($artifact in @($hiveManifest.hives)) {
+                        $relative = [string]$artifact.relative_file
+                        if ($relative -notmatch '^hives/[a-z0-9_-]+\.hiv$') {
+                            throw "refusing cleanup of unexpected hive payload path: $relative"
+                        }
+                        $payloadPath = Join-Path $hiveRoot $relative
+                        if (Test-Path $payloadPath -PathType Leaf) {
+                            Remove-Item $payloadPath -Force -ErrorAction Stop
+                        }
+                    }
+                    Remove-Item $hiveManifestPath -Force -ErrorAction Stop
+                }
+                $hivesDir = Join-Path $hiveRoot 'hives'
+                if ((Test-Path $hivesDir -PathType Container) -and -not (Get-ChildItem $hivesDir -Force -ErrorAction SilentlyContinue)) {
+                    Remove-Item $hivesDir -Force -ErrorAction Stop
+                }
+                if ((Test-Path $hiveRoot -PathType Container) -and -not (Get-ChildItem $hiveRoot -Force -ErrorAction SilentlyContinue)) {
+                    Remove-Item $hiveRoot -Force -ErrorAction Stop
+                    $cleanupNotes.Add("real registry-hive backup $hiveBackupId removed after evidence capture") | Out-Null
+                } elseif (Test-Path $hiveRoot) {
+                    $cleanupNotes.Add("real registry-hive backup $hiveBackupId partially retained because unexpected files remain") | Out-Null
+                } else {
+                    $cleanupNotes.Add("real registry-hive backup $hiveBackupId was already absent; no payload cleanup remained") | Out-Null
+                }
+            } catch {
+                $cleanupNotes.Add("real registry-hive backup cleanup failed: $($_.Exception.Message)") | Out-Null
             }
         }
         try {
