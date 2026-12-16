@@ -76,7 +76,7 @@ if ($wixVersion -notmatch '^6\.0\.2(\+|$)') {
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
 try {
-    cargo build --release --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker
+    cargo build --locked --release --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker
     Assert-NativeSuccess 'cargo build'
 
     if (Test-Path "$PSScriptRoot\bin") {

@@ -663,7 +663,7 @@ resource tuning, and mounted/removable media qualification remain open.
 
 ## Installer package build
 
-`installer/build.ps1` builds the x64 MSI from the explicit
+`installer/build.ps1` builds the x64 MSI from the explicit locked-lockfile
 `x86_64-pc-windows-msvc` release target and requires exactly WiX 6.0.2 so
 the open-source-licensed tool version is reproducible and a WiX 7+
 commercial-EULA tool is not used silently. Install that tool version with

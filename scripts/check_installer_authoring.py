@@ -57,7 +57,7 @@ def validate_build_script(text):
         r"if (Test-Path 'C:\dotnet\dotnet.exe')",
         "function Assert-NativeSuccess",
         "if ($LASTEXITCODE -ne 0)",
-        "cargo build --release --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker",
+        "cargo build --locked --release --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker",
         "Assert-NativeSuccess 'cargo build'",
         r'Remove-Item "$PSScriptRoot\bin" -Recurse -Force -ErrorAction Stop',
         r"Copy-Item target\x86_64-pc-windows-msvc\release\wcleaner-cli.exe",
