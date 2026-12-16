@@ -19,7 +19,7 @@
     "crates/zgx-desktop/src/lib.rs": "a81167b558315a948ef590481ade3f9962cad5d3a8f51c8a5cac82882ecf967e",
     "crates/zgx-desktop/src/native_host/dcomp.rs": "58e585ab29e6a0840ef61adeabca4df935875c60577f6f12a7b0afdf07b92fe9",
     "crates/zgx-desktop/src/notify.rs": "91d012215edffd9a7e201c7326a59848cc41825761c397d35e5c56cc02f7b592",
-    "crates/zgx-desktop/src/popup_window/win32.rs": "48fd68d44ff4e10e42915d61e5f49dea57f06dc5f930726a599b74a418dd98fd",
+    "crates/zgx-desktop/src/popup_window/win32.rs": "79b01589abeb7d34cc2aa8d8917af280969949c97d7ccf65a3d2094dfc0ffa09",
     "crates/zgx-desktop/src/system_colors.rs": "4ad9d721b8f98ea2ca0675befc322c3b92ecc9dc4462212f2a15c23f5cf5f5da",
     "crates/zgx-desktop/src/touch.rs": "3c56720742fdd88a9469b841e553f913c560b8987ce378d228ceb89cd6a6e3f6",
     "crates/zgx-desktop/src/window_chrome.rs": "4072ca68dcab1d1a435558a9d5d471772b2f0a65ae0fafdcc672d37adeacc313",

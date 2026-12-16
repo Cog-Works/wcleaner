@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.14`
+Evidence version: `2026-12-16.15`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -411,7 +411,7 @@ was not changed.
   and does not prove toast behavior on Windows 8/8.1; it only converts an
   otherwise fatal missing-runtime path into explicit feature unavailability.
 - An eighth legacy follow-on patch,
-  `docs/zgx-legacy-dcomp-dynamic.patch` (336 lines including context),
+  `docs/zgx-legacy-dcomp-dynamic.patch` (235 lines including context),
   removes the remaining measured Windows-8 `DCompositionCreateDevice`
   startup-import dependency from the experimental product path. Both
   zgx-desktop composition users and the zgx-gpu DXGI presentation owner now
@@ -455,11 +455,40 @@ was not changed.
   the fallback is expensive/irregular even when functionally correct. These
   are still current-host runs of a Win7-target binary, not execution on a
   legacy OS image.
+- The first attempted i686 Win7 build exposed an ordered-patch composition
+  defect: the originally generated dynamic-DirectComposition patch also
+  reverted the independent x86 `window_long_ptr` adaptations because that
+  experiment had been generated from a tree without the x86 patch. The patch
+  artifact has now been corrected to touch only its intended
+  DirectComposition changes. The ordered series reproduces ten
+  `window_long_ptr` uses in `popup_window/win32.rs`, no raw pointer-shaped
+  `SetWindowLongPtrW` call remains there, and the hash manifest validates the
+  corrected final tree. The checker was also hardened to read pristine `HEAD`
+  objects, so local experimental checkout mutation cannot create a false
+  baseline.
+- With that corrected series, the i686 Win7 desktop link succeeded. The
+  77,139,968-byte executable is PE machine `0x14c` and passes the
+  conservative startup-import checker for all three profiles: `win7` exit 0,
+  `win8` exit 0, and `win8.1` exit 0, each with 27 ordinary DLLs/453 imports
+  and 3 delay-load DLLs/7 imports. On the current Server 2022 x64 host it
+  launches under WOW64, remains alive and visible for at least eight
+  seconds, and paints a legible checked-tree fixture. One captured fixture
+  had 83.44% fixture-background pixels and 3.228% dark ink, but its geometry
+  was 993x519 rather than the expected 1120x720. Keyboard/UIA validation is
+  not evidence yet: the first harness run found no exercised UIA tree items
+  or batch checkboxes and observed 0/9 keyboard transitions, while repeated
+  runs hit intermittent `AutomationElement.FromHandle` `Unrecognized error`
+  failures during geometry observation. Manual probes sometimes obtained an
+  initial automation element and then hit the same error. Thus the i686
+  Win7-target binary has strong loader and basic paint evidence, but a
+  current-host UIA/geometry instability boundary remains before even
+  considering actual legacy OS validation.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
-  copies only files touched by the patches into a temporary directory,
-  applies all ten zgx patches in order, and compares the resulting file
+  reads pristine files from the checkout's `HEAD` objects rather than mutable
+  working-tree files, copies only files touched by the patches into a
+  temporary directory, applies all ten zgx patches in order, and compares the resulting file
   set byte-for-byte through SHA-256 entries in
   `docs/zgx-legacy-patch-hashes.json`. `git apply` is run with
   `core.autocrlf=false` so hashes cannot depend on host line-ending policy.

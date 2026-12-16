@@ -2,9 +2,10 @@
 """Validate the experimental zgx legacy-compatibility patch series.
 
 The checker verifies that the ordered patch artifacts apply cleanly to the
-exact pinned zgx checkout Cargo uses and that the patched file contents match
-a committed hash manifest. It copies only files touched by the patches into a
-temporary directory, so it is a fast reproducibility gate rather than a compile
+exact pinned zgx revision Cargo uses and that the patched file contents match
+a committed hash manifest. It reads pristine files from git objects rather
+than the mutable checkout, copies only files touched by the patches into a
+temporary directory, and is a fast reproducibility gate rather than a compile
 or runtime validation.
 """
 
@@ -12,7 +13,6 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -78,6 +78,20 @@ def git_output(args, cwd=None):
         check=False,
     )
     return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+
+
+
+def git_file_bytes(checkout, relative):
+    result = subprocess.run(
+        ["git", "-C", str(checkout), "show", f"HEAD:{relative}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout
 
 
 def validate_checkout(path):
@@ -195,14 +209,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="wcleaner-zgx-patch-check-") as temp:
         temp_root = Path(temp)
         for relative in sorted(files):
-            source = checkout / relative
-            if not source.is_file():
+            content = git_file_bytes(checkout, relative)
+            if content is None:
                 # Earlier patches in the ordered series may create this file;
                 # if none does, git apply fails with the exact missing target.
                 continue
             destination = temp_root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
+            destination.write_bytes(content)
         for patch in patches:
             code, stdout, stderr = git_output(["-c", "core.autocrlf=false", "apply", str(patch)], cwd=temp_root)
             if code != 0:
