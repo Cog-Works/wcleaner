@@ -14,6 +14,49 @@ use std::process::Command;
 use wcleaner_core::RegistryView;
 use wcleaner_windows::{DesktopInstallDiscoveryFixture, DesktopInstallSourceRecord};
 
+fn non_verbatim_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    let bs = char::from(92);
+    let unc_prefix = format!("{bs}{bs}?{bs}UNC{bs}");
+    let verbatim_prefix = format!("{bs}{bs}?{bs}");
+    if let Some(rest) = text.strip_prefix(&unc_prefix) {
+        return PathBuf::from(format!("{bs}{bs}{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(&verbatim_prefix) {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+fn canonical_fixture_path(path: &Path) -> PathBuf {
+    std::fs::create_dir_all(path).unwrap();
+    non_verbatim_path(std::fs::canonicalize(path).unwrap())
+}
+
+fn short_path_name(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let input = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut output = vec![0u16; 32768];
+    // SAFETY: `input` is null-terminated UTF-16 and `output` is writable for
+    // the exact element capacity passed to the synchronous API. Only the
+    // returned in-bounds initialized prefix is read.
+    let length =
+        unsafe { GetShortPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) };
+    if length == 0 || length as usize >= output.len() {
+        None
+    } else {
+        Some(PathBuf::from(std::ffi::OsString::from_wide(
+            &output[..length as usize],
+        )))
+    }
+}
+
 const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
 const OUTER_NAME: &str = "WCleaner Hunter Outer Fixture";
@@ -79,7 +122,13 @@ struct HunterLab {
 
 fn create_lab() -> HunterLab {
     let temp = tempfile::TempDir::new().unwrap();
-    let root = temp.path().join("lab");
+    // GitHub's Windows runners expose %TEMP% through the 8.3 RUNNER~1 alias,
+    // while the shell reads an existing shortcut target back in long form.
+    // Build the inventory lab in the same long spelling the shell will return
+    // so the exact target-evidence assertion remains a direct round-trip;
+    // matcher equivalence for the alias spelling itself is covered separately.
+    let canonical_temp = canonical_fixture_path(temp.path());
+    let root = canonical_temp.join("lab");
     let outer_root = root.join("Programs").join("Outer");
     let inner_root = outer_root.join("Inner");
     let elsewhere_root = root.join("Programs").join("Elsewhere");
@@ -150,6 +199,61 @@ fn resolve_file_matches_single_inventory_root_by_path() {
     );
     assert_eq!(candidate_names(&json), vec![ELSEWHERE_NAME.to_string()]);
     assert_eq!(json["ambiguous_candidates"], 0);
+}
+
+#[test]
+fn resolve_file_short_name_alias_matches_the_same_inventory_root() {
+    let lab = create_lab();
+    let exe = lab.elsewhere_root.join("aliased.exe");
+    write_executable(&exe);
+    // On the hosted Windows runners this reintroduces the real RUNNER~1
+    // spelling deliberately: the lab inventory is long-form, the dropped path
+    // is the 8.3 alias for the same file, and identity must still match.
+    // Where a volume has 8.3 names disabled the API returns the long path, so
+    // the hermetic assertion remains valid rather than environment-dependent.
+    let aliased_exe = short_path_name(&exe).unwrap_or_else(|| exe.clone());
+    let aliased = aliased_exe.display().to_string();
+    let json = cli_json(&resolve_file_args(&aliased, &lab.fixture_path));
+    assert_eq!(json["resolution_state"], "matched");
+    assert_eq!(json["inventory_match"]["display_name"], ELSEWHERE_NAME);
+    assert_eq!(candidate_names(&json), vec![ELSEWHERE_NAME.to_string()]);
+
+    // The original runner failure was the inverse spelling mismatch: the
+    // shell produced a long target while the inventory fixture still carried
+    // the 8.3 root. Rebuild the fixture in that shape and resolve a real
+    // shortcut so both directions of the namespace-equivalence rule stay
+    // covered end to end.
+    let short_elsewhere =
+        short_path_name(&lab.elsewhere_root).unwrap_or_else(|| lab.elsewhere_root.clone());
+    let short_location = short_elsewhere.display().to_string();
+    let document = DesktopInstallDiscoveryFixture::new(vec![uninstall_record(
+        "HunterElsewhereFixture",
+        ELSEWHERE_NAME,
+        &short_location,
+    )]);
+    std::fs::write(
+        &lab.fixture_path,
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let inverse_link = lab.root.join("inverse-alias.lnk");
+    wcleaner_windows::create_shortcut_link(
+        &inverse_link.display().to_string(),
+        &exe.display().to_string(),
+        "",
+    )
+    .unwrap();
+    let json = cli_json(&[
+        "hunter",
+        "resolve-shortcut",
+        "--path",
+        &inverse_link.display().to_string(),
+        "--inventory-fixture",
+        lab.fixture_path.to_str().unwrap(),
+    ]);
+    assert_eq!(json["resolution_state"], "matched");
+    assert_eq!(json["inventory_match"]["display_name"], ELSEWHERE_NAME);
+    assert_eq!(candidate_names(&json), vec![ELSEWHERE_NAME.to_string()]);
 }
 
 #[test]

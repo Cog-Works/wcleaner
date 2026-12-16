@@ -3,7 +3,7 @@
 Implemented:
 
 - Read-only visible-window enumeration with window title, HWND, process ID, and full executable path.
-- Conservative matching from executable path into inventory install locations, with longest-location ordering, case-insensitive normalization, sibling-prefix protection, duplicate suppression, and ambiguity reporting.
+- Conservative matching from executable path into inventory install locations, with longest-location ordering, case-insensitive normalization, verbatim-prefix and 8.3 short-name equivalence without following links, sibling-prefix protection, duplicate suppression, and ambiguity reporting.
 - CLI JSON preview through `wcleaner-cli hunter windows`.
 - Read-only process detail lookup through `wcleaner-cli hunter process-details --pid <pid>`, including executable path, command line, parent PID, creation time, working-set bytes, native creation identity, and best-effort owner. Process IDs are numeric-only input to a fixed PowerShell/CIM query; absent IDs exit as target-invalid before any mutation path.
 - Explicit confirmed process close through `wcleaner-cli hunter close --pid <pid> --approve`. The CLI requires a live visible-window match, compares native and WMI executable identity, blocks critical Windows process names, binds approval to PID + executable path + native creation FILETIME, and executes only through the typed elevated operation. The worker revalidates identity using the same process handle immediately before `TerminateProcess`; PID reuse or path/creation changes fail closed. Process close is irreversible and creates no recoverable backup.

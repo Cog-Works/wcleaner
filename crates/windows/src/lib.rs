@@ -2592,6 +2592,59 @@ fn normalized_location(path: &str) -> String {
     wcleaner_core::normalize_path(path)
 }
 
+fn normalized_hunter_namespace(path: &str) -> String {
+    let normalized = normalized_location(path);
+    if let Some(rest) = normalized.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        normalized
+    }
+}
+
+/// Normalize the spelling of a filesystem path for hunter identity matching.
+/// Windows can spell one namespace object through an 8.3 short alias (for
+/// example `%TEMP%` commonly contains `RUNNER~1`) while shell APIs return the
+/// long form. `GetLongPathNameW` expands those aliases without following
+/// symlinks or junctions, unlike full canonicalization; missing trailing
+/// components are re-appended unchanged so broken shortcuts still resolve by
+/// their lexical install-root ownership. Verbatim prefixes are namespace
+/// syntax, not distinct filesystem identity.
+fn hunter_filesystem_path_identity(path: &str) -> String {
+    let lexical = normalized_hunter_namespace(path);
+    let source = std::path::Path::new(path);
+    if !source.is_absolute() {
+        return lexical;
+    }
+
+    let mut missing_components = Vec::new();
+    let mut cursor = source.to_path_buf();
+    loop {
+        if let Some(mut long) = long_path_name(&cursor) {
+            for component in missing_components.iter().rev() {
+                long.push(component);
+            }
+            return normalized_hunter_namespace(&long.to_string_lossy());
+        }
+        let Some(component) = cursor.file_name().map(|name| name.to_os_string()) else {
+            return lexical;
+        };
+        missing_components.push(component);
+        if !cursor.pop() {
+            return lexical;
+        }
+    }
+}
+
+fn hunter_path_is_same_or_child(path: &str, root: &str) -> bool {
+    !root.is_empty()
+        && (path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('\\')))
+}
+
 /// Match a filesystem path against inventory install locations with
 /// conservative longest-location ordering. A location must either equal the
 /// target or contain it across a path-separator boundary; string-prefix
@@ -2602,30 +2655,26 @@ pub fn inventory_entries_matching_path<'a>(
     entries: &'a [InstallEntry],
     target_path: &str,
 ) -> Vec<&'a InstallEntry> {
-    let target_path = normalized_location(target_path);
+    let target_path = hunter_filesystem_path_identity(target_path);
     let mut matches = entries
         .iter()
-        .filter(|entry| {
-            entry.install_location.as_deref().is_some_and(|location| {
-                let root = normalized_location(location);
-                target_path == root
-                    || target_path
-                        .strip_prefix(&root)
-                        .is_some_and(|rest| rest.starts_with('\\'))
-            })
+        .filter_map(|entry| {
+            let location = entry.install_location.as_deref()?;
+            let root = hunter_filesystem_path_identity(location);
+            hunter_path_is_same_or_child(&target_path, &root).then_some((entry, root.len()))
         })
         .collect::<Vec<_>>();
     matches.sort_by(|left, right| {
         right
-            .install_location
-            .as_deref()
-            .unwrap_or("")
-            .len()
-            .cmp(&left.install_location.as_deref().unwrap_or("").len())
-            .then_with(|| left.stable_id.cmp(&right.stable_id))
+            .1
+            .cmp(&left.1)
+            .then_with(|| left.0.stable_id.cmp(&right.0.stable_id))
     });
-    matches.dedup_by(|left, right| left.stable_id == right.stable_id);
+    matches.dedup_by(|left, right| left.0.stable_id == right.0.stable_id);
     matches
+        .into_iter()
+        .map(|(entry, _root_len)| entry)
+        .collect()
 }
 
 fn hunter_matches_for_path(
