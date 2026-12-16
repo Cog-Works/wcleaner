@@ -263,6 +263,7 @@ $settingsHash = ''
 $settingsCreated = $false
 $hiveBackupId = ''
 $hiveBackupManifestHash = ''
+$hiveBackupArtifactCount = 0
 $hiveBackupCreated = $false
 $olderHash = ''
 $newerHash = ''
@@ -389,6 +390,7 @@ try {
             $manifestPath = Join-Path $root 'manifest.json'
             $script:hiveBackupManifestHash = File-Hash $manifestPath
             $artifactCount = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $script:hiveBackupId -ExpectedManifestHash $script:hiveBackupManifestHash
+            $script:hiveBackupArtifactCount = [int]$artifactCount
             $script:hiveBackupCreated = $true
             "backup_id=$script:hiveBackupId; artifacts=$artifactCount; manifest_sha256=$script:hiveBackupManifestHash"
         }
@@ -566,7 +568,7 @@ try {
     }
 
     $report = [ordered]@{
-        schema = 1
+        schema = 2
         generated_utc = (Get-Date).ToUniversalTime().ToString('o')
         duration_ms = [int64]((Get-Date) - $start).TotalMilliseconds
         os = [System.Environment]::OSVersion.VersionString
@@ -578,6 +580,10 @@ try {
         install_dir = $installDir
         sentinel_path = $sentinelPath
         sentinel_sha256 = $sentinelHash
+        settings_sha256 = $settingsHash
+        hive_backup_id = $hiveBackupId
+        hive_backup_manifest_sha256 = $hiveBackupManifestHash
+        hive_backup_artifact_count = $hiveBackupArtifactCount
         steps = $steps.ToArray()
         failures = $failures.ToArray()
         cleanup = $cleanupNotes.ToArray()

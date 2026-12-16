@@ -25,7 +25,7 @@ repair, and uninstall by exact content or manifest/payload hash, verifies the
 Start Menu shortcut target and working directory while installed, records MSI
 logs under the report directory, attempts cleanup uninstall after failures,
 removes only the exact synthetic artifacts it created after evidence capture,
-and writes a schema-one JSON report. Report paths inside install, machine-data,
+and writes a schema-two JSON report. Report paths inside install, machine-data,
 or user-settings directories are rejected before any report directory is
 created. `-PlanOnly` validates inputs and writes the planned evidence shape without
 install, repair, uninstall, registry, or product-data mutation.

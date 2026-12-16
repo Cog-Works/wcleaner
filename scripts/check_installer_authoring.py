@@ -148,6 +148,10 @@ def validate_lifecycle_harness(text):
         "backup create-hives --operation-id installer-lifecycle-retention --hive HKCU",
         "registry-hive backup payload hash mismatch",
         "real registry-hive backup cleanup failed",
+        "settings_sha256 = $settingsHash",
+        "hive_backup_id = $hiveBackupId",
+        "hive_backup_manifest_sha256 = $hiveBackupManifestHash",
+        "hive_backup_artifact_count = $hiveBackupArtifactCount",
         "install older MSI",
         "upgrade to newer MSI",
         "repair newer installation",
@@ -155,7 +159,7 @@ def validate_lifecycle_harness(text):
         "backup-retention sentinel hash changed during uninstall",
         "WCleaner processes survived uninstall",
         "cleanup uninstall succeeded",
-        "schema = 1",
+        "schema = 2",
         "System.Text.UTF8Encoding($false)",
     ]
     for fragment in required_fragments:

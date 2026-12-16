@@ -37,6 +37,10 @@ pub struct InstallerLifecycle {
     pub install_dir: String,
     pub sentinel_path: String,
     pub sentinel_sha256: String,
+    pub settings_sha256: String,
+    pub hive_backup_id: String,
+    pub hive_backup_manifest_sha256: String,
+    pub hive_backup_artifact_count: u64,
     pub steps: Vec<InstallerLifecycleStep>,
     pub failures: Vec<String>,
     pub cleanup: Vec<String>,
@@ -112,8 +116,8 @@ fn validate_msi(label: &str, msi: &InstallerLifecycleMsi) -> Result<(), String> 
 
 impl InstallerLifecycle {
     pub(super) fn validate(&self, record: &EvidenceRecord) -> Result<(), String> {
-        if self.schema != 1 {
-            return Err("WC-73 lifecycle evidence must use schema 1".into());
+        if self.schema != 2 {
+            return Err("WC-73 lifecycle evidence must use schema 2".into());
         }
         if blank(&self.generated_utc)
             || self.duration_ms == 0
@@ -143,8 +147,20 @@ impl InstallerLifecycle {
                     .into(),
             );
         }
-        if !hex_len(&self.sentinel_sha256, 64) {
-            return Err("WC-73 retention evidence requires a SHA-256 sentinel hash".into());
+        if !hex_len(&self.sentinel_sha256, 64)
+            || !hex_len(&self.settings_sha256, 64)
+            || !hex_len(&self.hive_backup_manifest_sha256, 64)
+        {
+            return Err(
+                "WC-73 retention evidence requires SHA-256 sentinel, settings, and hive manifest hashes"
+                    .into(),
+            );
+        }
+        if !hex_len(&self.hive_backup_id, 16) || self.hive_backup_artifact_count == 0 {
+            return Err(
+                "WC-73 retention evidence requires a 16-hex hive backup ID and positive artifact count"
+                    .into(),
+            );
         }
         validate_msi("older", &self.older_msi)?;
         validate_msi("newer", &self.newer_msi)?;
@@ -207,18 +223,19 @@ impl InstallerLifecycle {
         .unwrap();
         writeln!(
             output,
-            "| Older MSI | Newer MSI | Duration (ms) | Required steps | Retention sentinel |"
+            "| Older MSI | Newer MSI | Duration (ms) | Required steps | Retention sentinel | Settings | Hive backup |"
         )
         .unwrap();
-        writeln!(output, "| --- | --- | ---: | ---: | --- |").unwrap();
+        writeln!(output, "| --- | --- | ---: | ---: | --- | --- | --- |").unwrap();
         writeln!(
             output,
-            "| {} | {} | {} | {}/{} | SHA-256 recorded |",
+            "| {} | {} | {} | {}/{} | SHA-256 recorded | SHA-256 recorded | {} artifact(s), manifest SHA-256 recorded |",
             markdown_escape(&self.older_msi.version),
             markdown_escape(&self.newer_msi.version),
             self.duration_ms,
             REQUIRED_STEPS.len(),
             REQUIRED_STEPS.len(),
+            self.hive_backup_artifact_count,
         )
         .unwrap();
     }
@@ -248,7 +265,7 @@ mod tests {
 
     fn lifecycle() -> InstallerLifecycle {
         InstallerLifecycle {
-            schema: 1,
+            schema: 2,
             generated_utc: "2026-12-16T00:00:00.0000000Z".into(),
             duration_ms: 1,
             os: "Microsoft Windows NT 10.0.20348.0".into(),
@@ -260,6 +277,10 @@ mod tests {
             install_dir: r"C:\Program Files\WCleaner".into(),
             sentinel_path: r"C:\ProgramData\WCleaner\BackupVault\sentinel".into(),
             sentinel_sha256: "c".repeat(64),
+            settings_sha256: "d".repeat(64),
+            hive_backup_id: "0123456789abcdef".into(),
+            hive_backup_manifest_sha256: "e".repeat(64),
+            hive_backup_artifact_count: 1,
             steps: REQUIRED_STEPS
                 .iter()
                 .map(|name| InstallerLifecycleStep {
