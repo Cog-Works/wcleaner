@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.26`
+Evidence version: `2026-12-16.27`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -20,6 +20,34 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with two small upstream zgx patches; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
 | Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop passes current-host checked-tree evidence. Import analysis showed that CLI/worker loader compatibility is much easier than desktop compatibility. After the experimental zgx DPI, DXGI, pointer, WinRT, and dynamic-DirectComposition patch series plus static CRT/WinRT delay-load linker flags, the exact Win7-target desktop prototype now passes the conservative known-startup-import checker for Windows 7, Windows 8, and Windows 8.1: zero measured blockers, 27 ordinary DLLs/455 imports, and 3 delay-load DLLs/7 imports. This is loader evidence only, not actual legacy launch/runtime evidence. Experimental raster/Auto-fallback and Direct3D 11 direct-HWND bitblt prototypes now have current-host painted-pixel/UIA evidence on x64 and i686, but the committed zgx dependency pin is unchanged and real Windows 7 graphics remain unvalidated. |
 | Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT Win7-target desktop prototype now passes the conservative known-import checker for all three legacy profiles after the experimental zgx patch series; CLI/worker also pass the conservative startup-import checker. This is not launch evidence. Forced current-host evidence exercises the DPI, factory/interface, chain-1, and missing-DirectComposition branches, but none of it proves actual legacy COM behavior, throttling, occlusion behavior, signing, installer behavior, or OS SKU coverage. Current-host prototypes now exercise direct-HWND swap-chain creation, basic resize, raster presentation, 10k rows, and UIA, without proving them on real legacy systems. Resettable VM lab evidence remains absent. |
+
+
+## Legacy target decision matrix
+
+This matrix is the current WC-03 planning decision from the evidence below. It
+is not a compatibility claim. “Experimental candidate” means the measured
+architecture is plausible enough to justify resettable VM validation, not that
+the target should appear in release support notes.
+
+| Target / hardware shape | Toolchain and adapter implication | Current position |
+| --- | --- | --- |
+| Windows 10/11 x64, ordinary Direct3D 12-capable driver | Stable pinned Rust, pinned zgx, default GPU/DirectComposition path. | Primary supported-track candidate; still needs client VM/matrix validation rather than only Server 2022 evidence. |
+| Windows 10/11 x64 with only a software/basic adapter | Default GPU can still present through Microsoft Basic Render Driver; Auto/raster needs the window-surface patch before raster pixels are reliable. | Supported-track candidate, but the Auto/raster integration decision remains open. |
+| Windows 8.1 x64, Direct3D 11 driver | Nightly custom-std prototype plus zgx patch series; D3D11 composition path with chain-1/plain-present fallback. | Experimental candidate only. Known-import blockers are zero in the prototype, but actual OS/COM/graphics validation is absent. |
+| Windows 8 x64, Direct3D 11 driver | Same as 8.1, additionally constrained to no `IDXGISwapChain2` waitable/dirty-rect optimization. | Experimental candidate only; validation cost is high and current evidence is forced-current-host behavior rather than real COM behavior. |
+| Windows 7 SP1 + Platform Update x64, Direct3D 11 driver | Nightly custom-std prototype, static CRT/delay-load flags, zgx patch series, D3D11 direct-HWND `SEQUENTIAL` bitblt adapter. Raster is the fallback for opaque 1x windows. | Experimental candidate only. This is the first plausible GPU architecture for updated Windows 7, but real driver/OS behavior is unproven. |
+| Windows 7 SP1 + Platform Update, no usable Direct3D 11 driver | Same toolchain plus raster/GDI fallback; Vulkan only if the vendor supplies a Windows-7-compatible driver/ICD. | Experimental raster fallback only. Vulkan is not a universal adapter and must not be the baseline plan. |
+| Unupdated Windows 7 / Windows 7 without Platform Update | DXGI 1.2 and `CreateSwapChainForHwnd` are absent; requires either a separate DXGI 1.1 design or raster-only operation. | Treat as unsupported for the MVP unless requirements explicitly expand scope. Do not spend the direct-HWND adapter effort here yet. |
+| Windows 7/8/8.1 x86 OS | All x64 work plus upstream-quality zgx pointer-width patches and the windows-rs `UiaRect` unaligned COM repair. WOW64 evidence passes, but no real 32-bit OS runtime evidence exists. | High-effort experimental candidate, not supported. Upstream integration and real 32-bit OS validation are mandatory before consideration. |
+| Windows Server legacy SKUs | API support depends on the corresponding client generation and installed graphics/display stack; Server Core/headless shapes differ materially. | Unsupported until a resettable per-SKU VM matrix exists. Do not infer Server support from Server 2022 host evidence. |
+
+Effort consequence: the next legacy investment is not more speculative API
+analysis. It is (1) deciding whether to fork/upstream/vendor the zgx and
+windows-rs repairs, (2) deciding whether a nightly custom-std toolchain is
+acceptable for production legacy builds, and (3) provisioning resettable
+Windows 7/8/8.1 x64/x86 client VMs with real vendor-driver and raster cases.
+Without those decisions and VMs, every legacy row remains experimental and
+unsupported regardless of how much current-host prototype evidence accumulates.
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
