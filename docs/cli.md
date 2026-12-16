@@ -127,6 +127,7 @@ Design decisions:
 - Registration refuses to overwrite foreign keys not owned by WCleaner (exit 4); unregistration likewise refuses foreign keys, so third-party verbs can never be deleted or replaced.
 - WCleaner-owned verb keys are also shape-checked before mutation. Only the exact registered shape — `MUIVerb`/`Icon` plus one `command` subkey with only a default command value — may be updated or removed. Unexpected foreign values or subkeys inside the WCleaner verb cause registration/removal to refuse rather than recursively deleting or overwriting foreign shell data.
 - Both mutations verify post-state and are idempotent for WCleaner-owned keys (path updates re-write cleanly).
+- A direct full MSI uninstall invokes the installed CLI as `shell-integration unregister --approve` in the uninstalling user's context before payload files are removed. Major-upgrade removal is explicitly excluded so opt-in verbs survive a successful upgrade and continue to match the same installation path. The action is non-vital so a foreign-shape refusal cannot roll back product removal; the lifecycle harness treats surviving verbs as evidence failure. This covers only the uninstalling user's HKCU hive. Opt-in registrations in other user profiles remain a documented multi-profile gap, not silently claimed away.
 
 Live evidence (Windows Server 2022 x64, before the exact-shape hardening): status reported absent before; `register` without `--approve` exited 3; `register --approve` wrote both forced-scan class verbs with post-write verification; reg.exe independently confirmed `MUIVerb`="Analyze with WCleaner" and the exact command line including the `%1` placeholder; invoking the registered command pattern against a fixture directory resolved `target_kind: exact-path` as a read-only scan; a planted foreign key (pointing at notepad) caused both register and unregister to refuse with exit 4 while the foreign key survived untouched; `unregister --approve` removed both verb keys verified absent afterwards — exact reversal with no residue. The newer monitored-installer exefile verb uses the same registration implementation and is unit-tested for exact target classes and quoted command construction, but its registry write/removal has not yet been reverified on a resettable VM.
 
@@ -717,8 +718,10 @@ MSI/WiX outputs are removed before compilation so stale artifacts cannot pass
 validation, and a failed production MSI signing attempt removes the unsigned
 MSI rather than leaving it as a misleading output. The built MSI is then
 inspected read-only for product version, stable UpgradeCode,
-the deferred SYSTEM `update complete` custom action, and exactly the three
-expected non-empty payload file rows before the MSI itself is signed.
+the deferred SYSTEM `update complete` custom action, the deferred user-context
+`shell-integration unregister --approve` removal action, correct uninstall-only
+sequencing before payload file removal, and exactly the three expected
+non-empty payload file rows before the MSI itself is signed.
 Payload executables are validated as x64 PE images before packaging, and the
 pinned certificate is rejected when it lacks a private key or is outside its
 validity period. The generated `installer\bin` staging directory is recreated
@@ -739,8 +742,11 @@ repair, removal, registration, backup-retention, and orphan-process evidence.
 It requires `-ConfirmDisposableVM`, refuses non-pristine existing
 installations, validates settings plus a product-generated registry-hive
 backup by exact content and manifest/payload hashes across the lifecycle,
-verifies Start Menu shortcut shell registration while installed, and is
-intentionally not run in CI.
+round-trips non-default settings through the installed CLI after install,
+upgrade, and repair, registers the real current-user Explorer verbs and
+requires them to remain correct across upgrade/repair and be absent after
+direct uninstall, verifies Start Menu shortcut shell registration while
+installed, and is intentionally not run in CI.
 
 ## Update trust chain
 

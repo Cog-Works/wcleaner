@@ -181,6 +181,7 @@ fn installer_lifecycle() -> Value {
         "create valid synthetic settings",
         "install older MSI",
         "verify older installation",
+        "register shell integration",
         "create real registry-hive backup",
         "upgrade to newer MSI",
         "verify upgraded installation and retention",
@@ -200,7 +201,7 @@ fn installer_lifecycle() -> Value {
         "signer_subject": "CN=WCleaner Test Certificate",
     });
     json!({
-        "schema": 2,
+        "schema": 3,
         "generated_utc": "2026-12-16T00:00:00.0000000Z",
         "duration_ms": 120000,
         "os": "Microsoft Windows NT 6.1.7601.0",
@@ -223,6 +224,18 @@ fn installer_lifecycle() -> Value {
         "sentinel_path": r"C:\ProgramData\WCleaner\BackupVault\sentinel.txt",
         "sentinel_sha256": "c".repeat(64),
         "settings_sha256": "d".repeat(64),
+        "settings_roundtrip_after_install": true,
+        "settings_roundtrip_after_upgrade": true,
+        "settings_roundtrip_after_repair": true,
+        "shell_integration_key_paths": [
+            r"HKCU\Software\Classes\*\shell\WCleaner.ForcedScan",
+            r"HKCU\Software\Classes\Directory\shell\WCleaner.ForcedScan",
+            r"HKCU\Software\Classes\exefile\shell\WCleaner.MonitorInstaller",
+        ],
+        "shell_integration_registration_verified": true,
+        "shell_integration_upgrade_preserved": true,
+        "shell_integration_repair_preserved": true,
+        "shell_integration_absent_after_uninstall": true,
         "hive_backup_id": "0123456789abcdef",
         "hive_backup_manifest_sha256": "e".repeat(64),
         "hive_backup_artifact_count": 1,
@@ -1056,7 +1069,7 @@ fn evaluate_accepts_complete_installer_lifecycle_evidence() {
     );
     let markdown = std::fs::read_to_string(markdown).expect("read markdown");
     assert!(markdown.contains("Installer lifecycle comparison"));
-    assert!(markdown.contains("| 0.2.0 | 0.2.1 | 120000 | 13/13 | SHA-256 recorded | SHA-256 recorded | 1 artifact(s), manifest SHA-256 recorded |"));
+    assert!(markdown.contains("| 0.2.0 | 0.2.1 | 120000 | 14/14 | SHA-256 recorded | 3 round-trips, SHA-256 recorded | 1 artifact(s), manifest SHA-256 recorded | 3 verbs registered, preserved, absent after uninstall |"));
 }
 
 #[test]
@@ -1087,10 +1100,14 @@ fn installer_pass_requires_typed_signed_lifecycle_evidence() {
 #[test]
 fn installer_lifecycle_rejects_missing_or_failed_execution_steps() {
     let mut record = installer_record();
-    record["installer_lifecycle"]["steps"]
+    let steps = record["installer_lifecycle"]["steps"]
         .as_array_mut()
-        .expect("steps array")
-        .remove(11);
+        .expect("steps array");
+    let uninstall_index = steps
+        .iter()
+        .position(|step| step["name"] == "uninstall newer MSI")
+        .expect("uninstall step fixture");
+    steps.remove(uninstall_index);
     reject_bad_installer_evidence(record, "`uninstall newer MSI` is missing or out of order");
 
     let mut record = installer_record();
@@ -1119,8 +1136,8 @@ fn installer_lifecycle_rejects_missing_or_failed_execution_steps() {
 #[test]
 fn installer_lifecycle_requires_structured_retention_evidence() {
     let mut record = installer_record();
-    record["installer_lifecycle"]["schema"] = json!(1);
-    reject_bad_installer_evidence(record, "must use schema 2");
+    record["installer_lifecycle"]["schema"] = json!(2);
+    reject_bad_installer_evidence(record, "must use schema 3");
 
     let mut record = installer_record();
     record["installer_lifecycle"]["settings_sha256"] = json!("not-a-sha256");
@@ -1137,6 +1154,33 @@ fn installer_lifecycle_requires_structured_retention_evidence() {
     let mut record = installer_record();
     record["installer_lifecycle"]["hive_backup_artifact_count"] = json!(0);
     reject_bad_installer_evidence(record, "positive artifact count");
+}
+
+#[test]
+fn installer_lifecycle_requires_settings_roundtrip_and_shell_self_removal() {
+    let mut record = installer_record();
+    record["installer_lifecycle"]["settings_roundtrip_after_upgrade"] = json!(false);
+    reject_bad_installer_evidence(record, "settings evidence must round-trip");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["shell_integration_key_paths"]
+        .as_array_mut()
+        .expect("shell key path array")
+        .pop();
+    reject_bad_installer_evidence(record, "exactly the three registered HKCU verb keys");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["shell_integration_key_paths"][1] =
+        json!(r"HKCU\Software\Classes\*\shell\OtherVerb");
+    reject_bad_installer_evidence(record, "exactly the three registered HKCU verb keys");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["shell_integration_registration_verified"] = json!(false);
+    reject_bad_installer_evidence(record, "verify registration, upgrade/repair preservation");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["shell_integration_absent_after_uninstall"] = json!(false);
+    reject_bad_installer_evidence(record, "absence after uninstall");
 }
 
 #[test]

@@ -195,6 +195,203 @@ function Assert-RealHiveBackupRetention {
     return $artifacts.Count
 }
 
+function Invoke-CliJson {
+    param(
+        [Parameter(Mandatory=$true)][string]$CliPath,
+        [Parameter(Mandatory=$true)][string]$ArgumentList,
+        [Parameter(Mandatory=$true)][string]$LogPrefix,
+        [Parameter(Mandatory=$true)][string]$LogDir
+    )
+    $stdoutPath = Join-Path $LogDir "$LogPrefix.stdout.log"
+    $stderrPath = Join-Path $LogDir "$LogPrefix.stderr.log"
+    $process = Start-Process -FilePath $CliPath `
+        -ArgumentList $ArgumentList -Wait -PassThru -NoNewWindow `
+        -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+    $stdout = ''
+    if (Test-Path $stdoutPath) {
+        $stdoutContent = Get-Content -Raw -Path $stdoutPath
+        if ($null -ne $stdoutContent) { $stdout = $stdoutContent.Trim() }
+    }
+    if ($process.ExitCode -ne 0) {
+        $stderr = ''
+        if (Test-Path $stderrPath) {
+            $stderrContent = Get-Content -Raw -Path $stderrPath
+            if ($null -ne $stderrContent) { $stderr = $stderrContent.Trim() }
+        }
+        throw "wcleaner-cli $ArgumentList failed with exit code $($process.ExitCode): $stderr $stdout"
+    }
+    if (-not $stdout) {
+        throw "wcleaner-cli $ArgumentList produced no JSON output"
+    }
+    try {
+        return ($stdout | ConvertFrom-Json)
+    } catch {
+        throw "wcleaner-cli $ArgumentList produced malformed JSON: $($_.Exception.Message)"
+    }
+}
+
+function Get-ShellVerbRegistryPaths {
+    return @(
+        'HKCU:\Software\Classes\*\shell\WCleaner.ForcedScan',
+        'HKCU:\Software\Classes\Directory\shell\WCleaner.ForcedScan',
+        'HKCU:\Software\Classes\exefile\shell\WCleaner.MonitorInstaller'
+    )
+}
+
+function Test-AnyWCleanerShellVerb {
+    foreach ($keyPath in Get-ShellVerbRegistryPaths) {
+        if (Test-Path -LiteralPath $keyPath) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Assert-ShellIntegrationAbsent {
+    foreach ($keyPath in Get-ShellVerbRegistryPaths) {
+        if (Test-Path -LiteralPath $keyPath) {
+            throw "WCleaner shell verb survived uninstall: $keyPath"
+        }
+    }
+    return $true
+}
+
+function Assert-ShellVerbRegistryShape {
+    param(
+        [Parameter(Mandatory=$true)][string]$KeyPath,
+        [Parameter(Mandatory=$true)][string]$CliPath
+    )
+    if (-not $KeyPath.StartsWith('HKCU:\')) {
+        throw "internal shell-validation path error: $KeyPath"
+    }
+    $relative = $KeyPath.Substring('HKCU:\'.Length)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($relative, $false)
+    if ($null -eq $key) {
+        throw "shell verb registry key is missing: $KeyPath"
+    }
+    $commandKey = $null
+    try {
+        $valueNames = @($key.GetValueNames())
+        if ($valueNames.Count -ne 2 -or
+            $valueNames -notcontains 'MUIVerb' -or
+            $valueNames -notcontains 'Icon') {
+            throw "shell verb key does not contain exactly MUIVerb and Icon values: $KeyPath"
+        }
+        $subKeyNames = @($key.GetSubKeyNames())
+        if ($subKeyNames.Count -ne 1 -or $subKeyNames[0] -ine 'command') {
+            throw "shell verb key does not contain exactly one command subkey: $KeyPath"
+        }
+        $commandKey = $key.OpenSubKey($subKeyNames[0], $false)
+        if ($null -eq $commandKey) {
+            throw "shell verb command subkey is missing: $KeyPath"
+        }
+        if (@($commandKey.GetSubKeyNames()).Count -ne 0) {
+            throw "shell verb command subkey contains unexpected nested keys: $KeyPath"
+        }
+        $commandValueNames = @($commandKey.GetValueNames())
+        if ($commandValueNames.Count -ne 1 -or $commandValueNames[0] -ne '') {
+            throw "shell verb command subkey does not contain exactly one default command value: $KeyPath"
+        }
+
+        $isForcedScan = $KeyPath.EndsWith('WCleaner.ForcedScan')
+        $isMonitorInstaller = $KeyPath.EndsWith('WCleaner.MonitorInstaller')
+        if ($isForcedScan) {
+            $expectedVerb = 'Analyze with WCleaner'
+            $expectedCommand = '"' + $CliPath + '" uninstall forced-scan --path "%1"'
+        } elseif ($isMonitorInstaller) {
+            $expectedVerb = 'Monitor installation with WCleaner'
+            $expectedCommand = '"' + $CliPath + '" trace monitor-installer --installer "%1"'
+        } else {
+            throw "internal shell-validation verb error: $KeyPath"
+        }
+        $expectedIcon = '"' + $CliPath + '",0'
+        $actualVerb = [string]$key.GetValue('MUIVerb', '')
+        $actualIcon = [string]$key.GetValue('Icon', '')
+        $commandObject = $commandKey.GetValue('', $null)
+        if ($null -eq $commandObject) {
+            throw "shell verb default command value is missing: $KeyPath"
+        }
+        $actualCommand = [string]$commandObject
+        if ($actualVerb -ine $expectedVerb) {
+            throw "shell verb MUIVerb is '$actualVerb', expected '$expectedVerb': $KeyPath"
+        }
+        if ($actualIcon -ine $expectedIcon) {
+            throw "shell verb Icon is '$actualIcon', expected '$expectedIcon': $KeyPath"
+        }
+        if ($actualCommand -ine $expectedCommand) {
+            throw "shell verb command is '$actualCommand', expected '$expectedCommand': $KeyPath"
+        }
+    } finally {
+        if ($null -ne $commandKey) {
+            $commandKey.Close()
+        }
+        $key.Close()
+    }
+    return $true
+}
+
+function Assert-ShellIntegrationPresent {
+    param(
+        [Parameter(Mandatory=$true)][string]$CliPath,
+        [Parameter(Mandatory=$true)][string]$LogPrefix,
+        [Parameter(Mandatory=$true)][string]$LogDir
+    )
+    $status = Invoke-CliJson -CliPath $CliPath -ArgumentList 'shell-integration status' -LogPrefix $LogPrefix -LogDir $LogDir
+    $verbs = @($status.verbs)
+    if ($verbs.Count -ne 3) {
+        throw "shell-integration status returned $($verbs.Count) verbs, expected 3"
+    }
+    $expected = @(
+        'HKCU\Software\Classes\*\shell\WCleaner.ForcedScan',
+        'HKCU\Software\Classes\Directory\shell\WCleaner.ForcedScan',
+        'HKCU\Software\Classes\exefile\shell\WCleaner.MonitorInstaller'
+    )
+    $actual = @($verbs | Select-Object -ExpandProperty verb_key_path)
+    foreach ($keyPath in $expected) {
+        if ($actual -notcontains $keyPath) {
+            throw "shell-integration status is missing expected verb $keyPath"
+        }
+    }
+    foreach ($verb in $verbs) {
+        if (-not $verb.present -or -not $verb.owned_by_wcleaner -or -not $verb.matches_current_exe) {
+            throw "shell verb is not present, WCleaner-owned, and matched to the installed CLI: $($verb.verb_key_path)"
+        }
+    }
+    foreach ($keyPath in Get-ShellVerbRegistryPaths) {
+        Assert-ShellVerbRegistryShape -KeyPath $keyPath -CliPath $CliPath | Out-Null
+    }
+    return $verbs.Count
+}
+
+function Assert-SettingsRoundTrip {
+    param(
+        [Parameter(Mandatory=$true)][string]$SettingsPath,
+        [Parameter(Mandatory=$true)][string]$ExpectedHash,
+        [Parameter(Mandatory=$true)][string]$CliPath,
+        [Parameter(Mandatory=$true)][string]$LogPrefix,
+        [Parameter(Mandatory=$true)][string]$LogDir
+    )
+    if (-not (Test-Path -LiteralPath $SettingsPath -PathType Leaf)) {
+        throw "settings round-trip fixture is missing: $SettingsPath"
+    }
+    if ((File-Hash $SettingsPath) -ne $ExpectedHash) {
+        throw "settings round-trip fixture hash changed: $SettingsPath"
+    }
+    $settings = Invoke-CliJson -CliPath $CliPath -ArgumentList 'settings show' -LogPrefix $LogPrefix -LogDir $LogDir
+    $hidden = @($settings.hidden_modules)
+    if ($settings.schema_version -ne 1 -or
+        $settings.theme -ne 'dark' -or
+        [double]($settings.font_scale) -ne 1.25 -or
+        $settings.language -ne 'en' -or
+        $settings.start_module -ne 'junk-files' -or
+        $settings.picker_compact -ne $true -or
+        $hidden.Count -ne 1 -or
+        $hidden[0] -ne 'windows-tools') {
+        throw 'settings round-trip fixture did not round-trip through the installed CLI settings reader'
+    }
+    return $true
+}
+
 if (-not $PlanOnly -and -not $ConfirmDisposableVM) {
     throw 'real MSI lifecycle validation requires -ConfirmDisposableVM inside a disposable Windows VM; use -PlanOnly for a read-only plan'
 }
@@ -202,7 +399,7 @@ if (-not [Environment]::Is64BitOperatingSystem) {
     throw 'the current WCleaner MSI lifecycle harness requires a 64-bit Windows installation'
 }
 if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-    throw 'LOCALAPPDATA is required for settings-retention validation'
+    throw 'LOCALAPPDATA is required for settings and shell-integration lifecycle validation'
 }
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $PlanOnly -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -261,6 +458,14 @@ $sentinelHash = ''
 $sentinelCreated = $false
 $settingsHash = ''
 $settingsCreated = $false
+$settingsRoundtripAfterInstall = $false
+$settingsRoundtripAfterUpgrade = $false
+$settingsRoundtripAfterRepair = $false
+$shellIntegrationRegistered = $false
+$shellIntegrationRegistrationVerified = $false
+$shellIntegrationUpgradePreserved = $false
+$shellIntegrationRepairPreserved = $false
+$shellIntegrationAbsentAfterUninstall = $false
 $hiveBackupId = ''
 $hiveBackupManifestHash = ''
 $hiveBackupArtifactCount = 0
@@ -302,6 +507,9 @@ try {
             if (Test-Path $settingsDir) {
                 throw "WCleaner user settings state already exists: $settingsDir"
             }
+            if (Test-AnyWCleanerShellVerb) {
+                throw 'WCleaner shell-integration verbs already exist for the current user'
+            }
             if (Test-Path $sentinelPath) {
                 throw "retention sentinel already exists: $sentinelPath"
             }
@@ -316,7 +524,7 @@ try {
             if ($processes.Count -ne 0) {
                 throw "WCleaner processes are already running: $(($processes | Select-Object -ExpandProperty Id) -join ', ')"
             }
-            'no registered product, install/menu/marker/ProgramData/settings state, prior sentinel, or running product process'
+            'no registered product, install/menu/marker/ProgramData/settings state, shell verbs, prior sentinel, or running product process'
         }
 
         Invoke-Step 'create synthetic backup-retention sentinel' {
@@ -337,7 +545,11 @@ try {
   "theme": "dark",
   "font_scale": 1.25,
   "language": "en",
-  "start_module": "programs"
+  "start_module": "junk-files",
+  "picker_compact": true,
+  "hidden_modules": [
+    "windows-tools"
+  ]
 }
 '@
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -360,9 +572,24 @@ try {
             $versionOutput = Assert-InstalledVersion -InstallDir $installDir -ExpectedVersion $OlderVersion
             $registration = Assert-Registration -ExpectedVersion $OlderVersion -ExpectedCount 1
             $shortcutDetails = Assert-StartMenuShortcut -MenuDir $menuDir -InstallDir $installDir
-            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); $shortcutDetails"
+            Assert-ShellIntegrationAbsent | Out-Null
+            $cli = Join-Path $installDir 'wcleaner-cli.exe'
+            Assert-SettingsRoundTrip -SettingsPath $settingsPath -ExpectedHash $settingsHash -CliPath $cli -LogPrefix 'settings-after-install' -LogDir $logDir | Out-Null
+            $script:settingsRoundtripAfterInstall = $true
+            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); $shortcutDetails; settings=roundtrip; shell=opt-in-absent"
         }
 
+        Invoke-Step 'register shell integration' {
+            $cli = Join-Path $installDir 'wcleaner-cli.exe'
+            $script:shellIntegrationRegistered = $true
+            $registration = Invoke-CliJson -CliPath $cli -ArgumentList 'shell-integration register --approve' -LogPrefix 'shell-register' -LogDir $logDir
+            if (-not $registration.registered -or -not $registration.verified) {
+                throw 'shell-integration register did not report verified registration'
+            }
+            $verbCount = Assert-ShellIntegrationPresent -CliPath $cli -LogPrefix 'shell-status-after-register' -LogDir $logDir
+            $script:shellIntegrationRegistrationVerified = $true
+            "registered_verbs=$verbCount"
+        }
 
         Invoke-Step 'create real registry-hive backup' {
             $cli = Join-Path $installDir 'wcleaner-cli.exe'
@@ -414,6 +641,11 @@ try {
                 throw 'settings hash changed during upgrade'
             }
             $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
+            $cli = Join-Path $installDir 'wcleaner-cli.exe'
+            Assert-SettingsRoundTrip -SettingsPath $settingsPath -ExpectedHash $settingsHash -CliPath $cli -LogPrefix 'settings-after-upgrade' -LogDir $logDir | Out-Null
+            $script:settingsRoundtripAfterUpgrade = $true
+            $shellVerbCount = Assert-ShellIntegrationPresent -CliPath $cli -LogPrefix 'shell-status-after-upgrade' -LogDir $logDir
+            $script:shellIntegrationUpgradePreserved = $true
             $recoverStdoutPath = Join-Path $logDir 'update-recover.stdout.log'
             $recoverStderrPath = Join-Path $logDir 'update-recover.stderr.log'
             $recoverProcess = Start-Process -FilePath (Join-Path $installDir 'wcleaner-cli.exe') `
@@ -424,7 +656,7 @@ try {
                 $recoverError = if (Test-Path $recoverStderrPath) { (Get-Content -Raw -Path $recoverStderrPath).Trim() } else { '' }
                 throw "update recover failed after upgrade with exit code $($recoverProcess.ExitCode): $recoverError $recoverOutput"
             }
-            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); $shortcutDetails; settings=retained; hive_artifacts=$hiveArtifacts; recovery=exit0"
+            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); $shortcutDetails; settings=roundtrip; hive_artifacts=$hiveArtifacts; shell_verbs=$shellVerbCount; recovery=exit0"
         }
 
         Invoke-Step 'repair newer installation' {
@@ -441,7 +673,12 @@ try {
                 throw 'settings hash changed during repair'
             }
             $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
-            "$versionOutput; $shortcutDetails; settings=retained; hive_artifacts=$hiveArtifacts"
+            $cli = Join-Path $installDir 'wcleaner-cli.exe'
+            Assert-SettingsRoundTrip -SettingsPath $settingsPath -ExpectedHash $settingsHash -CliPath $cli -LogPrefix 'settings-after-repair' -LogDir $logDir | Out-Null
+            $script:settingsRoundtripAfterRepair = $true
+            $shellVerbCount = Assert-ShellIntegrationPresent -CliPath $cli -LogPrefix 'shell-status-after-repair' -LogDir $logDir
+            $script:shellIntegrationRepairPreserved = $true
+            "$versionOutput; $shortcutDetails; settings=roundtrip; hive_artifacts=$hiveArtifacts; shell_verbs=$shellVerbCount"
         }
 
         Invoke-Step 'uninstall newer MSI' {
@@ -471,11 +708,13 @@ try {
                 throw 'settings hash changed during uninstall'
             }
             $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
+            Assert-ShellIntegrationAbsent | Out-Null
+            $script:shellIntegrationAbsentAfterUninstall = $true
             $processes = @(Get-Process -Name wcleaner-cli, wcleaner-desktop, wcleaner-elevated-worker -ErrorAction SilentlyContinue)
             if ($processes.Count -ne 0) {
                 throw "WCleaner processes survived uninstall: $(($processes | Select-Object -ExpandProperty Id) -join ', ')"
             }
-            "registration/payload/menu/marker absent; sentinel/settings plus $hiveArtifacts hive artifact(s) retained; no product process running"
+            "registration/payload/menu/marker/shell verbs absent; sentinel/settings plus $hiveArtifacts hive artifact(s) retained; no product process running"
         }
     }
 } catch {
@@ -496,6 +735,20 @@ try {
                 }
             } catch {
                 $cleanupNotes.Add("cleanup uninstall failed: $($_.Exception.Message)") | Out-Null
+            }
+        }
+        if ($shellIntegrationRegistered -and (Test-AnyWCleanerShellVerb)) {
+            $cli = Join-Path $installDir 'wcleaner-cli.exe'
+            if (Test-Path $cli -PathType Leaf) {
+                try {
+                    Invoke-CliJson -CliPath $cli -ArgumentList 'shell-integration unregister --approve' -LogPrefix 'cleanup-shell-unregister' -LogDir $logDir | Out-Null
+                    Assert-ShellIntegrationAbsent | Out-Null
+                    $cleanupNotes.Add('shell-integration verbs removed after evidence capture') | Out-Null
+                } catch {
+                    $cleanupNotes.Add("shell-integration cleanup failed: $($_.Exception.Message)") | Out-Null
+                }
+            } else {
+                $cleanupNotes.Add('shell-integration cleanup incomplete: verbs remain but the installed CLI is unavailable; disposable VM restore is required') | Out-Null
             }
         }
         if ($sentinelCreated -and (Test-Path $sentinelPath)) {
@@ -568,7 +821,7 @@ try {
     }
 
     $report = [ordered]@{
-        schema = 2
+        schema = 3
         generated_utc = (Get-Date).ToUniversalTime().ToString('o')
         duration_ms = [int64]((Get-Date) - $start).TotalMilliseconds
         os = [System.Environment]::OSVersion.VersionString
@@ -581,6 +834,18 @@ try {
         sentinel_path = $sentinelPath
         sentinel_sha256 = $sentinelHash
         settings_sha256 = $settingsHash
+        settings_roundtrip_after_install = [bool]$settingsRoundtripAfterInstall
+        settings_roundtrip_after_upgrade = [bool]$settingsRoundtripAfterUpgrade
+        settings_roundtrip_after_repair = [bool]$settingsRoundtripAfterRepair
+        shell_integration_key_paths = @(
+            'HKCU\Software\Classes\*\shell\WCleaner.ForcedScan',
+            'HKCU\Software\Classes\Directory\shell\WCleaner.ForcedScan',
+            'HKCU\Software\Classes\exefile\shell\WCleaner.MonitorInstaller'
+        )
+        shell_integration_registration_verified = [bool]$shellIntegrationRegistrationVerified
+        shell_integration_upgrade_preserved = [bool]$shellIntegrationUpgradePreserved
+        shell_integration_repair_preserved = [bool]$shellIntegrationRepairPreserved
+        shell_integration_absent_after_uninstall = [bool]$shellIntegrationAbsentAfterUninstall
         hive_backup_id = $hiveBackupId
         hive_backup_manifest_sha256 = $hiveBackupManifestHash
         hive_backup_artifact_count = $hiveBackupArtifactCount
