@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.18`
+Evidence version: `2026-12-16.19`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -522,10 +522,18 @@ was not changed.
   checked-tree 9/9 with exact 1120x720 geometry, 96.96% fixture background,
   and 0.540% dark ink. The static-CRT/delay-load i686 Win7-target binary
   rebuilt in 1m05 and returned exact `86,109,1120,720` rectangles on 8/8
-  probes, then passed the same checked-tree thresholds and transitions. This
-  resolves the current-host UIA crash/geometry boundary for the experimental
-  i686 Win7 target, but it is not integrated, not an upstream fix, and not
-  real legacy OS validation. The fact that prebuilt-std binaries do not abort
+  probes, then passed the same checked-tree thresholds and transitions. The
+  i686 Win7-target binary also passed the 10k-row harness on its third
+  consecutive attempt after two incomplete/flaky attempts: 101 frames, 39.9
+  fps, 683.33 ms maximum frame gap, 86.37/110.31/121.94 MiB
+  before/after/peak, `size_of_set=10001`, 65.87% content background, 9.20%
+  navigation background, and 0.494% lower-content dark ink. The first two
+  attempts showed the cost/flakiness of the unoptimized build: one had only
+  91 paced frames despite otherwise usable evidence, and one reached 104
+  frames but missed the lower-content ink capture. The passing run resolves
+  the current-host UIA crash/geometry boundary for the experimental i686
+  Win7 target, but it is not integrated, not an upstream fix, and not real
+  legacy OS validation. The fact that prebuilt-std binaries do not abort
   does not prove the unaligned write is defined; x86 merely tolerates it when
   optional UB checks are absent.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
