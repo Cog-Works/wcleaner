@@ -18,8 +18,8 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build and x64-host smoke | Pass (compile/link plus WOW64 runtime smoke) | Rust 1.100.1 on Windows Server 2022 x64: x86 `cargo check` and `cargo build` pass for CLI/worker. `scripts/check_x86_wow64_smoke.ps1` verifies both outputs are I386 PE binaries, launches `wcleaner-cli.exe --help` successfully with exit 0, runs a read-only fixture-backed inventory-list workflow that emits the expected JSON entry, and confirms `wcleaner-elevated-worker.exe` reaches its argument validator with the expected usage error. `cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc` also passes under WOW64: 129 tests passed and one opt-in synthetic-process termination test remained ignored. Together these prove loader/entrypoint execution, core/domain behavior, Windows-adapter behavior, and basic CLI fixture processing under WOW64 on an x64 host; it is still not launch evidence on an actual 32-bit Windows OS. |
 | x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with two small upstream zgx patches; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
-| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop even passed the checked-tree harness when run on the current Server 2022 host. Import analysis then showed that CLI/worker loader compatibility is much easier than desktop compatibility: static CRT plus delay-loading the measured WinRT/COM imports removed those startup imports for CLI/worker in the prototype, while desktop still statically imports Win8/Win10 DPI, WinRT, DirectComposition, and DXGI 1.3 APIs. The ordinary/delay-load import distinction is now reproducible through `scripts/check_win7_imports.py`; the same desktop linker prototype left five measured Win7 function blockers, three on Windows 8, and two on Windows 8.1 before UI adapter work; an experimental zgx DPI fallback patch now removes both Windows 8.1 DPI imports in the measured prototype. That is not runtime evidence: actual legacy launch/API/graphics evidence is absent, zgx's default D3D12-centric path cannot be assumed there, and desktop COM use means delay-loading `combase.dll` is not a functional Windows 7 adapter by itself. |
-| Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT prototype gives exact known-import residuals: desktop has 3 measured function blockers for Win7 and 1 for Windows 8 after the experimental DPI patch, while Windows 8.1 passes the known-import checker; CLI/worker pass the conservative startup-import checker for all three profiles. This is not launch evidence. Resettable VM lab evidence for launch, runtime API behavior, graphics, signing, and OS SKUs is still absent. |
+| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop even passed the checked-tree harness when run on the current Server 2022 host. Import analysis then showed that CLI/worker loader compatibility is much easier than desktop compatibility: static CRT plus delay-loading the measured WinRT/COM imports removed those startup imports for CLI/worker in the prototype, while desktop still statically imports Win8/Win10 DPI, WinRT, DirectComposition, and DXGI 1.3 APIs. The ordinary/delay-load import distinction is now reproducible through `scripts/check_win7_imports.py`; the same desktop linker prototype left five measured Win7 function blockers, three on Windows 8, and two on Windows 8.1 before UI adapter work; experimental zgx DPI, DXGI-factory, DirectComposition-factory, and pointer patches now remove every measured Windows 8/8.1 startup-import blocker in the desktop prototype and leave only base `DCompositionCreateDevice` for Win7. That is not runtime evidence: actual legacy launch/API/graphics evidence is absent, zgx's default D3D12-centric path cannot be assumed there, and desktop COM use means delay-loading `combase.dll` is not a functional Windows 7 adapter by itself. |
+| Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT prototype gives exact known-import residuals: desktop has only 1 measured function blocker for Win7 after experimental DPI/DXGI/DirectComposition/pointer patches, while both Windows 8 and Windows 8.1 pass the known-import checker; CLI/worker pass the conservative startup-import checker for all three profiles. This is not launch evidence. Resettable VM lab evidence for launch, runtime API behavior, graphics, signing, and OS SKUs is still absent. |
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
@@ -316,30 +316,60 @@ was not changed.
   zgx-desktop imports of those two Windows-10-only functions were removed.
   Example/probe binaries still contain their own direct uses and were not the
   product measurement target.
-- Applying that patch to the pinned zgx checkout and rebuilding the
-  Win7-target wcleaner desktop with the same static-CRT/delay-load flags
-  passed in 1m39s. The 79,561,728-byte executable passed the checked-tree
-  harness on the current Server 2022 host: 9/9 transitions, 1120x720,
-  96.96% fixture background, and 0.540% dark ink. Ordinary imports dropped
-  from 443 to 441. Checker results were then: `win8.1` exit 0 with no known
-  startup-import blockers; `win8` exit 1 only for `CreateDXGIFactory2`; and
-  `win7` exit 1 only for `GetPointerType`, `DCompositionCreateDevice`, and
-  `CreateDXGIFactory2`. The fallback paths themselves were not executed
-  because the current host has the Windows 10 APIs, so this is compile/link/
-  import evidence plus current-host regression evidence, not legacy runtime
-  behavior evidence.
+- Three more small experimental upstream patches complete the measured
+  startup-import prototype:
+  - `docs/zgx-legacy-dxgi-factory.patch` (59 lines including context)
+    replaces the product library's three zero-flag `CreateDXGIFactory2`
+    calls with `CreateDXGIFactory1`; Microsoft documents the former as
+    Windows 8.1+ and the latter as Windows 7+. No debug flag was in use.
+  - `docs/zgx-legacy-dcomp-factory.patch` (40 lines including context)
+    uses base `DCompositionCreateDevice` rather than Windows-8.1-only
+    `DCompositionCreateDevice2` in the two product paths that pass no
+    rendering device and consume only the base composition-device interface.
+  - `docs/zgx-legacy-pointer-fallback.patch` (41 lines including context)
+    resolves `GetPointerType` at run time and treats a contact as non-pen
+    when the Windows 8 pointer API is absent.
+  zgx examples/tests retain direct newer-API uses and were not part of the
+  product measurement target. Each patch dry-run applies cleanly to the
+  pinned zgx checkout.
+- Applying all four experimental patches and rebuilding the Win7-target
+  desktop with the same linker flags passed in 1m40s, plus a 10.03-second
+  incremental rebuild after the final pointer patch. The 79,563,264-byte
+  executable had 439 ordinary imports. `dxgi.dll` imported only
+  `CreateDXGIFactory1`, `dcomp.dll` imported only `DCompositionCreateDevice`,
+  and no `GetPointerType` ordinary import remained. Checker results were:
+  `win8` exit 0 with no known startup-import blockers, `win8.1` exit 0 with
+  no known startup-import blockers, and `win7` exit 1 only for the base
+  Windows-8 `DCompositionCreateDevice` import.
+- The final patched binary passed the checked-tree harness on the current
+  Server 2022 host: 9/9 transitions, 1120x720, 96.96% fixture background,
+  and 0.540% dark ink. It also passed the 10k-row harness: 150 frames,
+  60.0 fps, 16.67 ms maximum frame gap, 135.30/136.41/152.08 MiB
+  before/after/peak, and `size_of_set=10001`. These runs exercised the
+  substituted DXGI/DirectComposition factory paths on the current host. The
+  DPI and pointer compatibility fallbacks themselves were not exercised
+  because this host has the newer APIs; they remain unproven legacy-runtime
+  behavior.
+- This does not make Windows 8/8.1 graphics compatible. The measured import
+  table cannot encode COM interface availability or dynamically resolved API
+  availability: `IDXGIFactory6` is documented as Windows 10 version 1803+,
+  `IDXGISwapChain3` as Windows 10+, and the default zgx renderer is
+  D3D12-centric. The experimental D3D11 path still requires interface
+  downgrades/fallbacks and real legacy validation before it can be treated
+  as a Windows 8/8.1 renderer.
 - Desktop is materially harder than CLI/worker. Before linker adaptation, the
   Win7-target desktop ordinary import table still contained `GetDpiForWindow` and
   `GetSystemMetricsForDpi` (minimum Windows 10 version 1607),
   `GetPointerType` and `DCompositionCreateDevice` (minimum Windows 8),
-  `CreateDXGIFactory2` (minimum Windows 8.1), `RoInitialize`,
+  `CreateDXGIFactory2` and `DCompositionCreateDevice2` (minimum Windows 8.1), `RoInitialize`,
   `RoGetActivationFactory`, `RoOriginateErrorW`, and `CoIncrementMTAUsage`;
   the linker prototype moved those COM/WinRT imports into the delay table but
   did not solve the remaining user32/DXGI/DirectComposition references.
   `user32.dll` cannot simply be delay-loaded as a whole because the desktop
-  also needs ordinary user32 imports at startup. Desktop therefore requires
-  zgx/winit/wgpu compatibility adaptation or feature isolation in addition
-  to the renderer problem.
+  also needs ordinary user32 imports at startup. The experimental patches
+  above now cover the measured startup imports, but they are unintegrated
+  prototypes; desktop still needs renderer/COM runtime adaptation and real
+  legacy validation.
 
 Interpretation for WC-03: Win7 is no longer correct to describe as "no
 compile evidence possible". Compile and link are technically feasible with a

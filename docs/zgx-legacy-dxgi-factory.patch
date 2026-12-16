@@ -1,0 +1,59 @@
+--- a/crates/zgx-gpu/src/d3d11_frame.rs
++++ b/crates/zgx-gpu/src/d3d11_frame.rs
+@@ -55,7 +55,7 @@
+                     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_TYPELESS,
+                     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
+                 },
+-                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
++                CreateDXGIFactory1, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                 IDXGIAdapter, IDXGIFactory6,
+             },
+         },
+@@ -1014,7 +1014,7 @@
+ fn adapter_for(software: bool) -> Option<IDXGIAdapter> {
+     // SAFETY: Plain DXGI calls on a factory made here.
+     unsafe {
+-        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
++        let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
+         if software {
+             return factory.EnumWarpAdapter().ok();
+         }
+--- a/crates/zgx-gpu/src/dxgi_present.rs
++++ b/crates/zgx-gpu/src/dxgi_present.rs
+@@ -35,7 +35,7 @@
+                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
+                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+                 },
+-                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT,
++                CreateDXGIFactory1, DXGI_PRESENT,
+                 DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                 DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+@@ -195,8 +195,8 @@
+         // SAFETY: Plain DXGI and DirectComposition calls on objects made
+         // here; `hwnd` is the live window the renderer presents to.
+         unsafe {
+-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+-                .map_err(|e| fail("CreateDXGIFactory2", e))?;
++            let factory: IDXGIFactory2 = CreateDXGIFactory1()
++                .map_err(|e| fail("CreateDXGIFactory1", e))?;
+             let swap_chain: IDXGISwapChain3 = factory
+                 .CreateSwapChainForComposition(creator, &desc, None)
+                 .map_err(|e| fail("CreateSwapChainForComposition", e))?
+--- a/crates/zgx-gpu/src/lib.rs
++++ b/crates/zgx-gpu/src/lib.rs
+@@ -4848,12 +4848,12 @@
+ #[cfg(windows)]
+ fn no_hardware_adapter() -> bool {
+     use windows::Win32::Graphics::Dxgi::{
+-        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory1,
++        CreateDXGIFactory1, IDXGIFactory1,
+     };
+     // SAFETY: a factory made and its adapters' descriptions read; nothing
+     // opened on them.
+     unsafe {
+-        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory1>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
++        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+             return false;
+         };
+         let adapters = (0..)

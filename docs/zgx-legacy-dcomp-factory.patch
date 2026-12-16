@@ -1,0 +1,40 @@
+--- a/crates/zgx-desktop/src/native_host/dcomp.rs
++++ b/crates/zgx-desktop/src/native_host/dcomp.rs
+@@ -25,7 +25,7 @@
+     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+     Graphics::{
+         DirectComposition::{
+-            DCOMPOSITION_BORDER_MODE_SOFT, DCompositionCreateDevice2, IDCompositionDevice,
++            DCOMPOSITION_BORDER_MODE_SOFT, DCompositionCreateDevice, IDCompositionDevice,
+             IDCompositionEffectGroup, IDCompositionRectangleClip, IDCompositionTarget,
+             IDCompositionVisual,
+         },
+@@ -91,7 +91,7 @@
+         // the window's thread.
+         unsafe {
+             let device: IDCompositionDevice =
+-                DCompositionCreateDevice2(None).map_err(error("DCompositionCreateDevice2"))?;
++                DCompositionCreateDevice(None).map_err(error("DCompositionCreateDevice"))?;
+             let target = device
+                 .CreateTargetForHwnd(hwnd, false)
+                 .map_err(error("CreateTargetForHwnd"))?;
+--- a/crates/zgx-desktop/src/popup_window/win32.rs
++++ b/crates/zgx-desktop/src/popup_window/win32.rs
+@@ -34,7 +34,7 @@
+         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+         Graphics::{
+             DirectComposition::{
+-                DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget,
++                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
+                 IDCompositionVisual,
+             },
+             Dwm::{
+@@ -342,7 +342,7 @@
+         }
+         // SAFETY: a device of our own, used on this thread.
+         let made: IDCompositionDevice =
+-            unsafe { DCompositionCreateDevice2(None) }.map_err(|e| e.to_string())?;
++            unsafe { DCompositionCreateDevice(None) }.map_err(|e| e.to_string())?;
+         *device.borrow_mut() = Some(made.clone());
+         Ok(made)
+     })

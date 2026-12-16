@@ -1,0 +1,41 @@
+--- a/crates/zgx-desktop/src/touch.rs
++++ b/crates/zgx-desktop/src/touch.rs
+@@ -527,10 +527,36 @@
+ pub(crate) fn is_pen(id: u64) -> bool {
+     #[cfg(windows)]
+     {
+-        use windows::Win32::UI::{Input::Pointer::GetPointerType, WindowsAndMessaging::PT_PEN};
++        use std::sync::OnceLock;
++        use windows::{
++            Win32::{
++                System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
++                UI::WindowsAndMessaging::{POINTER_INPUT_TYPE, PT_PEN},
++            },
++            core::{BOOL, s, w},
++        };
++        type GetPointerTypeProc =
++            unsafe extern "system" fn(u32, *mut POINTER_INPUT_TYPE) -> BOOL;
++        static PROC: OnceLock<Option<GetPointerTypeProc>> = OnceLock::new();
++        let get_pointer_type = *PROC.get_or_init(|| {
++            // SAFETY: user32 is already loaded in a process with windows, and
++            // the export either has this documented signature or is absent
++            // before Windows 8.
++            unsafe {
++                let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
++                let proc = GetProcAddress(user32, s!("GetPointerType"))?;
++                Some(std::mem::transmute::<
++                    unsafe extern "system" fn() -> isize,
++                    GetPointerTypeProc,
++                >(proc))
++            }
++        });
++        let Some(get_pointer_type) = get_pointer_type else {
++            return false;
++        };
+         let mut kind = Default::default();
+         // SAFETY: reads the type of a pointer Windows just reported.
+-        unsafe { GetPointerType(id as u32, &mut kind) }.is_ok() && kind == PT_PEN
++        unsafe { get_pointer_type(id as u32, &mut kind) }.as_bool() && kind == PT_PEN
+     }
+     #[cfg(not(windows))]
+     {

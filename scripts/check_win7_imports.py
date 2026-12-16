@@ -34,13 +34,14 @@ WIN7_BLOCKED_DLL_PREFIXES = ("api-ms-win-core-winrt",)
 # Microsoft-documented minimum-client versions for the functions below:
 # Windows 8: GetPointerType, DCompositionCreateDevice, RoInitialize,
 # RoGetActivationFactory, RoOriginateErrorW, GetSystemTimePreciseAsFileTime;
-# Windows 8.1: CreateDXGIFactory2; Windows 10 version 1607: GetDpiForWindow
-# and GetSystemMetricsForDpi. CoIncrementMTAUsage remains in the Win7 set
+# Windows 8.1: CreateDXGIFactory2 and DCompositionCreateDevice2; Windows 10
+# version 1607: GetDpiForWindow and GetSystemMetricsForDpi. CoIncrementMTAUsage remains in the Win7 set
 # because the produced windows-crate import shape uses combase.dll and target
 # image availability still has to be proven.
 WIN7_BLOCKED_FUNCTIONS = {
     "CreateDXGIFactory2",
     "CoIncrementMTAUsage",
+    "DCompositionCreateDevice2",
     "DCompositionCreateDevice",
     "GetDpiForWindow",
     "GetPointerType",
@@ -52,6 +53,7 @@ WIN7_BLOCKED_FUNCTIONS = {
 }
 WIN8_BLOCKED_FUNCTIONS = {
     "CreateDXGIFactory2",
+    "DCompositionCreateDevice2",
     "GetDpiForWindow",
     "GetSystemMetricsForDpi",
 }
