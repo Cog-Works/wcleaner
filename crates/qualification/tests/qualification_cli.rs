@@ -86,6 +86,30 @@ fn matrix(platform_ids: &[&str]) -> Value {
 }
 
 fn passing_record() -> Value {
+    let mut sources = Vec::new();
+    let mut run = |name: &str| {
+        let source = format!("synthetic://{name}");
+        sources.push(source.clone());
+        json!({
+            "source_ref": source,
+            "snapshot_id": "synthetic-pristine-snapshot-01",
+            "elapsed_ms": 700,
+            "detected_ids": ["owned-cache"],
+            "selected_ids": ["owned-cache"],
+            "removed_ids": ["owned-cache"],
+            "restored_ids": ["owned-cache"],
+            "cancelled_runs": 1,
+            "cancellation_false_successes": 0,
+        })
+    };
+    let comparison = json!({
+        "installed_reference_version": "5.5.6",
+        "recoverable_ids": ["owned-cache", "owned-preference"],
+        "protected_ids": ["shared-runtime"],
+        "safe": {"reference": run("ref-safe"), "candidate": run("app-safe")},
+        "moderate": {"reference": run("ref-moderate"), "candidate": run("app-moderate")},
+        "advanced": {"reference": run("ref-advanced"), "candidate": run("app-advanced")},
+    });
     json!({
         "evidence_id": "synthetic-exact-pass",
         "suite_id": "wc27-standard-uninstall",
@@ -109,7 +133,8 @@ fn passing_record() -> Value {
             "vm_instance_id": "synthetic-vm-win7-x64-01",
             "snapshot_id": "synthetic-pristine-snapshot-01",
         },
-        "source_refs": ["synthetic://resettable-vm-run"],
+        "source_refs": sources,
+        "standard_uninstall": comparison,
         "metrics": [
             {"name": "duration-ms", "kind": "performance", "value": 1250.5, "unit": "ms"},
             {"name": "peak-memory-bytes", "kind": "resource", "value": 1048576, "unit": "bytes"}
@@ -117,8 +142,8 @@ fn passing_record() -> Value {
         "safety": {
             "protected_fixture_losses": 0,
             "negative_control_failures": 0,
-            "expected_rollbacks": 1,
-            "completed_rollbacks": 1,
+            "expected_rollbacks": 3,
+            "completed_rollbacks": 3,
             "cancellation_false_successes": 0,
         },
         "scenario_coverage": coverage("pass", &[]),
@@ -204,8 +229,8 @@ fn evaluate_end_to_end_accepts_a_complete_exact_resettable_vm_cell() {
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["summary"]["total_cells"], 1);
     assert_eq!(report["summary"]["pass_cells"], 1);
-    assert_eq!(report["summary"]["expected_rollbacks"], 1);
-    assert_eq!(report["summary"]["completed_rollbacks"], 1);
+    assert_eq!(report["summary"]["expected_rollbacks"], 3);
+    assert_eq!(report["summary"]["completed_rollbacks"], 3);
     assert_eq!(report["gates"]["acceptance_ready"], true);
     assert_eq!(report["cells"][0]["result"], "pass");
     assert_eq!(report["cells"][0]["gaps"], json!([]));
@@ -215,6 +240,17 @@ fn evaluate_end_to_end_accepts_a_complete_exact_resettable_vm_cell() {
     assert!(markdown.contains("duration-ms"));
     assert!(markdown.contains("1250.5"));
     assert!(markdown.contains("Standard uninstall MVP"));
+    assert_eq!(
+        report["cells"][0]["standard_uninstall"],
+        passing_record()["standard_uninstall"]
+    );
+    for level in ["Safe", "Moderate", "Advanced"] {
+        for app in ["Revo Pro 5.5.6", "WCleaner"] {
+            assert!(markdown.contains(&format!(
+                "| {level} | {app} | 1 | 0 | 700 | 0 | 1 / 1 | 0 / 1 |"
+            )));
+        }
+    }
 }
 
 #[test]
@@ -223,6 +259,7 @@ fn evaluate_writes_the_complete_report_before_failing_the_acceptance_gate() {
     let mut partial = passing_record();
     partial["evidence_id"] = json!("synthetic-unsafe-partial");
     partial["result"] = json!("partial");
+    partial["standard_uninstall"] = Value::Null;
     partial["evidence_class"] = json!("persistent-validation-host");
     partial["platform_relationship"] = json!("surrogate");
     partial["environment"] = json!({
@@ -680,6 +717,7 @@ fn evaluate_accepts_documented_waiver_for_optional_legacy_cell() {
     waiver["evidence_id"] = json!("synthetic-optional-legacy-waiver");
     waiver["platform_id"] = json!("windows-7-x86");
     waiver["result"] = json!("waived");
+    waiver["standard_uninstall"] = Value::Null;
     waiver["evidence_class"] = json!("documentation");
     waiver["platform_relationship"] = json!("inferred");
     waiver["result_rationale"] =
@@ -728,4 +766,150 @@ fn evaluate_accepts_documented_waiver_for_optional_legacy_cell() {
     let markdown = std::fs::read_to_string(output_markdown).expect("read Markdown report");
     assert!(markdown.contains("Synthetic windows-7-x86"));
     assert!(markdown.contains("waived"));
+}
+
+fn reject_bad_standard_evidence(record: Value, expected_error: &str) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (output, report_path) = evaluate_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+        &["--no-gate"],
+    );
+    let stderr = utf8(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "accepted invalid WC-27: {expected_error}"
+    );
+    assert!(
+        stderr.contains(expected_error),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(!Path::new(&report_path).exists());
+}
+
+#[test]
+fn generic_totals_or_partial_levels_cannot_pass_as_a_differential() {
+    let mut record = passing_record();
+    record["standard_uninstall"] = Value::Null;
+    reject_bad_standard_evidence(record, "requires paired Safe, Moderate and Advanced");
+    for level in ["safe", "moderate", "advanced"] {
+        let mut record = passing_record();
+        record["standard_uninstall"]
+            .as_object_mut()
+            .unwrap()
+            .remove(level);
+        reject_bad_standard_evidence(record, &format!("missing field `{level}`"));
+    }
+}
+
+#[test]
+fn pass_rejects_unmatched_or_reused_measurements() {
+    for (field, value, reason) in [
+        (
+            "/installed_reference_version",
+            json!("Portable"),
+            "installed Revo",
+        ),
+        (
+            "/protected_ids",
+            json!(["owned-cache"]),
+            "distinct, nonempty",
+        ),
+        (
+            "/moderate/reference/snapshot_id",
+            json!("different-image"),
+            "same pristine snapshot",
+        ),
+        (
+            "/safe/candidate/snapshot_id",
+            json!("different-image"),
+            "same pristine snapshot",
+        ),
+        (
+            "/advanced/candidate/source_ref",
+            json!("synthetic://ref-safe"),
+            "distinct cited run",
+        ),
+        (
+            "/safe/reference/source_ref",
+            json!("synthetic://unknown"),
+            "distinct cited run",
+        ),
+        ("/safe/reference/elapsed_ms", json!(0), "positive latency"),
+        (
+            "/moderate/candidate/selected_ids",
+            json!(["owned-cache", "owned-cache"]),
+            "duplicate fixture ID",
+        ),
+    ] {
+        let mut record = passing_record();
+        *record["standard_uninstall"]
+            .pointer_mut(field)
+            .expect(field) = value;
+        reject_bad_standard_evidence(record, reason);
+    }
+}
+
+#[test]
+fn aggregate_safety_cannot_mask_individual_standard_uninstall_failures() {
+    for (field, value, reason) in [
+        (
+            "removed_ids",
+            json!(["owned-cache", "shared-runtime"]),
+            "protected fixture loss",
+        ),
+        ("selected_ids", json!(["owned-preference"]), "not detected"),
+        ("selected_ids", json!([]), "exactly the selected"),
+        ("restored_ids", json!([]), "exactly the selected"),
+        ("restored_ids", json!(["owned-preference"]), "not removed"),
+        ("cancelled_runs", json!(0), "valid cancellation"),
+        (
+            "cancellation_false_successes",
+            json!(1),
+            "cancelled run reported success",
+        ),
+    ] {
+        let mut record = passing_record();
+        record["standard_uninstall"]["advanced"]["candidate"][field] = value;
+        reject_bad_standard_evidence(record, reason);
+    }
+    let mut record = passing_record();
+    record["safety"]["expected_rollbacks"] = json!(1);
+    record["safety"]["completed_rollbacks"] = json!(1);
+    reject_bad_standard_evidence(record, "rollback totals omit");
+    let mut record = passing_record();
+    record["scenario_coverage"]["cancellation"] = json!("not-applicable");
+    record["scenario_rationales"]["cancellation"] = json!("Synthetic excuse.");
+    reject_bad_standard_evidence(record, "cancellation must be exercised");
+}
+
+#[test]
+fn reference_is_a_comparator_not_the_source_of_truth() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut record = passing_record();
+    let reference = &mut record["standard_uninstall"]["moderate"]["reference"];
+    reference["selected_ids"] = json!(["owned-cache", "owned-preference", "shared-runtime"]);
+    reference["detected_ids"] = reference["selected_ids"].clone();
+    reference["removed_ids"] = reference["selected_ids"].clone();
+    reference["elapsed_ms"] = json!(900);
+    reference["cancellation_false_successes"] = json!(1);
+    record["standard_uninstall"]["moderate"]["candidate"]["detected_ids"] =
+        json!(["owned-cache", "owned-preference"]);
+    let markdown = temp.path().join("differential.md");
+    let (output, _) = evaluate_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+        &[
+            "--release-revision",
+            REVISION_A,
+            "--output-markdown",
+            markdown.to_str().unwrap(),
+        ],
+    );
+    assert!(output.status.success(), "{}", utf8(&output.stderr));
+    let report = std::fs::read_to_string(markdown).unwrap();
+    assert!(report.contains("| Moderate | Revo Pro 5.5.6 | 0 | 1 | 900 | 1 | 1 / 2 | 1 / 1 |"));
+    assert!(report.contains("| Moderate | WCleaner | 0 | 0 | 700 | 0 | 1 / 1 | 0 / 1 |"));
 }
