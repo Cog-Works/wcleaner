@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.24`
+Evidence version: `2026-12-16.25`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -638,6 +638,18 @@ was not changed.
   resize probe also passed: after `MoveWindow` to 900x600 outer geometry,
   UIA reported 884x561 and the repainted capture had 98.39% fixture
   background plus 0.443% dark ink.
+- The same rendering matrix now passes on 32-bit output too. With all 13
+  zgx patches plus the temporary windows-rs `UiaRect` repair, the static-CRT/
+  delay-load i686 Win7-target desktop rebuilt in 56.55 seconds. The
+  77,357,568-byte executable had SHA-256
+  `f55391d145d1b1d48e325e2c9387af33273f3614268f020f570a7a61695f56fb`. Under
+  WOW64 on the current Server 2022 x64 host, each of these modes passed
+  checked-tree with 9/9 transitions, exact 1120x720 geometry, 96.96%
+  fixture background, and 0.540% dark ink: explicit raster, Direct3D 11
+  direct-HWND bitblt with forced missing DirectComposition, and explicit
+  `Auto` with forced GPU unavailability falling back to raster. This is the
+  strongest current-host evidence yet for the 32-bit legacy rendering/accessibility
+  architecture, while remaining unintegrated and not real legacy OS validation.
 - These prototypes narrow but do not eliminate the remaining graphics work:
   actual Windows 7 Platform Update/driver behavior is unvalidated;
   unupdated Windows 7 still lacks DXGI 1.2; transparent and mixed/high-DPI
