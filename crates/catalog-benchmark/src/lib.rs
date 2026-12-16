@@ -1247,7 +1247,7 @@ mod tests {
                 trace_id: format!("trace-{product_id}-{version}"),
                 architecture: TraceArchitecture::X64,
                 os: TraceOs {
-                    product: "Windows".into(),
+                    product: "Windows Server 2022".into(),
                     version: "10.0".into(),
                     build: 20348,
                 },
@@ -1272,6 +1272,7 @@ mod tests {
                     can_auto_apply: true,
                 },
             },
+            provenance: None,
         }
     }
 

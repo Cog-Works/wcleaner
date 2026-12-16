@@ -2926,6 +2926,7 @@ fn install_catalog_match_fixture_with_options(
         locale: "en-US".into(),
         architecture: TraceArchitecture::X64,
         normalized_trace: normalized_trace.clone(),
+        provenance: None,
     }];
     if options.multiple_versions {
         let mut second_trace = normalized_trace;
@@ -2938,6 +2939,7 @@ fn install_catalog_match_fixture_with_options(
             locale: "en-US".into(),
             architecture: TraceArchitecture::X64,
             normalized_trace: second_trace,
+            provenance: None,
         });
     }
     let bundle = CatalogBundle {

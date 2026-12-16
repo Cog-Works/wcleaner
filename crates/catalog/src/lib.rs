@@ -24,6 +24,85 @@ pub const MAX_DECOMPRESSED_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CATALOG_TRACE_RECORDS: usize = 100_000;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureVariant {
+    pub version: String,
+    pub locale: String,
+    pub architecture: TraceArchitecture,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EvidenceArtifact {
+    InstallerInput,
+    RawTraceCapture,
+    NormalizedTrace,
+    RedactionReview,
+    ReplayLog,
+    CleanupReport,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceReference {
+    pub artifact: EvidenceArtifact,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VmBuild {
+    pub name: String,
+    pub os_product: String,
+    pub os_version: String,
+    pub os_build: u32,
+    pub architecture: TraceArchitecture,
+    pub image_sha256: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureDetails {
+    pub captured_epoch_seconds: u64,
+    pub variant: CaptureVariant,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReviewDetails {
+    pub reviewer_id: String,
+    pub reviewed_epoch_seconds: u64,
+    pub approved: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReplayStatus {
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanupStatus {
+    Complete,
+    ResidualsFound,
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReplayDetails {
+    pub independent_clean_room_vm: bool,
+    pub replayed_epoch_seconds: u64,
+    pub status: ReplayStatus,
+    pub cleanup_status: CleanupStatus,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogRecordProvenance {
+    pub vm_build: VmBuild,
+    pub capture: CaptureDetails,
+    pub review: ReviewDetails,
+    pub replay: ReplayDetails,
+    pub evidence: Vec<EvidenceReference>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogRecord {
     pub record_id: String,
     pub product_id: String,
@@ -32,6 +111,8 @@ pub struct CatalogRecord {
     pub locale: String,
     pub architecture: TraceArchitecture,
     pub normalized_trace: NormalizedTrace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<CatalogRecordProvenance>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -605,6 +686,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex(&hasher.finalize())
 }
 
+pub fn normalized_trace_sha256(trace: &NormalizedTrace) -> Result<String, CatalogError> {
+    Ok(sha256_hex(&serde_json::to_vec(trace)?))
+}
+
 pub struct CatalogUpdateLock {
     file: File,
 }
@@ -1007,6 +1092,196 @@ fn valid_catalog_record_id(record_id: &str) -> bool {
         })
 }
 
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
+}
+
+pub fn reject_sensitive_json<T: Serialize>(value: &T) -> Result<(), String> {
+    let value = serde_json::to_value(value).map_err(|error| error.to_string())?;
+    reject_sensitive_value(&value)
+}
+
+fn reject_sensitive_value(value: &serde_json::Value) -> Result<(), String> {
+    match value {
+        serde_json::Value::String(text) => reject_sensitive_text(text),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                reject_sensitive_value(value)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(values) => {
+            for (key, value) in values {
+                reject_sensitive_text(key)?;
+                reject_sensitive_value(value)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn reject_sensitive_text(text: &str) -> Result<(), String> {
+    let lower = text.to_ascii_lowercase();
+    if contains_unredacted_user_profile(&lower) {
+        return Err("unredacted user profile path".into());
+    }
+    if lower.contains("s-1-5-21-") {
+        return Err("unredacted user security identifier".into());
+    }
+    if [
+        "password=",
+        "passphrase=",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Err("possible credential material".into());
+    }
+    if lower.contains("data:") && lower.contains(";base64,") {
+        return Err("embedded base64 payload".into());
+    }
+    if contains_email(&lower) {
+        return Err("email address or personal identifier".into());
+    }
+    if contains_long_base64_token(text) {
+        return Err("embedded base64 payload".into());
+    }
+    Ok(())
+}
+
+fn contains_unredacted_user_profile(lower: &str) -> bool {
+    let normalized = lower.replace('/', "\\");
+    let bytes = normalized.as_bytes();
+    bytes.iter().enumerate().any(|(index, _)| {
+        index + 10 <= bytes.len()
+            && bytes[index].is_ascii_lowercase()
+            && bytes[index + 1] == b':'
+            && bytes[index + 2..].starts_with(b"\\users\\")
+    })
+}
+
+fn contains_email(lower: &str) -> bool {
+    lower
+        .split(|character: char| {
+            character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | ',' | ';')
+        })
+        .any(|token| {
+            let token = token.trim_matches(|character: char| {
+                matches!(character, '(' | ')' | '[' | ']' | '{' | '}' | '.' | ':')
+            });
+            let Some((local, domain)) = token.split_once('@') else {
+                return false;
+            };
+            !local.is_empty()
+                && domain.contains('.')
+                && domain.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '.' | '-')
+                })
+        })
+}
+
+fn contains_long_base64_token(text: &str) -> bool {
+    text.split(|character: char| {
+        !(character.is_ascii_alphanumeric() || matches!(character, '+' | '/' | '='))
+    })
+    .any(|token| token.len() > 256)
+}
+
+fn validate_catalog_provenance(
+    record: &CatalogRecord,
+    provenance: &CatalogRecordProvenance,
+) -> Result<(), String> {
+    if record.version != provenance.capture.variant.version
+        || record.locale != provenance.capture.variant.locale
+        || record.architecture != provenance.capture.variant.architecture
+        || record.architecture != provenance.vm_build.architecture
+    {
+        return Err(
+            "record, capture variant, and VM version/locale/architecture must match".into(),
+        );
+    }
+    if record.normalized_trace.os.product != provenance.vm_build.os_product
+        || record.normalized_trace.os.version != provenance.vm_build.os_version
+        || record.normalized_trace.os.build != provenance.vm_build.os_build
+    {
+        return Err(
+            "normalized trace OS product, version, and build must match the VM build".into(),
+        );
+    }
+    if provenance.vm_build.name.trim().is_empty()
+        || provenance.vm_build.os_product.trim().is_empty()
+        || provenance.vm_build.os_version.trim().is_empty()
+        || provenance.vm_build.os_build == 0
+        || !is_sha256_hex(&provenance.vm_build.image_sha256)
+    {
+        return Err("VM build provenance is incomplete".into());
+    }
+    if provenance.review.reviewer_id.trim().is_empty()
+        || !valid_catalog_record_id(&provenance.review.reviewer_id)
+    {
+        return Err("reviewer identity must be a role or pseudonymous id".into());
+    }
+    if !provenance.review.approved {
+        return Err("redaction review is not approved".into());
+    }
+    if !provenance.replay.independent_clean_room_vm {
+        return Err("independent replay did not use a separate clean-room VM".into());
+    }
+    if provenance.replay.status != ReplayStatus::Passed {
+        return Err("independent replay did not pass".into());
+    }
+    if provenance.replay.cleanup_status != CleanupStatus::Complete {
+        return Err("cleanup verification is incomplete".into());
+    }
+    if provenance.capture.captured_epoch_seconds > provenance.review.reviewed_epoch_seconds
+        || provenance.capture.captured_epoch_seconds > provenance.replay.replayed_epoch_seconds
+    {
+        return Err("capture, review, and replay timestamps are inconsistent".into());
+    }
+
+    let required = [
+        EvidenceArtifact::InstallerInput,
+        EvidenceArtifact::RawTraceCapture,
+        EvidenceArtifact::NormalizedTrace,
+        EvidenceArtifact::RedactionReview,
+        EvidenceArtifact::ReplayLog,
+        EvidenceArtifact::CleanupReport,
+    ];
+    let mut seen = BTreeSet::new();
+    for evidence in &provenance.evidence {
+        if !seen.insert(evidence.artifact) {
+            return Err("duplicate evidence artifact".into());
+        }
+        if !is_sha256_hex(&evidence.sha256) {
+            return Err("evidence references must be SHA-256 hex digests".into());
+        }
+    }
+    for artifact in required {
+        if !seen.contains(&artifact) {
+            return Err("required provenance evidence is missing".into());
+        }
+    }
+    let normalized_evidence = provenance
+        .evidence
+        .iter()
+        .find(|evidence| evidence.artifact == EvidenceArtifact::NormalizedTrace)
+        .ok_or("required provenance evidence is missing")?;
+    let normalized_hash = normalized_trace_sha256(&record.normalized_trace)
+        .map_err(|error| format!("normalized trace cannot be hashed: {error}"))?;
+    if normalized_evidence.sha256 != normalized_hash {
+        return Err("normalized trace evidence hash does not match the embedded trace".into());
+    }
+    Ok(())
+}
+
 fn validate_catalog_record(record: &CatalogRecord) -> Result<(), CatalogError> {
     let invalid = |detail: &str| CatalogError::InvalidCatalogRecord {
         record_id: record.record_id.clone(),
@@ -1042,6 +1317,15 @@ fn validate_catalog_record(record: &CatalogRecord) -> Result<(), CatalogError> {
             "blocked or incomplete trace records cannot be published",
         ));
     }
+    if record.architecture != trace.architecture {
+        return Err(invalid(
+            "record and normalized trace architectures must match",
+        ));
+    }
+    if let Some(provenance) = &record.provenance {
+        validate_catalog_provenance(record, provenance).map_err(|detail| invalid(&detail))?;
+    }
+    reject_sensitive_json(record).map_err(|detail| invalid(&detail))?;
     Ok(())
 }
 
@@ -1199,6 +1483,7 @@ mod tests {
                     can_auto_apply: true,
                 },
             },
+            provenance: None,
         }
     }
 

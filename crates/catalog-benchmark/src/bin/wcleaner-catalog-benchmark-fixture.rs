@@ -125,6 +125,7 @@ fn catalog_record(
         locale: "en-US".into(),
         architecture: TraceArchitecture::X64,
         normalized_trace: normalized_trace(trace_id),
+        provenance: None,
     }
 }
 
