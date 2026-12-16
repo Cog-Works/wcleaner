@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.39`
+Evidence version: `2026-12-16.40`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `c968d019a086c375b345ebcec71b0d2d85b5cc93` (0.3.0)
@@ -370,6 +370,24 @@ Both results remain experimental current-host evidence only: they do not
 validate actual Windows 7 behavior or a real 32-bit OS, and the committed
 product still neither vendors the patch series nor enables zgx's optional
 `d3d11` feature.
+
+Follow-up evidence `2026-12-16.40`: the corrected occlusion-proof 10k-row
+harness and startup-inventory loading fix are now on `main` in `2d7b47b`. The
+release-shaped x64 Win7-target direct-HWND prototype was rebuilt against that
+baseline as a 39,128,576-byte `0x8664` binary with SHA-256
+`0253a3fbf763cebf269ae8436c7ecd848e68f1fe573977f9569268f7fb42d90a`.
+Without any manual window minimizing or external topmost probe, the committed
+harness passed twice: 148 frames at 59.2 fps with a 33.33 ms maximum frame
+gap, then 149 frames at 59.6 fps with a 33.33 ms maximum frame gap. Both runs
+reached `size_of_set=10001`; first/second memory was approximately
+84.56/90.16/109.95 MiB and 84.68/90.36/109.47 MiB before/after/peak. The
+occlusion-verified persistence captures were 1120x720 with about 65.89/65.90%
+content background, 9.20% navigation background, and 0.839/0.467%
+lower-content dark ink; visual inspection shows the populated fixture rows.
+This supersedes the manual minimized-Chrome release smoke probe as the
+stronger harness-level current-host release-shaped evidence. It remains
+experimental and unintegrated, with real legacy OS/driver validation still
+absent.
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
