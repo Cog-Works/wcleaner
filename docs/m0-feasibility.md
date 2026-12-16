@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.15`
+Evidence version: `2026-12-16.16`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -483,6 +483,14 @@ was not changed.
   Win7-target binary has strong loader and basic paint evidence, but a
   current-host UIA/geometry instability boundary remains before even
   considering actual legacy OS validation.
+- Target isolation now shows that this instability is specific to the custom
+  Win7 target/link/runtime combination rather than generic 32-bit zgx
+  compilation: the same corrected patch series built for ordinary
+  `i686-pc-windows-msvc` in 1m21s and passed the checked-tree harness under
+  WOW64 with 9/9 transitions, exact 1120x720 geometry, 96.96% fixture
+  background, and 0.540% dark ink. That makes the Win7-target UIA/geometry
+  failure a real target-runtime incompatibility to investigate rather than a
+  regression caused merely by the x86 patch artifacts.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
