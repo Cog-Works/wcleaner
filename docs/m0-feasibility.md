@@ -351,7 +351,7 @@ The amended x64 `x86_64-win7-windows-msvc` release prototype built as a
 With overlapping Chrome minimized before launch so the frame clock was not
 occlusion-paused, the direct-HWND smoke run exited 0 in 6.58 seconds with 151
 frames, 60.0 fps, a 16.67 ms maximum frame gap,
-`size_of_set=10001`, and approximately 86.54/91.76/113.28 MiB
+`size_of_set=10001`, and approximately 82.54/87.51/108.03 MiB
 before/after/peak. This is the first valid release-shaped current-host
 rendering/pacing pass for the direct-HWND prototype.
 
