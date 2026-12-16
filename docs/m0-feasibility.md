@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.11`
+Evidence version: `2026-12-16.12`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -346,7 +346,7 @@ was not changed.
     when the Windows 8 pointer API is absent.
   zgx examples/tests retain direct newer-API uses and were not part of the
   product measurement target.
-- A fifth follow-on patch, `docs/zgx-legacy-dxgi-interfaces.patch` (141 lines
+- A fifth follow-on patch, `docs/zgx-legacy-dxgi-interfaces.patch` (163 lines
   including context), prototypes runtime COM-interface adaptation rather than
   changing the startup-import table. It applies after the DXGI-factory patch.
   The experimental D3D11 adapter keeps the Windows-10 `IDXGIFactory6`
@@ -373,10 +373,31 @@ was not changed.
   on the swap chain's default queueing behavior rather than the waitable.
   The D3D12 owner still requires `IDXGISwapChain2` and `IDXGISwapChain3`.
   `ZGX_DXGI_CHAIN1=1` is an explicit test hook that hides the chain-2
-  interface so current hosts can exercise the fallback branch.
+  interface so current hosts can exercise the fallback branch. Likewise,
+  `ZGX_DXGI_LEGACY=win8.1` hides only the Windows-10 factory interface;
+  any other set value hides the Windows-8.1 factory interface too, so current
+  hosts can exercise the base `EnumAdapters` and direct-WARP fallback paths.
   The ordered DXGI-factory/interface/chain-1 patch series applies cleanly to
-  the pinned checkout, and the resulting `dxgi_present.rs` matched the
-  experiment exactly after ignoring line-ending differences.
+  the pinned checkout, and the resulting files matched the experiment exactly
+  after ignoring line-ending differences.
+- The DXGI factory/interface fallbacks now have forced-branch current-host
+  evidence. `cargo check -p zgx-gpu --features d3d11` passed in 1.28
+  seconds, and the x64 wcleaner desktop with the experimental zgx tree and
+  compile-time `d3d11` feature rebuilt in 1m10s. With
+  `ZGX_D3D11=1 ZGX_DXGI_LEGACY=win8.1` (base `EnumAdapters`, chain-2
+  presentation still available), checked-tree passed 9/9, 1120x720, 96.96%,
+  0.540% ink; 10k-row passed with 148 frames, 58.8 fps, 33.33 ms maximum
+  gap, 98.77/100.91/121.15 MiB before/after/peak, `size_of_set=10001`,
+  66.18% content background, and 9.20% navigation background. With
+  `ZGX_D3D11=1 ZGX_DXGI_LEGACY=win8 ZGX_DXGI_CHAIN1=1` (base enumeration
+  plus plain chain-1 `Present`), checked-tree passed 9/9, 1120x720, 96.96%,
+  0.540% ink; 10k-row passed with 146 frames, 58.4 fps, 50 ms maximum gap,
+  98.26/100.11/121.53 MiB before/after/peak, `size_of_set=10001`, 66.84%
+  content background, and 9.20% navigation background. A further checked-tree
+  run adding `WGPU_FORCE_FALLBACK_ADAPTER=1` passed the same 9/9 and pixel
+  thresholds while exercising the direct-WARP driver fallback. These are
+  branch-level current-host results, not real Windows 8/8.1 COM, adapter,
+  swap-chain creation, throttling, occlusion, resize, or rendering evidence.
 - A seventh legacy follow-on patch,
   `docs/zgx-legacy-winrt-notify-gate.patch` (59 lines including context),
   addresses the runtime half of the delay-loaded WinRT notification imports.

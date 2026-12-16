@@ -22,7 +22,7 @@
     "crates/zgx-desktop/src/touch.rs": "3c56720742fdd88a9469b841e553f913c560b8987ce378d228ceb89cd6a6e3f6",
     "crates/zgx-desktop/src/window_chrome.rs": "4072ca68dcab1d1a435558a9d5d471772b2f0a65ae0fafdcc672d37adeacc313",
     "crates/zgx-desktop/src/window_place/win32.rs": "3c6c573ddd9143931c9647efd413a25c5986ec127bd870020fcb719f3c05ea91",
-    "crates/zgx-gpu/src/d3d11_frame.rs": "47cf0d587255090b5f00f17978945e7fd173a2a42350b907b9e5eec9c196fe6f",
+    "crates/zgx-gpu/src/d3d11_frame.rs": "f25c984761dc825da19d6f771deceb005c1cad59a961ce0445175d939b46d1a5",
     "crates/zgx-gpu/src/dxgi_present.rs": "0ff839d1e8f13d23fd1f89ce7ba05353781a807bdfc01f1c8adbe0aaf85cfc74",
     "crates/zgx-gpu/src/lib.rs": "d9c7ad7c3d5bccb7177ca725a31f924d65182b71c9e0fa30a5bf60ff397d676d",
     "vendor/wgpu-hal/src/dx12/pipeline_desc.rs": "b01f272b9f7f2822b13d4ad2372ec1edee910f7b218a8ef409a9cb956ee814a0"

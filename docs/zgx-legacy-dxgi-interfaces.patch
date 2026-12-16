@@ -1,6 +1,13 @@
 --- a/crates/zgx-gpu/src/d3d11_frame.rs
 +++ b/crates/zgx-gpu/src/d3d11_frame.rs
-@@ -45,7 +45,8 @@
+@@ -39,13 +39,14 @@
+ //! alone: `python scripts/d3d11_shaders.py` there writes them again and
+ //! prints their hashes.
+ use crate::{GpuError, Scissor, ScrollCopy, Shading};
+-use std::cell::Cell;
++use std::{cell::Cell, sync::LazyLock};
+ use windows::{
+     Win32::{
          Foundation::{HMODULE, RECT},
          Graphics::{
              Direct3D::{
@@ -27,7 +34,19 @@
              None => D3D_DRIVER_TYPE_HARDWARE,
          };
          let (mut device, mut context) = (None, None);
-@@ -1014,13 +1016,21 @@
+@@ -1011,16 +1013,37 @@
+ fn first_adapter() -> Option<IDXGIAdapter> {
+     adapter_for(crate::fallback_adapter_forced())
+ }
++/// `ZGX_DXGI_LEGACY`: test legacy factory fallbacks on hosts that also
++/// have the newer interfaces. `win8.1` hides only IDXGIFactory6; any other
++/// value hides the Windows 8.1 factory interface too.
++static LEGACY_DXGI_LEVEL: LazyLock<u8> = LazyLock::new(|| match zgx::env::var("ZGX_DXGI_LEGACY") {
++    Ok(value) if value == "win8.1" => 81,
++    Ok(_) => 80,
++    Err(_) => 0,
++});
++
  fn adapter_for(software: bool) -> Option<IDXGIAdapter> {
      // SAFETY: Plain DXGI calls on a factory made here.
      unsafe {
@@ -39,13 +58,17 @@
 -        factory
 -            .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
 -            .ok()
++            if *LEGACY_DXGI_LEVEL != 0 && *LEGACY_DXGI_LEVEL != 81 {
++                return None;
++            }
 +            return factory
 +                .cast::<IDXGIFactory4>()
 +                .ok()?
 +                .EnumWarpAdapter()
 +                .ok();
 +        }
-+        if let Ok(factory6) = factory.cast::<IDXGIFactory6>()
++        if *LEGACY_DXGI_LEVEL == 0
++            && let Ok(factory6) = factory.cast::<IDXGIFactory6>()
 +            && let Ok(adapter) =
 +                factory6.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
 +        {
@@ -55,7 +78,6 @@
      }
  }
  
-
 --- a/crates/zgx-gpu/src/dxgi_present.rs
 +++ b/crates/zgx-gpu/src/dxgi_present.rs
 @@ -39,7 +39,7 @@
