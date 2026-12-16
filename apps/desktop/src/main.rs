@@ -62,14 +62,21 @@ enum DesktopModule {
     Settings,
 }
 
-/// Keyboard-shortcut actions: Ctrl+1..Ctrl+0 switch modules, F5 refreshes
-/// inventories. Actions bubble from the root keymap; unhandled keystrokes
-/// fall through to focus navigation unchanged.
+/// Keyboard-shortcut actions: Ctrl+1..Ctrl+0 and the reference module
+/// accelerators switch modules, F5/Ctrl+R refreshes inventories. Actions
+/// bubble from the root keymap; unhandled keystrokes fall through to focus
+/// navigation unchanged.
 struct SwitchModuleAction(DesktopModule);
 
 struct RefreshInventoryAction;
 
 struct ToggleHelpAction;
+
+struct CloseApplicationAction;
+
+struct InstallProgramsAction;
+
+struct UninstallDetailAction;
 
 #[derive(Clone, Default)]
 
@@ -764,6 +771,17 @@ struct DesktopExec {
     status: Signal<String>,
     running: Signal<bool>,
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+}
+
+/// Shared settings-surface services. `revision` is bumped after every
+/// validated write so the reactive settings view rebuilds even when the
+/// visible status text happens to be identical to the previous one.
+#[derive(Clone)]
+struct SettingsUiState {
+    dialogs: zgx_desktop::FileDialogs,
+    tasks: TaskSpawner,
+    revision: Signal<u64>,
+    scroll: Signal<f32>,
 }
 
 #[derive(Clone)]
@@ -2905,6 +2923,54 @@ fn resolve_live_theme(
     }
 }
 
+const UI_FONT_FAMILIES: [wcleaner_core::settings::UiFontFamily; 6] = [
+    wcleaner_core::settings::UiFontFamily::System,
+    wcleaner_core::settings::UiFontFamily::Serif,
+    wcleaner_core::settings::UiFontFamily::Monospace,
+    wcleaner_core::settings::UiFontFamily::SegoeUi,
+    wcleaner_core::settings::UiFontFamily::Georgia,
+    wcleaner_core::settings::UiFontFamily::Consolas,
+];
+
+fn zgx_font_family(family: wcleaner_core::settings::UiFontFamily) -> zgx::text_layout::FontFamily {
+    use wcleaner_core::settings::UiFontFamily;
+    match family {
+        UiFontFamily::System => zgx::text_layout::FontFamily::SansSerif,
+        UiFontFamily::Serif => zgx::text_layout::FontFamily::Serif,
+        UiFontFamily::Monospace => zgx::text_layout::FontFamily::Monospace,
+        UiFontFamily::SegoeUi => zgx::text_layout::FontFamily::from("Segoe UI"),
+        UiFontFamily::Georgia => zgx::text_layout::FontFamily::from("Georgia"),
+        UiFontFamily::Consolas => zgx::text_layout::FontFamily::from("Consolas"),
+    }
+}
+
+fn zgx_font_theme_name(
+    theme: wcleaner_core::settings::Theme,
+    family: wcleaner_core::settings::UiFontFamily,
+) -> String {
+    let appearance = if matches!(theme, wcleaner_core::settings::Theme::Dark) {
+        "dark"
+    } else {
+        "light"
+    };
+    format!("wcleaner-{appearance}-{}", family.as_str())
+}
+
+fn register_font_themes(themes: &zgx::theme::Themes) {
+    for family in UI_FONT_FAMILIES {
+        for (appearance, base, kind) in [
+            ("light", zgx::theme::LIGHT, zgx::theme::ThemeKind::Light),
+            ("dark", zgx::theme::DARK, zgx::theme::ThemeKind::Dark),
+        ] {
+            themes.register(
+                zgx::theme::Theme::new(format!("wcleaner-{appearance}-{}", family.as_str()), kind)
+                    .extending(base)
+                    .with(zgx::theme::tok::FONT_SANS, zgx_font_family(family)),
+            );
+        }
+    }
+}
+
 fn palette_for(theme: wcleaner_core::settings::Theme) -> ShellPalette {
     let theme = match theme {
         wcleaner_core::settings::Theme::System => {
@@ -2979,7 +3045,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     if fixture::current().is_none() && std::env::args().any(|arg| arg == "--picker") {
-        let compact = wcleaner_core::settings::load_settings().picker_compact;
+        let picker_settings = wcleaner_core::settings::load_settings();
+        let compact = picker_settings.picker_compact;
         Application::new()
             .window(WindowOptions {
                 title: "WCleaner Picker".into(),
@@ -2990,42 +3057,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             })
             .run(move |cx| {
-                // zgx has no tray API, so the narrow Windows adapter owns the
-                // notification-area icon for the lifetime of exactly this
-                // picker window. Clicking it restores the picker; Escape still
-                // closes without selecting a target. Startup failure is logged
-                // as validation evidence but never disables the picker itself.
-                match wcleaner_windows::PickerTrayReturn::start() {
-                    Ok(tray_return) => {
-                        picker::append_picker_log(serde_json::json!({
-                            "action": "tray_return_ready",
-                            "owner_hwnd": tray_return.owner_hwnd_for_validation(),
-                            "icon_id": tray_return.icon_id_for_validation(),
-                            // Keep the standard resolution fields present on
-                            // lifecycle entries too: validation harnesses scan
-                            // the whole JSONL log without schema-dependent
-                            // filtering.
-                            "resolution": "tray_return",
-                            "target_kind": Option::<String>::None,
-                            "title": Option::<String>::None,
-                            "process_path": Option::<String>::None,
-                            "matched": Option::<String>::None,
-                            "ambiguous": false,
-                        }));
-                        cx.on_closed(move || drop(tray_return));
+                // zgx has no general tray API. When the validated preference
+                // is enabled, the narrow Windows adapter owns one
+                // notification-area return icon for the lifetime of exactly
+                // this picker window. Clicking it restores the picker; Escape
+                // still closes without selecting a target. Startup failure is
+                // logged as validation evidence but never disables the picker.
+                if picker_settings.minimize_to_tray {
+                    match wcleaner_windows::PickerTrayReturn::start() {
+                        Ok(tray_return) => {
+                            picker::append_picker_log(serde_json::json!({
+                                "action": "tray_return_ready",
+                                "owner_hwnd": tray_return.owner_hwnd_for_validation(),
+                                "icon_id": tray_return.icon_id_for_validation(),
+                                // Keep the standard resolution fields present on
+                                // lifecycle entries too: validation harnesses scan
+                                // the whole JSONL log without schema-dependent
+                                // filtering.
+                                "resolution": "tray_return",
+                                "target_kind": Option::<String>::None,
+                                "title": Option::<String>::None,
+                                "process_path": Option::<String>::None,
+                                "matched": Option::<String>::None,
+                                "ambiguous": false,
+                            }));
+                            cx.on_closed(move || drop(tray_return));
+                        }
+                        Err(error) => {
+                            picker::append_picker_log(serde_json::json!({
+                                "action": "tray_return_unavailable",
+                                "detail": error,
+                                "resolution": "tray_return",
+                                "target_kind": Option::<String>::None,
+                                "title": Option::<String>::None,
+                                "process_path": Option::<String>::None,
+                                "matched": Option::<String>::None,
+                                "ambiguous": false,
+                            }));
+                        }
                     }
-                    Err(error) => {
-                        picker::append_picker_log(serde_json::json!({
-                            "action": "tray_return_unavailable",
-                            "detail": error,
-                            "resolution": "tray_return",
-                            "target_kind": Option::<String>::None,
-                            "title": Option::<String>::None,
-                            "process_path": Option::<String>::None,
-                            "matched": Option::<String>::None,
-                            "ambiguous": false,
-                        }));
-                    }
+                } else {
+                    picker::append_picker_log(serde_json::json!({
+                        "action": "tray_return_disabled",
+                        "detail": "minimize_to_tray preference is disabled",
+                        "resolution": "tray_return",
+                        "target_kind": Option::<String>::None,
+                        "title": Option::<String>::None,
+                        "process_path": Option::<String>::None,
+                        "matched": Option::<String>::None,
+                        "ambiguous": false,
+                    }));
                 }
                 cx.render(picker::picker_component(cx.window.clone()));
             })?;
@@ -3061,6 +3142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             set_font_scale(ui_settings.font_scale);
             let palette = palette_for(ui_settings.theme);
             let theme_signal = cx.ui.signal(ui_settings.theme);
+            let font_family_signal = cx.ui.signal(ui_settings.font_family);
             // Live OS light/dark tracking: a background thread watches the
             // personalization key; a UI poller applies changes to the signal
             // so reactive palette closures re-resolve while following system.
@@ -3089,46 +3171,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // paints light surfaces for the light and high-contrast themes:
             // unless the zgx theme follows the app theme, body text keeps the
             // dark theme's light glyph colour on a light background and is
-            // nearly invisible. Apply the matching built-in at startup and
-            // follow later theme changes (settings edits and, for System,
-            // OS light/dark flips) through a poller.
-            fn zgx_theme_name(theme: wcleaner_core::settings::Theme) -> &'static str {
-                match theme {
-                    wcleaner_core::settings::Theme::Dark => zgx::theme::DARK,
-                    _ => zgx::theme::LIGHT,
-                }
-            }
-            fn resolve_app_theme(
-                theme: wcleaner_core::settings::Theme,
-                system_dark: bool,
-            ) -> wcleaner_core::settings::Theme {
-                match theme {
-                    wcleaner_core::settings::Theme::System => {
-                        if system_dark {
-                            wcleaner_core::settings::Theme::Dark
-                        } else {
-                            wcleaner_core::settings::Theme::Light
-                        }
-                    }
-                    other => other,
-                }
-            }
-            let _ = cx.ui.theme().set(zgx_theme_name(resolve_app_theme(
-                ui_settings.theme,
-                !synthetic && system_prefers_dark(),
-            )));
+            // nearly invisible. Register light/dark variants for every
+            // selectable font family, apply the matching one at startup, and
+            // follow later settings changes (and, for System, OS light/dark
+            // flips) through a poller.
+            register_font_themes(cx.ui.theme());
+            let initial_zgx_theme = zgx_font_theme_name(
+                resolve_live_theme(ui_settings.theme, !synthetic && system_prefers_dark()),
+                ui_settings.font_family,
+            );
+            let _ = cx.ui.theme().set(&initial_zgx_theme);
             {
                 let theme_watch = theme_signal.clone();
                 let dark_watch = system_dark_signal.clone();
+                let font_watch = font_family_signal.clone();
                 let themes = cx.ui.theme().clone();
                 cx.tasks.spawn(async move {
                     let mut applied = String::new();
                     loop {
                         zgx::timer::sleep(std::time::Duration::from_millis(500)).await;
-                        let resolved = resolve_app_theme(theme_watch.get(), dark_watch.get());
-                        let name = zgx_theme_name(resolved);
-                        if name != applied && themes.set(name).is_ok() {
-                            applied = name.to_string();
+                        let resolved = resolve_live_theme(theme_watch.get(), dark_watch.get());
+                        let name = zgx_font_theme_name(resolved, font_watch.get());
+                        if name != applied && themes.set(&name).is_ok() {
+                            applied = name;
                         }
                     }
                 });
@@ -3143,8 +3208,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .skip_while(|arg| arg != "--autoruns-search")
                 .nth(1);
             // Validation hook: WCDESKTOP_START_MODULE overrides the start
-            // module so harnesses can open surfaces that have no keyboard
-            // shortcut (settings is beyond the ctrl+digit range).
+            // module so harnesses can open a chosen surface directly instead
+            // of depending on keyboard focus or accelerator delivery.
             let start_module_override = std::env::var("WCDESKTOP_START_MODULE").ok();
             let initial_module = match start_module_override.as_deref() {
                 Some(id) => desktop_module_from_id(id),
@@ -3218,6 +3283,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 detail_scroll: cx.ui.signal(0.0_f32),
                 list_scroll: cx.ui.signal(0.0_f32),
                 armed_delete: cx.ui.signal(None::<String>),
+            };
+            let settings_ui = SettingsUiState {
+                dialogs: cx.dialogs.clone(),
+                tasks: cx.tasks.clone(),
+                revision: cx.ui.signal(0_u64),
+                scroll: cx.ui.signal(0.0_f32),
             };
             let mut shortcut_handles: Option<(BackgroundPool, TaskSpawner)> = None;
             let refresh_control = match pool_result {
@@ -3334,6 +3405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_status = inventory_status.clone();
             let content_settings_status = settings_status.clone();
             let tuple_settings_status = content_settings_status.clone();
+            let tuple_settings_revision = settings_ui.revision.clone();
 
             let diagnostics = support::Review {
                 state: cx.ui.signal(support::State::Idle),
@@ -3353,6 +3425,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let content_trace_ui = trace_ui.clone();
 
+            let content_settings_ui = settings_ui.clone();
+
             let content_inventory_view = inventory_view_state.clone();
 
             let content_inventory_group_input = inventory_group_input.clone();
@@ -3362,24 +3436,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_trace_ui_key = content_trace_ui.clone();
             let content_armed_key = content_armed.clone();
 
-            // Keyboard shortcuts: Ctrl+1..Ctrl+9,Ctrl+0 switch modules in nav
-            // order; F5 refreshes inventories through the exact same pipeline
-            // as the Refresh button. Unhandled keystrokes bubble unchanged.
+            // Keyboard shortcuts: Ctrl+1..Ctrl+9,Ctrl+0 switch the first ten
+            // modules in visible nav order; Ctrl+Alt+T covers Trace Logs and
+            // Alt+O covers Settings through the reference accelerators. Alt+X
+            // requests normal window close, Ctrl+L opens the monitored-install
+            // flow, and F5/Ctrl+R refreshes inventories through the exact same
+            // pipeline as the Refresh button. Unhandled keystrokes bubble
+            // unchanged.
+            let module_visible = |module_kind: &DesktopModule| {
+                !hidden_modules
+                    .iter()
+                    .any(|hidden| desktop_module_from_id(hidden) == *module_kind)
+            };
             let modules_in_order = [
                 DesktopModule::Programs,
                 DesktopModule::Hunter,
                 DesktopModule::WindowsApps,
+                DesktopModule::OperationHistory,
                 DesktopModule::BrowserExtensions,
                 DesktopModule::BrowserCleaner,
                 DesktopModule::Backups,
                 DesktopModule::JunkFiles,
                 DesktopModule::Tools,
                 DesktopModule::Autoruns,
-                DesktopModule::TraceLogs,
-                DesktopModule::Settings,
-            ];
+            ]
+            .into_iter()
+            .filter(|module_kind| module_visible(module_kind))
+            .collect::<Vec<_>>();
             let control = zgx::input::Modifiers {
                 control: true,
+                ..Default::default()
+            };
+            let alt = zgx::input::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            let control_alt = zgx::input::Modifiers {
+                control: true,
+                alt: true,
                 ..Default::default()
             };
             let digit_keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
@@ -3404,7 +3498,86 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         zgx::actions::Action::new(ToggleHelpAction),
                     )
                     .expect("single-stroke F1 binding"),
+                )
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("r".into()),
+                            control,
+                        )],
+                        zgx::actions::Action::new(RefreshInventoryAction),
+                    )
+                    .expect("single-stroke Ctrl+R binding"),
+                )
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("l".into()),
+                            control,
+                        )],
+                        zgx::actions::Action::new(InstallProgramsAction),
+                    )
+                    .expect("single-stroke Ctrl+L binding"),
+                )
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("x".into()),
+                            alt,
+                        )],
+                        zgx::actions::Action::new(CloseApplicationAction),
+                    )
+                    .expect("single-stroke Alt+X binding"),
                 );
+            if module_visible(&DesktopModule::Programs) {
+                keymap = keymap.bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("u".into()),
+                            control,
+                        )],
+                        zgx::actions::Action::new(UninstallDetailAction),
+                    )
+                    .expect("single-stroke Ctrl+U binding"),
+                );
+            }
+            if module_visible(&DesktopModule::TraceLogs) {
+                keymap = keymap.bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("t".into()),
+                            control_alt,
+                        )],
+                        zgx::actions::Action::new(SwitchModuleAction(DesktopModule::TraceLogs)),
+                    )
+                    .expect("single-stroke Ctrl+Alt+T binding"),
+                );
+            }
+            for (key, module_kind) in [
+                ("u", DesktopModule::Programs),
+                ("h", DesktopModule::Hunter),
+                ("w", DesktopModule::WindowsApps),
+                ("r", DesktopModule::BrowserExtensions),
+                ("a", DesktopModule::Autoruns),
+                ("j", DesktopModule::JunkFiles),
+                ("t", DesktopModule::Tools),
+                ("b", DesktopModule::Backups),
+                ("o", DesktopModule::Settings),
+            ] {
+                if !module_visible(&module_kind) {
+                    continue;
+                }
+                keymap = keymap.bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character(key.into()),
+                            alt,
+                        )],
+                        zgx::actions::Action::new(SwitchModuleAction(module_kind)),
+                    )
+                    .expect("single-stroke Alt module binding"),
+                );
+            }
             for (index, module_kind) in modules_in_order.iter().enumerate() {
                 let Some(digit) = digit_keys.get(index) else {
                     break;
@@ -3420,7 +3593,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .expect("single-stroke module binding"),
                 );
             }
+            let shortcut_window = cx.window.clone();
             let shortcut_module = module.clone();
+            let install_module = module.clone();
+            let install_exec = exec_context.clone();
+            let install_trace_ui = trace_ui.clone();
+            let uninstall_module = module.clone();
+            let uninstall_exec = exec_context.clone();
+            let uninstall_data = desktop_data.clone();
+            let uninstall_view_state = inventory_view_state.clone();
+            let uninstall_query = query.clone();
+            let uninstall_armed = armed_uninstall.clone();
+            let uninstall_status = inventory_status.clone();
+            let uninstall_language = language.clone();
             let shortcut_scan_running = scan_running.clone();
             let shortcut_cancel = cancel_state.clone();
             let shortcut_inventory_view = inventory_view_state.clone();
@@ -3474,6 +3659,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         help_open_action.set(!open);
                         action_cx.stop_propagation();
                     })
+                    .on_action(move |action: &CloseApplicationAction, action_cx| {
+                        let _ = action;
+                        shortcut_window.request_close();
+                        action_cx.prevent_default();
+                        action_cx.stop_propagation();
+                    })
+                    .on_action(move |action: &InstallProgramsAction, action_cx| {
+                        let _ = action;
+                        install_module.set(DesktopModule::TraceLogs);
+                        if let Some(exec) = install_exec.as_ref() {
+                            spawn_trace_installer_dialog(exec.clone(), install_trace_ui.clone());
+                        }
+                        action_cx.prevent_default();
+                        action_cx.stop_propagation();
+                    })
+                    .on_action(move |action: &UninstallDetailAction, action_cx| {
+                        let _ = action;
+                        if uninstall_module
+                            .with_untracked(|module| *module != DesktopModule::Programs)
+                        {
+                            uninstall_status.set(wcleaner_core::resources::tr(
+                                &uninstall_language,
+                                "programs.uninstall-wrong-module",
+                            ));
+                            action_cx.prevent_default();
+                            action_cx.stop_propagation();
+                            return;
+                        }
+                        let Some(exec) = uninstall_exec.as_ref().cloned() else {
+                            action_cx.prevent_default();
+                            action_cx.stop_propagation();
+                            return;
+                        };
+                        let data = uninstall_data.with_untracked(Clone::clone);
+                        let view_state = uninstall_view_state.with_untracked(Clone::clone);
+                        let search = uninstall_query.with_untracked(Clone::clone);
+                        let target = programs::detail_target(
+                            data.entries.as_ref(),
+                            data.entries_metadata.as_ref(),
+                            &view_state,
+                            &search,
+                        );
+                        let Some(target) = target else {
+                            uninstall_status.set(wcleaner_core::resources::tr(
+                                &uninstall_language,
+                                "programs.uninstall-no-target",
+                            ));
+                            action_cx.prevent_default();
+                            action_cx.stop_propagation();
+                            return;
+                        };
+                        let entry = target.entry;
+                        let stable_id = entry.stable_id.clone();
+                        let is_armed = uninstall_armed
+                            .with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
+                        if !is_armed {
+                            uninstall_status.set(wcleaner_core::resources::trf(
+                                &uninstall_language,
+                                "programs.uninstall-armed",
+                                &[&entry.display_name],
+                            ));
+                            uninstall_armed.set(Some(stable_id));
+                        } else {
+                            let in_progress = wcleaner_core::resources::trf(
+                                &uninstall_language,
+                                "programs.running-vendor-uninstall",
+                                &[&entry.display_name],
+                            );
+                            programs::execute_confirmed_vendor_uninstall(
+                                exec,
+                                entry,
+                                uninstall_armed.clone(),
+                                in_progress,
+                            );
+                        }
+                        action_cx.prevent_default();
+                        action_cx.stop_propagation();
+                    })
                     .on_action(move |action: &RefreshInventoryAction, action_cx| {
                         let _ = action;
                         if let Some((pool, tasks)) = shortcut_handles.as_ref() {
@@ -3515,6 +3778,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         content_data.get(),
                                         content_status.get(),
                                         tuple_settings_status.get(),
+                                        tuple_settings_revision.get(),
                                         review_revision.get(),
                                         help_open_key.get(),
                                         tuple_diag_state.get(),
@@ -3536,6 +3800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     data,
                                     status,
                                     settings_status_text,
+                                    _,
                                     _,
                                     help_shown,
                                     diag_state,
@@ -3740,6 +4005,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             content_settings_status.clone(),
                                             &settings_status_text,
                                             theme_signal.clone(),
+                                            font_family_signal.clone(),
+                                            content_settings_ui.clone(),
                                             &language,
                                             diagnostics.panel(
                                                 &diag_state,
@@ -4576,14 +4843,173 @@ fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: Str
         })
 }
 
+fn bump_settings_revision(settings_ui: &SettingsUiState) {
+    let next = settings_ui
+        .revision
+        .with_untracked(|revision| revision.wrapping_add(1));
+    settings_ui.revision.set(next);
+}
+
+fn localized_theme_label(theme: wcleaner_core::settings::Theme, language: &str) -> String {
+    let key = match theme {
+        wcleaner_core::settings::Theme::Light => "theme.light",
+        wcleaner_core::settings::Theme::Dark => "theme.dark",
+        wcleaner_core::settings::Theme::HighContrast => "theme.high-contrast",
+        wcleaner_core::settings::Theme::System => "theme.system",
+    };
+    tr(language, key)
+}
+
+fn localized_font_family_label(
+    family: wcleaner_core::settings::UiFontFamily,
+    language: &str,
+) -> String {
+    use wcleaner_core::settings::UiFontFamily;
+    let key = match family {
+        UiFontFamily::System => "font.system",
+        UiFontFamily::Serif => "font.serif",
+        UiFontFamily::Monospace => "font.monospace",
+        UiFontFamily::SegoeUi => "font.segoe-ui",
+        UiFontFamily::Georgia => "font.georgia",
+        UiFontFamily::Consolas => "font.consolas",
+    };
+    tr(language, key)
+}
+
+fn localized_module_label(module_id: &str, language: &str) -> String {
+    let key = match module_id {
+        "programs" => "nav.programs",
+        "hunter" => "nav.hunter",
+        "autoruns" => "nav.autoruns",
+        "windows-apps" => "nav.windows-apps",
+        "browser-extensions" => "nav.browser-extensions",
+        "browser-cleaner" => "nav.browser-cleaner",
+        "junk-files" => "nav.junk-files",
+        "backups" => "nav.backups",
+        "trace-logs" => "nav.trace-logs",
+        "windows-tools" => "nav.windows-tools",
+        "history" => "nav.operation-history",
+        _ => return module_id.to_string(),
+    };
+    tr(language, key)
+}
+
+fn spawn_settings_export_dialog(
+    settings_ui: SettingsUiState,
+    status: Signal<String>,
+    language: String,
+) {
+    let dialogs = settings_ui.dialogs.clone();
+    settings_ui.tasks.spawn(async move {
+        let options = zgx_desktop::FileDialogOptions::new(tr(&language, "settings.export"))
+            .file_name("wcleaner-settings.json")
+            .filter(zgx_desktop::FileFilter::new(
+                tr(&language, "settings.file-type"),
+                ["json"],
+            ));
+        match dialogs.save_file(options).await {
+            Ok(Some(path)) => {
+                let result = wcleaner_core::settings::serialize_settings(
+                    &wcleaner_core::settings::load_settings(),
+                )
+                .and_then(|document| {
+                    std::fs::write(&path, document).map_err(|error| error.to_string())
+                });
+                match result {
+                    Ok(()) => {
+                        status.set(wcleaner_core::resources::trf(
+                            &language,
+                            "settings.exported",
+                            &[&path.display().to_string()],
+                        ));
+                    }
+                    Err(error) => {
+                        status.set(wcleaner_core::resources::trf(
+                            &language,
+                            "settings.export-error",
+                            &[&error],
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                status.set(wcleaner_core::resources::trf(
+                    &language,
+                    "settings.dialog-unavailable",
+                    &[&error.to_string()],
+                ));
+            }
+        }
+    });
+}
+
+fn spawn_settings_import_dialog(
+    settings_ui: SettingsUiState,
+    status: Signal<String>,
+    theme_signal: Signal<wcleaner_core::settings::Theme>,
+    font_family_signal: Signal<wcleaner_core::settings::UiFontFamily>,
+    language: String,
+) {
+    let dialogs = settings_ui.dialogs.clone();
+    let revision_ui = settings_ui.clone();
+    settings_ui.tasks.spawn(async move {
+        let options = zgx_desktop::FileDialogOptions::new(tr(&language, "settings.import")).filter(
+            zgx_desktop::FileFilter::new(tr(&language, "settings.file-type"), ["json"]),
+        );
+        match dialogs.open_file(options).await {
+            Ok(Some(path)) => {
+                let result = std::fs::read_to_string(&path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|document| wcleaner_core::settings::parse_settings(&document))
+                    .and_then(|settings| {
+                        wcleaner_core::settings::save_settings(&settings).map(|()| settings)
+                    });
+                match result {
+                    Ok(settings) => {
+                        // Theme and font family can be applied safely
+                        // in-process; the rest remain honestly labelled as
+                        // next-launch preferences.
+                        theme_signal.set(settings.theme);
+                        font_family_signal.set(settings.font_family);
+                        bump_settings_revision(&revision_ui);
+                        status.set(wcleaner_core::resources::tr(
+                            &settings.language,
+                            "settings.import-success",
+                        ));
+                    }
+                    Err(error) => {
+                        status.set(wcleaner_core::resources::trf(
+                            &language,
+                            "settings.import-refused",
+                            &[&error],
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                status.set(wcleaner_core::resources::trf(
+                    &language,
+                    "settings.dialog-unavailable",
+                    &[&error.to_string()],
+                ));
+            }
+        }
+    });
+}
+
 /// Personalization surface for the validated UI settings. Every change is
-/// validated and persisted immediately through the same schema as the CLI;
-/// theme and font scaling are captured at startup, so the view is explicit
-/// that they apply on the next launch rather than pretending a live retheme.
+/// validated and persisted immediately through the same schema as the CLI.
+/// Theme and font-family changes apply live; font scaling, language, startup
+/// layout, module visibility, and picker preferences are explicit next-launch
+/// preferences.
 fn settings_view(
     status: Signal<String>,
     status_text: &str,
     theme_signal: Signal<wcleaner_core::settings::Theme>,
+    font_family_signal: Signal<wcleaner_core::settings::UiFontFamily>,
+    settings_ui: SettingsUiState,
     language: &str,
     diagnostics: View,
 ) -> View {
@@ -4610,12 +5036,16 @@ fn settings_view(
     .map(|(theme, label)| {
         let status = status.clone();
         let theme_signal = theme_signal.clone();
+        let settings_ui = settings_ui.clone();
         let theme_set_text =
             wcleaner_core::resources::trf(language, "settings.theme-set", &[label.as_str()]);
+        let accessible_label =
+            wcleaner_core::resources::trf(language, "settings.theme-option", &[label.as_str()]);
         let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
         button()
             .px(10.)
             .py(6.)
+            .accessible_label(accessible_label)
             .child(text(label).text_size(scaled_font(13.)))
             .on_click(move || {
                 let mut settings = wcleaner_core::settings::load_settings();
@@ -4623,6 +5053,7 @@ fn settings_view(
                 match wcleaner_core::settings::save_settings(&settings) {
                     Ok(()) => {
                         theme_signal.set(theme);
+                        bump_settings_revision(&settings_ui);
                         status.set(theme_set_text.clone())
                     }
                     Err(error) => {
@@ -4636,25 +5067,65 @@ fn settings_view(
         .into_iter()
         .map(|factor| {
             let status = status.clone();
+            let settings_ui = settings_ui.clone();
+            let success_template =
+                wcleaner_core::resources::tr(language, "settings.font-scale-set");
+            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
+            let percent = format!("{}%", (factor * 100.0) as u32);
+            let accessible_label =
+                wcleaner_core::resources::trf(language, "settings.font-scale-option", &[&percent]);
             button()
                 .px(10.)
                 .py(6.)
-                .child(text(format!("{}%", (factor * 100.0) as u32)).text_size(scaled_font(13.)))
+                .accessible_label(accessible_label)
+                .child(text(percent.clone()).text_size(scaled_font(13.)))
                 .on_click(move || {
                     let mut settings = wcleaner_core::settings::load_settings();
                     settings.font_scale = factor;
                     match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => status.set(format!(
-                            "Font scale set to {}%; takes effect on next launch",
-                            (factor * 100.0) as u32
-                        )),
-                        Err(error) => {
-                            let language = wcleaner_core::settings::load_settings().language;
-                            status.set(wcleaner_core::resources::trf(
-                                &language,
-                                "status.save-error",
-                                &[&error.to_string()],
+                        Ok(()) => {
+                            bump_settings_revision(&settings_ui);
+                            status.set(success_template.replacen(
+                                "{}",
+                                &((factor * 100.0) as u32).to_string(),
+                                1,
                             ))
+                        }
+                        Err(error) => {
+                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
+                        }
+                    };
+                })
+        })
+        .collect::<Vec<_>>();
+    let font_rows = UI_FONT_FAMILIES
+        .into_iter()
+        .map(|family| {
+            let status = status.clone();
+            let settings_ui = settings_ui.clone();
+            let font_family_signal = font_family_signal.clone();
+            let label = localized_font_family_label(family, language);
+            let success_template =
+                wcleaner_core::resources::tr(language, "settings.font-family-set");
+            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
+            let accessible_label =
+                wcleaner_core::resources::trf(language, "settings.font-family-option", &[&label]);
+            button()
+                .px(10.)
+                .py(6.)
+                .accessible_label(accessible_label)
+                .child(text(label.clone()).text_size(scaled_font(13.)))
+                .on_click(move || {
+                    let mut settings = wcleaner_core::settings::load_settings();
+                    settings.font_family = family;
+                    match wcleaner_core::settings::save_settings(&settings) {
+                        Ok(()) => {
+                            font_family_signal.set(family);
+                            bump_settings_revision(&settings_ui);
+                            status.set(success_template.replacen("{}", &label, 1))
+                        }
+                        Err(error) => {
+                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
                         }
                     };
                 })
@@ -4664,25 +5135,32 @@ fn settings_view(
         .iter()
         .map(|module_id| {
             let status = status.clone();
+            let settings_ui = settings_ui.clone();
             let module_id = (*module_id).to_string();
+            let display_label = localized_module_label(&module_id, language);
+            let success_template =
+                wcleaner_core::resources::tr(language, "settings.start-module-set");
+            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
+            let accessible_label = wcleaner_core::resources::trf(
+                language,
+                "settings.start-module-option",
+                &[&display_label],
+            );
             button()
                 .px(8.)
                 .py(4.)
-                .child(text(module_id.clone()).text_size(scaled_font(11.)))
+                .accessible_label(accessible_label)
+                .child(text(display_label.clone()).text_size(scaled_font(11.)))
                 .on_click(move || {
                     let mut settings = wcleaner_core::settings::load_settings();
                     settings.start_module = module_id.clone();
                     match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => status.set(format!(
-                            "Start module set to {module_id}; takes effect on next launch"
-                        )),
+                        Ok(()) => {
+                            bump_settings_revision(&settings_ui);
+                            status.set(success_template.replacen("{}", &display_label, 1))
+                        }
                         Err(error) => {
-                            let language = wcleaner_core::settings::load_settings().language;
-                            status.set(wcleaner_core::resources::trf(
-                                &language,
-                                "status.save-error",
-                                &[&error.to_string()],
-                            ))
+                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
                         }
                     };
                 })
@@ -4693,16 +5171,30 @@ fn settings_view(
         .map(|module_id| {
             let module_id = module_id.to_string();
             let status = status.clone();
+            let settings_ui = settings_ui.clone();
             let hidden_now = current.hidden_modules.iter().any(|m| m == &module_id);
+            let display_label = localized_module_label(&module_id, language);
             let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
+            let success_template =
+                wcleaner_core::resources::tr(language, "settings.visibility-updated");
             let label = if hidden_now {
-                wcleaner_core::resources::trf(language, "settings.hidden-suffix", &[&module_id])
+                wcleaner_core::resources::trf(language, "settings.hidden-suffix", &[&display_label])
             } else {
-                module_id.clone()
+                display_label.clone()
             };
+            let accessible_label = wcleaner_core::resources::trf(
+                language,
+                if hidden_now {
+                    "settings.show-module-option"
+                } else {
+                    "settings.hide-module-option"
+                },
+                &[&display_label],
+            );
             button()
                 .px(8.)
                 .py(4.)
+                .accessible_label(accessible_label)
                 .child(text(label).text_size(scaled_font(11.)))
                 .on_click(move || {
                     let mut settings = wcleaner_core::settings::load_settings();
@@ -4714,9 +5206,10 @@ fn settings_view(
                         settings.hidden_modules.push(module_id.clone());
                     }
                     match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => status.set(format!(
-                            "Visibility for {module_id} updated; takes effect on next launch"
-                        )),
+                        Ok(()) => {
+                            bump_settings_revision(&settings_ui);
+                            status.set(success_template.replacen("{}", &display_label, 1))
+                        }
                         Err(error) => {
                             status.set(save_error_template.replacen("{}", &error.to_string(), 1))
                         }
@@ -4726,105 +5219,76 @@ fn settings_view(
         .collect::<Vec<_>>();
     let export_status = status.clone();
     let import_status = status.clone();
+    let export_settings_ui = settings_ui.clone();
+    let import_settings_ui = settings_ui.clone();
+    let export_language = language.to_owned();
+    let import_language = language.to_owned();
+    let import_theme_signal = theme_signal.clone();
+    let import_font_family_signal = font_family_signal.clone();
     let io_rows = vec![
         button()
             .px(8.)
             .py(4.)
             .child(text(tr(language, "settings.export")).text_size(scaled_font(11.)))
-            .on_click({
-                let exported_template = wcleaner_core::resources::tr(language, "settings.exported");
-                let export_error_template =
-                    wcleaner_core::resources::tr(language, "settings.export-error");
-                move || {
-                    let settings = wcleaner_core::settings::load_settings();
-                    let result = wcleaner_core::settings::serialize_settings(&settings).and_then(
-                        |document| {
-                            wcleaner_core::settings::settings_path()
-                                .map(|path| path.with_extension("export.json"))
-                                .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
-                                .and_then(|path| {
-                                    std::fs::write(&path, document)
-                                        .map(|_| path.display().to_string())
-                                        .map_err(|error| error.to_string())
-                                })
-                        },
-                    );
-                    match result {
-                        Ok(path) => export_status.set(exported_template.replacen("{}", &path, 1)),
-                        Err(error) => export_status.set(export_error_template.replacen(
-                            "{}",
-                            &error.to_string(),
-                            1,
-                        )),
-                    };
-                }
+            .on_click(move || {
+                spawn_settings_export_dialog(
+                    export_settings_ui.clone(),
+                    export_status.clone(),
+                    export_language.clone(),
+                );
             }),
         button()
             .px(8.)
             .py(4.)
             .child(text(tr(language, "settings.import")).text_size(scaled_font(11.)))
-            .on_click({
-                let import_refused_template =
-                    wcleaner_core::resources::tr(language, "settings.import-refused");
-                move || {
-                    // Imports are validated through the exact schema as the CLI:
-                    // unknown fields (including anything resembling consent) are
-                    // hard errors and leave existing settings untouched.
-                    let result = wcleaner_core::settings::settings_path()
-                        .map(|path| path.with_extension("export.json"))
-                        .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
-                        .and_then(|path| {
-                            std::fs::read_to_string(&path).map_err(|error| error.to_string())
-                        })
-                        .and_then(|document| wcleaner_core::settings::parse_settings(&document))
-                        .and_then(|settings| wcleaner_core::settings::save_settings(&settings));
-                    match result {
-                        Ok(()) => {
-                            let language = wcleaner_core::settings::load_settings().language;
-                            import_status.set(wcleaner_core::resources::tr(
-                                &language,
-                                "settings.import-success",
-                            ))
-                        }
-                        Err(error) => import_status.set(import_refused_template.replacen(
-                            "{}",
-                            &error.to_string(),
-                            1,
-                        )),
-                    };
-                }
+            .on_click(move || {
+                // Imports are validated through the exact schema as the CLI:
+                // unknown fields (including anything resembling consent) are
+                // hard errors and leave existing settings untouched.
+                spawn_settings_import_dialog(
+                    import_settings_ui.clone(),
+                    import_status.clone(),
+                    import_theme_signal.clone(),
+                    import_font_family_signal.clone(),
+                    import_language.clone(),
+                );
             }),
     ];
     let language_rows = [("en", "English"), ("de", "Deutsch")]
         .into_iter()
         .map(|(tag, label)| {
             let status = status.clone();
+            let settings_ui = settings_ui.clone();
+            let success_template = wcleaner_core::resources::tr(language, "settings.language-set");
+            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
+            let accessible_label =
+                wcleaner_core::resources::trf(language, "settings.language-option", &[label]);
             button()
                 .px(8.)
                 .py(4.)
+                .accessible_label(accessible_label)
                 .child(text(label).text_size(scaled_font(11.)))
                 .on_click(move || {
                     let mut settings = wcleaner_core::settings::load_settings();
                     settings.language = tag.to_string();
                     match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => status.set(format!(
-                            "Language set to {label}; takes effect on next launch"
-                        )),
+                        Ok(()) => {
+                            bump_settings_revision(&settings_ui);
+                            status.set(success_template.replacen("{}", label, 1))
+                        }
                         Err(error) => {
-                            let language = wcleaner_core::settings::load_settings().language;
-                            status.set(wcleaner_core::resources::trf(
-                                &language,
-                                "status.save-error",
-                                &[&error.to_string()],
-                            ))
+                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
                         }
                     };
                 })
         })
         .collect::<Vec<_>>();
-    column()
+    let current_theme_label = localized_theme_label(current.theme, language);
+    let current_font_scale = ((current.font_scale * 100.0) as u32).to_string();
+    let current_font_family = localized_font_family_label(current.font_family, language);
+    let current_start_module = localized_module_label(&current.start_module, language);
+    let content = column()
         .w_full()
-        .h_full()
         .gap(10.)
         .p(10.)
         .child(
@@ -4832,66 +5296,125 @@ fn settings_view(
                 language,
                 "settings.current-summary",
                 &[
-                    &format!("{:?}", current.theme),
-                    &((current.font_scale * 100.0) as u32).to_string(),
-                    &current.start_module,
+                    &current_theme_label,
+                    &current_font_scale,
+                    &current_font_family,
+                    &current_start_module,
                     &current.language,
                 ],
             ))
             .text_size(scaled_font(14.)),
         )
         .child(text(tr(language, "settings.theme")).text_size(scaled_font(15.)))
-        .child(row().gap(8.).children_vec(theme_rows))
+        .child(row().gap(8.).flex_wrap().children_vec(theme_rows))
         .child(text(tr(language, "settings.font-scale")).text_size(scaled_font(15.)))
         .child(row().gap(8.).children_vec(scale_rows))
+        .child(text(tr(language, "settings.font-family")).text_size(scaled_font(15.)))
+        .child(row().gap(8.).flex_wrap().children_vec(font_rows))
         .child(text(tr(language, "settings.language")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(language_rows))
         .child(text(tr(language, "settings.import-export")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(io_rows))
         .child(text(tr(language, "settings.start-module")).text_size(scaled_font(15.)))
-        .child(row().gap(6.).children_vec(module_rows))
-        .child(row().gap(6.).child({
-            let status = status.clone();
-            let compact = current.picker_compact;
-            button()
-                .px(8.)
-                .py(4.)
-                .child(
-                    text(if compact {
+        .child(row().gap(6.).flex_wrap().children_vec(module_rows))
+        .child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .child({
+                    let status = status.clone();
+                    let settings_ui = settings_ui.clone();
+                    let compact = current.picker_compact;
+                    let save_error_template =
+                        wcleaner_core::resources::tr(language, "status.save-error");
+                    let updated_template =
+                        wcleaner_core::resources::tr(language, "picker.appearance-updated");
+                    let state_label = if compact {
                         tr(language, "picker.compact-label")
                     } else {
                         tr(language, "picker.normal-label")
-                    })
-                    .text_size(scaled_font(11.)),
-                )
-                .on_click(move || {
-                    let mut settings = wcleaner_core::settings::load_settings();
-                    settings.picker_compact = !compact;
-                    match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => {
-                            let language = wcleaner_core::settings::load_settings().language;
-                            status.set(wcleaner_core::resources::tr(
-                                &language,
-                                "picker.appearance-updated",
-                            ))
-                        }
-                        Err(error) => {
-                            let language = wcleaner_core::settings::load_settings().language;
-                            status.set(wcleaner_core::resources::trf(
-                                &language,
-                                "status.save-error",
-                                &[&error.to_string()],
-                            ))
-                        }
                     };
+                    let accessible_label = wcleaner_core::resources::trf(
+                        language,
+                        "settings.picker-density-option",
+                        &[&state_label],
+                    );
+                    button()
+                        .px(8.)
+                        .py(4.)
+                        .accessible_label(accessible_label)
+                        .child(text(state_label).text_size(scaled_font(11.)))
+                        .on_click(move || {
+                            let mut settings = wcleaner_core::settings::load_settings();
+                            settings.picker_compact = !settings.picker_compact;
+                            match wcleaner_core::settings::save_settings(&settings) {
+                                Ok(()) => {
+                                    bump_settings_revision(&settings_ui);
+                                    status.set(updated_template.clone())
+                                }
+                                Err(error) => status.set(save_error_template.replacen(
+                                    "{}",
+                                    &error.to_string(),
+                                    1,
+                                )),
+                            };
+                        })
                 })
-        }))
+                .child({
+                    let status = status.clone();
+                    let settings_ui = settings_ui.clone();
+                    let tray_return = current.minimize_to_tray;
+                    let save_error_template =
+                        wcleaner_core::resources::tr(language, "status.save-error");
+                    let updated_template =
+                        wcleaner_core::resources::tr(language, "settings.tray-return-updated");
+                    let state_label = if tray_return {
+                        tr(language, "settings.tray-return-enabled")
+                    } else {
+                        tr(language, "settings.tray-return-disabled")
+                    };
+                    let accessible_label = wcleaner_core::resources::trf(
+                        language,
+                        "settings.tray-return-option",
+                        &[&state_label],
+                    );
+                    button()
+                        .px(8.)
+                        .py(4.)
+                        .accessible_label(accessible_label)
+                        .child(text(state_label).text_size(scaled_font(11.)))
+                        .on_click(move || {
+                            let mut settings = wcleaner_core::settings::load_settings();
+                            settings.minimize_to_tray = !settings.minimize_to_tray;
+                            match wcleaner_core::settings::save_settings(&settings) {
+                                Ok(()) => {
+                                    bump_settings_revision(&settings_ui);
+                                    status.set(updated_template.clone())
+                                }
+                                Err(error) => status.set(save_error_template.replacen(
+                                    "{}",
+                                    &error.to_string(),
+                                    1,
+                                )),
+                            };
+                        })
+                }),
+        )
         .child(text(tr(language, "diagnostics.heading")).text_size(scaled_font(15.)))
         .child(diagnostics)
         .child(text(tr(language, "settings.visibility")).text_size(scaled_font(15.)))
-        .child(row().gap(6.).children_vec(visibility_rows))
+        .child(row().gap(6.).flex_wrap().children_vec(visibility_rows))
         .child(text(tr(language, "settings.note")).text_size(scaled_font(12.)))
-        .child(text(status_text.to_string()).text_size(scaled_font(12.)))
+        .child(text(status_text.to_string()).text_size(scaled_font(12.)));
+
+    // The complete settings surface is taller than small or high-scale
+    // windows. Keep every control reachable through a real scroll container
+    // rather than letting enlarged fonts clip it off the bottom.
+    scroll(settings_ui.scroll.clone())
+        .w_full()
+        .h_full()
+        .scrollbar(true)
+        .child(content)
 }
 
 /// Index module ids whose topics are relevant to each desktop module. The
