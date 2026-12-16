@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod installer_lifecycle;
 pub mod standard_uninstall;
+use installer_lifecycle::InstallerLifecycle;
 use standard_uninstall::StandardUninstall;
 
 pub const QUALIFICATION_MATRIX_SCHEMA_VERSION: u32 = 1;
@@ -489,6 +491,8 @@ pub struct EvidenceRecord {
     pub safety: SafetyEvidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standard_uninstall: Option<Box<StandardUninstall>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_lifecycle: Option<Box<InstallerLifecycle>>,
     pub scenario_coverage: BTreeMap<String, ScenarioState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scenario_rationales: BTreeMap<String, String>,
@@ -835,11 +839,18 @@ fn validate_record(
     }
 
     let standard = suite.wc == "WC-27" || suite.id == "wc27-standard-uninstall";
+    let installer = suite.wc == "WC-73" || suite.id == "wc73-installer-self-removal";
     if record.result == CellResult::Pass {
         let mut failures = Vec::new();
         if standard && record.standard_uninstall.is_none() {
             failures.push(
                 "WC-27 requires paired Safe, Moderate and Advanced standard_uninstall evidence"
+                    .into(),
+            );
+        }
+        if installer && record.installer_lifecycle.is_none() {
+            failures.push(
+                "WC-73 requires signed install, upgrade, repair, removal, and retention installer_lifecycle evidence"
                     .into(),
             );
         }
@@ -969,6 +980,18 @@ fn validate_record(
             ));
         }
         comparison
+            .validate(record)
+            .map_err(|reason| evidence_error(set_id, Some(&record.evidence_id), reason))?;
+    }
+    if let Some(lifecycle) = &record.installer_lifecycle {
+        if !installer {
+            return Err(evidence_error(
+                set_id,
+                Some(&record.evidence_id),
+                "installer_lifecycle is only valid for WC-73",
+            ));
+        }
+        lifecycle
             .validate(record)
             .map_err(|reason| evidence_error(set_id, Some(&record.evidence_id), reason))?;
     }
@@ -1137,6 +1160,8 @@ pub struct EvaluatedCell {
     pub safety: SafetyEvidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standard_uninstall: Option<Box<StandardUninstall>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_lifecycle: Option<Box<InstallerLifecycle>>,
     pub scenario_coverage: BTreeMap<String, ScenarioState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scenario_rationales: BTreeMap<String, String>,
@@ -1417,6 +1442,7 @@ pub fn evaluate_qualification(
                     metrics: record.metrics.clone(),
                     safety: record.safety,
                     standard_uninstall: record.standard_uninstall.clone(),
+                    installer_lifecycle: record.installer_lifecycle.clone(),
                     scenario_coverage: record.scenario_coverage.clone(),
                     scenario_rationales: record.scenario_rationales.clone(),
                     result_rationale: record.result_rationale.clone(),
@@ -1442,6 +1468,7 @@ pub fn evaluate_qualification(
                     metrics: Vec::new(),
                     safety: SafetyEvidence::default(),
                     standard_uninstall: None,
+                    installer_lifecycle: None,
                     scenario_coverage: matrix
                         .scenario_dimensions
                         .iter()
@@ -1850,6 +1877,9 @@ pub fn render_markdown_report(report: &QualificationReport) -> String {
     for cell in &report.cells {
         if let Some(comparison) = &cell.standard_uninstall {
             comparison.render(&cell.platform_label, &mut output);
+        }
+        if let Some(lifecycle) = &cell.installer_lifecycle {
+            lifecycle.render(&cell.platform_label, &mut output);
         }
     }
 

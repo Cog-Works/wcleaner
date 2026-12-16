@@ -104,6 +104,30 @@ six bundles are available. The evaluator checks consistency, not whether the VM
 was actually restored or that any cited artifact exists. Review the originals
 before accepting evidence. This does not establish full product parity.
 
+## Installer lifecycle evidence (WC-73, #55)
+
+A generic statement that an MSI installed or uninstalled successfully does **not**
+qualify installer/self-removal behavior. For a pass, run the committed guarded
+lifecycle harness in a resettable disposable VM and preserve its JSON report,
+MSI logs, input package hashes, and signature evidence as cited source artifacts.
+The `wc73-installer-self-removal` record requires an `installer_lifecycle` object
+using the harness schema. The evaluator checks, at minimum:
+
+- schema-one non-plan execution on the same x64 operating-system build and
+  process/host architecture identified by the evidence record;
+- distinct older/newer numeric three-part package versions in ascending order,
+  distinct package paths and SHA-256 hashes, and valid Authenticode signatures
+  with signer thumbprint/subject evidence for both inputs;
+- passing ordered validation, preflight, sentinel creation, install,
+  install verification, upgrade, upgrade/retention verification, repair,
+  repair verification, uninstall, and removal/retention/orphan-process steps;
+- no harness failures, no failed cleanup, and a SHA-256 retention-sentinel hash.
+
+The evaluator checks report consistency only. It does not execute the MSI,
+prove that the VM was reset, or prove that a certificate chain is production
+release material. Review the original report, MSI logs, certificate chain, VM
+restore evidence, and package provenance before accepting a record.
+
 ## Running the evaluator
 
 Validate inputs without writing a report:
