@@ -9,21 +9,26 @@ use wcleaner_catalog::{
     trusted_key_from_hex,
 };
 use wcleaner_catalog_benchmark::{
-    BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, CatalogMaintenancePolicy,
-    CatalogMaintenanceState, ComparisonCorpus, MAINTENANCE_STATE_SCHEMA_VERSION, MaintenanceAction,
+    BENCHMARK_RUN_SCHEMA_VERSION, BenchmarkCaseSet, CLEANUP_BENCHMARK_RUN_SCHEMA_VERSION,
+    CatalogMaintenancePolicy, CatalogMaintenanceState, CleanupBenchmarkReport, CleanupBenchmarkRun,
+    CleanupObservationSet, ComparisonCorpus, MAINTENANCE_STATE_SCHEMA_VERSION, MaintenanceAction,
     MaintenanceWithdrawalPublishConfig, MatchBenchmarkReport, MatchBenchmarkRun,
-    apply_maintenance_withdrawals, compare_match_reports, evaluate_maintenance_plan,
-    evaluate_matches, load_maintenance_state, lock_benchmark_baseline, lock_maintenance_state,
-    maintenance_failure_counts, maintenance_refresh_evidence,
-    publish_automatic_maintenance_withdrawals, record_refresh_result, validate_benchmark_cases,
-    validate_benchmark_run, validate_comparison_corpus, write_benchmark_baseline_atomic,
+    apply_maintenance_withdrawals, compare_cleanup_reports, compare_match_reports,
+    evaluate_cleanup, evaluate_maintenance_plan, evaluate_matches, load_maintenance_state,
+    lock_benchmark_baseline, lock_maintenance_state, maintenance_failure_counts,
+    maintenance_refresh_evidence, publish_automatic_maintenance_withdrawals, record_refresh_result,
+    validate_benchmark_cases, validate_benchmark_run, validate_cleanup_benchmark_report,
+    validate_cleanup_benchmark_run, validate_cleanup_observation_set, validate_comparison_corpus,
+    write_benchmark_baseline_atomic, write_cleanup_benchmark_baseline_atomic,
     write_maintenance_state_atomic,
 };
 use wcleaner_catalog_matching::CatalogMatcher;
 use wcleaner_catalog_pipeline::CatalogProductionManifest;
 
 #[derive(Parser)]
-#[command(about = "Validate catalog comparison corpora and benchmark signed catalog matching")]
+#[command(
+    about = "Validate catalog comparison corpora, match and cleanup benchmarks, and catalog maintenance"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -135,6 +140,26 @@ enum Command {
         baseline: PathBuf,
         #[arg(long)]
         allow_regressions: bool,
+    },
+    AcceptCleanupBaseline {
+        #[arg(long)]
+        report: PathBuf,
+        #[arg(long)]
+        baseline: PathBuf,
+        #[arg(long)]
+        allow_regressions: bool,
+    },
+    EvaluateCleanup {
+        #[arg(long)]
+        observations: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        #[arg(long)]
+        fail_on_regression: bool,
+        #[arg(long)]
+        fail_on_cleanup_failure: bool,
     },
     EvaluateMatches {
         #[arg(long)]
@@ -391,6 +416,91 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             );
         }
+        Command::AcceptCleanupBaseline {
+            report,
+            baseline,
+            allow_regressions,
+        } => {
+            if report == baseline {
+                return Err(
+                    "cleanup baseline acceptance requires distinct report and baseline paths"
+                        .into(),
+                );
+            }
+            let run: CleanupBenchmarkRun = serde_json::from_slice(&std::fs::read(report)?)?;
+            validate_cleanup_benchmark_run(&run)?;
+            if !run.regressions.is_empty() && !allow_regressions {
+                return Err(format!(
+                    "refusing to accept {} cleanup benchmark regressions into the baseline without --allow-regressions",
+                    run.regressions.len()
+                )
+                .into());
+            }
+            let _baseline_lock = lock_benchmark_baseline(&baseline)?;
+            write_cleanup_benchmark_baseline_atomic(&baseline, &run)?;
+            println!(
+                "cleanup benchmark baseline accepted: {}/{} passed, {} regressions{}",
+                run.benchmark.passed_cases,
+                run.benchmark.total_cases,
+                run.regressions.len(),
+                if allow_regressions && !run.regressions.is_empty() {
+                    " explicitly accepted"
+                } else {
+                    ""
+                }
+            );
+        }
+        Command::EvaluateCleanup {
+            observations,
+            output,
+            baseline,
+            fail_on_regression,
+            fail_on_cleanup_failure,
+        } => {
+            let observation_set: CleanupObservationSet =
+                serde_json::from_slice(&std::fs::read(observations)?)?;
+            validate_cleanup_observation_set(&observation_set)?;
+            let benchmark = evaluate_cleanup(&observation_set.observations);
+            let regressions = baseline
+                .map(|path| {
+                    let baseline = read_cleanup_baseline_report(&path)?;
+                    validate_cleanup_benchmark_report(&baseline)?;
+                    Ok::<_, Box<dyn std::error::Error>>(compare_cleanup_reports(
+                        &baseline, &benchmark,
+                    ))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let run = CleanupBenchmarkRun {
+                schema_version: CLEANUP_BENCHMARK_RUN_SCHEMA_VERSION,
+                benchmark,
+                regressions,
+            };
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(output, serde_json::to_vec_pretty(&run)?)?;
+            println!(
+                "cleanup benchmark: {}/{} passed, {} regressions",
+                run.benchmark.passed_cases,
+                run.benchmark.total_cases,
+                run.regressions.len()
+            );
+            if fail_on_cleanup_failure && !run.benchmark.failures.is_empty() {
+                return Err(format!(
+                    "catalog cleanup benchmark gate failed: {} case(s) exceeded reference residual limits",
+                    run.benchmark.failures.len()
+                )
+                .into());
+            }
+            if fail_on_regression && !run.regressions.is_empty() {
+                return Err(format!(
+                    "catalog cleanup benchmark regression gate failed: {} regressions",
+                    run.regressions.len()
+                )
+                .into());
+            }
+        }
         Command::EvaluateMatches {
             cache_dir,
             cases,
@@ -477,6 +587,17 @@ fn read_baseline_report(
         return Ok(report);
     }
     let run: MatchBenchmarkRun = serde_json::from_slice(&bytes)?;
+    Ok(run.benchmark)
+}
+
+fn read_cleanup_baseline_report(
+    path: &std::path::Path,
+) -> Result<CleanupBenchmarkReport, Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(path)?;
+    if let Ok(report) = serde_json::from_slice::<CleanupBenchmarkReport>(&bytes) {
+        return Ok(report);
+    }
+    let run: CleanupBenchmarkRun = serde_json::from_slice(&bytes)?;
     Ok(run.benchmark)
 }
 

@@ -19,6 +19,8 @@ use wcleaner_tracing::TraceArchitecture;
 pub const COMPARISON_CORPUS_SCHEMA_VERSION: u32 = 1;
 pub const BENCHMARK_CASE_SET_SCHEMA_VERSION: u32 = 1;
 pub const BENCHMARK_RUN_SCHEMA_VERSION: u32 = 1;
+pub const CLEANUP_OBSERVATION_SET_SCHEMA_VERSION: u32 = 1;
+pub const CLEANUP_BENCHMARK_RUN_SCHEMA_VERSION: u32 = 1;
 pub const MAINTENANCE_PLAN_SCHEMA_VERSION: u32 = 1;
 pub const MAINTENANCE_STATE_SCHEMA_VERSION: u32 = 1;
 pub const REQUIRED_COMPARISON_TARGET_COUNT: usize = 50;
@@ -169,6 +171,12 @@ pub struct BenchmarkRegression {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupObservationSet {
+    pub schema_version: u32,
+    pub observations: Vec<CleanupObservation>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CleanupObservation {
     pub case_id: String,
     pub target_id: String,
@@ -176,6 +184,17 @@ pub struct CleanupObservation {
     pub version: String,
     pub expected_residual_count: usize,
     pub actual_residual_count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupCaseResult {
+    pub case_id: String,
+    pub target_id: String,
+    pub tier: CorpusTier,
+    pub version: String,
+    pub expected_residual_count: usize,
+    pub actual_residual_count: usize,
+    pub passed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -196,12 +215,50 @@ pub struct CleanupVersionStats {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupTierStats {
+    pub tier: CorpusTier,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanupRegressionKind {
+    PassedToFailed,
+    MissingCurrentCase,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupBenchmarkRegression {
+    pub case_id: String,
+    pub target_id: String,
+    pub version: String,
+    pub kind: CleanupRegressionKind,
+    pub baseline_expected_residual_count: usize,
+    pub baseline_actual_residual_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_expected_residual_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_actual_residual_count: Option<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CleanupBenchmarkReport {
     pub total_cases: usize,
     pub passed_cases: usize,
     pub pass_rate_basis_points: u32,
+    pub cases: Vec<CleanupCaseResult>,
     pub failures: Vec<CleanupFailure>,
     pub per_version: Vec<CleanupVersionStats>,
+    pub per_tier: Vec<CleanupTierStats>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupBenchmarkRun {
+    pub schema_version: u32,
+    pub benchmark: CleanupBenchmarkReport,
+    pub regressions: Vec<CleanupBenchmarkRegression>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -317,6 +374,10 @@ pub enum BenchmarkError {
     InvalidBenchmarkCases(String),
     #[error("invalid benchmark run: {0}")]
     InvalidBenchmarkRun(String),
+    #[error("invalid cleanup observation set: {0}")]
+    InvalidCleanupObservations(String),
+    #[error("invalid cleanup benchmark run: {0}")]
+    InvalidCleanupBenchmarkRun(String),
     #[error("invalid catalog maintenance policy: {0}")]
     InvalidMaintenancePolicy(String),
     #[error("invalid catalog maintenance input: {0}")]
@@ -523,6 +584,149 @@ pub fn validate_benchmark_run(run: &MatchBenchmarkRun) -> Result<(), BenchmarkEr
     Ok(())
 }
 
+pub fn validate_cleanup_observation_set(
+    observation_set: &CleanupObservationSet,
+) -> Result<(), BenchmarkError> {
+    let invalid = |detail: &str| BenchmarkError::InvalidCleanupObservations(detail.into());
+    if observation_set.schema_version != CLEANUP_OBSERVATION_SET_SCHEMA_VERSION {
+        return Err(invalid("unsupported cleanup observation-set schema"));
+    }
+    if observation_set.observations.is_empty() {
+        return Err(invalid(
+            "cleanup observation set must not be empty; empty coverage cannot be measured",
+        ));
+    }
+    let mut case_ids = BTreeSet::new();
+    for observation in &observation_set.observations {
+        if observation.case_id.trim().is_empty()
+            || observation.target_id.trim().is_empty()
+            || observation.version.trim().is_empty()
+        {
+            return Err(invalid(
+                "cleanup observations require case id, target id, and exact version evidence",
+            ));
+        }
+        if !case_ids.insert(observation.case_id.clone()) {
+            return Err(invalid("duplicate cleanup case id"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_cleanup_benchmark_report(
+    report: &CleanupBenchmarkReport,
+) -> Result<(), BenchmarkError> {
+    let invalid = |detail: &str| BenchmarkError::InvalidCleanupBenchmarkRun(detail.into());
+    if report.cases.is_empty() {
+        return Err(invalid(
+            "cleanup benchmark coverage must contain at least one case; empty coverage cannot be accepted",
+        ));
+    }
+    let mut case_ids = BTreeSet::new();
+    for case in &report.cases {
+        if case.case_id.trim().is_empty()
+            || case.target_id.trim().is_empty()
+            || case.version.trim().is_empty()
+        {
+            return Err(invalid(
+                "cleanup benchmark cases require case id, target id, and version evidence",
+            ));
+        }
+        if !case_ids.insert(case.case_id.clone()) {
+            return Err(invalid("duplicate cleanup benchmark result case id"));
+        }
+        if case.passed != (case.actual_residual_count <= case.expected_residual_count) {
+            return Err(invalid(
+                "cleanup benchmark case pass flag disagrees with its residual counts",
+            ));
+        }
+    }
+    if summarize_cleanup_results(report.cases.clone()) != *report {
+        return Err(invalid(
+            "cleanup benchmark totals, failures, or per-version/per-tier statistics do not match case results",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_cleanup_benchmark_run(run: &CleanupBenchmarkRun) -> Result<(), BenchmarkError> {
+    let invalid = |detail: &str| BenchmarkError::InvalidCleanupBenchmarkRun(detail.into());
+    if run.schema_version != CLEANUP_BENCHMARK_RUN_SCHEMA_VERSION {
+        return Err(invalid("unsupported cleanup benchmark run schema"));
+    }
+    validate_cleanup_benchmark_report(&run.benchmark)?;
+    let mut regression_ids = BTreeSet::new();
+    for regression in &run.regressions {
+        if regression.case_id.trim().is_empty()
+            || regression.target_id.trim().is_empty()
+            || regression.version.trim().is_empty()
+        {
+            return Err(invalid(
+                "cleanup benchmark regressions require case id, target id, and version evidence",
+            ));
+        }
+        if !regression_ids.insert(regression.case_id.clone()) {
+            return Err(invalid("duplicate cleanup benchmark regression case id"));
+        }
+        if regression.baseline_actual_residual_count > regression.baseline_expected_residual_count {
+            return Err(invalid(
+                "cleanup benchmark regressions must start from a passed baseline case",
+            ));
+        }
+        let current_case = run
+            .benchmark
+            .cases
+            .iter()
+            .find(|case| case.case_id == regression.case_id);
+        match regression.kind {
+            CleanupRegressionKind::MissingCurrentCase => {
+                if regression.current_expected_residual_count.is_some()
+                    || regression.current_actual_residual_count.is_some()
+                {
+                    return Err(invalid(
+                        "missing-current-case cleanup regressions must not invent current residual counts",
+                    ));
+                }
+                if current_case.is_some() {
+                    return Err(invalid(
+                        "missing-current-case cleanup regressions cannot reference a present current case",
+                    ));
+                }
+            }
+            CleanupRegressionKind::PassedToFailed => {
+                let (Some(current_expected), Some(current_actual)) = (
+                    regression.current_expected_residual_count,
+                    regression.current_actual_residual_count,
+                ) else {
+                    return Err(invalid(
+                        "passed-to-failed cleanup regressions require current residual counts",
+                    ));
+                };
+                if current_actual <= current_expected {
+                    return Err(invalid(
+                        "passed-to-failed cleanup regressions require a failing current case",
+                    ));
+                }
+                let Some(current_case) = current_case else {
+                    return Err(invalid(
+                        "passed-to-failed cleanup regressions require a present current case",
+                    ));
+                };
+                if current_case.target_id != regression.target_id
+                    || current_case.version != regression.version
+                    || current_case.expected_residual_count != current_expected
+                    || current_case.actual_residual_count != current_actual
+                {
+                    return Err(invalid(
+                        "passed-to-failed cleanup regressions must match the current case evidence",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn evaluate_matches(matcher: &CatalogMatcher, cases: &[BenchmarkCase]) -> MatchBenchmarkReport {
     let mut results = Vec::new();
     for case in cases {
@@ -591,47 +795,59 @@ pub fn compare_match_reports(
 }
 
 pub fn evaluate_cleanup(observations: &[CleanupObservation]) -> CleanupBenchmarkReport {
-    let mut failures = Vec::new();
-    let mut per_version: BTreeMap<String, CleanupVersionStats> = BTreeMap::new();
-    let mut passed_cases = 0usize;
-    for observation in observations {
-        let passed = observation.actual_residual_count <= observation.expected_residual_count;
-        if passed {
-            passed_cases += 1;
-        } else {
-            failures.push(CleanupFailure {
-                case_id: observation.case_id.clone(),
-                target_id: observation.target_id.clone(),
-                version: observation.version.clone(),
-                expected_residual_count: observation.expected_residual_count,
-                actual_residual_count: observation.actual_residual_count,
-            });
-        }
-        let stats = per_version
-            .entry(observation.version.clone())
-            .or_insert_with(|| CleanupVersionStats {
-                version: observation.version.clone(),
-                ..CleanupVersionStats::default()
-            });
-        stats.total += 1;
-        if passed {
-            stats.passed += 1;
-        } else {
-            stats.failed += 1;
-        }
-    }
-    let total_cases = observations.len();
-    CleanupBenchmarkReport {
-        total_cases,
-        passed_cases,
-        pass_rate_basis_points: if total_cases == 0 {
-            0
-        } else {
-            ((passed_cases as u64 * 10_000) / total_cases as u64) as u32
-        },
-        failures,
-        per_version: per_version.into_values().collect(),
-    }
+    let results = observations
+        .iter()
+        .map(|observation| CleanupCaseResult {
+            case_id: observation.case_id.clone(),
+            target_id: observation.target_id.clone(),
+            tier: observation.tier,
+            version: observation.version.clone(),
+            expected_residual_count: observation.expected_residual_count,
+            actual_residual_count: observation.actual_residual_count,
+            passed: observation.actual_residual_count <= observation.expected_residual_count,
+        })
+        .collect();
+    summarize_cleanup_results(results)
+}
+
+pub fn compare_cleanup_reports(
+    baseline: &CleanupBenchmarkReport,
+    current: &CleanupBenchmarkReport,
+) -> Vec<CleanupBenchmarkRegression> {
+    let current_by_id = current
+        .cases
+        .iter()
+        .map(|case| (case.case_id.as_str(), case))
+        .collect::<BTreeMap<_, _>>();
+    baseline
+        .cases
+        .iter()
+        .filter(|baseline_case| baseline_case.passed)
+        .filter_map(|baseline_case| {
+            let Some(current_case) = current_by_id.get(baseline_case.case_id.as_str()) else {
+                return Some(CleanupBenchmarkRegression {
+                    case_id: baseline_case.case_id.clone(),
+                    target_id: baseline_case.target_id.clone(),
+                    version: baseline_case.version.clone(),
+                    kind: CleanupRegressionKind::MissingCurrentCase,
+                    baseline_expected_residual_count: baseline_case.expected_residual_count,
+                    baseline_actual_residual_count: baseline_case.actual_residual_count,
+                    current_expected_residual_count: None,
+                    current_actual_residual_count: None,
+                });
+            };
+            (!current_case.passed).then(|| CleanupBenchmarkRegression {
+                case_id: baseline_case.case_id.clone(),
+                target_id: baseline_case.target_id.clone(),
+                version: baseline_case.version.clone(),
+                kind: CleanupRegressionKind::PassedToFailed,
+                baseline_expected_residual_count: baseline_case.expected_residual_count,
+                baseline_actual_residual_count: baseline_case.actual_residual_count,
+                current_expected_residual_count: Some(current_case.expected_residual_count),
+                current_actual_residual_count: Some(current_case.actual_residual_count),
+            })
+        })
+        .collect()
 }
 
 pub fn evaluate_maintenance(
@@ -854,6 +1070,14 @@ pub fn write_benchmark_baseline_atomic(
     run: &MatchBenchmarkRun,
 ) -> Result<(), BenchmarkError> {
     validate_benchmark_run(run)?;
+    write_atomic(path.as_ref(), &serde_json::to_vec_pretty(run)?).map_err(BenchmarkError::Io)
+}
+
+pub fn write_cleanup_benchmark_baseline_atomic(
+    path: impl AsRef<Path>,
+    run: &CleanupBenchmarkRun,
+) -> Result<(), BenchmarkError> {
+    validate_cleanup_benchmark_run(run)?;
     write_atomic(path.as_ref(), &serde_json::to_vec_pretty(run)?).map_err(BenchmarkError::Io)
 }
 
@@ -1206,6 +1430,61 @@ fn summarize_match_results(results: Vec<MatchCaseResult>) -> MatchBenchmarkRepor
         false_positives,
         false_negatives,
         cases: results,
+        per_version: per_version.into_values().collect(),
+        per_tier: per_tier.into_values().collect(),
+    }
+}
+
+fn summarize_cleanup_results(results: Vec<CleanupCaseResult>) -> CleanupBenchmarkReport {
+    let passed_cases = results.iter().filter(|case| case.passed).count();
+    let failures = results
+        .iter()
+        .filter(|case| !case.passed)
+        .map(|case| CleanupFailure {
+            case_id: case.case_id.clone(),
+            target_id: case.target_id.clone(),
+            version: case.version.clone(),
+            expected_residual_count: case.expected_residual_count,
+            actual_residual_count: case.actual_residual_count,
+        })
+        .collect();
+    let mut per_version: BTreeMap<String, CleanupVersionStats> = BTreeMap::new();
+    let mut per_tier: BTreeMap<CorpusTier, CleanupTierStats> = BTreeMap::new();
+    for case in &results {
+        let version_stats =
+            per_version
+                .entry(case.version.clone())
+                .or_insert_with(|| CleanupVersionStats {
+                    version: case.version.clone(),
+                    ..CleanupVersionStats::default()
+                });
+        version_stats.total += 1;
+        version_stats.passed += usize::from(case.passed);
+        version_stats.failed += usize::from(!case.passed);
+
+        let tier_stats = per_tier
+            .entry(case.tier)
+            .or_insert_with(|| CleanupTierStats {
+                tier: case.tier,
+                total: 0,
+                passed: 0,
+                failed: 0,
+            });
+        tier_stats.total += 1;
+        tier_stats.passed += usize::from(case.passed);
+        tier_stats.failed += usize::from(!case.passed);
+    }
+    let total_cases = results.len();
+    CleanupBenchmarkReport {
+        total_cases,
+        passed_cases,
+        pass_rate_basis_points: if total_cases == 0 {
+            0
+        } else {
+            ((passed_cases as u64 * 10_000) / total_cases as u64) as u32
+        },
+        cases: results,
+        failures,
         per_version: per_version.into_values().collect(),
         per_tier: per_tier.into_values().collect(),
     }

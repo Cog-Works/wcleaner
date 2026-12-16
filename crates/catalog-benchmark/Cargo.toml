@@ -17,6 +17,8 @@ wcleaner-catalog-matching.workspace = true
 wcleaner-catalog-pipeline.workspace = true
 wcleaner-core.workspace = true
 wcleaner-tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
