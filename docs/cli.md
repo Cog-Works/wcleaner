@@ -676,8 +676,11 @@ artifact. `-TimestampUrl` adds RFC3161 timestamping for production signing.
 `-SignCertThumbprint` cannot be combined with `-AllowUnsigned`, and a
 timestamp URL without a signing thumbprint is rejected rather than ignored.
 Cargo, signing, and WiX exit codes are hard failures; a WiX zero exit without
-a non-empty MSI is also a failure rather than a successful build claim. The
-built MSI is then inspected read-only for product version, stable UpgradeCode,
+a non-empty MSI is also a failure rather than a successful build claim. Prior
+MSI/WiX outputs are removed before compilation so stale artifacts cannot pass
+validation, and a failed production MSI signing attempt removes the unsigned
+MSI rather than leaving it as a misleading output. The built MSI is then
+inspected read-only for product version, stable UpgradeCode,
 the deferred SYSTEM `update complete` custom action, and exactly the three
 expected non-empty payload file rows before the MSI itself is signed.
 Payload executables are validated as x64 PE images before packaging, and the

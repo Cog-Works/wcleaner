@@ -155,6 +155,15 @@ try {
     $stamped = $stamped -replace 'Version="0\.1\.0"', "Version=`"$crateVersion`""
     Set-Content "$PSScriptRoot\wcleaner.stamped.wxs" $stamped -NoNewline
 
+    # Never let an artifact from an earlier build satisfy the non-empty-output
+    # or database validation below. Locked generated output is a hard failure
+    # rather than a silent stale-output risk.
+    foreach ($generated in "$PSScriptRoot\wcleaner.msi", "$PSScriptRoot\wcleaner.wixpdb") {
+        if (Test-Path $generated) {
+            Remove-Item $generated -Force -ErrorAction Stop
+        }
+    }
+
     # wix resolves the wxs-relative binary paths against the process working
     # directory, not the wxs location — build from the installer directory.
     Push-Location $PSScriptRoot
@@ -172,7 +181,12 @@ try {
     }
 
     if ($signingAvailable) {
-        Invoke-SignTool -Path "$PSScriptRoot\wcleaner.msi" -Description 'wcleaner.msi'
+        try {
+            Invoke-SignTool -Path "$PSScriptRoot\wcleaner.msi" -Description 'wcleaner.msi'
+        } catch {
+            Remove-Item "$PSScriptRoot\wcleaner.msi" -Force -ErrorAction SilentlyContinue
+            throw
+        }
     }
     Write-Output "built $PSScriptRoot\wcleaner.msi"
 } finally {

@@ -77,9 +77,12 @@ def validate_build_script(text):
         "wix --version",
         "WiX 6.0.2 is required for a reproducible open-source-licensed build",
         "WiX 7+ carries a different commercial OSMF EULA",
+        "Never let an artifact from an earlier build satisfy",
+        r'Remove-Item $generated -Force -ErrorAction Stop',
         "wix build -arch x64",
         "Assert-NativeSuccess 'wix build'",
         "wix reported success but did not produce a non-empty wcleaner.msi",
+        r'Remove-Item "$PSScriptRoot\wcleaner.msi" -Force -ErrorAction SilentlyContinue',
         "check_msi.ps1",
     ]
     for fragment in required_fragments:
