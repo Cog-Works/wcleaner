@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.12`
+Evidence version: `2026-12-16.13`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -410,15 +410,39 @@ was not changed.
   line-ending differences. This does not provide notifications on Windows 7
   and does not prove toast behavior on Windows 8/8.1; it only converts an
   otherwise fatal missing-runtime path into explicit feature unavailability.
+- An eighth legacy follow-on patch,
+  `docs/zgx-legacy-dcomp-dynamic.patch` (336 lines including context),
+  removes the remaining measured Windows-8 `DCompositionCreateDevice`
+  startup-import dependency from the experimental product path. Both
+  zgx-desktop composition users and the zgx-gpu DXGI presentation owner now
+  resolve the base factory from `dcomp.dll` at run time. Absence returns a
+  recoverable `E_NOTIMPL` error instead of preventing process startup or
+  raising a delay-load failure; `ZGX_DCOMP_MISSING=1` is the explicit
+  current-host test hook. `cargo check -p zgx-desktop --features d3d11`
+  passed in 46.15 seconds. On the exact experimental x64 binary,
+  `scripts/check_win7_imports.py --json` found no `dcomp.dll` entry in either
+  the ordinary or delay-load import tables. Ordinary dynamic use still
+  passed D3D11 checked-tree evidence: 9/9 transitions, 1120x720, 96.96%
+  fixture background, and 0.540% dark ink. With `ZGX_DCOMP_MISSING=1`, the
+  default D3D12 path logged the recoverable error, fell back to wgpu
+  presentation, and passed checked-tree 9/9 plus the same pixel thresholds;
+  the 10k-row harness also passed with 151 frames, 60.0 fps, 16.67 ms
+  maximum gap, 131.71/136.26/146.60 MiB before/after/peak,
+  `size_of_set=10001`, 65.87% content background, and 9.20% navigation
+  background. The same forced-missing probe with `ZGX_D3D11=1` exited before
+  creating a window with the exact recoverable DirectComposition error,
+  because the experimental D3D11 owner has no non-composition presentation
+  fallback. Thus Windows 7 startup-import feasibility improves, but Windows
+  7 rendering remains architecturally unproven rather than solved.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
   copies only files touched by the patches into a temporary directory,
-  applies all nine zgx patches in order, and compares the resulting file
+  applies all ten zgx patches in order, and compares the resulting file
   set byte-for-byte through SHA-256 entries in
   `docs/zgx-legacy-patch-hashes.json`. `git apply` is run with
   `core.autocrlf=false` so hashes cannot depend on host line-ending policy.
-  Positive validation passed locally (9 patches, 13 hashed paths), and a
+  Positive validation passed locally (10 patches, 14 hashed paths), and a
   deliberately corrupted manifest digest failed with the exact differing
   path. The checker is wired into CI after Cargo has fetched the dependency.
   This is a reproducibility gate only; compile and runtime evidence remain

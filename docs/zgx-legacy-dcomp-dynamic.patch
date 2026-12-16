@@ -1,0 +1,336 @@
+--- a/crates/zgx-desktop/src/lib.rs
++++ b/crates/zgx-desktop/src/lib.rs
+@@ -76,6 +76,8 @@
+ mod clipboard;
+ mod composition;
+ mod contain;
++#[cfg(windows)]
++mod dcomp_compat;
+ #[cfg(windows)]
+ mod dpi_compat;
+ pub mod file_dialog;
+--- a/crates/zgx-desktop/src/dcomp_compat.rs
++++ b/crates/zgx-desktop/src/dcomp_compat.rs
+@@ -0,0 +1,70 @@
++//! Legacy-compatible DirectComposition device creation.
++//!
++//! DirectComposition is unavailable before Windows 8. Resolving its factory
++//! at run time lets hosts without it degrade composition-dependent features
++//! instead of failing to load the executable.
++
++use std::sync::{LazyLock, OnceLock};
++
++use windows::{
++    Win32::{
++        Foundation::{E_NOTIMPL, E_UNEXPECTED},
++        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
++    },
++    core::{Error, HRESULT, Interface, s, w},
++};
++
++type DCompositionCreateDeviceProc = unsafe extern "system" fn(
++    *mut core::ffi::c_void,
++    *const windows::core::GUID,
++    *mut *mut core::ffi::c_void,
++) -> HRESULT;
++
++/// `ZGX_DCOMP_MISSING`: test the no-DirectComposition path on hosts that
++/// provide it.
++static MISSING: LazyLock<bool> =
++    LazyLock::new(|| zgx::env::var_os("ZGX_DCOMP_MISSING").is_some());
++
++fn create_device_proc() -> Option<DCompositionCreateDeviceProc> {
++    if *MISSING {
++        return None;
++    }
++    static PROC: OnceLock<Option<DCompositionCreateDeviceProc>> = OnceLock::new();
++    *PROC.get_or_init(|| {
++        // SAFETY: loads a system library by name; the successful reference is
++        // never released, so the export remains valid for the process.
++        unsafe {
++            let dcomp = LoadLibraryW(w!("dcomp.dll")).ok()?;
++            let proc = GetProcAddress(dcomp, s!("DCompositionCreateDevice"))?;
++            Some(std::mem::transmute::<
++                unsafe extern "system" fn() -> isize,
++                DCompositionCreateDeviceProc,
++            >(proc))
++        }
++    })
++}
++
++/// Create the base composition device without statically importing the
++/// Windows 8 factory.
++pub(crate) fn create_device<T: Interface>() -> Result<T, Error> {
++    let Some(create_device) = create_device_proc() else {
++        return Err(Error::new(
++            E_NOTIMPL,
++            "DirectComposition is not available on this Windows image",
++        ));
++    };
++    // SAFETY: calls the resolved factory with no rendering device, an IID for
++    // `T`, and an out pointer owned here; a successful non-null COM pointer is
++    // converted with `T::from_raw` ownership semantics.
++    unsafe {
++        let mut result = std::ptr::null_mut();
++        create_device(std::ptr::null_mut(), &T::IID, &mut result).ok()?;
++        if result.is_null() {
++            return Err(Error::new(
++                E_UNEXPECTED,
++                "DirectComposition returned success without a device",
++            ));
++        }
++        Ok(T::from_raw(result))
++    }
++}
+--- a/crates/zgx-desktop/src/native_host/dcomp.rs
++++ b/crates/zgx-desktop/src/native_host/dcomp.rs
+@@ -25,7 +25,7 @@
+     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+     Graphics::{
+         DirectComposition::{
+-            DCOMPOSITION_BORDER_MODE_SOFT, DCompositionCreateDevice, IDCompositionDevice,
++            DCOMPOSITION_BORDER_MODE_SOFT, IDCompositionDevice,
+             IDCompositionEffectGroup, IDCompositionRectangleClip, IDCompositionTarget,
+             IDCompositionVisual,
+         },
+@@ -89,7 +89,8 @@
+         // the window's thread.
+         unsafe {
+             let device: IDCompositionDevice =
+-                DCompositionCreateDevice(None).map_err(error("DCompositionCreateDevice"))?;
++                crate::dcomp_compat::create_device()
++                .map_err(error("DCompositionCreateDevice"))?;
+             let target = device
+                 .CreateTargetForHwnd(hwnd, false)
+                 .map_err(error("CreateTargetForHwnd"))?;
+--- a/crates/zgx-desktop/src/popup_window/win32.rs
++++ b/crates/zgx-desktop/src/popup_window/win32.rs
+@@ -34,7 +34,7 @@
+         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+         Graphics::{
+             DirectComposition::{
+-                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
++                IDCompositionDevice, IDCompositionTarget,
+                 IDCompositionVisual,
+             },
+             Dwm::{
+@@ -93,20 +93,6 @@
+ /// MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2`).
+ const BUTTONS: usize = 0x01 | 0x02 | 0x10 | 0x20 | 0x40;
+ 
+-/// A pointer-sized window value in the shape this target's bindings expect:
+-/// 64-bit Windows has SetWindowLongPtrW, while 32-bit Windows aliases that
+-/// name to SetWindowLongW and its parameter remains i32.
+-#[cfg(target_pointer_width = "32")]
+-fn window_long_ptr(value: isize) -> i32 {
+-    value as i32
+-}
+-
+-/// A pointer-sized window value in the shape this target's bindings expect.
+-#[cfg(target_pointer_width = "64")]
+-fn window_long_ptr(value: isize) -> isize {
+-    value
+-}
+-
+ /// The system cursor for `cursor`, as winit's own windows pick it
+ /// (`to_windows_cursor`, which it doesn't export).
+ fn system_cursor(cursor: CursorIcon) -> PCWSTR {
+@@ -355,7 +341,7 @@
+         }
+         // SAFETY: a device of our own, used on this thread.
+         let made: IDCompositionDevice =
+-            unsafe { DCompositionCreateDevice(None) }.map_err(|e| e.to_string())?;
++            crate::dcomp_compat::create_device().map_err(|e| e.to_string())?;
+         *device.borrow_mut() = Some(made.clone());
+         Ok(made)
+     })
+@@ -486,11 +472,7 @@
+             )
+             .map_err(|e| e.to_string())?;
+             let target = Rc::new(Target::default());
+-            SetWindowLongPtrW(
+-                hwnd,
+-                GWLP_USERDATA,
+-                window_long_ptr(Rc::as_ptr(&target) as isize),
+-            );
++            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&target) as isize);
+             let made = (|| {
+                 let composition = device.CreateTargetForHwnd(hwnd, true)?;
+                 let visual = device.CreateVisual()?;
+@@ -500,7 +482,7 @@
+             let (composition, visual) = match made {
+                 Ok(made) => made,
+                 Err(error) => {
+-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, window_long_ptr(0));
++                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                     let _ = DestroyWindow(hwnd);
+                     return Err(error.to_string());
+                 }
+@@ -615,11 +597,7 @@
+         }
+         // SAFETY: our window; its owner is a live window of this thread.
+         unsafe {
+-            SetWindowLongPtrW(
+-                self.hwnd,
+-                GWLP_HWNDPARENT,
+-                window_long_ptr(parent.0 as isize),
+-            );
++            SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, parent.0 as isize);
+             let _ = EnableWindow(self.hwnd, !preview);
+             let _ = SetWindowPos(
+                 self.hwnd,
+@@ -643,7 +621,7 @@
+             if GetCapture() == self.hwnd {
+                 let _ = ReleaseCapture();
+             }
+-            SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, window_long_ptr(0));
++            SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, 0);
+             if self.preview.take().is_some() {
+                 let hwnd = self.hwnd.0 as isize;
+                 PREVIEWS.with(|previews| previews.borrow_mut().retain(|preview| *preview != hwnd));
+@@ -697,7 +675,7 @@
+         self.renderer = None;
+         // SAFETY: our own window; its slot is cleared before it goes.
+         unsafe {
+-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, window_long_ptr(0));
++            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+             let _ = DestroyWindow(self.hwnd);
+         }
+     }
+@@ -1523,23 +1501,15 @@
+             let (first, second) = (window(), window());
+             shows(first, IDC_ARROW);
+             let (a, b) = (Target::default(), Target::default());
+-            SetWindowLongPtrW(
+-                first,
+-                GWLP_USERDATA,
+-                window_long_ptr(&a as *const Target as isize),
+-            );
+-            SetWindowLongPtrW(
+-                second,
+-                GWLP_USERDATA,
+-                window_long_ptr(&b as *const Target as isize),
+-            );
++            SetWindowLongPtrW(first, GWLP_USERDATA, &a as *const Target as isize);
++            SetWindowLongPtrW(second, GWLP_USERDATA, &b as *const Target as isize);
+             shows(first, IDC_ARROW);
+             a.cursor.set(CursorIcon::Pointer);
+             b.cursor.set(CursorIcon::Text);
+             shows(first, IDC_HAND);
+             shows(second, IDC_IBEAM);
+             for hwnd in [first, second] {
+-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, window_long_ptr(0));
++                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                 let _ = DestroyWindow(hwnd);
+             }
+         }
+--- a/crates/zgx-gpu/src/dxgi_present.rs
++++ b/crates/zgx-gpu/src/dxgi_present.rs
+@@ -20,16 +20,16 @@
+ use crate::{FORMAT, GpuError, Scissor};
+ use windows::{
+     Win32::{
+-        Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, RECT, WAIT_OBJECT_0},
++        Foundation::{
++            CloseHandle, DXGI_STATUS_OCCLUDED, E_NOTIMPL, E_UNEXPECTED, HANDLE, HWND, RECT,
++            WAIT_OBJECT_0,
++        },
+         Graphics::{
+             Direct3D12::{
+                 D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
+                 ID3D12Resource,
+             },
+-            DirectComposition::{
+-                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
+-                IDCompositionVisual,
+-            },
++            DirectComposition::{IDCompositionDevice, IDCompositionTarget, IDCompositionVisual},
+             Dxgi::{
+                 Common::{
+                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
+@@ -42,9 +42,12 @@
+                 DXGI_USAGE_SHADER_INPUT, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
+             },
+         },
+-        System::Threading::WaitForSingleObjectEx,
++        System::{
++            LibraryLoader::{GetProcAddress, LoadLibraryW},
++            Threading::WaitForSingleObjectEx,
++        },
+     },
+-    core::{IUnknown, Interface},
++    core::{HRESULT, IUnknown, Interface, s, w},
+ };
+ 
+ /// Buffers in the swap chain: one shown, one drawn (as wgpu's).
+@@ -62,6 +65,61 @@
+ /// have Windows 8.1's chain interface.
+ static CHAIN1: std::sync::LazyLock<bool> =
+     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_CHAIN1").is_some());
++
++
++type DCompositionCreateDeviceProc = unsafe extern "system" fn(
++    *mut core::ffi::c_void,
++    *const windows::core::GUID,
++    *mut *mut core::ffi::c_void,
++) -> HRESULT;
++
++/// `ZGX_DCOMP_MISSING`: test the no-DirectComposition path on hosts that
++/// provide it.
++static DCOMP_MISSING: std::sync::LazyLock<bool> =
++    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DCOMP_MISSING").is_some());
++
++fn dcomp_create_device_proc() -> Option<DCompositionCreateDeviceProc> {
++    if *DCOMP_MISSING {
++        return None;
++    }
++    static PROC: std::sync::OnceLock<Option<DCompositionCreateDeviceProc>> =
++        std::sync::OnceLock::new();
++    *PROC.get_or_init(|| {
++        // SAFETY: loads a system library by name; the successful reference is
++        // never released, so the export remains valid for the process.
++        unsafe {
++            let dcomp = LoadLibraryW(w!("dcomp.dll")).ok()?;
++            let proc = GetProcAddress(dcomp, s!("DCompositionCreateDevice"))?;
++            Some(std::mem::transmute::<
++                unsafe extern "system" fn() -> isize,
++                DCompositionCreateDeviceProc,
++            >(proc))
++        }
++    })
++}
++
++fn create_dcomp_device() -> Result<IDCompositionDevice, windows::core::Error> {
++    let Some(create_device) = dcomp_create_device_proc() else {
++        return Err(windows::core::Error::new(
++            E_NOTIMPL,
++            "DirectComposition is not available on this Windows image",
++        ));
++    };
++    // SAFETY: calls the resolved factory with no rendering device, the
++    // IDCompositionDevice IID, and an out pointer owned here; a successful
++    // non-null COM pointer is converted with ownership semantics.
++    unsafe {
++        let mut result = std::ptr::null_mut();
++        create_device(std::ptr::null_mut(), &IDCompositionDevice::IID, &mut result).ok()?;
++        if result.is_null() {
++            return Err(windows::core::Error::new(
++                E_UNEXPECTED,
++                "DirectComposition returned success without a device",
++            ));
++        }
++        Ok(IDCompositionDevice::from_raw(result))
++    }
++}
+ 
+ /// A buffer of the swap chain, as wgpu draws into and reads it.
+ pub(crate) struct Buffer {
+@@ -259,7 +317,7 @@
+                 None
+             };
+             let dcomp: IDCompositionDevice =
+-                DCompositionCreateDevice(None).map_err(|e| fail("DCompositionCreateDevice", e))?;
++                create_dcomp_device().map_err(|e| fail("DCompositionCreateDevice", e))?;
+             let target = dcomp
+                 .CreateTargetForHwnd(hwnd, false)
+                 .map_err(|e| fail("CreateTargetForHwnd", e))?;

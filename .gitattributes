@@ -8,5 +8,6 @@ docs/zgx-legacy-dxgi-factory.patch text eol=lf -whitespace
 docs/zgx-legacy-dxgi-interfaces.patch text eol=lf -whitespace
 docs/zgx-legacy-dxgi-chain1-fallback.patch text eol=lf -whitespace
 docs/zgx-legacy-winrt-notify-gate.patch text eol=lf -whitespace
+docs/zgx-legacy-dcomp-dynamic.patch text eol=lf -whitespace
 docs/zgx-legacy-dcomp-factory.patch text eol=lf -whitespace
 docs/zgx-legacy-pointer-fallback.patch text eol=lf -whitespace
