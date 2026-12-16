@@ -75,6 +75,15 @@ Do not use these checks as evidence for those paths or a release decision.
 - `uia_diagnostics_test.ps1` — operator-reviewed diagnostics export: review
   text appears after prepare, zero export files exist before confirm
   (the privacy boundary), exactly one redacted export after confirm.
+- `uia_update_workflow_test.ps1` — isolated-profile desktop update surface:
+  validates the informational scheduled-check startup prompt, accessible
+  signed-update inputs/actions, end-to-end delegation of `Check now` to
+  the sibling CLI against a loopback refusal endpoint, and end-to-end
+  no-op recovery inspection in the isolated `PROGRAMDATA` tree. It verifies
+  the failed check mutates neither settings nor the prior notice cache, then
+  proves a cache recorded by a different product version no longer renders as
+  an update prompt. It never enables a real task, downloads a package, starts
+  an installer, or performs rollback.
 - `net_zero_test.ps1` — zero network evidence: no TCP connections or UDP
   endpoints for the desktop process after startup or during sustained
   operation. UDP captured while the process is alive.

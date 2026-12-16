@@ -468,6 +468,215 @@ fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Bounded, informational record of the newest completed update check. This
+/// cache is never update authority: download/apply always re-fetch, re-verify,
+/// and re-evaluate the signed manifest and package. It exists so a scheduled
+/// background check can leave an offline-visible result for the desktop shell.
+pub const UPDATE_CHECK_CACHE_SCHEMA_VERSION: u32 = 1;
+pub const UPDATE_CHECK_CACHE_FILE_NAME: &str = "update-check.json";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateCheckCacheOutcome {
+    UpdateAvailable,
+    AlreadyCurrent,
+    NoSuitablePackage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCheckCache {
+    pub schema_version: u32,
+    pub outcome: UpdateCheckCacheOutcome,
+    pub current_version: String,
+    pub version: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub release_notes_url: Option<String>,
+    /// SHA-256 of the exact manifest source string. Storing a fingerprint
+    /// avoids turning a local developer manifest path into durable state.
+    pub manifest_fingerprint: String,
+    pub signer_thumbprint: String,
+    pub update_key_id: String,
+    /// SHA-256 of the normalized lowercase ed25519 verifying key hex used for
+    /// the check, or empty for explicitly development-only unsigned checks.
+    pub verifying_key_fingerprint: String,
+    pub checked_epoch_seconds: u64,
+}
+
+pub fn update_source_fingerprint(source: &str) -> String {
+    update_pin_fingerprint(source)
+}
+
+pub fn update_pin_fingerprint(value: &str) -> String {
+    use sha2::Digest as _;
+    encode_hex(sha2::Sha256::digest(value.as_bytes()).as_slice())
+}
+
+fn valid_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+impl UpdateCheckCache {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != UPDATE_CHECK_CACHE_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported update check cache schema version {}",
+                self.schema_version
+            ));
+        }
+        if parse_version(&self.current_version).is_none() {
+            return Err("update check cache current version is not numeric dotted form".into());
+        }
+        if !valid_lower_hex(&self.manifest_fingerprint, 64) {
+            return Err(
+                "update check cache manifest fingerprint is not lowercase sha256 hex".into(),
+            );
+        }
+        if self.signer_thumbprint.len() != 40
+            || !self
+                .signer_thumbprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(
+                "update check cache signer thumbprint is not a 40-character hex sha1".into(),
+            );
+        }
+        if !self.update_key_id.is_empty()
+            && (self.update_key_id.len() > 64
+                || !self
+                    .update_key_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            return Err("update check cache key id is malformed".into());
+        }
+        if !self.verifying_key_fingerprint.is_empty()
+            && !valid_lower_hex(&self.verifying_key_fingerprint, 64)
+        {
+            return Err(
+                "update check cache verifying key fingerprint is not lowercase sha256 hex".into(),
+            );
+        }
+        match self.outcome {
+            UpdateCheckCacheOutcome::UpdateAvailable => {
+                let version = self
+                    .version
+                    .as_deref()
+                    .ok_or_else(|| "available update cache is missing version".to_string())?;
+                let Some(candidate) = parse_version(version) else {
+                    return Err("available update cache version is not numeric dotted form".into());
+                };
+                let current = parse_version(&self.current_version).ok_or_else(|| {
+                    "update check cache current version is not numeric dotted form".to_string()
+                })?;
+                if compare_versions(&candidate, &current) != std::cmp::Ordering::Greater {
+                    return Err(
+                        "available update cache version is not newer than its current version"
+                            .into(),
+                    );
+                }
+                let size = self
+                    .size_bytes
+                    .ok_or_else(|| "available update cache is missing size".to_string())?;
+                if size == 0 || size > 2 * 1024 * 1024 * 1024 {
+                    return Err("available update cache size is outside the package binding".into());
+                }
+                if let Some(notes) = &self.release_notes_url
+                    && (!notes.starts_with("https://") || notes.len() > 2048)
+                {
+                    return Err(
+                        "available update cache release notes url is not bounded https".into(),
+                    );
+                }
+            }
+            UpdateCheckCacheOutcome::AlreadyCurrent
+            | UpdateCheckCacheOutcome::NoSuitablePackage => {
+                if self.version.is_some()
+                    || self.size_bytes.is_some()
+                    || self.release_notes_url.is_some()
+                {
+                    return Err("non-available update cache carries package details".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// True only when the informational check was produced with the exact
+    /// manifest source, package signer pin, and manifest key id currently
+    /// configured by the operator. A changed trust configuration invalidates
+    /// the prompt even though the cache remains harmless local data.
+    pub fn matches_pins(
+        &self,
+        source: &str,
+        signer_thumbprint: &str,
+        key_id: &str,
+        verifying_key: &str,
+    ) -> bool {
+        let verifying_key_fingerprint = if verifying_key.is_empty() {
+            String::new()
+        } else {
+            update_pin_fingerprint(&verifying_key.to_ascii_lowercase())
+        };
+        self.manifest_fingerprint == update_source_fingerprint(source)
+            && self
+                .signer_thumbprint
+                .eq_ignore_ascii_case(signer_thumbprint)
+            && self.update_key_id == key_id
+            && self.verifying_key_fingerprint == verifying_key_fingerprint
+    }
+}
+
+pub fn update_check_cache_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::Path::new(&base)
+            .join("WCleaner")
+            .join(UPDATE_CHECK_CACHE_FILE_NAME)
+    })
+}
+
+/// Persist the informational cache. Replacement is best-effort rather than a
+/// transaction because a missing or corrupt cache only hides a prompt; it can
+/// never authorize, download, or install an update by itself.
+pub fn save_update_check_cache(cache: &UpdateCheckCache) -> Result<(), String> {
+    cache.validate()?;
+    let path = update_check_cache_path().ok_or("LOCALAPPDATA is unavailable")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let document = serde_json::to_string_pretty(cache).map_err(|error| error.to_string())?;
+    let temporary = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        UPDATE_CHECK_CACHE_FILE_NAME,
+        std::process::id()
+    ));
+    std::fs::write(&temporary, document).map_err(|error| error.to_string())?;
+    // `rename` replaces an existing regular file atomically on supported
+    // Windows filesystems. Never delete the prior cache first: a failed rename
+    // must leave the last completed informational check intact.
+    std::fs::rename(&temporary, &path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        error.to_string()
+    })
+}
+
+/// Load a valid informational cache. Missing, oversized, malformed, stale-schema,
+/// or internally inconsistent data is hidden rather than partially trusted.
+pub fn load_update_check_cache() -> Option<UpdateCheckCache> {
+    let path = update_check_cache_path()?;
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > 64 * 1024 {
+        return None;
+    }
+    let cache: UpdateCheckCache = serde_json::from_slice(&bytes).ok()?;
+    cache.validate().ok()?;
+    Some(cache)
+}
+
 /// Small, read-only projection of authenticated update events. The desktop
 /// neither reads the journal/key nor treats this hint as recovery authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

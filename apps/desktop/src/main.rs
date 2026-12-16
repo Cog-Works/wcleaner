@@ -8,6 +8,7 @@ mod list_export;
 mod picker;
 mod programs;
 mod support;
+mod updates;
 
 use std::{
     cell::RefCell,
@@ -21,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use wcleaner_core::resources::tr;
+use wcleaner_core::resources::{tr, trf};
 use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView};
 
 use zgx::background::BackgroundPool;
@@ -3240,8 +3241,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let update_advisory = fixture::live(wcleaner_windows::read_update_recovery_notice)
                 .map(|notice| tr(&language, notice.message_key()));
+            let update_available_advisory = fixture::live(startup_available_update_version)
+                .map(|version| trf(&language, "status.update-available", &[&version]));
+            let expand_updates = !ui_settings.update_manifest_url.is_empty()
+                || update_advisory.is_some()
+                || update_available_advisory.is_some();
+            let mut startup_advisories = Vec::new();
+            if let Some(advisory) = update_advisory {
+                startup_advisories.push(advisory);
+            }
+            if let Some(advisory) = update_available_advisory {
+                startup_advisories.push(advisory);
+            }
+            let startup_advisories = Rc::new(startup_advisories);
             let inventory_status = cx.ui.signal(tr(&language, "status.inventory-loading"));
             let settings_status = cx.ui.signal(String::new());
+            let update_ui = updates::UpdateUi {
+                state: cx.ui.signal(updates::UpdateState::Idle),
+                config_status: cx.ui.signal(String::new()),
+                expanded: cx.ui.signal(expand_updates),
+                manifest_url: cx.ui.signal(ui_settings.update_manifest_url.clone()),
+                signer_thumbprint: cx.ui.signal(ui_settings.update_signer_thumbprint.clone()),
+                update_key_id: cx.ui.signal(ui_settings.update_key_id.clone()),
+                update_verifying_key: cx.ui.signal(ui_settings.update_verifying_key.clone()),
+            };
 
             let scan_running = cx.ui.signal(false);
 
@@ -3412,6 +3435,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scroll: cx.ui.signal(0.0f32),
             };
             let tuple_diag_state = diagnostics.state.clone();
+
+            let content_update_ui = update_ui.clone();
+            let tuple_update_state = update_ui.state.clone();
+            let tuple_update_expanded = update_ui.expanded.clone();
+            let tuple_update_config_status = update_ui.config_status.clone();
 
             let content_offset = offset.clone();
 
@@ -3782,6 +3810,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         review_revision.get(),
                                         help_open_key.get(),
                                         tuple_diag_state.get(),
+                                        (
+                                            tuple_update_state.get(),
+                                            tuple_update_expanded.get(),
+                                            tuple_update_config_status.get(),
+                                        ),
                                     ),
                                     inventory_view_for_key.get(),
                                     (theme_key.get(), system_dark_key.get()),
@@ -3804,6 +3837,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     _,
                                     help_shown,
                                     diag_state,
+                                    (update_state, _, _),
                                 ),
                                 _,
                                 (live_theme, live_system_dark),
@@ -4008,16 +4042,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             font_family_signal.clone(),
                                             content_settings_ui.clone(),
                                             &language,
-                                            diagnostics.panel(
-                                                &diag_state,
-                                                content_exec.as_deref(),
-                                                &language,
-                                            ),
+                                            SettingsPanels {
+                                                diagnostics: diagnostics.panel(
+                                                    &diag_state,
+                                                    content_exec.as_deref(),
+                                                    &language,
+                                                ),
+                                                updates: content_update_ui.panel(
+                                                    &update_state,
+                                                    content_exec.as_deref(),
+                                                    &language,
+                                                ),
+                                            },
                                         ),
                                         &language,
                                     ),
                                 };
-                                with_update_advisory(page, update_advisory.as_deref())
+                                with_update_advisory(page, &startup_advisories)
                             },
                         )
                         .grow()
@@ -4999,6 +5040,12 @@ fn spawn_settings_import_dialog(
     });
 }
 
+/// Independent review and product-update panels hosted inside Settings.
+struct SettingsPanels {
+    diagnostics: View,
+    updates: View,
+}
+
 /// Personalization surface for the validated UI settings. Every change is
 /// validated and persisted immediately through the same schema as the CLI.
 /// Theme and font-family changes apply live; font scaling, language, startup
@@ -5011,7 +5058,7 @@ fn settings_view(
     font_family_signal: Signal<wcleaner_core::settings::UiFontFamily>,
     settings_ui: SettingsUiState,
     language: &str,
-    diagnostics: View,
+    panels: SettingsPanels,
 ) -> View {
     let current = wcleaner_core::settings::load_settings();
     let theme_rows = [
@@ -5315,6 +5362,7 @@ fn settings_view(
         .child(row().gap(6.).children_vec(language_rows))
         .child(text(tr(language, "settings.import-export")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(io_rows))
+        .child(panels.updates)
         .child(text(tr(language, "settings.start-module")).text_size(scaled_font(15.)))
         .child(row().gap(6.).flex_wrap().children_vec(module_rows))
         .child(
@@ -5401,7 +5449,7 @@ fn settings_view(
                 }),
         )
         .child(text(tr(language, "diagnostics.heading")).text_size(scaled_font(15.)))
-        .child(diagnostics)
+        .child(panels.diagnostics)
         .child(text(tr(language, "settings.visibility")).text_size(scaled_font(15.)))
         .child(row().gap(6.).flex_wrap().children_vec(visibility_rows))
         .child(text(tr(language, "settings.note")).text_size(scaled_font(12.)))
@@ -5437,20 +5485,68 @@ fn module_help_ids(module: &DesktopModule) -> &'static [&'static str] {
     }
 }
 
-fn with_update_advisory(page: View, advisory: Option<&str>) -> View {
-    let Some(advisory) = advisory else {
+/// Project the newest valid signed-check cache into a startup update prompt.
+/// This is deliberately display-only: even a correctly shaped local cache is
+/// never a download or install decision, and it is hidden when the operator
+/// disables checks or changes any trust pin it was produced with.
+fn startup_available_update_version() -> Option<String> {
+    let settings = wcleaner_core::settings::load_settings();
+    if !settings.update_checks_enabled
+        || settings.update_manifest_url.is_empty()
+        || settings.update_signer_thumbprint.is_empty()
+        || settings.update_key_id.is_empty()
+        || settings.update_verifying_key.is_empty()
+    {
+        return None;
+    }
+    let cache = wcleaner_core::update::load_update_check_cache()?;
+    // The cache is a point-in-time result for the exact binary that performed
+    // the check. After an upgrade, downgrade, or rollback it must never tell
+    // the operator that the already-running version is still newly available.
+    if cache.current_version != env!("CARGO_PKG_VERSION")
+        || cache.outcome != wcleaner_core::update::UpdateCheckCacheOutcome::UpdateAvailable
+        || !cache.matches_pins(
+            &settings.update_manifest_url,
+            &settings.update_signer_thumbprint,
+            &settings.update_key_id,
+            &settings.update_verifying_key,
+        )
+    {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    // A scheduled check is daily. Keep an interrupted/offline machine's last
+    // result visible for a bounded week, but do not present indefinitely stale
+    // or clock-skewed state as current update knowledge.
+    if cache.checked_epoch_seconds > now.saturating_add(3_600)
+        || now.saturating_sub(cache.checked_epoch_seconds) > 7 * 24 * 3_600
+    {
+        return None;
+    }
+    cache.version
+}
+
+fn with_update_advisory(page: View, advisories: &[String]) -> View {
+    if advisories.is_empty() {
         return page;
-    };
-    column()
-        .w_full()
-        .h_full()
-        .child(
+    }
+    let mut banner = column().w_full();
+    for advisory in advisories {
+        banner = banner.child(
             row()
                 .w_full()
                 .px(16.)
                 .py(8.)
-                .child(text(advisory.to_owned()).text_size(scaled_font(13.))),
-        )
+                .child(text(advisory.clone()).text_size(scaled_font(13.))),
+        );
+    }
+    column()
+        .w_full()
+        .h_full()
+        .child(banner)
         .child(column().grow().flex_basis(0.).overflow_hidden().child(page))
 }
 

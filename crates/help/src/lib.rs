@@ -65,6 +65,7 @@ pub fn document_text(path: &str) -> Option<&'static str> {
         "docs/help/privacy-history-cleanup.md" => {
             include_str!("../../../docs/help/privacy-history-cleanup.md")
         }
+        "docs/help/product-updates.md" => include_str!("../../../docs/help/product-updates.md"),
         "docs/help/programs-inventory.md" => {
             include_str!("../../../docs/help/programs-inventory.md")
         }

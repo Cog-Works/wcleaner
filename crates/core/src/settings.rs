@@ -1,8 +1,9 @@
 //! Validated user-interface settings shared by the CLI and desktop app.
-//! Settings are strictly cosmetic and navigational: the schema deliberately
-//! contains no approval, consent, fingerprint, or cleanup-scope fields, so an
-//! imported preferences file can never grant prior consent or widen the scope
-//! of any destructive operation. Unknown fields, out-of-range values, and
+//! Settings cover cosmetic/navigational preferences and signed update-check
+//! configuration. The schema deliberately contains no destructive-operation
+//! approval, approval fingerprint, or cleanup-scope field: update settings can
+//! consent only to read-only signed manifest checks, never to download,
+//! install, rollback, or cleanup. Unknown fields, out-of-range values, and
 //! malformed documents are hard errors - a corrupt settings file falls back to
 //! defaults rather than guessing.
 

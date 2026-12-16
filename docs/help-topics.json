@@ -449,6 +449,24 @@
       "cli_command": null
     },
     {
+      "topic_id": "product-updates",
+      "module": "support",
+      "title": "Product updates and rollback",
+      "summary": "Configure signed update checks, review staged packages, and understand restart/recovery boundaries.",
+      "document": "docs/help/product-updates.md",
+      "keywords": [
+        "updates",
+        "signed manifest",
+        "rollback",
+        "restart",
+        "upgrade",
+        "scheduled checks"
+      ],
+      "destructive": true,
+      "requires_elevation": true,
+      "cli_command": "wcleaner-cli update check --help"
+    },
+    {
       "topic_id": "licensing",
       "module": "support",
       "title": "Licensing and distribution",
