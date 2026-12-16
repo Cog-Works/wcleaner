@@ -336,6 +336,143 @@ fn worker_rejects_process_close_when_pid_identity_differs() {
     assert!(output.contains(r#""status":"rejected""#), "{output}");
 }
 
+fn spawn_synthetic_sleep_process() -> std::process::Child {
+    Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ])
+        .spawn()
+        .unwrap()
+}
+
+fn wait_for_process_identity(process_id: u32) -> wcleaner_windows::ProcessIdentity {
+    for _ in 0..50 {
+        if let Some(identity) = wcleaner_windows::process_identity(process_id) {
+            return identity;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("synthetic process identity unavailable");
+}
+
+#[test]
+fn worker_rejects_process_close_when_target_already_exited() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = spawn_synthetic_sleep_process();
+    let process_id = child.id();
+    let identity = wait_for_process_identity(process_id);
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let plan = OperationPlan {
+        id: "op-process-close-already-exited".into(),
+        module: Module::HunterMode,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::ProcessTermination {
+            process_id,
+            executable_path: identity.executable_path.clone(),
+            creation_filetime: identity.creation_filetime,
+        }],
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
+        },
+        operation: PrivilegedOperation::TerminateProcess {
+            operation_id: plan.id.clone(),
+            process_id,
+            expected_executable_path: identity.executable_path.clone(),
+            expected_creation_filetime: identity.creation_filetime,
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: ipc::now_epoch_seconds(),
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"failed""#), "{output}");
+    assert!(
+        output.contains("termination target already exited before execution"),
+        "{output}"
+    );
+    assert!(
+        !output.contains(r#""status":"completed""#),
+        "an already-exited process must never be reported as a successful close: {output}"
+    );
+}
+
+#[test]
+#[ignore = "terminates a synthetic child process through the typed worker; run explicitly"]
+fn worker_completes_process_close_for_exact_synthetic_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = spawn_synthetic_sleep_process();
+    let process_id = child.id();
+    let identity = wait_for_process_identity(process_id);
+
+    let plan = OperationPlan {
+        id: "op-process-close-exact-identity".into(),
+        module: Module::HunterMode,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(Safe),
+        targets: vec![CleanupTarget::ProcessTermination {
+            process_id,
+            executable_path: identity.executable_path.clone(),
+            creation_filetime: identity.creation_filetime,
+        }],
+        requested_by_sid: ipc::current_user_sid(),
+        created_epoch_seconds: ipc::now_epoch_seconds(),
+    };
+    let request = PrivilegedRequest {
+        approval: Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
+        },
+        operation: PrivilegedOperation::TerminateProcess {
+            operation_id: plan.id.clone(),
+            process_id,
+            expected_executable_path: identity.executable_path.clone(),
+            expected_creation_filetime: identity.creation_filetime,
+        },
+        executing_user_sid: plan.requested_by_sid.clone(),
+        now_epoch_seconds: ipc::now_epoch_seconds(),
+        plan,
+    };
+    let input = serde_json::to_string(&request).unwrap() + "\n";
+    let output = worker_output(&input, &temp.path().join("vault"));
+    assert!(output.contains(r#""status":"completed""#), "{output}");
+    assert!(
+        output.contains(r#""process_termination":"Terminated""#),
+        "{output}"
+    );
+
+    let mut exited = false;
+    for _ in 0..50 {
+        if child.try_wait().unwrap().is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("synthetic process survived a completed worker termination");
+    }
+}
+
 #[test]
 fn worker_treats_already_absent_batch_file_as_noop() {
     let temp = tempfile::tempdir().unwrap();

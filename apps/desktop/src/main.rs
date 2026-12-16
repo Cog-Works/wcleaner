@@ -955,6 +955,28 @@ fn execute_single_autoruns_target(
     Ok(plan.id)
 }
 
+fn journaled_item_error_detail(
+    store: &wcleaner_storage::Store,
+    operation_id: &str,
+) -> Option<String> {
+    let record = store.operation_history_record(operation_id).ok()??;
+    let payload: serde_json::Value =
+        serde_json::from_str(&record.items.first()?.payload_json).ok()?;
+    let error = payload.get("error")?;
+    let text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    const WORKER_PREFIX: &str = "elevated worker failed approved item: ";
+    if let Some(response_text) = text.strip_prefix(WORKER_PREFIX)
+        && let Ok(response) = serde_json::from_str::<serde_json::Value>(response_text)
+        && let Some(detail) = response.get("detail").and_then(serde_json::Value::as_str)
+    {
+        return Some(detail.to_string());
+    }
+    Some(text)
+}
+
 /// Vendor-only uninstall execution for one precisely identified install entry.
 /// Conservative desktop policy: a system restore point is required because the
 /// GUI offers no risk-acknowledgement flag; when protection cannot be created
@@ -980,7 +1002,7 @@ pub(crate) fn execute_journaled_process_termination(
             "desktop-process-termination-{}",
             wcleaner_core::stable_hex_digest(format!("{process_id}|{now}|{user_sid}").as_bytes())
         ),
-        module: wcleaner_core::Module::DesktopUninstall,
+        module: wcleaner_core::Module::HunterMode,
         account_scope: wcleaner_core::AccountScope::CurrentUser,
         scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
         targets: vec![wcleaner_core::CleanupTarget::ProcessTermination {
@@ -1013,7 +1035,9 @@ pub(crate) fn execute_journaled_process_termination(
     )
     .map_err(|error| error.to_string())?;
     if execution.failed_items > 0 {
-        return Err("process termination failed; examine the operation journal".to_string());
+        let detail = journaled_item_error_detail(&store, &plan.id)
+            .unwrap_or_else(|| "worker did not provide failure detail".to_string());
+        return Err(format!("process termination failed: {detail}"));
     }
     Ok(format!("process {process_id} termination journaled"))
 }

@@ -1899,6 +1899,56 @@ pub fn shell_integration_status(cli_exe: &std::path::Path) -> Result<Vec<ShellVe
         .collect()
 }
 
+/// True only when a WCleaner verb key still has exactly the shape this
+/// integration writes: MUIVerb/Icon values plus one command subkey whose only
+/// value is the default command. Anything else is foreign data inside the
+/// verb key. Registration must not overwrite it and removal must not delete it
+/// recursively merely because the verb name belongs to WCleaner.
+fn shell_verb_key_has_exact_wcleaner_shape(verb_key: &Key) -> Result<bool, String> {
+    for (name, _) in verb_key.values().map_err(|error| error.to_string())? {
+        if !name.eq_ignore_ascii_case("MUIVerb") && !name.eq_ignore_ascii_case("Icon") {
+            return Ok(false);
+        }
+    }
+    let subkeys = verb_key
+        .keys()
+        .map_err(|error| error.to_string())?
+        .collect::<Vec<_>>();
+    if subkeys.len() != 1 || !subkeys[0].eq_ignore_ascii_case("command") {
+        return Ok(false);
+    }
+    let command_key = verb_key
+        .open(&subkeys[0])
+        .map_err(|error| error.to_string())?;
+    for (name, _) in command_key.values().map_err(|error| error.to_string())? {
+        if !name.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(command_key
+        .keys()
+        .map_err(|error| error.to_string())?
+        .next()
+        .is_none())
+}
+
+fn shell_verb_path_has_exact_wcleaner_shape(verb_key_path: &str) -> Result<bool, String> {
+    let relative = verb_key_path
+        .strip_prefix(r"HKCU\")
+        .ok_or_else(|| "internal verb path error".to_string())?
+        .replace('/', "\\");
+    let Some(verb_key) = open_hkcu_key_read(&relative)? else {
+        return Ok(true);
+    };
+    shell_verb_key_has_exact_wcleaner_shape(&verb_key)
+}
+
+fn shell_verb_foreign_contents_error(verb_key_path: &str) -> String {
+    format!(
+        "{verb_key_path} contains values or subkeys outside WCleaner's registered shape; refusing to overwrite or recursively remove foreign shell data"
+    )
+}
+
 pub fn validate_shell_integration_exe(cli_exe: &std::path::Path) -> Result<(), String> {
     if !cli_exe.is_absolute() {
         return Err("wcleaner-cli path must be absolute for shell verbs".into());
@@ -1948,6 +1998,9 @@ pub fn register_shell_integration(
                 "{} already exists and is not owned by WCleaner; registration refused",
                 state.verb_key_path
             ));
+        }
+        if state.present && !shell_verb_path_has_exact_wcleaner_shape(&state.verb_key_path)? {
+            return Err(shell_verb_foreign_contents_error(&state.verb_key_path));
         }
     }
     for definition in &definitions {
@@ -2000,6 +2053,9 @@ pub fn remove_shell_integration(cli_exe: &std::path::Path) -> Result<Vec<ShellVe
                 "{} is not owned by WCleaner; removal refused",
                 state.verb_key_path
             ));
+        }
+        if state.present && !shell_verb_path_has_exact_wcleaner_shape(&state.verb_key_path)? {
+            return Err(shell_verb_foreign_contents_error(&state.verb_key_path));
         }
     }
     for definition in shell_verb_definitions(cli_exe) {
@@ -2559,6 +2615,20 @@ pub fn terminate_process_if_identity_matches(
             ));
         }
         let result = (|| {
+            let mut exit_code = 0u32;
+            if windows_sys::Win32::System::Threading::GetExitCodeProcess(process, &mut exit_code)
+                == 0
+            {
+                let error = windows_sys::Win32::Foundation::GetLastError();
+                return Err(format!(
+                    "termination target exit state unavailable: {}",
+                    std::io::Error::from_raw_os_error(error as i32)
+                ));
+            }
+            const STILL_ACTIVE: u32 = 259;
+            if exit_code != STILL_ACTIVE {
+                return Ok(ProcessTerminationStatus::AlreadyExited);
+            }
             let identity = process_identity_from_handle(process)
                 .ok_or_else(|| "termination target identity unavailable".to_string())?;
             if normalized_location(&identity.executable_path)
@@ -5314,6 +5384,21 @@ otepad.exe",
         assert!(process_identity(child.id()).is_some());
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_termination_classifies_already_exited_process_before_identity_lookup() {
+        let mut child = spawn_synthetic_sleep_process();
+        let identity = wait_for_process_identity(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let result = terminate_process_if_identity_matches(
+            child.id(),
+            &identity.executable_path,
+            identity.creation_filetime,
+        );
+        assert_eq!(result, Ok(ProcessTerminationStatus::AlreadyExited));
     }
 
     #[cfg(windows)]

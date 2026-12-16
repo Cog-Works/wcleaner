@@ -1370,20 +1370,25 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             if wcleaner_windows::process_is_critical_system(expected_executable_path) {
                 Err("critical Windows process termination is protected".to_string())
             } else {
-                wcleaner_windows::terminate_process_if_identity_matches(
+                match wcleaner_windows::terminate_process_if_identity_matches(
                     *process_id,
                     expected_executable_path,
                     *expected_creation_filetime,
-                )
-                .map(|status| {
-                    serde_json::json!({
-                        "process_termination": status,
-                        "process_id": process_id,
-                        "irreversible": true,
-                        "recoverable_backup_created": false,
-                    })
-                })
-                .map_err(|error| error.to_string())
+                ) {
+                    Ok(wcleaner_windows::ProcessTerminationStatus::Terminated) => {
+                        Ok(serde_json::json!({
+                            "process_termination": wcleaner_windows::ProcessTerminationStatus::Terminated,
+                            "process_id": process_id,
+                            "irreversible": true,
+                            "recoverable_backup_created": false,
+                        }))
+                    }
+                    Ok(wcleaner_windows::ProcessTerminationStatus::AlreadyExited) => Err(
+                        "termination target already exited before execution; stale process identity"
+                            .to_string(),
+                    ),
+                    Err(error) => Err(error.to_string()),
+                }
             }
         }
         PrivilegedOperation::CleanBrowserProfileCategory {

@@ -59,6 +59,7 @@ coordinates match the picker under test.
 | `searchtest.py` | In-app search jump (S) opens the programs module pre-filtered by the product display name; never network. |
 | `keytest.py` | Flat accelerator key handling reaches the picker even unfocused. |
 | `autorunstest.py` | Startup-controls handoff (A) opens the journaled Autorun Manager pre-filtered to the resolved install. |
+| `shellintegrationtest.py` | Opt-in Explorer verbs end to end: approval gates, register/unregister through the real CLI, exact-path fixture scan, and foreign-handler preservation including refusal to recursively remove foreign nested shell data. Run only on a resettable Windows validation machine. |
 | `forcedfull.py` | Forced removal end to end: F arms a cancellable background scan, the second F confirms the exact target-set fingerprint, execution is journaled and removes all remnants. |
 | `canceltest.py` | Scan cancellation (F during scan) is cooperative and non-mutating on the enlarged 26k-file fixture. |
 | `cancelrun_exec.py` | Execution cancellation (F during execution) stops at the next item boundary, honestly journaled `cancelled` with completed vs pending counts. |
@@ -75,8 +76,9 @@ kill any leftover `wcleaner-desktop.exe` processes only as a fallback.
 
 ## Negative controls
 
-`actiontest.py` includes the stale-identity rejection case (terminate and
-restart the fixture process so the creation filetime changes, then attempt the
-armed action: it must refuse). `ambtest.py` is the ambiguity negative control.
+`actiontest.py` includes the stale-identity rejection case (resolve the fixture
+process, terminate it externally, then attempt the armed action: it must refuse
+with identity-specific stale detail and no false success). `ambtest.py` is the
+ambiguity negative control.
 `canceltest.py` asserts zero mutations after scan cancellation by comparing
 fixture file counts before/after.
