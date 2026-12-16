@@ -1,6 +1,6 @@
 # WCleaner
 
-WCleaner is an offline-first Windows uninstaller and cleanup suite written in Rust with a pinned [`zeronsh/zgx`](https://github.com/zeronsh/zgx) desktop UI. The target is workflow parity with Revo Uninstaller Pro 5.5.6, measured against reproducible Windows fixtures. The repository currently contains the bootstrap workspace, safety contracts, a manual-derived parity matrix, read-only inventory discovery, local journaling foundations, and non-destructive fixture generation; destructive workflows are not enabled yet.
+WCleaner is an offline-first Windows uninstaller and cleanup suite written in Rust with a pinned [`zeronsh/zgx`](https://github.com/zeronsh/zgx) desktop UI. The target is workflow parity with Revo Uninstaller Pro 5.5.6, measured against reproducible Windows fixtures. The repository contains the bootstrap workspace, safety contracts, a manual-derived parity matrix, inventory, journaling/recovery, catalog/update/capture/tracing implementation slices, and validation harnesses. Destructive workflows are approval-gated and are not release-approved; see `docs/release-readiness.md`.
 
 ## Layout
 
@@ -27,6 +27,7 @@ WCleaner is an offline-first Windows uninstaller and cleanup suite written in Ru
 - `docs/browser-extensions.md` — browser profile and extension inventory boundaries
 - `docs/storage.md` — local SQLite integrity, migration, and privacy rules
 - `docs/cross-version-qualification.md` — WC-77 platform-matrix evidence rules and publication workflow
+- `docs/release-readiness.md` — WC-78 release-candidate decision, known differences, and blocking evidence audit
 - `PLAN.md` — milestone roadmap and release criteria
 
 ## Build and test
