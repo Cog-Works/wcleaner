@@ -680,8 +680,11 @@ the deferred SYSTEM `update complete` custom action, and exactly the three
 expected non-empty payload file rows before the MSI itself is signed.
 Payload executables are validated as x64 PE images before packaging, and the
 pinned certificate is rejected when it lacks a private key or is outside its
-validity period. The MSI version is derived from the numeric three-part
-workspace crate version.
+validity period. The generated `installer\bin` staging directory is recreated
+before each build so stale executables cannot enter validation or packaging,
+and the stamped WiX source is removed even when compilation or validation
+fails. The MSI version is derived from the numeric three-part workspace crate
+version.
 `python scripts/check_installer_authoring.py` validates these authoring and
 failure-propagation invariants in CI. CI also installs the pinned WiX tool and
 builds an unsigned smoke MSI without installing or publishing it; that is

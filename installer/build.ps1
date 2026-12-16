@@ -1,6 +1,6 @@
 # Build the WCleaner MSI installer. Requires: .NET SDK at C:\dotnet (or on
-# PATH), WiX 6.x as a dotnet global tool (wix 7+ carries a commercial OSMF
-# EULA; v6 is plain open source). Produces installer\wcleaner.msi (x64).
+# PATH), exactly WiX 6.0.2 as a dotnet global tool (wix 7+ carries a
+# commercial OSMF EULA; v6 is plain open source). Produces installer\wcleaner.msi (x64).
 #
 # Signed output is the default contract. Use -AllowUnsigned only for local
 # authoring smoke tests; unsigned packages must never be published as update
@@ -73,6 +73,9 @@ try {
     cargo build --release --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker
     Assert-NativeSuccess 'cargo build'
 
+    if (Test-Path "$PSScriptRoot\bin") {
+        Remove-Item "$PSScriptRoot\bin" -Recurse -Force -ErrorAction Stop
+    }
     New-Item -ItemType Directory -Force -Path "$PSScriptRoot\bin" | Out-Null
     Copy-Item target\x86_64-pc-windows-msvc\release\wcleaner-cli.exe, target\x86_64-pc-windows-msvc\release\wcleaner-desktop.exe, target\x86_64-pc-windows-msvc\release\wcleaner-elevated-worker.exe "$PSScriptRoot\bin\" -ErrorAction Stop
     foreach ($payload in Get-ChildItem "$PSScriptRoot\bin\*.exe") {
@@ -159,8 +162,8 @@ try {
         & "$PSScriptRoot\check_msi.ps1" -MsiPath $msi.FullName -ExpectedVersion $crateVersion
     } finally {
         Pop-Location
+        Remove-Item "$PSScriptRoot\wcleaner.stamped.wxs" -ErrorAction SilentlyContinue
     }
-    Remove-Item "$PSScriptRoot\wcleaner.stamped.wxs" -ErrorAction SilentlyContinue
 
     if ($signingAvailable) {
         Invoke-SignTool -Path "$PSScriptRoot\wcleaner.msi" -Description 'wcleaner.msi'
