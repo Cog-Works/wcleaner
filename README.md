@@ -14,6 +14,7 @@ WCleaner is an offline-first Windows uninstaller and cleanup suite written in Ru
 - `crates/storage` — SQLite migrations, operation journal, and recovery state
 - `crates/fixtures` — resettable synthetic fixture generation
 - `crates/qualification` — cross-version qualification evidence schema, evaluator, and report generator
+- `crates/parity-audit` — fail-closed release-candidate parity evidence evaluator and report generator
 - `docs/parity-matrix.tsv` — versioned Revo Pro 5.5.6 behavioral checklist
 - `docs/operation-contracts.md` — privilege, approval, cancellation, and recovery boundaries
 - `docs/inventory-discovery.md` — inventory source, identity, merge, and evidence rules
@@ -28,6 +29,7 @@ WCleaner is an offline-first Windows uninstaller and cleanup suite written in Ru
 - `docs/storage.md` — local SQLite integrity, migration, and privacy rules
 - `docs/cross-version-qualification.md` — WC-77 platform-matrix evidence rules and publication workflow
 - `docs/release-readiness.md` — WC-78 release-candidate decision, known differences, and blocking evidence audit
+- `docs/parity-release-audit.md` — WC-78 structured parity evidence rules, traceability report, and publication workflow
 - `PLAN.md` — milestone roadmap and release criteria
 
 ## Build and test

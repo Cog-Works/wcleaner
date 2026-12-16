@@ -1,0 +1,366 @@
+{
+  "schema_version": 1,
+  "audit_id": "wc78-baseline-2026-12-16",
+  "generated_date": "2026-12-16",
+  "reference": {
+    "product": "Revo Uninstaller Pro",
+    "version": "5.5.6",
+    "checked_date": "2026-12-16",
+    "source_url": "https://www.revouninstaller.com/products/revo-uninstaller-pro/",
+    "system_requirements": "The public product page rechecked for this audit lists Revo Uninstaller Pro 5.5.6 and 32-bit and 64-bit versions of Windows 7, 8, 8.1, 10, 11 and Windows Server Editions, 512MB RAM, 85MB HDD free space, and an 800MHz Pentium-compatible CPU; exact licensed-installation evidence is still required before support or parity can be claimed."
+  },
+  "candidate_version": "0.2.0",
+  "candidate_label": "pre-release-main-snapshot",
+  "row_evidence": [],
+  "required_platforms": [
+    {
+      "platform": "Windows 7",
+      "architecture": "x86",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows 7",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows 8 Pro",
+      "architecture": "x86",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows 8 Pro",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows 8.1",
+      "architecture": "x86",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows 8.1",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows 10",
+      "architecture": "x86",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows 10",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows 11",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows Server 2008 R2",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows Server 2012",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows Server 2012 R2",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows Server 2016",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows Server 2019",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows Server 2022",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    },
+    {
+      "platform": "Windows Server 2025",
+      "architecture": "x64",
+      "notes": "Required cell mirrors the conservative WC-77 qualification matrix; removal or waiver requires an explicit release decision."
+    }
+  ],
+  "platform_results": [
+    {
+      "platform": "Windows 7",
+      "architecture": "x86",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Only partial static-target, current-host, or WOW64 experimental evidence is published in the WC-77 baseline; there is no exact resettable VM runtime qualification for this cell."
+    },
+    {
+      "platform": "Windows 7",
+      "architecture": "x64",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Only partial static-target, current-host, or WOW64 experimental evidence is published in the WC-77 baseline; there is no exact resettable VM runtime qualification for this cell."
+    },
+    {
+      "platform": "Windows 8 Pro",
+      "architecture": "x86",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Only partial static-target, current-host, or WOW64 experimental evidence is published in the WC-77 baseline; there is no exact resettable VM runtime qualification for this cell."
+    },
+    {
+      "platform": "Windows 8 Pro",
+      "architecture": "x64",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Only partial static-target, current-host, or WOW64 experimental evidence is published in the WC-77 baseline; there is no exact resettable VM runtime qualification for this cell."
+    },
+    {
+      "platform": "Windows 8.1",
+      "architecture": "x86",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Only partial static-target, current-host, or WOW64 experimental evidence is published in the WC-77 baseline; there is no exact resettable VM runtime qualification for this cell."
+    },
+    {
+      "platform": "Windows 8.1",
+      "architecture": "x64",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Only partial static-target, current-host, or WOW64 experimental evidence is published in the WC-77 baseline; there is no exact resettable VM runtime qualification for this cell."
+    },
+    {
+      "platform": "Windows Server 2008 R2",
+      "architecture": "x64",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Only partial static-target, current-host, or WOW64 experimental evidence is published in the WC-77 baseline; there is no exact resettable VM runtime qualification for this cell."
+    },
+    {
+      "platform": "Windows Server 2012",
+      "architecture": "x64",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Only partial static-target, current-host, or WOW64 experimental evidence is published in the WC-77 baseline; there is no exact resettable VM runtime qualification for this cell."
+    },
+    {
+      "platform": "Windows Server 2012 R2",
+      "architecture": "x64",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Only partial static-target, current-host, or WOW64 experimental evidence is published in the WC-77 baseline; there is no exact resettable VM runtime qualification for this cell."
+    },
+    {
+      "platform": "Windows Server 2022",
+      "architecture": "x64",
+      "status": "unverified",
+      "evidence_ref": "validation/qualification/report.json",
+      "notes": "Partial persistent-validation-host evidence is published in the WC-77 baseline, but the host is not snapshot-restored and the required scenario matrix did not run."
+    }
+  ],
+  "critical_defects": [],
+  "readiness": [
+    {
+      "area": "dependencies",
+      "status": "partial",
+      "evidence_refs": [
+        "docs/m0-feasibility.md",
+        "docs/delivery-track-estimate.md",
+        "docs/cross-version-qualification-report.md",
+        "docs/zgx-legacy-patch-hashes.json"
+      ],
+      "notes": "The pinned zgx dependency and legacy compatibility risks are audited experimentally, but upstream integration, exact resettable legacy graphics/runtime evidence, controlled high-DPI/Narrator coverage, and a final legacy-cell support decision remain unresolved."
+    },
+    {
+      "area": "signing",
+      "status": "partial",
+      "evidence_refs": [
+        "docs/catalog.md",
+        "docs/catalog-pipeline.md",
+        "docs/catalog-transport.md",
+        "docs/cli.md",
+        "installer/build.ps1",
+        "installer/check_msi.ps1",
+        "scripts/check_installer_authoring.py",
+        "docs/cross-version-qualification-report.md"
+      ],
+      "notes": "Signed static catalog/update infrastructure, disposable-test-certificate signing/timestamp-path validation, genuine unsigned x64 WiX compile validation, read-only MSI database-shape validation, and build failure-validation hardening exist, but production release-certificate ceremony/distribution, production signed installer self-removal, signed desktop update completion, rollback, per-architecture packages, and resettable platform-matrix install/upgrade/remove validation remain incomplete."
+    },
+    {
+      "area": "privacy",
+      "status": "partial",
+      "evidence_refs": [
+        "docs/storage.md",
+        "docs/diagnostics.md",
+        "docs/help/support-diagnostics.md"
+      ],
+      "notes": "Inventory/history are local-first and diagnostic export is reviewed and redacted, but redaction is conservative rather than a formal secret-detection proof, independent usability validation remains incomplete, and network traffic has not been independently measured."
+    },
+    {
+      "area": "catalog-breadth",
+      "status": "not-ready",
+      "evidence_refs": [
+        "docs/catalog-benchmark.md",
+        "catalog/comparison-corpus.json"
+      ],
+      "notes": "The 56-target corpus is only a target definition. Licensed exact-version acquisition, clean-room capture provenance, independent replay, measured cleanup coverage, refresh operations, and withdrawal evidence are absent."
+    },
+    {
+      "area": "support",
+      "status": "partial",
+      "evidence_refs": [
+        "docs/help/support-diagnostics.md",
+        "docs/contextual-help.md",
+        "docs/diagnostics.md"
+      ],
+      "notes": "Task-oriented help and reviewed local diagnostics exist, but desktop contextual-help integration and the independent tester selective-restore/failure-details acceptance exercise remain incomplete."
+    },
+    {
+      "area": "rollback",
+      "status": "partial",
+      "evidence_refs": [
+        "docs/execution-recovery.md",
+        "docs/backup-manager.md",
+        "validation/qualification/report.json"
+      ],
+      "notes": "Journaled recovery and backup rollback infrastructure have synthetic and partial host evidence, but resettable multi-OS reboot, interruption, power-loss, multi-user, and complete rollback drills are not qualified."
+    }
+  ],
+  "catalog": {
+    "corpus_path": "catalog/comparison-corpus.json",
+    "coverage": [],
+    "freshness_evidence_refs": [],
+    "notes": "No measured licensed comparison coverage, match run, cleanup run, or production freshness/withdrawal evidence is available for this baseline; synthetic benchmark fixtures are deliberately not represented as coverage."
+  },
+  "known_differences": [
+    {
+      "id": "KD-001",
+      "title": "Free MIT distribution instead of commercial licensing",
+      "classification": "intentional-difference",
+      "status": "accepted",
+      "summary": "WCleaner is free MIT-licensed software and does not implement Revo-style trial conversion, activation, deactivation, transfer, renewal, or entitlement enforcement.",
+      "impact": "Commercial-flow parity is intentionally not claimed; core offline workflows, recovery, catalog access, updates, and diagnostics must remain ungated.",
+      "evidence_refs": [
+        "docs/licensing-decision.md",
+        "docs/help/licensing.md"
+      ]
+    },
+    {
+      "id": "KD-002",
+      "title": "Reference behavior remains manual-derived and unverified",
+      "classification": "documented-gap",
+      "status": "open",
+      "summary": "The parity matrix is derived from the public manual and release notes; the licensed installed reference workflows have not been replayed in controlled fixture VMs.",
+      "impact": "Every unverified or conflicting checklist row blocks a parity claim until exact reference evidence is recorded.",
+      "evidence_refs": [
+        "docs/parity-matrix.md",
+        "docs/parity-matrix.tsv"
+      ]
+    },
+    {
+      "id": "KD-003",
+      "title": "Cross-version platform qualification is incomplete",
+      "classification": "documented-gap",
+      "status": "open",
+      "summary": "The WC-77 baseline has no passing required cells, no positive rollback measurements, and no resettable multi-OS VM qualification evidence.",
+      "impact": "No required client, server, legacy, or x86 platform cell can be claimed as supported for parity.",
+      "evidence_refs": [
+        "docs/cross-version-qualification.md",
+        "validation/qualification/report.json"
+      ]
+    },
+    {
+      "id": "KD-004",
+      "title": "Catalog breadth and cleanup coverage are unmeasured",
+      "classification": "documented-gap",
+      "status": "open",
+      "summary": "The comparison corpus defines 56 targets but lacks licensed exact installer versions, clean-room capture provenance, independent replay evidence, measured cleanup references, and production freshness evidence.",
+      "impact": "Catalog parity and long-tail coverage cannot be claimed; synthetic matcher fixtures do not count as measured application coverage.",
+      "evidence_refs": [
+        "docs/catalog-benchmark.md",
+        "catalog/comparison-corpus.json"
+      ]
+    },
+    {
+      "id": "KD-005",
+      "title": "Support documentation lacks independent acceptance validation",
+      "classification": "documented-gap",
+      "status": "open",
+      "summary": "Reviewed diagnostics and task-oriented guides exist, but an independent tester has not yet completed selective restore and failure-detail discovery without developer assistance.",
+      "impact": "Support readiness remains partial and blocks the release audit until independently evidenced.",
+      "evidence_refs": [
+        "docs/help/support-diagnostics.md",
+        "docs/diagnostics.md"
+      ]
+    },
+    {
+      "id": "KD-006",
+      "title": "Recovery drills are not platform-qualified",
+      "classification": "documented-gap",
+      "status": "open",
+      "summary": "Recovery infrastructure is present, but resettable VM reboot, interruption, power-loss, multi-profile, low-disk, offline, cancellation, and failure-injection drills remain incomplete.",
+      "impact": "Rollback readiness cannot support a parity release claim even though synthetic negative-control and restart recovery tests exist.",
+      "evidence_refs": [
+        "docs/execution-recovery.md",
+        "docs/backup-manager.md",
+        "validation/qualification/report.json"
+      ]
+    },
+    {
+      "id": "KD-007",
+      "title": "Static signed catalog publishing instead of a dynamic service",
+      "classification": "intentional-difference",
+      "status": "accepted",
+      "summary": "WCleaner publishes signed static catalog and update bundles offline-first and does not operate a Laravel/PostgreSQL publishing service at this time.",
+      "impact": "Service implementation parity is intentionally not claimed; catalog workflow evidence must still prove search, matching, replay, freshness, withdrawal, and offline behavior.",
+      "evidence_refs": [
+        "docs/catalog-service-decision.md",
+        "docs/catalog-transport.md"
+      ]
+    },
+    {
+      "id": "KD-008",
+      "title": "Exact Revo export schema remains unresolved",
+      "classification": "documented-gap",
+      "status": "open",
+      "summary": "No licensed reference export sample is available, so the exact column schema and the complete meaning of all details/properties exports remain unknown.",
+      "impact": "Export-format parity cannot be claimed for TXT, HTML, CSV, XML, XLS, or related details output until reference files are captured and compared.",
+      "evidence_refs": [
+        "docs/parity-matrix.tsv",
+        "docs/cli-field-coverage.md"
+      ]
+    },
+    {
+      "id": "KD-009",
+      "title": "Console paging compatibility is unvalidated",
+      "classification": "documented-gap",
+      "status": "open",
+      "summary": "WCleaner implements /p as an Enter-to-continue pager, but exact console paging equivalence with the reference interface has not been observed.",
+      "impact": "CLI paging parity cannot be claimed until the licensed reference behavior is captured for representative output lengths and input sequences.",
+      "evidence_refs": [
+        "docs/cli.md",
+        "docs/parity-matrix.tsv"
+      ]
+    },
+    {
+      "id": "KD-010",
+      "title": "Experimental legacy rendering patches are validation artifacts",
+      "classification": "intentional-difference",
+      "status": "accepted",
+      "summary": "The zgx/windows-rs legacy patch artifacts are controlled validation inputs only and are not integrated product behavior or supported legacy-platform evidence.",
+      "impact": "They must not be cited as Windows 7/8/8.1, x86, or legacy Server support; only exact resettable platform qualification can satisfy those required cells.",
+      "evidence_refs": [
+        "docs/zgx-legacy-patch-hashes.json",
+        "docs/cross-version-qualification-report.md"
+      ]
+    }
+  ]
+}

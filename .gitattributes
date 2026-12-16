@@ -24,3 +24,10 @@ validation/qualification/evidence-baseline.json text eol=lf
 validation/qualification/report.json text eol=lf
 docs/cross-version-qualification.md text eol=lf
 docs/cross-version-qualification-report.md text eol=lf
+
+# Generated parity audit evidence and reports must compare byte-for-byte
+# across Linux and Windows validation runners.
+validation/parity-audit/release-audit-input.json text eol=lf
+validation/parity-audit/report.json text eol=lf
+docs/parity-release-audit.md text eol=lf
+docs/parity-release-audit-report.md text eol=lf

@@ -22,6 +22,7 @@ members = [
     "crates/junk",
     "crates/licensing",
     "crates/qualification",
+    "crates/parity-audit",
     "crates/scanner",
     "crates/storage",
     "crates/trace-library",
@@ -42,6 +43,7 @@ wcleaner-backup = { path = "crates/backup" }
 wcleaner-browser = { path = "crates/browser" }
 wcleaner-capture = { path = "crates/capture" }
 wcleaner-catalog = { path = "crates/catalog" }
+wcleaner-catalog-benchmark = { path = "crates/catalog-benchmark" }
 wcleaner-catalog-matching = { path = "crates/catalog-matching" }
 wcleaner-catalog-pipeline = { path = "crates/catalog-pipeline" }
 wcleaner-catalog-transport = { path = "crates/catalog-transport" }

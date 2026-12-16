@@ -8,6 +8,8 @@ This is the WC-78 release-audit baseline. It is a negative release decision, not
 
 The audit distinguishes implementation infrastructure from release evidence. GitHub issue closure, a compiling feature, or a synthetic fixture does not by itself make a capability release-ready.
 
+The structured row-by-row companion is [the parity and release audit](parity-release-audit.md), with generated output in `docs/parity-release-audit-report.md` and `validation/parity-audit/report.json`. The companion currently reaches the same negative decision and provides the machine-readable trace for checklist rows, required platforms, readiness areas, catalog shortfalls, critical-defect disposition, and known differences. The two audits must be updated together; contradiction between them is release-blocking documentation drift.
+
 ## Audited evidence snapshot
 
 - Parity evidence state: `79` rows manual-derived-unverified, `1` row manual-conflict-recorded, `0` rows reference-verified.
@@ -30,6 +32,8 @@ The audit distinguishes implementation infrastructure from release evidence. Git
 | Support diagnostics and privacy | Reviewed local diagnostic export exists and does not implement automatic upload. Redaction is conservative pattern matching, desktop integration is incomplete, human usability evidence is missing, and network traffic has not been independently measured. | Blocks support-readiness approval and any privacy guarantee beyond the documented local-only design. |
 
 ## Intentional known differences and exclusions
+
+The MIT distribution and static-catalog publishing entries are deliberate product/publishing choices. The export-schema and console-paging entries remain unresolved gaps rather than accepted parity, and the legacy-patch entry is an evidence-boundary exclusion.
 
 - WCleaner is free MIT software. Unlike Revo Uninstaller Pro, it has no trial, activation, offline activation, deactivation, device transfer, renewal, or entitlement enforcement.
 - WCleaner does not use a Laravel/PostgreSQL publishing service at this time; catalog publication is static/offline-first.
