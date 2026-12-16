@@ -355,7 +355,7 @@ fn trace_library_cli_manages_and_round_trips_logs_across_profile_roots() {
         std::fs::read(&json_export).unwrap()
     );
 
-    let uppercase_zip = temp.path().join("ROUNDTRIP.ZIP");
+    let uppercase_zip = temp.path().join("ROUNDTRIP-COPY.ZIP");
     std::fs::copy(&zip_export, &uppercase_zip).unwrap();
     let fourth = isolated_env(&temp, "fourth-profile");
     let imported_uppercase_zip = cli_json(&trace_import_args(&uppercase_zip), &fourth.vars);
