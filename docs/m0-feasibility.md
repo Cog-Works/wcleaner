@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.29`
+Evidence version: `2026-12-16.30`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -63,15 +63,43 @@ still present, so the x86 stream patch remains relevant. The old x86
 window-placement file, suggesting an indirect refactor, but that is not a
 compile-pass claim.
 
-Effort consequence: the next legacy investment is not more speculative API
-analysis. It is (1) measuring/choosing an upstream zgx upgrade versus a
-fork/vendor patch series, (2) upstreaming or otherwise resolving the
-windows-rs `UiaRect` repair, (3) deciding whether a nightly custom-std
-toolchain is acceptable for production legacy builds, and (4) provisioning
-resettable Windows 7/8/8.1 x64/x86 client VMs with real vendor-driver and
-raster cases. Without those decisions and VMs, every legacy row remains
-experimental and unsupported regardless of how much current-host prototype
-evidence accumulates.
+The upgrade measurement is now concrete. Temporarily pointing all seven
+WCleaner zgx git dependency entries at upstream `c968d019` produced a clean
+x64 `cargo check -p wcleaner-desktop` in 1m39s with no WCleaner source
+changes, then a clean x64 desktop build in 1m16s. The 67,963,904-byte
+experimental binary had SHA-256
+`6918bb66b52f7481f046162cd9410ae4231f9457bb7d67fdbc5d92932945d8d1`. On the
+current Server 2022 x64 host it passed checked-tree in the default product
+GPU mode, explicit raster, and explicit Auto: each run had 9/9 transitions,
+exact 1120x720 geometry, 96.96% fixture background, and 0.540% dark ink.
+The default 10k-row harness also passed with 151 frames, 60.0 fps, a
+16.67 ms maximum frame gap, approximately 124.56/127.57/140.97 MiB
+before/after/peak, `size_of_set=10001`, 65.86% content background, 9.20%
+navigation background, and 0.667% lower-content dark ink. The experiment
+was then reverted; the committed pin remains unchanged.
+
+The same upstream revision is not x86-ready. Unmodified i686
+`cargo check -p wcleaner-desktop --target i686-pc-windows-msvc` fails in
+`zgx-text` on the compile-time assertion `size_of::<Compact>() == 64`.
+Experimentally loosening only that performance-layout assertion to `<= 64`
+advanced compilation to exactly two `SetWindowLongPtrW`/`isize` type errors
+in upstream `popup_window/win32.rs` (lines 476 and 601). Thus an upstream
+upgrade removes neither the x86 pointer-width repair nor the x86 runtime
+work: the D3D12 8-byte pipeline-stream assumption and windows-rs `UiaRect`
+defect remain separate. This is compile evidence only; no patched i686
+binary was produced in the upstream experiment.
+
+Effort consequence: x64 upstream upgrade compatibility is now measured and
+looks low-friction compile/API-wise, but it is still a product-wide desktop
+behavior change requiring full regression review. The legacy decision is
+therefore (1) choose and validate an upstream zgx upgrade versus a
+fork/vendor patch series, (2) upstream or otherwise resolve the zgx x86
+layout/pointer-width repairs plus windows-rs `UiaRect` repair, (3) decide
+whether a nightly custom-std toolchain is acceptable for production legacy
+builds, and (4) provision resettable Windows 7/8/8.1 x64/x86 client VMs
+with real vendor-driver and raster cases. Without those decisions and VMs,
+every legacy row remains experimental and unsupported regardless of how
+much current-host prototype evidence accumulates.
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
