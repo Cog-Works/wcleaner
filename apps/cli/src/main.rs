@@ -2438,6 +2438,11 @@ enum TraceCommand {
         log_name: Option<String>,
         #[arg(long, default_value_os_t = default_trace_library_root())]
         library: PathBuf,
+        #[arg(long, default_value = "complete", value_parser = ["complete", "advanced", "custom"])]
+        mode: String,
+        /// Exact trace record sequence to include in a custom-mode plan. Repeat or comma-separate.
+        #[arg(long, value_delimiter = ',')]
+        select: Vec<u64>,
     },
     ExecuteUninstall {
         #[arg(
@@ -3118,6 +3123,38 @@ fn completed_operation_details(
         }
     }
     Ok(details)
+}
+
+fn traced_operation_item_outcomes(
+    database: &std::path::Path,
+    operation_id: &str,
+) -> Result<Vec<serde_json::Value>, anyhow::Error> {
+    let store = wcleaner_storage::ReadOnlyStore::open_existing(database)
+        .map_err(|error| anyhow::anyhow!("operation history unavailable: {error}"))?;
+    let Some(record) = store
+        .operation_history_record(operation_id)
+        .map_err(|error| anyhow::anyhow!("operation history record unavailable: {error}"))?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(record
+        .items
+        .iter()
+        .map(|item| {
+            let target = serde_json::from_str::<serde_json::Value>(&item.target_json)
+                .unwrap_or(serde_json::Value::Null);
+            let payload = serde_json::from_str::<serde_json::Value>(&item.payload_json)
+                .unwrap_or(serde_json::Value::Null);
+            serde_json::json!({
+                "item_key": item.item_key,
+                "state": item.state,
+                "target": target,
+                "backup_id": json_first_value(&payload, "backup_id")
+                    .and_then(serde_json::Value::as_str),
+                "error": payload.get("error").cloned().unwrap_or(serde_json::Value::Null),
+            })
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -10833,6 +10870,63 @@ fn resolve_trace_log_id(
     Ok(matches[0].log_id.clone())
 }
 
+fn validate_trace_mode_selection(
+    log: &wcleaner_trace_library::TraceLog,
+    mode: &str,
+    select: &[u64],
+    require_custom_selection: bool,
+) -> anyhow::Result<Vec<u64>> {
+    if mode != "custom" {
+        if !select.is_empty() {
+            return Err(target_invalid(
+                "--select is valid only with --mode custom; broad modes never reinterpret item-specific consent",
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    if select.is_empty() {
+        if require_custom_selection {
+            return Err(target_invalid(
+                "custom mode requires --select with at least one record sequence from the read-only plan output",
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    let selected = select
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let known = log
+        .normalized_trace
+        .records
+        .iter()
+        .map(|record| record.sequence)
+        .collect::<std::collections::BTreeSet<_>>();
+    let unknown = selected.difference(&known).copied().collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        return Err(target_invalid(format!(
+            "custom selection contains unknown trace record sequence(s): {unknown:?}"
+        )));
+    }
+    let not_executable = log
+        .normalized_trace
+        .records
+        .iter()
+        .filter(|record| {
+            selected.contains(&record.sequence)
+                && (record.operation != wcleaner_tracing::NormalizedOperation::Create
+                    || record.disposition == wcleaner_tracing::ReplayDisposition::Blocked)
+        })
+        .map(|record| record.sequence)
+        .collect::<Vec<_>>();
+    if !not_executable.is_empty() {
+        return Err(target_invalid(format!(
+            "custom selection contains sequence(s) that are not executable create records and remain review-only: {not_executable:?}"
+        )));
+    }
+    Ok(selected.into_iter().collect())
+}
+
 #[inline(never)]
 fn run_parsed(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
@@ -15469,6 +15563,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     log_id,
                     log_name,
                     library,
+                    mode,
+                    select,
                 },
         } => {
             let library = wcleaner_trace_library::TraceLibrary::new(&library);
@@ -15478,7 +15574,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
             let log = wcleaner_trace_library::decode_trace_log(&bytes)
                 .map_err(|error| target_invalid(format!("trace log invalid: {error}")))?;
-            let plan = plan_traced_uninstall(&log, "complete", &[]);
+            let selected_sequences = validate_trace_mode_selection(&log, &mode, &select, false)?;
+            let plan = plan_traced_uninstall(&log, &mode, &selected_sequences);
             let catalog_query = wcleaner_catalog_matching::InstalledProgramQuery {
                 product_id: log.product_id.clone(),
                 display_name: log.display_name.clone(),
@@ -15507,6 +15604,13 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "read_only": true,
                     "log_id": log.log_id,
                     "display_name": log.display_name,
+                    "mode": mode,
+                    "selected_sequences": selected_sequences,
+                    "custom_selection_note": if mode == "custom" && select.is_empty() {
+                        "custom mode without --select is a read-only review of selectable records; execution requires exact sequences"
+                    } else {
+                        ""
+                    },
                     "catalog_match": catalog_match,
                     "schema_complete_replay": log.normalized_trace.replay,
                     "capture_incomplete_records": capture_incomplete_records,
@@ -15548,7 +15652,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 .map_err(|error| target_invalid(format!("trace log unavailable: {error}")))?;
             let log = wcleaner_trace_library::decode_trace_log(&bytes)
                 .map_err(|error| target_invalid(format!("trace log invalid: {error}")))?;
-            let plan = plan_traced_uninstall(&log, &mode, &select);
+            let selected_sequences = validate_trace_mode_selection(&log, &mode, &select, true)?;
+            let plan = plan_traced_uninstall(&log, &mode, &selected_sequences);
             if !plan.unresolvable_records.is_empty() || !plan.blocked_records.is_empty() {
                 return Err(blocked_by_state(format!(
                     "trace log {} has {} blocked and {} unresolvable record(s); execution refused rather than guessing",
@@ -15556,11 +15661,6 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     plan.blocked_records.len(),
                     plan.unresolvable_records.len()
                 )));
-            }
-            if mode == "custom" && select.is_empty() {
-                return Err(target_invalid(
-                    "custom mode requires --select with at least one record sequence from the read-only plan output",
-                ));
             }
             if plan.deletion_targets.is_empty() {
                 return Err(target_invalid(
@@ -15589,6 +15689,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 .iter()
                 .filter(|target| traced_target_still_present(target))
                 .collect::<Vec<_>>();
+            let item_outcomes = traced_operation_item_outcomes(&database, &report.operation_id)?;
             print_operation_output(&serde_json::json!({
                 "log_id": log.log_id,
                 "display_name": log.display_name,
@@ -15596,6 +15697,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "review_records_not_executed": plan.review_records.len(),
                 "reconciled_into_review": reconciled_reviews,
                 "execution": report,
+                "items": item_outcomes,
                 "post_execution_residues": residues,
                 "residue_count": residues.len(),
                 "note": "review records require manual inspection; they were not executed; residues are targets still present after execution (for example locked files deferred for restart)",
