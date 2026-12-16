@@ -1336,17 +1336,19 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
         } => (|| -> Result<serde_json::Value, String> {
             let (cancel_path, progress_path) =
                 wcleaner_windows::free_space_wipe_state_paths(operation_id);
-            let _ = std::fs::remove_file(&cancel_path);
-            let _ = std::fs::remove_file(&progress_path);
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut progress_file = std::fs::OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
+                .open(&progress_path)
+                .map_err(|error| {
+                    format!("cannot create free-space progress state exclusively: {error}")
+                })?;
             let mut emit_progress = |event: serde_json::Value| {
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&progress_path)
-                {
-                    use std::io::Write;
-                    let _ = writeln!(file, "{event}");
-                }
+                use std::io::Write;
+                let _ = writeln!(progress_file, "{event}");
+                let _ = progress_file.flush();
             };
             let mut should_cancel = || cancel_path.exists();
             let options = wcleaner_windows::FreeSpaceWipeOptions {
@@ -1356,11 +1358,20 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 min_free_bytes: *min_free_bytes,
                 allow_removable: *allow_removable,
             };
-            let mut report = wcleaner_windows::wipe_free_space_volume(
+            let mut report = match wcleaner_windows::wipe_free_space_volume(
                 &options,
                 &mut emit_progress,
                 &mut should_cancel,
-            )?;
+            ) {
+                Ok(report) => report,
+                Err(error) => {
+                    emit_progress(serde_json::json!({
+                        "type": "wipe_failed",
+                        "error": error.clone(),
+                    }));
+                    return Err(error);
+                }
+            };
             report["irreversible_for_previously_deleted_data"] = serde_json::json!(true);
             report["recoverable_backup_created"] = serde_json::json!(false);
             report["physical_erasure_guaranteed"] = serde_json::json!(false);
@@ -1370,6 +1381,8 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 "cancelled": report.get("cancelled").and_then(serde_json::Value::as_bool).unwrap_or(false),
                 "report": report.clone(),
             }));
+            drop(emit_progress);
+            drop(progress_file);
             Ok(report)
         })(),
         PrivilegedOperation::TerminateProcess {
