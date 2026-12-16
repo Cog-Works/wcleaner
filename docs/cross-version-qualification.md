@@ -113,26 +113,33 @@ MSI logs, input package hashes, and signature evidence as cited source artifacts
 The `wc73-installer-self-removal` record requires an `installer_lifecycle` object
 using the harness schema. The evaluator checks, at minimum:
 
-- schema-two non-plan execution on the same x64 operating-system build and
+- schema-three non-plan execution on the same x64 operating-system build and
   process/host architecture identified by the evidence record;
 - distinct older/newer numeric three-part package versions in ascending order,
   distinct package paths and SHA-256 hashes, and valid Authenticode signatures
   with signer thumbprint/subject evidence for both inputs;
 - passing ordered validation, preflight, sentinel creation, valid settings
-  creation, install, install verification, real registry-hive backup creation,
-  upgrade, upgrade/retention verification, repair, repair verification,
-  uninstall, and removal/retention/orphan-process steps;
+  creation, install, install verification, shell-integration registration, real
+  registry-hive backup creation, upgrade, upgrade/retention verification,
+  repair, repair verification, uninstall, and removal/retention/orphan-process
+  steps;
 - no harness failures or failed cleanup; SHA-256 retention-sentinel, settings,
   and hive-manifest hashes; a 16-hex hive backup ID; and a positive hive
-  artifact count. The step evidence must come from the current harness that
-  also validates the exact settings bytes plus product-created hive-backup
+  artifact count. Settings must round-trip through the installed CLI after
+  install, upgrade, and repair. Shell evidence must cover exactly the three
+  current-user HKCU verb keys and prove verified registration, preserved
+  registration matched to the installed CLI across upgrade/repair, and absence
+  after direct uninstall. The step evidence must come from the current harness
+  that also validates the exact settings bytes plus product-created hive-backup
   manifest/payload hashes across upgrade, repair, and uninstall; older
-  sentinel-only reports are not sufficient.
+  sentinel-only or shell-less reports are not sufficient.
 
 The evaluator checks report consistency only. It does not execute the MSI,
 prove that the VM was reset, or prove that a certificate chain is production
-release material. Review the original report, MSI logs, certificate chain, VM
-restore evidence, and package provenance before accepting a record.
+release material. Schema-three shell evidence is limited to the uninstalling
+user's current HKCU hive; it is not multi-profile shell-cleanup evidence.
+Review the original report, MSI logs, certificate chain, VM restore evidence,
+and package provenance before accepting a record.
 
 ## Running the evaluator
 

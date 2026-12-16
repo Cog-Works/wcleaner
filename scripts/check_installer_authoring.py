@@ -106,6 +106,9 @@ def validate_check_msi_script(text):
         "ProductVersion",
         "completion custom action type is not deferred/system/non-vital type 3154",
         "completion custom action must not run during uninstall",
+        "shell-integration removal custom action type is not deferred/user/non-vital type 1106",
+        "shell-integration removal must run only on direct full uninstall, not major upgrade",
+        "shell-integration removal must run before payload files are removed",
         "SELECT `File`, `FileName`, `FileSize` FROM `File`",
         "wcleaner-cli.exe",
         "wcleaner-desktop.exe",
@@ -127,6 +130,7 @@ def validate_lifecycle_harness(text):
         "WCleaner processes are already running",
         "WCleaner ProgramData state already exists",
         "WCleaner user settings state already exists",
+        "WCleaner shell-integration verbs already exist",
         "create valid synthetic settings",
         "settings hash changed during upgrade",
         "settings hash changed during repair",
@@ -141,6 +145,17 @@ def validate_lifecycle_harness(text):
         "function Assert-InstalledVersion",
         "function Assert-RealHiveBackupRetention",
         "function Assert-StartMenuShortcut",
+        "function Assert-ShellIntegrationAbsent",
+        "function Assert-ShellIntegrationPresent",
+        "function Assert-ShellVerbRegistryShape",
+        "$KeyPath.Substring('HKCU:\\'.Length)",
+        "foreach ($keyPath in Get-ShellVerbRegistryPaths)",
+        "shell verb command subkey does not contain exactly one default command value",
+        "uninstall forced-scan --path",
+        "trace monitor-installer --installer",
+        "shell-integration register --approve",
+        "shell-integration unregister --approve",
+        "register shell integration",
         "Start Menu shortcut target is",
         "Start Menu shortcut working directory is",
         "TrimEnd('\\')",
@@ -149,6 +164,13 @@ def validate_lifecycle_harness(text):
         "registry-hive backup payload hash mismatch",
         "real registry-hive backup cleanup failed",
         "settings_sha256 = $settingsHash",
+        "settings_roundtrip_after_install",
+        "settings_roundtrip_after_upgrade",
+        "settings_roundtrip_after_repair",
+        "shell_integration_registration_verified",
+        "shell_integration_upgrade_preserved",
+        "shell_integration_repair_preserved",
+        "shell_integration_absent_after_uninstall",
         "hive_backup_id = $hiveBackupId",
         "hive_backup_manifest_sha256 = $hiveBackupManifestHash",
         "hive_backup_artifact_count = $hiveBackupArtifactCount",
@@ -159,7 +181,7 @@ def validate_lifecycle_harness(text):
         "backup-retention sentinel hash changed during uninstall",
         "WCleaner processes survived uninstall",
         "cleanup uninstall succeeded",
-        "schema = 2",
+        "schema = 3",
         "System.Text.UTF8Encoding($false)",
     ]
     for fragment in required_fragments:
@@ -177,6 +199,7 @@ def validate_lifecycle_harness(text):
         "Invoke-Step 'create valid synthetic settings'",
         "Invoke-Step 'install older MSI'",
         "Invoke-Step 'verify older installation'",
+        "Invoke-Step 'register shell integration'",
         "Invoke-Step 'create real registry-hive backup'",
         "Invoke-Step 'upgrade to newer MSI'",
         "Invoke-Step 'verify upgraded installation and retention'",
@@ -197,11 +220,14 @@ def validate_lifecycle_harness(text):
     require("$sentinelCreated" not in preflight, "MSI lifecycle preflight must not use creation ownership to ignore pre-existing state")
     require("if (Test-Path $settingsDir)" in preflight, "MSI lifecycle preflight must reject pre-existing settings state")
     require("$settingsCreated" not in preflight, "MSI lifecycle preflight must not use creation ownership to ignore settings state")
+    require("if (Test-AnyWCleanerShellVerb)" in preflight, "MSI lifecycle preflight must reject pre-existing shell verbs")
+    require("$shellIntegrationRegistered" not in preflight, "MSI lifecycle preflight must not use registration ownership to ignore shell state")
 
     cleanup = text[text.rindex("} finally {"):]
     require("if ($sentinelCreated -and (Test-Path $sentinelPath))" in cleanup, "MSI lifecycle sentinel cleanup must be ownership-gated")
     require("if ($settingsCreated -and (Test-Path $settingsPath))" in cleanup, "MSI lifecycle settings cleanup must be ownership-gated")
     require("if ($hiveBackupCreated -and $hiveBackupId -match" in cleanup, "MSI lifecycle hive cleanup must be ownership-gated")
+    require("if ($shellIntegrationRegistered -and (Test-AnyWCleanerShellVerb))" in cleanup, "MSI lifecycle shell cleanup must be registration-gated")
 
 
 def validate_wxs(path):
@@ -235,8 +261,8 @@ def validate_wxs(path):
     groups = [node.get("Id") for node in package.findall("wix:Feature[@Id='Main']/wix:ComponentGroupRef", NS)]
     require(sorted(groups, key=str) == ["Binaries", "Shortcuts"], "main feature must include binaries and shortcuts exactly once")
     require(
-        len(root.findall(".//wix:CustomAction", NS)) == 1,
-        "unexpected additional custom action",
+        len(root.findall(".//wix:CustomAction", NS)) == 2,
+        "unexpected custom action count",
     )
 
     completion = root.find(".//wix:CustomAction[@Id='CompleteUpdateJournal']", NS)
@@ -247,10 +273,35 @@ def validate_wxs(path):
     require(completion.get("Impersonate") == "no", "completion action must run as SYSTEM")
     require(completion.get("Return") == "ignore", "completion action must remain non-vital")
 
+    sequenced_actions = root.findall(".//wix:InstallExecuteSequence/wix:Custom", NS)
+    require(
+        sorted(node.get("Action") for node in sequenced_actions) == ["CompleteUpdateJournal", "UninstallShellIntegration"],
+        "install execute sequence must contain exactly the completion and shell-removal actions once each",
+    )
+
+    shell = root.find(".//wix:CustomAction[@Id='UninstallShellIntegration']", NS)
+    require(shell is not None, "shell-integration removal custom action missing")
+    require(shell.get("FileRef") == "CliFile", "shell-integration removal action must invoke installed CLI")
+    require(
+        shell.get("ExeCommand") == "shell-integration unregister --approve",
+        "shell-integration removal action must unregister exactly the product verbs",
+    )
+    require(shell.get("Execute") == "deferred", "shell-integration removal action must be deferred")
+    require(shell.get("Impersonate") == "yes", "shell-integration removal action must use the uninstalling user's HKCU")
+    require(shell.get("Return") == "ignore", "shell-integration removal action must not roll back uninstall")
+
     sequence = root.find(".//wix:InstallExecuteSequence/wix:Custom[@Action='CompleteUpdateJournal']", NS)
     require(sequence is not None, "completion action is not sequenced")
     require(sequence.get("Before") == "InstallFinalize", "completion action must run before InstallFinalize")
     require(sequence.get("Condition") == "NOT REMOVE", "completion action must not run during uninstall")
+
+    shell_sequence = root.find(".//wix:InstallExecuteSequence/wix:Custom[@Action='UninstallShellIntegration']", NS)
+    require(shell_sequence is not None, "shell-integration removal action is not sequenced")
+    require(shell_sequence.get("Before") == "RemoveFiles", "shell-integration removal must run before payload files are removed")
+    require(
+        shell_sequence.get("Condition") == 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE',
+        "shell-integration removal must run only on direct full uninstall, not major upgrade",
+    )
 
     # Check identity and ownership, not just an unordered source set: the
     # completion action references CliFile and repair relies on fixed key paths.

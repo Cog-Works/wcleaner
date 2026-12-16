@@ -89,16 +89,38 @@ try {
     Require-Condition ($properties['ProductCode'] -ine $properties['UpgradeCode']) 'MSI ProductCode must differ from UpgradeCode'
 
     $actions = @(Get-MsiRows -Database $database -Sql 'SELECT `Action`, `Type`, `Source`, `Target` FROM `CustomAction`')
-    Require-Condition ($actions.Count -eq 1) "expected exactly one custom action, found $($actions.Count)"
-    Require-Condition ($actions[0][0] -eq 'CompleteUpdateJournal') 'completion custom action name changed'
-    Require-Condition ($actions[0][1] -eq '3154') 'completion custom action type is not deferred/system/non-vital type 3154'
-    Require-Condition ($actions[0][2] -eq 'CliFile') 'completion custom action does not invoke the installed CLI file'
-    Require-Condition ($actions[0][3] -eq 'update complete') 'completion custom action target changed'
+    Require-Condition ($actions.Count -eq 2) "expected exactly two custom actions, found $($actions.Count)"
+    $completionActions = @()
+    $shellActions = @()
+    foreach ($action in $actions) {
+        if ($action[0] -eq 'CompleteUpdateJournal') {
+            $completionActions += ,$action
+        } elseif ($action[0] -eq 'UninstallShellIntegration') {
+            $shellActions += ,$action
+        }
+    }
+    Require-Condition ($completionActions.Count -eq 1) 'completion custom action missing or duplicated'
+    Require-Condition ($shellActions.Count -eq 1) 'shell-integration removal custom action missing or duplicated'
+    $completion = $completionActions[0]
+    Require-Condition ($completion[1] -eq '3154') 'completion custom action type is not deferred/system/non-vital type 3154'
+    Require-Condition ($completion[2] -eq 'CliFile') 'completion custom action does not invoke the installed CLI file'
+    Require-Condition ($completion[3] -eq 'update complete') 'completion custom action target changed'
+    $shellAction = $shellActions[0]
+    Require-Condition ($shellAction[1] -eq '1106') 'shell-integration removal custom action type is not deferred/user/non-vital type 1106'
+    Require-Condition ($shellAction[2] -eq 'CliFile') 'shell-integration removal custom action does not invoke the installed CLI file'
+    Require-Condition ($shellAction[3] -eq 'shell-integration unregister --approve') 'shell-integration removal custom action target changed'
 
     $sequence = @(Get-MsiRows -Database $database -Sql 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence` WHERE `Action`=''CompleteUpdateJournal''')
     Require-Condition ($sequence.Count -eq 1) 'completion custom action is not sequenced exactly once'
     Require-Condition ($sequence[0][1] -eq 'NOT REMOVE') 'completion custom action must not run during uninstall'
     Require-Condition ([int]$sequence[0][2] -gt 0) 'completion custom action sequence is invalid'
+
+    $shellSequence = @(Get-MsiRows -Database $database -Sql 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence` WHERE `Action`=''UninstallShellIntegration''')
+    Require-Condition ($shellSequence.Count -eq 1) 'shell-integration removal custom action is not sequenced exactly once'
+    Require-Condition ($shellSequence[0][1] -eq 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE') 'shell-integration removal must run only on direct full uninstall, not major upgrade'
+    $removeFiles = @(Get-MsiRows -Database $database -Sql 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence` WHERE `Action`=''RemoveFiles''')
+    Require-Condition ($removeFiles.Count -eq 1) 'RemoveFiles standard action is not sequenced exactly once'
+    Require-Condition ([int]$shellSequence[0][2] -lt [int]$removeFiles[0][2]) 'shell-integration removal must run before payload files are removed'
 
     $fileRows = Get-MsiRows -Database $database -Sql 'SELECT `File`, `FileName`, `FileSize` FROM `File`'
     $files = @{}
@@ -126,4 +148,4 @@ try {
     [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
 }
 
-Write-Output "installer MSI database authoring ok: version $ExpectedVersion, 3 payload files, completion action present"
+Write-Output "installer MSI database authoring ok: version $ExpectedVersion, 3 payload files, completion and shell-removal actions present"

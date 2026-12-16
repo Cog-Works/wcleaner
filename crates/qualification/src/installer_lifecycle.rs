@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{Architecture, EvidenceRecord, markdown_escape};
 
+const REQUIRED_SHELL_KEY_PATHS: &[&str] = &[
+    r"HKCU\Software\Classes\*\shell\WCleaner.ForcedScan",
+    r"HKCU\Software\Classes\Directory\shell\WCleaner.ForcedScan",
+    r"HKCU\Software\Classes\exefile\shell\WCleaner.MonitorInstaller",
+];
+
 const REQUIRED_STEPS: &[&str] = &[
     "validate inputs and MSI database authoring",
     "preflight clean disposable state",
@@ -13,6 +19,7 @@ const REQUIRED_STEPS: &[&str] = &[
     "create valid synthetic settings",
     "install older MSI",
     "verify older installation",
+    "register shell integration",
     "create real registry-hive backup",
     "upgrade to newer MSI",
     "verify upgraded installation and retention",
@@ -38,6 +45,14 @@ pub struct InstallerLifecycle {
     pub sentinel_path: String,
     pub sentinel_sha256: String,
     pub settings_sha256: String,
+    pub settings_roundtrip_after_install: bool,
+    pub settings_roundtrip_after_upgrade: bool,
+    pub settings_roundtrip_after_repair: bool,
+    pub shell_integration_key_paths: Vec<String>,
+    pub shell_integration_registration_verified: bool,
+    pub shell_integration_upgrade_preserved: bool,
+    pub shell_integration_repair_preserved: bool,
+    pub shell_integration_absent_after_uninstall: bool,
     pub hive_backup_id: String,
     pub hive_backup_manifest_sha256: String,
     pub hive_backup_artifact_count: u64,
@@ -116,8 +131,8 @@ fn validate_msi(label: &str, msi: &InstallerLifecycleMsi) -> Result<(), String> 
 
 impl InstallerLifecycle {
     pub(super) fn validate(&self, record: &EvidenceRecord) -> Result<(), String> {
-        if self.schema != 2 {
-            return Err("WC-73 lifecycle evidence must use schema 2".into());
+        if self.schema != 3 {
+            return Err("WC-73 lifecycle evidence must use schema 3".into());
         }
         if blank(&self.generated_utc)
             || self.duration_ms == 0
@@ -159,6 +174,41 @@ impl InstallerLifecycle {
         if !hex_len(&self.hive_backup_id, 16) || self.hive_backup_artifact_count == 0 {
             return Err(
                 "WC-73 retention evidence requires a 16-hex hive backup ID and positive artifact count"
+                    .into(),
+            );
+        }
+        if !(self.settings_roundtrip_after_install
+            && self.settings_roundtrip_after_upgrade
+            && self.settings_roundtrip_after_repair)
+        {
+            return Err(
+                "WC-73 settings evidence must round-trip after install, upgrade, and repair".into(),
+            );
+        }
+        let shell_paths = self
+            .shell_integration_key_paths
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        let expected_shell_paths = REQUIRED_SHELL_KEY_PATHS
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if self.shell_integration_key_paths.len() != REQUIRED_SHELL_KEY_PATHS.len()
+            || shell_paths != expected_shell_paths
+        {
+            return Err(
+                "WC-73 shell integration evidence must cover exactly the three registered HKCU verb keys"
+                    .into(),
+            );
+        }
+        if !(self.shell_integration_registration_verified
+            && self.shell_integration_upgrade_preserved
+            && self.shell_integration_repair_preserved
+            && self.shell_integration_absent_after_uninstall)
+        {
+            return Err(
+                "WC-73 shell integration evidence must verify registration, upgrade/repair preservation, and absence after uninstall"
                     .into(),
             );
         }
@@ -223,19 +273,24 @@ impl InstallerLifecycle {
         .unwrap();
         writeln!(
             output,
-            "| Older MSI | Newer MSI | Duration (ms) | Required steps | Retention sentinel | Settings | Hive backup |"
+            "| Older MSI | Newer MSI | Duration (ms) | Required steps | Retention sentinel | Settings | Hive backup | Shell integration |"
         )
         .unwrap();
-        writeln!(output, "| --- | --- | ---: | ---: | --- | --- | --- |").unwrap();
         writeln!(
             output,
-            "| {} | {} | {} | {}/{} | SHA-256 recorded | SHA-256 recorded | {} artifact(s), manifest SHA-256 recorded |",
+            "| --- | --- | ---: | ---: | --- | --- | --- | --- |"
+        )
+        .unwrap();
+        writeln!(
+            output,
+            "| {} | {} | {} | {}/{} | SHA-256 recorded | 3 round-trips, SHA-256 recorded | {} artifact(s), manifest SHA-256 recorded | {} verbs registered, preserved, absent after uninstall |",
             markdown_escape(&self.older_msi.version),
             markdown_escape(&self.newer_msi.version),
             self.duration_ms,
             REQUIRED_STEPS.len(),
             REQUIRED_STEPS.len(),
             self.hive_backup_artifact_count,
+            self.shell_integration_key_paths.len(),
         )
         .unwrap();
     }
@@ -265,7 +320,7 @@ mod tests {
 
     fn lifecycle() -> InstallerLifecycle {
         InstallerLifecycle {
-            schema: 2,
+            schema: 3,
             generated_utc: "2026-12-16T00:00:00.0000000Z".into(),
             duration_ms: 1,
             os: "Microsoft Windows NT 10.0.20348.0".into(),
@@ -278,6 +333,17 @@ mod tests {
             sentinel_path: r"C:\ProgramData\WCleaner\BackupVault\sentinel".into(),
             sentinel_sha256: "c".repeat(64),
             settings_sha256: "d".repeat(64),
+            settings_roundtrip_after_install: true,
+            settings_roundtrip_after_upgrade: true,
+            settings_roundtrip_after_repair: true,
+            shell_integration_key_paths: REQUIRED_SHELL_KEY_PATHS
+                .iter()
+                .map(|path| (*path).into())
+                .collect(),
+            shell_integration_registration_verified: true,
+            shell_integration_upgrade_preserved: true,
+            shell_integration_repair_preserved: true,
+            shell_integration_absent_after_uninstall: true,
             hive_backup_id: "0123456789abcdef".into(),
             hive_backup_manifest_sha256: "e".repeat(64),
             hive_backup_artifact_count: 1,
