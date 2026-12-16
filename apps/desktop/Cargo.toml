@@ -11,6 +11,7 @@ wcleaner-backup.workspace = true
 wcleaner-catalog.workspace = true
 wcleaner-catalog-matching.workspace = true
 wcleaner-browser.workspace = true
+wcleaner-capture.workspace = true
 wcleaner-core.workspace = true
 wcleaner-engine.workspace = true
 wcleaner-junk.workspace = true

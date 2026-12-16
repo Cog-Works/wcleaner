@@ -92,7 +92,7 @@ impl TraceLibrary {
         let log = decode_trace_log(bytes)?;
         let path = self.log_path(&log.log_id)?;
         if path.exists() {
-            let existing = decode_trace_log(&std::fs::read(&path)?)?;
+            let existing = decode_trace_log(&read_file_bounded(&path)?)?;
             if existing != log {
                 return Err(TraceLibraryError::ImmutableConflict(log.log_id));
             }
@@ -119,7 +119,7 @@ impl TraceLibrary {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.ends_with(TRACE_LOG_EXTENSION))
             {
-                summaries.push(summary(&decode_trace_log(&std::fs::read(path)?)?));
+                summaries.push(summary(&decode_trace_log(&read_file_bounded(&path)?)?));
             }
         }
         summaries.sort_by(|left, right| {
@@ -269,7 +269,7 @@ impl TraceLibrary {
         if !path.exists() {
             return Err(TraceLibraryError::NotFound(log_id.into()));
         }
-        decode_trace_log(&std::fs::read(path)?)
+        decode_trace_log(&read_file_bounded(&path)?)
     }
 
     fn log_path(&self, log_id: &str) -> Result<PathBuf, TraceLibraryError> {
@@ -566,6 +566,14 @@ fn contains_unredacted_identity(value: &Value) -> bool {
         }),
         _ => false,
     }
+}
+
+fn read_file_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TRACE_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), TraceLibraryError> {

@@ -14,7 +14,7 @@ Implemented:
 
 Explicit gaps:
 
-- Traced-program exports exist through `trace export` (ZIP and HTML); the remaining export gap is format breadth beyond those two.
+- Traced-program exports exist through `trace export` as portable JSON/ZIP archives or text/HTML reports; format breadth beyond those four remains unproven.
 - Wildcard matching covers the installed-inventory string metadata listed above, but not numeric/size fields or traced-program metadata.
 - Spreadsheet output is SpreadsheetML XML rather than a binary BIFF `.xls` or modern `.xlsx` package; direct writing has no Microsoft Excel dependency, but real Excel compatibility is untested.
 - Paging exists through `--offset`/`--limit`; legacy list output also supports `/p`/`--interactive-page` with an Enter-to-continue prompt. It is not a full console-screen or press-any-key emulator. Machine-readable exit codes are implemented for the categories below but do not yet cover every command-specific failure. Destructive CLI operations remain incomplete.
@@ -136,7 +136,7 @@ Still unverified: actual Explorer shell UX (right-click rendering, icon resoluti
 ## Traced uninstall (WC-53 slice)
 
 `trace logs` lists installed trace logs from the local trace library
-(`%LOCALAPPDATA%\WCleaner\TraceLibrary` by default), including trace architecture in machine-readable summaries. `--export txt|html|xls
+(`%LOCALAPPDATA%\WCleaner\TraceLibrary` by default), including trace architecture in machine-readable summaries. `--query <text>` performs a case-insensitive substring search over log id, display name, product id, and version before the same machine-readable list output. `--export txt|html|xls
 --output <path>` writes the list through the shared escaping exporters
 (verified live in all three formats; `--export` without `--output` exits 4). `trace plan-uninstall
 --log-id <id>` is read-only: it decodes and revalidates the versioned log,
@@ -228,9 +228,11 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
   gone. Verified live: clean run reported `residue_count: 0`.
 
 Real captured installer traces now have live end-to-end evidence in the
-capture-run section below. The desktop includes a read-only Tracing logs
-module; interactive desktop traced-uninstall review/execution workflows remain
-incomplete.
+capture-run section below. The desktop Tracing logs module now includes validated
+trace detail inspection, archive import/export, rename/icon/delete management,
+monitored-installer launch/cancellation, and a two-click complete-mode traced
+uninstall action. Advanced/custom desktop selection and all interactive Windows
+desktop validation remain incomplete.
 
 ## Integrated vendor+trace uninstall
 
@@ -341,10 +343,19 @@ unallocated space is not an absolute erasure claim.
 ## Trace library management
 
 `trace rename --log-id <id> --display-name <name>`, `trace delete --log-id <id>
---confirm` (exit 3 without confirmation), `trace export --log-id <id> --output
-<path> [--zip]`, and `trace import --archive <path>` manage the local immutable
-trace library. Verified live: rename/export/delete/reimport round-trip
-preserving all 6 records of a captured log.
+--confirm` (exit 3 without confirmation), `trace set-icon --log-id <id> --path
+<png-or-ico>`, `trace clear-icon --log-id <id>`, `trace export --log-id <id>
+--output <path> [--zip|--text|--html]`, and `trace import --archive <path>`
+manage the local immutable trace library. With no format flag, `trace export`
+writes the canonical JSON archive; `--zip` writes the multi-file zip archive,
+while `--text` and `--html` write human-readable reports that are not import
+formats. Import chooses zip decoding from a case-insensitive `.zip` suffix and
+rejects oversized files before reading them into memory. Machine-readable export
+output includes both the legacy `zip` boolean and an explicit `format` value.
+Verified live: rename/export/delete/reimport round-trip preserving all 6 records
+of a captured log; the new query/text/icon/negative-validation surface is covered
+by Windows-targeted end-to-end CLI fixtures but has not been rerun interactively
+on a Windows VM in this Linux session.
 
 ## Monitored installer launch (WC-50/WC-53 integration slice)
 
@@ -365,9 +376,14 @@ exact process image path rather than a name prefix, while repeatable
 `--include-process-path` adds exact observed process images, including images
 outside the installer tree, to conversion; descendants of those images follow
 the fixed descendant-inclusion mode, exclusions win, and records admitted
-solely by the inclusion remain review-only evidence. The command remains
-synchronous and console-bound: Explorer integration can launch it, but it does
-not yet provide a zgx progress or cancellation surface.
+solely by the inclusion remain review-only evidence. The command itself remains
+synchronous and console-bound. The desktop Tracing logs module now launches the
+bundled CLI on a background worker and exposes a cancellation request that uses
+the durable capture-control path without reporting cancellation as success. That
+zgx surface is compile-checked only; it does not yet show real-time capture
+progress or pause/resume controls, and interactive Windows desktop/UAC validation
+remains missing. Explorer integration still launches the console-bound CLI
+directly.
 
 Kernel ETW capture requires an administrative capture context. In an elevated
 CLI the capture executes in-process. In a non-elevated CLI (or with the hidden
