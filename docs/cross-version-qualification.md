@@ -118,10 +118,15 @@ using the harness schema. The evaluator checks, at minimum:
 - distinct older/newer numeric three-part package versions in ascending order,
   distinct package paths and SHA-256 hashes, and valid Authenticode signatures
   with signer thumbprint/subject evidence for both inputs;
-- passing ordered validation, preflight, sentinel creation, install,
-  install verification, upgrade, upgrade/retention verification, repair,
-  repair verification, uninstall, and removal/retention/orphan-process steps;
+- passing ordered validation, preflight, sentinel creation, valid settings
+  creation, install, install verification, real registry-hive backup creation,
+  upgrade, upgrade/retention verification, repair, repair verification,
+  uninstall, and removal/retention/orphan-process steps;
 - no harness failures, no failed cleanup, and a SHA-256 retention-sentinel hash.
+  The step evidence must come from the current harness that also validates the
+  exact settings bytes plus product-created hive-backup manifest/payload hashes
+  across upgrade, repair, and uninstall; older sentinel-only reports are not
+  sufficient.
 
 The evaluator checks report consistency only. It does not execute the MSI,
 prove that the VM was reset, or prove that a certificate chain is production

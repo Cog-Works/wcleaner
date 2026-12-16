@@ -178,8 +178,10 @@ fn installer_lifecycle() -> Value {
         "validate inputs and MSI database authoring",
         "preflight clean disposable state",
         "create synthetic backup-retention sentinel",
+        "create valid synthetic settings",
         "install older MSI",
         "verify older installation",
+        "create real registry-hive backup",
         "upgrade to newer MSI",
         "verify upgraded installation and retention",
         "repair newer installation",
@@ -1050,7 +1052,7 @@ fn evaluate_accepts_complete_installer_lifecycle_evidence() {
     );
     let markdown = std::fs::read_to_string(markdown).expect("read markdown");
     assert!(markdown.contains("Installer lifecycle comparison"));
-    assert!(markdown.contains("| 0.2.0 | 0.2.1 | 120000 | 11/11 | SHA-256 recorded |"));
+    assert!(markdown.contains("| 0.2.0 | 0.2.1 | 120000 | 13/13 | SHA-256 recorded |"));
 }
 
 #[test]
@@ -1084,14 +1086,14 @@ fn installer_lifecycle_rejects_missing_or_failed_execution_steps() {
     record["installer_lifecycle"]["steps"]
         .as_array_mut()
         .expect("steps array")
-        .remove(9);
+        .remove(11);
     reject_bad_installer_evidence(record, "`uninstall newer MSI` is missing or out of order");
 
     let mut record = installer_record();
     record["installer_lifecycle"]["steps"]
         .as_array_mut()
         .expect("steps array")
-        .swap(3, 4);
+        .swap(4, 5);
     reject_bad_installer_evidence(
         record,
         "`verify older installation` is missing or out of order",
