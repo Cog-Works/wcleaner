@@ -367,7 +367,7 @@ was not changed.
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
   copies only files touched by the patches into a temporary directory, and
-  applies all six patches in order. It passed locally (6 patches, 11 files)
+  applies all eight zgx patches in order. It passed locally (8 patches, 12 files)
   and is wired into CI after Cargo has fetched the dependency. This is an
   applicability gate only; compile and runtime evidence remain the separate
   measurements above.

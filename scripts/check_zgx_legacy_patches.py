@@ -17,6 +17,8 @@ from pathlib import Path, PurePosixPath
 
 ZGX_PIN = "a8acdd717cf6ab8dbc9510875bda1fe337113c69"
 PATCHES = [
+    "docs/zgx-x86-window-long.patch",
+    "docs/zgx-x86-d3d12-stream-alignment.patch",
     "docs/zgx-legacy-dpi-fallback.patch",
     "docs/zgx-legacy-dxgi-factory.patch",
     "docs/zgx-legacy-dcomp-factory.patch",
