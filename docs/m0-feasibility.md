@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.23`
+Evidence version: `2026-12-16.24`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -624,10 +624,24 @@ was not changed.
   fixture background, and 0.540% dark ink. This is real painted-pixel
   evidence for the architecture on the current host, not actual Windows 7
   runtime evidence.
+- Both legacy rendering paths also passed the 10k-row visible-rendering/UIA
+  harness on the current host. Direct-HWND bitblt (`ZGX_D3D11=1` plus forced
+  missing DirectComposition) produced 106 frames, 42.4 fps, a 666.67 ms
+  maximum frame gap, 76.32/109.05/129.82 MiB before/after/peak,
+  `size_of_set=10001`, 66.07% content background, 9.20% navigation
+  background, and 0.735% lower-content dark ink. Explicit raster produced
+  107 frames, 42.8 fps, a 633.33 ms maximum frame gap, 92.43/123.05/144.86
+  MiB before/after/peak, `size_of_set=10001`, 65.59% content background,
+  9.20% navigation background, and 0.898% lower-content dark ink. These are
+  slower and spikier than the optimized D3D12 path but pass the functional
+  thresholds in an unoptimized experimental build. A basic direct-HWND
+  resize probe also passed: after `MoveWindow` to 900x600 outer geometry,
+  UIA reported 884x561 and the repainted capture had 98.39% fixture
+  background plus 0.443% dark ink.
 - These prototypes narrow but do not eliminate the remaining graphics work:
   actual Windows 7 Platform Update/driver behavior is unvalidated;
   unupdated Windows 7 still lacks DXGI 1.2; transparent and mixed/high-DPI
-  windows still need another answer; resize, occlusion, fullscreen,
+  windows still need another answer; occlusion, fullscreen,
   popups/native views, readbacks, power/performance, and real application
   rendering remain unvalidated; and WCleaner still forces `gpu` when
   `ZGX_RENDERER` is unset. The ordered zgx artifact series is now 13 patches
