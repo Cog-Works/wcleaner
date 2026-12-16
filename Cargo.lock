@@ -4589,6 +4589,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcleaner-parity-audit"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "wcleaner-catalog-benchmark",
+ "wcleaner-catalog-matching",
+ "wcleaner-tracing",
+]
+
+[[package]]
 name = "wcleaner-qualification"
 version = "0.2.0"
 dependencies = [
