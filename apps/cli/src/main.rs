@@ -2152,6 +2152,9 @@ enum WipeCommand {
         min_free_mb: u64,
         #[arg(long)]
         allow_removable: bool,
+        /// Review the selected volume and planned safeguards without creating history or starting mutation.
+        #[arg(long)]
+        scan_only: bool,
         /// Stream newline-delimited JSON progress events instead of only the final JSON document.
         #[arg(long)]
         progress: bool,
@@ -4883,6 +4886,19 @@ fn cli_cancellation_token() -> anyhow::Result<std::sync::Arc<std::sync::atomic::
         .map_err(|_| anyhow::anyhow!("cancellation token registry is poisoned"))?
         .push(Arc::downgrade(&token));
     Ok(token)
+}
+
+fn print_complete_ndjson_lines(pending: &mut Vec<u8>) {
+    while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
+        let mut line = pending.drain(..=newline).collect::<Vec<_>>();
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        println!("{}", String::from_utf8_lossy(&line));
+    }
 }
 
 fn emit_cli_stream_event(enabled: bool, event: &serde_json::Value) {
@@ -16275,17 +16291,86 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     max_fill_mb,
                     min_free_mb,
                     allow_removable,
+                    scan_only,
                     progress,
                     database,
                 },
         } => {
-            if !confirm_irreversible {
+            if scan_only && confirm_irreversible {
+                return Err(target_invalid(
+                    "--scan-only cannot be combined with --confirm-irreversible",
+                ));
+            }
+            if scan_only && progress {
+                return Err(target_invalid(
+                    "--scan-only cannot be combined with --progress because no mutation progress exists",
+                ));
+            }
+            if !scan_only && !confirm_irreversible {
                 return Err(approval_required(
                     "free-space wiping is irreversible for previously deleted data and requires --confirm-irreversible after reviewing the media limitations",
                 ));
             }
             let info = wcleaner_windows::volume_space_info(&drive)
                 .map_err(|error| target_invalid(format!("drive rejected: {error}")))?;
+            let margin_bytes = min_free_mb.saturating_mul(1024 * 1024);
+            let max_fill_bytes = max_fill_mb.map(|cap| cap.saturating_mul(1024 * 1024));
+            let minimum_preflight_free_bytes = margin_bytes.saturating_mul(2);
+            let mut blocking_reasons = Vec::new();
+            match info.drive_type.as_str() {
+                "fixed" => {}
+                "removable" if allow_removable => {}
+                "removable" => blocking_reasons
+                    .push("removable media requires explicit --allow-removable review".to_string()),
+                other => blocking_reasons.push(format!(
+                    "media type {other} is unsupported for free-space wiping"
+                )),
+            }
+            if margin_bytes == 0 {
+                blocking_reasons.push(
+                    "minimum free margin must be positive so the volume is never filled completely"
+                        .to_string(),
+                );
+            }
+            if info.free_bytes < minimum_preflight_free_bytes {
+                blocking_reasons.push(format!(
+                    "insufficient free space: {} bytes free but at least twice the {} byte margin is required",
+                    info.free_bytes, margin_bytes
+                ));
+            }
+            if scan_only {
+                let device = serde_json::to_value(&info)?;
+                let eligible = blocking_reasons.is_empty();
+                print_operation_output(&serde_json::json!({
+                    "scan_only": true,
+                    "mutation_enabled": false,
+                    "journal_operation_created": false,
+                    "account_scope": "machine",
+                    "irreversible_if_confirmed": true,
+                    "recoverable_backup_created": false,
+                    "physical_erasure_guaranteed": false,
+                    "eligible": eligible,
+                    "blocking_reasons": blocking_reasons,
+                    "device": device,
+                    "review": {
+                        "drive": info.drive_root,
+                        "passes": passes,
+                        "max_fill_bytes": max_fill_bytes,
+                        "min_free_bytes": margin_bytes,
+                        "allow_removable": allow_removable,
+                        "minimum_preflight_free_bytes": minimum_preflight_free_bytes,
+                        "sufficient_free_space": info.free_bytes >= minimum_preflight_free_bytes,
+                        "workspace": format!("{}\\WCleanerWipeTemp", info.drive_root),
+                    },
+                    "proposed_changes": [
+                        "allocate and zero-fill one temporary WipeFill file per pass in the reviewed volume workspace",
+                        "stop the tool's own allocation before it would consume the configured minimum free-space margin or optional test cap",
+                        "flush and remove each temporary fill file before the pass is reported complete"
+                    ],
+                    "honest_limitations": wcleaner_windows::FREE_SPACE_WIPE_HONEST_LIMITATIONS,
+                }))?;
+                return Ok(());
+            }
             match info.drive_type.as_str() {
                 "fixed" => {}
                 "removable" if allow_removable => {}
@@ -16295,13 +16380,12 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     )));
                 }
             }
-            let margin_bytes = min_free_mb.saturating_mul(1024 * 1024);
             if margin_bytes == 0 {
                 return Err(target_invalid(
                     "min free margin must be positive so the volume is never filled completely",
                 ));
             }
-            if info.free_bytes < margin_bytes.saturating_mul(2) {
+            if info.free_bytes < minimum_preflight_free_bytes {
                 return Err(blocked_by_state(format!(
                     "insufficient free space: {} bytes free but at least twice the {} byte margin is required",
                     info.free_bytes, margin_bytes
@@ -16311,7 +16395,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let target = wcleaner_core::CleanupTarget::FreeSpaceWipe {
                 drive: drive.clone(),
                 passes,
-                max_fill_bytes: max_fill_mb.map(|cap| cap.saturating_mul(1024 * 1024)),
+                max_fill_bytes,
                 min_free_bytes: margin_bytes,
                 allow_removable,
             };
@@ -16321,6 +16405,9 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
+            let operation_nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
             let module = wcleaner_core::Module::PermanentErasure;
             let account_scope = wcleaner_core::AccountScope::Machine;
             let plan = wcleaner_core::OperationPlan {
@@ -16328,7 +16415,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "cli-free-space-wipe-{}",
                     wcleaner_core::stable_hex_digest(
                         format!(
-                            "{module:?}|{now}|{user_sid}|{}",
+                            "{module:?}|{now}|{operation_nanos}|{}|{user_sid}|{}",
+                            std::process::id(),
                             serde_json::to_string(&targets)?
                         )
                         .as_bytes()
@@ -16353,8 +16441,13 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             };
             let (cancel_path, progress_path) =
                 wcleaner_windows::free_space_wipe_state_paths(&plan.id);
-            let _ = std::fs::remove_file(&cancel_path);
-            let _ = std::fs::remove_file(&progress_path);
+            if std::fs::symlink_metadata(&cancel_path).is_ok()
+                || std::fs::symlink_metadata(&progress_path).is_ok()
+            {
+                return Err(blocked_by_state(
+                    "free-space operation state path already exists; refusing ambiguous cancellation or progress state",
+                ));
+            }
             let cancellation = cli_cancellation_token()?;
             let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let cancel_handle = {
@@ -16375,27 +16468,40 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 let finished = finished.clone();
                 let progress_path = progress_path.clone();
                 std::thread::spawn(move || {
-                    let mut seen_lines = 0usize;
-                    loop {
-                        if let Ok(contents) = std::fs::read_to_string(&progress_path) {
-                            let lines = contents.lines().collect::<Vec<_>>();
-                            if lines.len() > seen_lines {
-                                for line in &lines[seen_lines..] {
-                                    println!("{line}");
-                                }
-                                seen_lines = lines.len();
-                            }
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut position = 0u64;
+                    let mut pending = Vec::new();
+                    let pump = |position: &mut u64, pending: &mut Vec<u8>| {
+                        let Ok(mut file) = std::fs::File::open(&progress_path) else {
+                            return;
+                        };
+                        if file
+                            .metadata()
+                            .map(|metadata| metadata.len() < *position)
+                            .unwrap_or(false)
+                        {
+                            *position = 0;
+                            pending.clear();
                         }
+                        if file.seek(SeekFrom::Start(*position)).is_err() {
+                            return;
+                        }
+                        let mut chunk = Vec::new();
+                        if file.read_to_end(&mut chunk).is_err() {
+                            return;
+                        }
+                        *position = (*position).saturating_add(chunk.len() as u64);
+                        pending.extend_from_slice(&chunk);
+                        print_complete_ndjson_lines(pending);
+                    };
+                    loop {
+                        pump(&mut position, &mut pending);
                         if finished.load(std::sync::atomic::Ordering::Acquire) {
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
-                    if let Ok(contents) = std::fs::read_to_string(&progress_path) {
-                        for line in contents.lines().skip(seen_lines) {
-                            println!("{line}");
-                        }
-                    }
+                    pump(&mut position, &mut pending);
                 })
             });
 
@@ -16417,24 +16523,32 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 let _ = handle.join();
             }
             let execution = execution_result?;
-            let wipe_report = std::fs::read_to_string(&progress_path)
-                .ok()
-                .and_then(|contents| {
-                    contents
-                        .lines()
-                        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                        .rfind(|event| {
-                            event.get("type").and_then(serde_json::Value::as_str)
-                                == Some("wipe_finished")
-                        })
-                        .and_then(|event| event.get("report").cloned())
-                });
+            let mut wipe_report = None;
+            let mut wipe_failure = None;
+            if let Ok(contents) = std::fs::read_to_string(&progress_path) {
+                for event in contents
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                {
+                    match event.get("type").and_then(serde_json::Value::as_str) {
+                        Some("wipe_finished") => {
+                            wipe_report = event.get("report").cloned();
+                        }
+                        Some("wipe_failed") => {
+                            wipe_failure = Some(event);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let output = serde_json::json!({
                 "execution": execution,
                 "wipe": wipe_report,
+                "wipe_failure": wipe_failure,
                 "journaled_worker_operation": true,
                 "recoverable_backup_created": false,
                 "physical_erasure_guaranteed": false,
+                "honest_limitations": wcleaner_windows::FREE_SPACE_WIPE_HONEST_LIMITATIONS,
             });
             let _ = std::fs::remove_file(&cancel_path);
             let _ = std::fs::remove_file(&progress_path);
@@ -16446,6 +16560,15 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         "result": output,
                     }),
                 );
+                if execution.failed_items > 0 {
+                    return Err(cli_exit_error(
+                        EXIT_OPERATIONAL_FAILURE,
+                        format!(
+                            "operation completed with {} failed item(s)",
+                            execution.failed_items
+                        ),
+                    ));
+                }
             } else {
                 print_operation_output(&output)?;
             }

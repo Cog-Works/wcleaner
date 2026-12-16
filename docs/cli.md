@@ -299,34 +299,57 @@ targeted because resolution only ever substitutes the current user.
 ## Free-space privacy wipe (WC-65 slice)
 
 `wipe free-space --drive C: --confirm-irreversible [--passes 1-3]
-[--max-fill-mb <cap>] [--min-free-mb <margin>] [--allow-removable] [--progress]` overwrites
-currently unallocated volume space by allocating and zero-filling a temporary
-file, then removing it. Safeguards and honest semantics:
+[--max-fill-mb <cap>] [--min-free-mb <margin>] [--allow-removable] [--scan-only]
+[--progress]` overwrites currently unallocated volume space by allocating and
+zero-filling a temporary file, then removing it. `--scan-only` is the
+non-destructive review companion: it probes only the explicitly selected volume,
+reports media type, free/total bytes, machine account scope, pass count, caps,
+margin, workspace, blocking reasons, proposed changes, and honest limitations,
+and creates neither a history database nor a worker operation. It cannot be
+combined with `--confirm-irreversible` or `--progress` (exit 4). Safeguards
+and honest semantics:
 
-- Fixed volumes only by default; network/CD/unknown volumes are refused
-  (exit 5), removable media require explicit `--allow-removable`.
-- A configurable minimum free-space margin (default 1024 MiB) is never
-  crossed; the run refuses to start unless free space exceeds twice the
-  margin. `--confirm-irreversible` is required (exit 3 otherwise).
+- Fixed volumes only by default; network/CD/RAM-disk/unknown volumes are
+  refused (exit 5), removable media require explicit `--allow-removable`.
+  Substituted or otherwise redirected DOS-device aliases are not treated as
+  volume roots; select the backing fixed or removable volume explicitly.
+- A configurable minimum free-space margin (default 1024 MiB) is enforced for
+  every write decision; the run refuses to start unless free space is at least
+  twice the margin. Concurrent system writes can still change actual free
+  space. `--confirm-irreversible` is required (exit 3 otherwise).
 - A kernel-named mutex keyed to the normalized volume root admits only one
   live wipe per volume across processes/sessions; concurrent runs are refused
   before workspace recovery or mutation, and crash/power-loss release is exact
   without stale lock-file ownership guessing.
-- Cancellation stops between chunks and the fill file is always removed —
-  including error and cancellation paths (exit 6). Fill files abandoned by
-  hard interruption are recovered on the next invocation (only files matching
-  this tool's own naming are removed).
+- Cancellation stops between chunks (exit 6). Successful passes flush the
+  fill file to the filesystem before removal. A pass is not reported complete
+  or cancelled until the fill file it exclusively created has been removed;
+  cleanup failure is reported as an operational failure rather than hidden.
+  The workspace must be a real directory rather than a link/reparse point and
+  is held open without delete sharing while in use to resist replacement; fill
+  files are created exclusively without write/delete sharing, and a
+  pre-existing object at the fill path is never removed because creation
+  failed. Fill files abandoned by hard interruption are recovered on the next
+  invocation only when they match this tool's strict canonical
+  `WipeFill-<pid>-<pass>.tmp` shape and are plain files. Ambiguous entries are
+  skipped and reported rather than guessed. Final output includes
+  `workspace_removed` and `workspace_cleanup_error`;
+  preservation of ambiguous or foreign workspace entries is explicit rather
+  than hidden.
 - Output states the honest limitations: no physical erasure guarantee on
   SSD/flash/copy-on-write/wear-leveled media; snapshots, shadow copies,
   backups, and journaling may retain copies; live files are never deleted —
   only unallocated space is overwritten.
 - `--progress` opts into newline-delimited JSON events on stdout:
   `wipe_started`, `pass_started`, `pass_progress`, `pass_finished` or
-  `pass_failed`, and one final `result` event containing the normal result
-  object. The first chunk always emits progress and later progress is
-  throttled; `estimated_free_bytes` is an estimate because concurrent system
+  `pass_failed`, `wipe_finished` or `wipe_failed`, and one final `result` event
+  containing the normal result object. The first chunk always emits progress
+  and later progress is throttled; the CLI forwards only newline-complete
+  events. `estimated_free_bytes` is an estimate because concurrent system
   writes can change volume free space. Without `--progress`, stdout remains
-  the single final JSON document.
+  the single final JSON document. In both output modes the result carries the
+  worker's `wipe_failure` detail when a pass cannot complete, and failed items
+  remain a non-zero operational outcome rather than success.
 
 Live evidence (Windows Server 2022 x64): earlier C: fixed-volume validation
 covered exit 3 without `--confirm-irreversible`, exit 4 for a nonexistent
@@ -367,12 +390,25 @@ negative-control file hash remained unchanged. A separate disposable fixed
 512 MiB NTFS run reached the real full-volume margin rather than the test cap:
 it wrote 514,498,560 bytes, stopped with `margin-reached`, completed the
 journaled operation, and left no fill workspace. Disposable media and mount
-state were removed after validation.
+state were removed after validation. Separate disposable-volume evidence showed
+that a VSS shadow copy retained a deleted control file byte-for-byte after free
+space was overwritten, directly validating the honest snapshot limitation.
 
-Remaining WC-65 boundaries: physical removable media, SSD/TRIM,
-shadow-copy/snapshot interaction, hard power loss, and cancellation inside a
-single very large chunk/write syscall remain unvalidated; overwriting
-unallocated space is not an absolute erasure claim.
+The worker now creates the operation progress state exclusively and holds that
+file handle rather than reopening a replaceable path for every event;
+pre-existing state is left intact and fails closed. The
+guarded disposable-volume acceptance harness in
+`validation/wipe/disposable_volume_safety_test.py` covers scan-only review,
+missing confirmation, exact capped passes, live-control preservation, strict
+stale-fill recovery, ambiguous-workspace-entry preservation, and
+redirected-workspace refusal when run manually on a label-verified disposable
+Windows volume. It is not a host test and must never be pointed at production
+data.
+
+Remaining WC-65 boundaries: physical removable media, SSD/TRIM behavior, true
+machine power loss, and cancellation inside a single very large chunk/write
+syscall remain unvalidated; overwriting unallocated space is not an absolute
+erasure claim.
 
 ## Trace library management
 

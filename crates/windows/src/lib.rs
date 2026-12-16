@@ -4631,6 +4631,17 @@ pub fn volume_space_info(drive_root: &str) -> Result<VolumeSpaceInfo, String> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
     let (normalized, type_name) = drive_type_for_root(drive_root)?;
+    if matches!(type_name, "fixed" | "removable") {
+        let device_mapping = dos_device_mapping(&normalized)?;
+        if device_mapping.starts_with("\\??\\")
+            || device_mapping.starts_with("\\device\\lanmanredirector")
+            || device_mapping.starts_with("\\device\\mup")
+        {
+            return Err(format!(
+                "drive {normalized} is a redirected or substituted device alias; select the backing volume root explicitly"
+            ));
+        }
+    }
     let root_text = format!("{normalized}\\");
     let wide: Vec<u16> = root_text.encode_utf16().chain(std::iter::once(0)).collect();
     let mut free_bytes: u64 = 0;
@@ -4661,6 +4672,14 @@ pub fn volume_space_info(drive_root: &str) -> Result<VolumeSpaceInfo, String> {
     })
 }
 
+pub const FREE_SPACE_WIPE_HONEST_LIMITATIONS: [&str; 5] = [
+    "overwriting free space is not a physical erasure guarantee on SSD, flash, copy-on-write, or wear-leveled media",
+    "volume snapshots, shadow copies, backups, and filesystem journaling may retain copies of previously deleted data",
+    "this tool never deletes live files; it only allocates and overwrites currently unallocated space",
+    "concurrent system writes can change free space even while this tool enforces its own margin decisions",
+    "cancellation and later runs attempt to recover temporary fill space; cleanup failures are reported rather than hidden",
+];
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FreeSpaceWipeOptions {
     pub drive: String,
@@ -4676,6 +4695,93 @@ fn free_space_wipe_mutex_name(drive_root: &str) -> String {
         "Global\\WCleanerFreeSpaceWipe-{}",
         wcleaner_core::stable_hex_digest(normalized.as_bytes())
     )
+}
+
+fn strict_wipe_fill_file_name(name: &str) -> bool {
+    let Some(body) = name
+        .strip_prefix("WipeFill-")
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = body.split('-');
+    let pid = parts.next().unwrap_or_default();
+    let pass = parts.next().unwrap_or_default();
+    let canonical_pid = pid
+        .parse::<u32>()
+        .is_ok_and(|value| value != 0 && value.to_string() == pid);
+    let canonical_pass = pass
+        .parse::<u32>()
+        .is_ok_and(|value| (1..=3).contains(&value) && value.to_string() == pass);
+    parts.next().is_none() && canonical_pid && canonical_pass
+}
+
+fn open_free_space_wipe_workspace_guard(
+    wipe_dir: &std::path::Path,
+) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(wipe_dir)
+        .map_err(|error| {
+            format!(
+                "cannot open wipe workspace {} without redirection: {error}",
+                wipe_dir.display()
+            )
+        })?;
+    let attributes = handle
+        .metadata()
+        .map_err(|error| {
+            format!(
+                "cannot inspect wipe workspace {}: {error}",
+                wipe_dir.display()
+            )
+        })?
+        .file_attributes();
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!(
+            "wipe workspace {} is a link or reparse point; refusing redirected temporary storage",
+            wipe_dir.display()
+        ));
+    }
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(format!(
+            "wipe workspace {} is not a directory; refusing ambiguous temporary storage",
+            wipe_dir.display()
+        ));
+    }
+    Ok(handle)
+}
+
+fn prepare_free_space_wipe_workspace(wipe_dir: &std::path::Path) -> Result<std::fs::File, String> {
+    match std::fs::symlink_metadata(wipe_dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(error) = std::fs::create_dir(wipe_dir)
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(format!(
+                    "cannot create wipe workspace {}: {error}; elevation may be required for the volume root",
+                    wipe_dir.display()
+                ));
+            }
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect wipe workspace {} before use: {error}",
+                wipe_dir.display()
+            ));
+        }
+    }
+    open_free_space_wipe_workspace_guard(wipe_dir)
 }
 
 pub fn wipe_free_space_volume(
@@ -4725,21 +4831,53 @@ pub fn wipe_free_space_volume(
     };
     let wipe_dir =
         std::path::PathBuf::from(format!("{}\\", info.drive_root)).join("WCleanerWipeTemp");
-    std::fs::create_dir_all(&wipe_dir).map_err(|error| {
+    let _workspace_guard = prepare_free_space_wipe_workspace(&wipe_dir)?;
+    let mut recovered_bytes = 0u64;
+    let mut skipped_ambiguous_workspace_entries = 0u64;
+    let entries = std::fs::read_dir(&wipe_dir).map_err(|error| {
         format!(
-            "cannot create wipe workspace {}: {error}; elevation may be required for the volume root",
+            "cannot review wipe workspace {} before mutation: {error}",
             wipe_dir.display()
         )
     })?;
-    let mut recovered_bytes = 0u64;
-    if let Ok(entries) = std::fs::read_dir(&wipe_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("WipeFill-") && name.ends_with(".tmp") {
-                recovered_bytes += entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-                let _ = std::fs::remove_file(entry.path());
-            }
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "cannot enumerate wipe workspace {} before mutation: {error}",
+                wipe_dir.display()
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let has_fill_shape = name.starts_with("WipeFill-") && name.ends_with(".tmp");
+        if !has_fill_shape {
+            continue;
         }
+        if !strict_wipe_fill_file_name(&name) {
+            skipped_ambiguous_workspace_entries += 1;
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|error| {
+            format!(
+                "cannot inspect possible stale fill file {}: {error}",
+                entry.path().display()
+            )
+        })?;
+        use std::os::windows::fs::MetadataExt;
+        let is_plain_file = metadata.file_type().is_file()
+            && metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                == 0;
+        if !is_plain_file {
+            skipped_ambiguous_workspace_entries += 1;
+            continue;
+        }
+        recovered_bytes += metadata.len();
+        std::fs::remove_file(entry.path()).map_err(|error| {
+            format!(
+                "cannot recover stale fill file {}: {error}",
+                entry.path().display()
+            )
+        })?;
     }
     let chunk = vec![0u8; 8 * 1024 * 1024];
     let started = std::time::Instant::now();
@@ -4751,6 +4889,7 @@ pub fn wipe_free_space_volume(
         "free_bytes": info.free_bytes,
         "minimum_free_bytes": options.min_free_bytes,
         "recovered_stale_bytes": recovered_bytes,
+        "skipped_ambiguous_workspace_entries": skipped_ambiguous_workspace_entries,
     }));
     let mut pass_reports = Vec::new();
     let mut cancelled = false;
@@ -4763,22 +4902,32 @@ pub fn wipe_free_space_volume(
             "passes": options.passes,
         }));
         let mut written = 0u64;
+        let mut fill_file_created = false;
         let mut last_progress = std::time::Instant::now();
         let outcome = (|| -> Result<String, String> {
-            let mut file = std::fs::File::create(&fill_path)
-                .map_err(|error| format!("cannot create fill file: {error}"))?;
-            loop {
+            if should_cancel() {
+                return Err("cancelled".to_string());
+            }
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(&fill_path)
+                .map_err(|error| format!("cannot create fill file exclusively: {error}"))?;
+            fill_file_created = true;
+            let write_outcome = loop {
                 if should_cancel() {
-                    return Err("cancelled".to_string());
+                    break Err("cancelled".to_string());
                 }
                 let current =
                     volume_space_info(&info.drive_root).map_err(|error| error.to_string())?;
                 let headroom = current.free_bytes.saturating_sub(options.min_free_bytes);
                 if options.max_fill_bytes.is_some_and(|cap| written >= cap) {
-                    return Ok("test-cap-reached".to_string());
+                    break Ok("test-cap-reached".to_string());
                 }
                 if headroom == 0 {
-                    return Ok("margin-reached".to_string());
+                    break Ok("margin-reached".to_string());
                 }
                 let remaining_cap = options
                     .max_fill_bytes
@@ -4786,11 +4935,14 @@ pub fn wipe_free_space_volume(
                     .unwrap_or(u64::MAX);
                 let write_len = headroom.min(remaining_cap).min(chunk.len() as u64);
                 if write_len == 0 {
-                    return Ok("margin-reached".to_string());
+                    break Ok("margin-reached".to_string());
                 }
                 use std::io::Write;
-                file.write_all(&chunk[..usize::try_from(write_len).unwrap_or(chunk.len())])
-                    .map_err(|error| format!("write failed: {error}"))?;
+                if let Err(error) =
+                    file.write_all(&chunk[..usize::try_from(write_len).unwrap_or(chunk.len())])
+                {
+                    break Err(format!("write failed: {error}"));
+                }
                 written += write_len;
                 if written == write_len || last_progress.elapsed().as_millis() >= 250 {
                     emit_progress(serde_json::json!({
@@ -4803,9 +4955,29 @@ pub fn wipe_free_space_volume(
                     }));
                     last_progress = std::time::Instant::now();
                 }
+            };
+            match write_outcome {
+                Ok(reason) => file
+                    .sync_data()
+                    .map_err(|error| format!("flush before fill-file removal failed: {error}"))
+                    .map(|()| reason),
+                Err(error) => Err(error),
             }
         })();
-        let _ = std::fs::remove_file(&fill_path);
+        let removal_error = if fill_file_created {
+            std::fs::remove_file(&fill_path).err()
+        } else {
+            None
+        };
+        let outcome = match (outcome, removal_error) {
+            (outcome, None) => outcome,
+            (Ok(reason), Some(error)) => Err(format!(
+                "fill-file removal after pass outcome {reason} failed: {error}"
+            )),
+            (Err(operation_error), Some(removal_error)) => Err(format!(
+                "{operation_error}; fill-file removal also failed: {removal_error}"
+            )),
+        };
         match outcome {
             Ok(reason) => {
                 emit_progress(serde_json::json!({
@@ -4848,26 +5020,25 @@ pub fn wipe_free_space_volume(
                     "written_bytes": written,
                     "error": error,
                 }));
-                return Err(format!(
-                    "pass {pass} failed after {written} bytes; fill file was removed: {error}"
-                ));
+                return Err(format!("pass {pass} failed after {written} bytes: {error}"));
             }
         }
     }
-    let _ = std::fs::remove_dir(&wipe_dir);
+    drop(_workspace_guard);
+    let workspace_cleanup_error = std::fs::remove_dir(&wipe_dir)
+        .err()
+        .map(|error| error.to_string());
     Ok(serde_json::json!({
         "drive": info.drive_root,
         "drive_type": info.drive_type,
         "cancelled": cancelled,
         "passes": pass_reports,
         "recovered_stale_bytes": recovered_bytes,
+        "skipped_ambiguous_workspace_entries": skipped_ambiguous_workspace_entries,
+        "workspace_removed": workspace_cleanup_error.is_none(),
+        "workspace_cleanup_error": workspace_cleanup_error,
         "duration_seconds": started.elapsed().as_secs(),
-        "honest_limitations": [
-            "overwriting free space is not a physical erasure guarantee on SSD, flash, copy-on-write, or wear-leveled media",
-            "volume snapshots, shadow copies, backups, and filesystem journaling may retain copies of previously deleted data",
-            "this tool never deletes live files; it only allocates and overwrites currently unallocated space",
-            "interrupted runs recover temporary space on the next invocation and immediately on cancellation"
-        ],
+        "honest_limitations": FREE_SPACE_WIPE_HONEST_LIMITATIONS,
     }))
 }
 

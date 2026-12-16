@@ -46,6 +46,16 @@ Targets inside protected user-data locations additionally require `--allow-user-
 
 The operation intentionally creates no recoverable backup. Output states that recovery is unavailable and that overwriting is not a physical-erasure guarantee.
 
+## Free-space wipe review workflow
+
+Free-space wiping is a separate irreversible workflow for previously deleted data. Review the explicitly selected volume and media limits first:
+
+```powershell
+wcleaner-cli wipe free-space --drive <DRIVE> --scan-only
+```
+
+Review the media type, free-space margin, pass count, workspace, blocking reasons, and limitations. Mutation requires a separate explicit `--confirm-irreversible`; it never creates a recoverable backup and never deletes live files.
+
 ## Current implementation state
 
-The current workflow is deliberately narrow. It is not a complete evidence-erasure product: alternate-stream scrubbing, metadata scrubbing, thumbnail/index/cloud-copy removal, and physical media guarantees remain outside scope. A narrow free-space wipe CLI exists and now uses a typed journaled elevated-worker operation with progress/cancellation evidence, but physical removable-media evidence, SSD/TRIM evidence, shadow-copy interaction evidence, hard power-loss evidence, and cancellation inside one large kernel write remain missing. Real destructive validation still requires disposable volumes and synthetic data; never test this workflow against production data.
+The current workflow is deliberately narrow. It is not a complete evidence-erasure product: alternate-stream scrubbing, metadata scrubbing, thumbnail/index/cloud-copy removal, and physical media guarantees remain outside scope. A narrow free-space wipe CLI exists and now uses a typed journaled elevated-worker operation with progress/cancellation evidence. Disposable-volume evidence has validated margin behavior, cancellation honesty, shadow-copy retention limitations, and hard worker-process-kill recovery, but physical removable-media evidence, SSD/TRIM evidence, true power-loss evidence, and cancellation inside one large kernel write remain missing. Real destructive validation still requires disposable volumes and synthetic data; never test this workflow against production data.
