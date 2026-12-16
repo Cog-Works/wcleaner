@@ -21,6 +21,7 @@ members = [
     "crates/help",
     "crates/junk",
     "crates/licensing",
+    "crates/qualification",
     "crates/scanner",
     "crates/storage",
     "crates/trace-library",

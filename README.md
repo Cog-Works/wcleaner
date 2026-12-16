@@ -13,6 +13,7 @@ WCleaner is an offline-first Windows uninstaller and cleanup suite written in Ru
 - `crates/junk` — shared junk preview, eligibility, exclusion, sorting, and automatic target policy
 - `crates/storage` — SQLite migrations, operation journal, and recovery state
 - `crates/fixtures` — resettable synthetic fixture generation
+- `crates/qualification` — cross-version qualification evidence schema, evaluator, and report generator
 - `docs/parity-matrix.tsv` — versioned Revo Pro 5.5.6 behavioral checklist
 - `docs/operation-contracts.md` — privilege, approval, cancellation, and recovery boundaries
 - `docs/inventory-discovery.md` — inventory source, identity, merge, and evidence rules
@@ -25,6 +26,7 @@ WCleaner is an offline-first Windows uninstaller and cleanup suite written in Ru
 - `docs/vendor-uninstall.md` — vendor uninstall parsing and execution gaps
 - `docs/browser-extensions.md` — browser profile and extension inventory boundaries
 - `docs/storage.md` — local SQLite integrity, migration, and privacy rules
+- `docs/cross-version-qualification.md` — WC-77 platform-matrix evidence rules and publication workflow
 - `PLAN.md` — milestone roadmap and release criteria
 
 ## Build and test

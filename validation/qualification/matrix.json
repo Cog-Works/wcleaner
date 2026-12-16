@@ -1,0 +1,419 @@
+{
+  "schema_version": 1,
+  "matrix_id": "wc77-cross-version-qualification",
+  "matrix_name": "WC-77 cross-version safety and performance qualification",
+  "source": "docs/cross-version-qualification.md",
+  "scenario_dimensions": [
+    {
+      "id": "standard-user",
+      "label": "standard user execution and privilege-boundary behavior"
+    },
+    {
+      "id": "multiple-profiles",
+      "label": "multiple user profiles and account-scope isolation"
+    },
+    {
+      "id": "low-disk",
+      "label": "low-disk-space preflight and failure behavior"
+    },
+    {
+      "id": "offline",
+      "label": "offline operation without catalog, update, or network access"
+    },
+    {
+      "id": "reboot",
+      "label": "reboot interruption and restart recovery"
+    },
+    {
+      "id": "cancellation",
+      "label": "operator cancellation without false success"
+    },
+    {
+      "id": "failure-injection",
+      "label": "crash, denied-access, locked-item, or harness-injected failure recovery"
+    }
+  ],
+  "platforms": [
+    {
+      "id": "windows-7-x86",
+      "label": "Windows 7 x86",
+      "family": "client",
+      "legacy": true,
+      "required_for_acceptance": true,
+      "host_architecture": "x86",
+      "product_name_contains": "Windows 7",
+      "min_build_number": 7600,
+      "max_build_number": 7601,
+      "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x86 resettable VM; WOW64 or static-import evidence is not acceptance evidence."
+    },
+    {
+      "id": "windows-7-x64",
+      "label": "Windows 7 x64",
+      "family": "client",
+      "legacy": true,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows 7",
+      "min_build_number": 7600,
+      "max_build_number": 7601,
+      "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x64 resettable VM; Win7-target current-host smoke evidence is not acceptance evidence."
+    },
+    {
+      "id": "windows-8-pro-x86",
+      "label": "Windows 8 Pro x86",
+      "family": "client",
+      "legacy": true,
+      "required_for_acceptance": true,
+      "host_architecture": "x86",
+      "product_name_contains": "Windows 8",
+      "min_build_number": 9200,
+      "max_build_number": 9200,
+      "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x86 resettable VM and explicit runtime/API/graphics evidence."
+    },
+    {
+      "id": "windows-8-pro-x64",
+      "label": "Windows 8 Pro x64",
+      "family": "client",
+      "legacy": true,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows 8",
+      "min_build_number": 9200,
+      "max_build_number": 9200,
+      "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x64 resettable VM and explicit runtime/API/graphics evidence."
+    },
+    {
+      "id": "windows-8-1-x86",
+      "label": "Windows 8.1 x86",
+      "family": "client",
+      "legacy": true,
+      "required_for_acceptance": true,
+      "host_architecture": "x86",
+      "product_name_contains": "Windows 8.1",
+      "min_build_number": 9600,
+      "max_build_number": 9600,
+      "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x86 resettable VM and explicit runtime/API/graphics evidence."
+    },
+    {
+      "id": "windows-8-1-x64",
+      "label": "Windows 8.1 x64",
+      "family": "client",
+      "legacy": true,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows 8.1",
+      "min_build_number": 9600,
+      "max_build_number": 9600,
+      "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x64 resettable VM and explicit runtime/API/graphics evidence."
+    },
+    {
+      "id": "windows-10-x86",
+      "label": "Windows 10 x86",
+      "family": "client",
+      "legacy": false,
+      "required_for_acceptance": true,
+      "host_architecture": "x86",
+      "product_name_contains": "Windows 10",
+      "min_build_number": 10240,
+      "max_build_number": 19045,
+      "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x86 client VM; WOW64 evidence must remain a separate non-passing relationship."
+    },
+    {
+      "id": "windows-10-x64",
+      "label": "Windows 10 x64",
+      "family": "client",
+      "legacy": false,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows 10",
+      "min_build_number": 10240,
+      "max_build_number": 19045,
+      "notes": "Primary reference qualification platform. Requires native x64 resettable client VM evidence across every suite."
+    },
+    {
+      "id": "windows-11-x64",
+      "label": "Windows 11 x64",
+      "family": "client",
+      "legacy": false,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows 11",
+      "min_build_number": 22000,
+      "max_build_number": 29999,
+      "notes": "Primary reference qualification platform. There is no native Windows 11 x86 client cell in the committed reference matrix; x86-on-x64 evidence must not be relabeled as native x86 evidence."
+    },
+    {
+      "id": "windows-server-2008-r2-x64",
+      "label": "Windows Server 2008 R2 x64",
+      "family": "server",
+      "legacy": true,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows Server 2008 R2",
+      "min_build_number": 7600,
+      "max_build_number": 7601,
+      "notes": "Windows 7-generation server cell in the provisional WC-77 matrix. Server 2008 R2 is x64-only; it requires exact resettable VM evidence and cannot be represented by client Windows 7 or later-server results."
+    },
+    {
+      "id": "windows-server-2012-x64",
+      "label": "Windows Server 2012 x64",
+      "family": "server",
+      "legacy": true,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows Server 2012",
+      "min_build_number": 9200,
+      "max_build_number": 9200,
+      "notes": "Windows 8-generation server cell in the provisional WC-77 matrix. It requires exact resettable VM evidence including server role, service, signing, and graphics behavior."
+    },
+    {
+      "id": "windows-server-2012-r2-x64",
+      "label": "Windows Server 2012 R2 x64",
+      "family": "server",
+      "legacy": true,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows Server 2012 R2",
+      "min_build_number": 9600,
+      "max_build_number": 9600,
+      "notes": "Windows 8.1-generation server cell and the single server column in the committed Windows Tools reference matrix. Windows Server 2022 measurements are useful engineering evidence but are not exact acceptance evidence for this cell."
+    },
+    {
+      "id": "windows-server-2016-x64",
+      "label": "Windows Server 2016 x64",
+      "family": "server",
+      "legacy": false,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows Server 2016",
+      "min_build_number": 14393,
+      "max_build_number": 14393,
+      "notes": "Windows Server edition included because the reference system requirements cover Windows Server editions without enumerating them. Exact resettable VM evidence is required; Server 2022 inference is not a substitute."
+    },
+    {
+      "id": "windows-server-2019-x64",
+      "label": "Windows Server 2019 x64",
+      "family": "server",
+      "legacy": false,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows Server 2019",
+      "min_build_number": 17763,
+      "max_build_number": 17763,
+      "notes": "Windows Server edition included because the reference system requirements cover Windows Server editions without enumerating them. Exact resettable VM evidence is required; Server 2022 inference is not a substitute."
+    },
+    {
+      "id": "windows-server-2022-x64",
+      "label": "Windows Server 2022 x64",
+      "family": "server",
+      "legacy": false,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows Server 2022",
+      "min_build_number": 20348,
+      "max_build_number": 20348,
+      "notes": "Windows Server edition included because the reference system requirements cover Windows Server editions without enumerating them. Existing persistent-host Server 2022 measurements map exactly to this platform cell but still do not pass without resettable-VM scenario, safety, rollback, and performance evidence."
+    },
+    {
+      "id": "windows-server-2025-x64",
+      "label": "Windows Server 2025 x64",
+      "family": "server",
+      "legacy": false,
+      "required_for_acceptance": true,
+      "host_architecture": "x64",
+      "product_name_contains": "Windows Server 2025",
+      "min_build_number": 26100,
+      "max_build_number": 26100,
+      "notes": "Current Windows Server edition in the provisional WC-77 matrix. Exact resettable VM evidence is required before support can be claimed; absence must remain explicit rather than silently dropping the cell."
+    }
+  ],
+  "suites": [
+    {
+      "id": "wc03-platform-runtime",
+      "title": "Legacy Windows and Server build feasibility",
+      "wc": "WC-03",
+      "github_issue": 4,
+      "destructive": false,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "not-applicable"
+    },
+    {
+      "id": "wc27-standard-uninstall",
+      "title": "Standard uninstall MVP",
+      "wc": "WC-27",
+      "github_issue": 26,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "required"
+    },
+    {
+      "id": "wc31-forced-msi-removal",
+      "title": "Forced MSI removal and repair failures",
+      "wc": "WC-31",
+      "github_issue": 28,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "required"
+    },
+    {
+      "id": "wc32-quick-uninstall-batch",
+      "title": "Quick Uninstall and durable batch queue",
+      "wc": "WC-32",
+      "github_issue": 29,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "required"
+    },
+    {
+      "id": "wc34-picker-explorer",
+      "title": "Picker actions and Explorer integration",
+      "wc": "WC-34",
+      "github_issue": 32,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "required"
+    },
+    {
+      "id": "wc42-batch-windows-apps",
+      "title": "Batch Windows app removal",
+      "wc": "WC-42",
+      "github_issue": 35,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "not-applicable"
+    },
+    {
+      "id": "wc44-browser-extension-removal",
+      "title": "Browser extension removal with profile isolation",
+      "wc": "WC-44",
+      "github_issue": 37,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "not-applicable"
+    },
+    {
+      "id": "wc53-traced-uninstall",
+      "title": "Complete, advanced, and custom traced uninstall",
+      "wc": "WC-53",
+      "github_issue": 41,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "required"
+    },
+    {
+      "id": "wc60-autorun-manager",
+      "title": "Reversible Autorun Manager",
+      "wc": "WC-60",
+      "github_issue": 31,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "required"
+    },
+    {
+      "id": "wc61-junk-cleanup",
+      "title": "Configurable junk-file cleanup",
+      "wc": "WC-61",
+      "github_issue": 47,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "required"
+    },
+    {
+      "id": "wc62-windows-tools",
+      "title": "Searchable Windows Tools launcher",
+      "wc": "WC-62",
+      "github_issue": 48,
+      "destructive": false,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "not-applicable"
+    },
+    {
+      "id": "wc63-browser-history-cleaner",
+      "title": "Per-profile browser history cleaner",
+      "wc": "WC-63",
+      "github_issue": 49,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "irreversible-by-design",
+      "mandatory_scenarios": [
+        "cancellation",
+        "failure-injection"
+      ]
+    },
+    {
+      "id": "wc64-office-windows-history-cleaner",
+      "title": "Office and Windows history cleaners",
+      "wc": "WC-64",
+      "github_issue": 50,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "irreversible-by-design",
+      "mandatory_scenarios": [
+        "cancellation",
+        "failure-injection"
+      ]
+    },
+    {
+      "id": "wc65-free-space-privacy-cleanup",
+      "title": "Free-space privacy cleanup",
+      "wc": "WC-65",
+      "github_issue": 51,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "irreversible-by-design",
+      "mandatory_scenarios": [
+        "cancellation",
+        "failure-injection"
+      ]
+    },
+    {
+      "id": "wc66-permanent-deletion",
+      "title": "Permanent file and folder deletion",
+      "wc": "WC-66",
+      "github_issue": 52,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "irreversible-by-design",
+      "mandatory_scenarios": [
+        "cancellation",
+        "failure-injection"
+      ]
+    },
+    {
+      "id": "wc71-cli-operations",
+      "title": "CLI operations and exit codes",
+      "wc": "WC-71",
+      "github_issue": 57,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "required"
+    },
+    {
+      "id": "wc72-desktop-accessibility",
+      "title": "Desktop personalization and accessibility",
+      "wc": "WC-72",
+      "github_issue": 54,
+      "destructive": false,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "not-applicable"
+    },
+    {
+      "id": "wc73-installer-self-removal",
+      "title": "Signed installer and self-removal",
+      "wc": "WC-73",
+      "github_issue": 55,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "not-applicable"
+    },
+    {
+      "id": "wc74-signed-updates-rollback",
+      "title": "Signed desktop updates and rollback",
+      "wc": "WC-74",
+      "github_issue": 56,
+      "destructive": true,
+      "requires_performance_metrics": true,
+      "rollback_expectation": "required"
+    }
+  ]
+}

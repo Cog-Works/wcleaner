@@ -1,0 +1,1430 @@
+{
+  "schema_version": 1,
+  "evidence_set_id": "committed-baseline-2026-12-16",
+  "title": "Committed baseline qualification fragments; not a resettable cross-version qualification run",
+  "generated_epoch_seconds": 1797400359,
+  "records": [
+    {
+      "evidence_id": "wc03-server-2008-r2-static-imports",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-server-2008-r2-x64",
+      "result": "partial",
+      "evidence_class": "static-analysis",
+      "platform_relationship": "static-target",
+      "observed_at_epoch_seconds": 1797397656,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "scripts/check_win7_imports.py",
+        "scripts/check_zgx_legacy_patches.py",
+        "validation/accessibility/wc03_legacy_window_lifecycle_test.ps1",
+        "docs/zgx-legacy-patch-hashes.json"
+      ],
+      "metrics": [
+        {
+          "name": "ordinary-dlls",
+          "kind": "compatibility",
+          "value": 27,
+          "unit": "count"
+        },
+        {
+          "name": "ordinary-imports",
+          "kind": "compatibility",
+          "value": 459,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-dlls",
+          "kind": "compatibility",
+          "value": 3,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-imports",
+          "kind": "compatibility",
+          "value": 7,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "Server 2008 R2 shares the Windows 7 x64 platform generation, so the updated win7 static-import and current-host prototype result is recorded as relevant static-target evidence. No Server SKU launch, Server Core/headless or role/configuration behavior, service behavior, graphics/display-stack variation, signing, installer behavior, or resettable VM evidence exists."
+    },
+    {
+      "evidence_id": "wc03-windows-7-x86-static-imports",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-7-x86",
+      "result": "partial",
+      "evidence_class": "static-analysis",
+      "platform_relationship": "static-target",
+      "observed_at_epoch_seconds": 1797400161,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x86",
+        "wow64": true
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "scripts/check_win7_imports.py",
+        "scripts/check_zgx_legacy_patches.py",
+        "validation/accessibility/wc03_legacy_window_lifecycle_test.ps1",
+        "docs/zgx-legacy-patch-hashes.json",
+        "docs/windows-rs-uia-rect-unaligned-x86.patch",
+        "docs/zgx-upstream-x86-text-compact.patch"
+      ],
+      "metrics": [
+        {
+          "name": "ordinary-dlls",
+          "kind": "compatibility",
+          "value": 27,
+          "unit": "count"
+        },
+        {
+          "name": "ordinary-imports",
+          "kind": "compatibility",
+          "value": 457,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-dlls",
+          "kind": "compatibility",
+          "value": 3,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-imports",
+          "kind": "compatibility",
+          "value": 7,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-desktop-bytes",
+          "kind": "compatibility",
+          "value": 41132032,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-wow64-legacy-checked-tree-modes-passed",
+          "kind": "compatibility",
+          "value": 2,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 150,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 60.0,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-i686-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 16.67,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-i686-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 71.72,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 76.86,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 87.96,
+          "unit": "MiB"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; a topmost-pinned capture showed the populated fixture shell. The measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
+    },
+    {
+      "evidence_id": "wc03-server-2012-static-imports",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-server-2012-x64",
+      "result": "partial",
+      "evidence_class": "static-analysis",
+      "platform_relationship": "static-target",
+      "observed_at_epoch_seconds": 1797397656,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "scripts/check_win7_imports.py",
+        "scripts/check_zgx_legacy_patches.py",
+        "validation/accessibility/wc03_legacy_window_lifecycle_test.ps1",
+        "docs/zgx-legacy-patch-hashes.json"
+      ],
+      "metrics": [
+        {
+          "name": "ordinary-dlls",
+          "kind": "compatibility",
+          "value": 27,
+          "unit": "count"
+        },
+        {
+          "name": "ordinary-imports",
+          "kind": "compatibility",
+          "value": 459,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-dlls",
+          "kind": "compatibility",
+          "value": 3,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-imports",
+          "kind": "compatibility",
+          "value": 7,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "Server 2012 shares the Windows 8 x64 platform generation, so the updated win8 static-import and current-host prototype result is recorded as relevant static-target evidence. No Server SKU launch, Server Core/headless or role/configuration behavior, service behavior, graphics/display-stack variation, signing, installer behavior, or resettable VM evidence exists."
+    },
+    {
+      "evidence_id": "wc03-windows-7-x64-static-imports",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-7-x64",
+      "result": "partial",
+      "evidence_class": "static-analysis",
+      "platform_relationship": "static-target",
+      "observed_at_epoch_seconds": 1797400359,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "scripts/check_win7_imports.py",
+        "scripts/check_zgx_legacy_patches.py",
+        "validation/accessibility/wc03_legacy_window_lifecycle_test.ps1",
+        "docs/zgx-legacy-patch-hashes.json"
+      ],
+      "metrics": [
+        {
+          "name": "ordinary-dlls",
+          "kind": "compatibility",
+          "value": 27,
+          "unit": "count"
+        },
+        {
+          "name": "ordinary-imports",
+          "kind": "compatibility",
+          "value": 459,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-dlls",
+          "kind": "compatibility",
+          "value": 3,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-imports",
+          "kind": "compatibility",
+          "value": 7,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-x64-desktop-bytes",
+          "kind": "compatibility",
+          "value": 48760320,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-win7-x64-release-desktop-bytes",
+          "kind": "compatibility",
+          "value": 39128576,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-win7-x64-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 151,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-x64-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 60.0,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-x64-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 16.67,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-x64-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 88.39,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 93.72,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 113.21,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 149,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 59.6,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 33.33,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 84.68,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 90.36,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 109.47,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-lifecycle-modes-passed",
+          "kind": "compatibility",
+          "value": 1,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "An experimental x64 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker. The direct-HWND prototype required a persistent-buffer renderer correction because Windows 7 bitblt presentation has one writable zero-index buffer rather than two flip-chain views; the corrected artifact allocates the scroll spare, scrolls in place, skips second-buffer catch-up, and uses the persistent view for readbacks/popup backdrops. Earlier transparent-looking release captures were z-order/occlusion measurement artifacts, not valid transparency evidence. Rebuilt against the corrected occlusion-proof harness/startup-inventory baseline as 0253a3fbf763cebf269ae8436c7ecd848e68f1fe573977f9569268f7fb42d90a, the release-shaped binary passed the committed direct-HWND 10k-row visible-rendering harness twice without manual window control: 148 frames at 59.2 fps and 149 frames at 59.6 fps, both with 33.33 ms maximum frame gaps and size_of_set=10001; the second persistence capture had 65.90% content background, 9.20% navigation background, and 0.467% lower-content dark ink. Direct-HWND lifecycle evidence survives full occlusion plus minimize/restore. This is not execution on Windows 7; real Platform Update/driver behavior, unupdated-Windows-7 scope, transparent/high-DPI windows, signing, installer behavior, and resettable VM evidence remain absent."
+    },
+    {
+      "evidence_id": "wc03-windows-8-x86-static-imports",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-8-pro-x86",
+      "result": "partial",
+      "evidence_class": "static-analysis",
+      "platform_relationship": "static-target",
+      "observed_at_epoch_seconds": 1797400161,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x86",
+        "wow64": true
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "scripts/check_win7_imports.py",
+        "scripts/check_zgx_legacy_patches.py",
+        "validation/accessibility/wc03_legacy_window_lifecycle_test.ps1",
+        "docs/zgx-legacy-patch-hashes.json",
+        "docs/windows-rs-uia-rect-unaligned-x86.patch",
+        "docs/zgx-upstream-x86-text-compact.patch"
+      ],
+      "metrics": [
+        {
+          "name": "ordinary-dlls",
+          "kind": "compatibility",
+          "value": 27,
+          "unit": "count"
+        },
+        {
+          "name": "ordinary-imports",
+          "kind": "compatibility",
+          "value": 457,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-dlls",
+          "kind": "compatibility",
+          "value": 3,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-imports",
+          "kind": "compatibility",
+          "value": 7,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-desktop-bytes",
+          "kind": "compatibility",
+          "value": 41132032,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-wow64-legacy-checked-tree-modes-passed",
+          "kind": "compatibility",
+          "value": 2,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 150,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 60.0,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-i686-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 16.67,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-i686-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 71.72,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 76.86,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 87.96,
+          "unit": "MiB"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; a topmost-pinned capture showed the populated fixture shell. The measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
+    },
+    {
+      "evidence_id": "wc03-windows-8-x64-static-imports",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-8-pro-x64",
+      "result": "partial",
+      "evidence_class": "static-analysis",
+      "platform_relationship": "static-target",
+      "observed_at_epoch_seconds": 1797397656,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "scripts/check_win7_imports.py",
+        "scripts/check_zgx_legacy_patches.py",
+        "validation/accessibility/wc03_legacy_window_lifecycle_test.ps1",
+        "docs/zgx-legacy-patch-hashes.json"
+      ],
+      "metrics": [
+        {
+          "name": "ordinary-dlls",
+          "kind": "compatibility",
+          "value": 27,
+          "unit": "count"
+        },
+        {
+          "name": "ordinary-imports",
+          "kind": "compatibility",
+          "value": 459,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-dlls",
+          "kind": "compatibility",
+          "value": 3,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-imports",
+          "kind": "compatibility",
+          "value": 7,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "The experimental x64 Win7-target desktop passes the conservative known-startup-import checker for the win8 profile, and current-host forced-branch prototypes exercise DXGI factory/interface, chain-1/plain-present, raster, and missing-DirectComposition behavior. Real Windows 8 x64 COM behavior, graphics correctness, runtime APIs, signing, installer behavior, and resettable VM evidence remain absent."
+    },
+    {
+      "evidence_id": "wc03-windows-8-1-x86-static-imports",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-8-1-x86",
+      "result": "partial",
+      "evidence_class": "static-analysis",
+      "platform_relationship": "static-target",
+      "observed_at_epoch_seconds": 1797400161,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x86",
+        "wow64": true
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "scripts/check_win7_imports.py",
+        "scripts/check_zgx_legacy_patches.py",
+        "validation/accessibility/wc03_legacy_window_lifecycle_test.ps1",
+        "docs/zgx-legacy-patch-hashes.json",
+        "docs/windows-rs-uia-rect-unaligned-x86.patch",
+        "docs/zgx-upstream-x86-text-compact.patch"
+      ],
+      "metrics": [
+        {
+          "name": "ordinary-dlls",
+          "kind": "compatibility",
+          "value": 27,
+          "unit": "count"
+        },
+        {
+          "name": "ordinary-imports",
+          "kind": "compatibility",
+          "value": 457,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-dlls",
+          "kind": "compatibility",
+          "value": 3,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-imports",
+          "kind": "compatibility",
+          "value": 7,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-desktop-bytes",
+          "kind": "compatibility",
+          "value": 41132032,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-wow64-legacy-checked-tree-modes-passed",
+          "kind": "compatibility",
+          "value": 2,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 150,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 60.0,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-i686-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 16.67,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-i686-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 71.72,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 76.86,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 87.96,
+          "unit": "MiB"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; a topmost-pinned capture showed the populated fixture shell. The measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
+    },
+    {
+      "evidence_id": "wc03-windows-8-1-x64-static-imports",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-8-1-x64",
+      "result": "partial",
+      "evidence_class": "static-analysis",
+      "platform_relationship": "static-target",
+      "observed_at_epoch_seconds": 1797397656,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "scripts/check_win7_imports.py",
+        "scripts/check_zgx_legacy_patches.py",
+        "validation/accessibility/wc03_legacy_window_lifecycle_test.ps1",
+        "docs/zgx-legacy-patch-hashes.json"
+      ],
+      "metrics": [
+        {
+          "name": "ordinary-dlls",
+          "kind": "compatibility",
+          "value": 27,
+          "unit": "count"
+        },
+        {
+          "name": "ordinary-imports",
+          "kind": "compatibility",
+          "value": 459,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-dlls",
+          "kind": "compatibility",
+          "value": 3,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-imports",
+          "kind": "compatibility",
+          "value": 7,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "The experimental x64 Win7-target desktop passes the conservative known-startup-import checker for the win8.1 profile, and current-host forced-branch prototypes exercise DXGI factory/interface, chain-1/plain-present, raster, and missing-DirectComposition behavior. Real Windows 8.1 x64 runtime, COM, graphics, signing, installer behavior, and resettable VM evidence remain absent even though known ordinary-import blockers are zero in the experiment."
+    },
+    {
+      "evidence_id": "wc03-server-2012-r2-static-imports",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-server-2012-r2-x64",
+      "result": "partial",
+      "evidence_class": "static-analysis",
+      "platform_relationship": "static-target",
+      "observed_at_epoch_seconds": 1797397656,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "scripts/check_win7_imports.py",
+        "scripts/check_zgx_legacy_patches.py",
+        "validation/accessibility/wc03_legacy_window_lifecycle_test.ps1",
+        "docs/zgx-legacy-patch-hashes.json"
+      ],
+      "metrics": [
+        {
+          "name": "ordinary-dlls",
+          "kind": "compatibility",
+          "value": 27,
+          "unit": "count"
+        },
+        {
+          "name": "ordinary-imports",
+          "kind": "compatibility",
+          "value": 459,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-dlls",
+          "kind": "compatibility",
+          "value": 3,
+          "unit": "count"
+        },
+        {
+          "name": "delay-load-imports",
+          "kind": "compatibility",
+          "value": 7,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "Server 2012 R2 shares the Windows 8.1 x64 platform generation, so the updated win8.1 static-import and current-host prototype result is recorded as relevant static-target evidence. No Server SKU launch, Server Core/headless or role/configuration behavior, service behavior, graphics/display-stack variation, signing, installer behavior, or resettable VM evidence exists."
+    },
+    {
+      "evidence_id": "wc03-server-2022-upstream-zgx-experiment",
+      "suite_id": "wc03-platform-runtime",
+      "platform_id": "windows-server-2022-x64",
+      "result": "partial",
+      "evidence_class": "persistent-validation-host",
+      "platform_relationship": "exact",
+      "observed_at_epoch_seconds": 1797397656,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "validation/accessibility/wc02_checked_tree_test.ps1",
+        "validation/accessibility/wc02_10k_render_test.ps1"
+      ],
+      "metrics": [
+        {
+          "name": "experimental-upstream-desktop-bytes",
+          "kind": "compatibility",
+          "value": 68840960,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-rebased-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-upstream-checked-tree-transitions",
+          "kind": "scale",
+          "value": 9,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-upstream-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 151,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-upstream-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 60.0,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-upstream-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 16.67,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-upstream-memory-before-mib",
+          "kind": "resource",
+          "value": 130.45,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-upstream-memory-after-mib",
+          "kind": "resource",
+          "value": 130.72,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-upstream-memory-peak-mib",
+          "kind": "resource",
+          "value": 145.91,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-direct-bitblt-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 151,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-direct-bitblt-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 60.0,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-direct-bitblt-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 16.67,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-direct-bitblt-memory-before-mib",
+          "kind": "resource",
+          "value": 101.3,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-direct-bitblt-memory-after-mib",
+          "kind": "resource",
+          "value": 106.3,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-direct-bitblt-memory-peak-mib",
+          "kind": "resource",
+          "value": 126.08,
+          "unit": "MiB"
+        },
+        {
+          "name": "transient-startup-geometry-failures",
+          "kind": "compatibility",
+          "value": 1,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "The rebased 14-patch zgx series was measured against committed upstream zgx c968d019 on this persistent Server 2022 x64 host using only temporary dependency mutations. Default-GPU, explicit-raster, explicit-Auto, forced-chain1, experimental D3D11 composition, and direct-HWND bitblt checked-tree paths passed; default-GPU and direct-HWND 10k-row harnesses both passed at 60 fps, and direct-HWND lifecycle evidence survived full occlusion plus minimize/restore. One default-GPU checked-tree invocation hit a transient startup-geometry/UIA failure before two immediate passes, so that remains a regression-watch item. This exact-platform host evidence is not resettable-VM qualification evidence; it does not cover real Windows client hardware, legacy OS cells, integrated dependency behavior, signing, installer behavior, scenario matrices, or product-wide regression review."
+    },
+    {
+      "evidence_id": "wc72-server-2022-rendering-accessibility",
+      "suite_id": "wc72-desktop-accessibility",
+      "platform_id": "windows-server-2022-x64",
+      "result": "partial",
+      "evidence_class": "persistent-validation-host",
+      "platform_relationship": "exact",
+      "observed_at_epoch_seconds": 1797379200,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/m0-feasibility.md",
+        "validation/accessibility/README.md",
+        "validation/accessibility/wc02_10k_render_test.ps1",
+        "validation/accessibility/wc02_checked_tree_test.ps1"
+      ],
+      "metrics": [
+        {
+          "name": "ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 151,
+          "unit": "count"
+        },
+        {
+          "name": "ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 60.0,
+          "unit": "fps"
+        },
+        {
+          "name": "max-frame-gap-ms",
+          "kind": "performance",
+          "value": 16.67,
+          "unit": "ms"
+        },
+        {
+          "name": "memory-before-bytes",
+          "kind": "resource",
+          "value": 138846208,
+          "unit": "bytes"
+        },
+        {
+          "name": "memory-after-bytes",
+          "kind": "resource",
+          "value": 139288576,
+          "unit": "bytes"
+        },
+        {
+          "name": "memory-peak-bytes",
+          "kind": "resource",
+          "value": 154464256,
+          "unit": "bytes"
+        },
+        {
+          "name": "virtual-size-of-set",
+          "kind": "scale",
+          "value": 10001,
+          "unit": "count"
+        },
+        {
+          "name": "checked-tree-transitions",
+          "kind": "scale",
+          "value": 9,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "The desktop passed visible 10k-row rendering and checked-tree keyboard/UIA harnesses at 96 DPI on one persistent Windows Server 2022 x64 validation host through the CPU/Dx12 Basic Render Driver. This is exact-platform host evidence for the Server 2022 cell, but it is not resettable-VM qualification evidence: Narrator, controlled 100-200% and mixed-monitor DPI, real client hardware, standard-user variation, rollback, failure injection, and resettable client VM evidence remain missing."
+    },
+    {
+      "evidence_id": "wc62-server-2022-tools-availability",
+      "suite_id": "wc62-windows-tools",
+      "platform_id": "windows-server-2022-x64",
+      "result": "partial",
+      "evidence_class": "persistent-validation-host",
+      "platform_relationship": "exact",
+      "observed_at_epoch_seconds": 1797265829,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false
+      },
+      "source_refs": [
+        "docs/windows-tools.md",
+        "docs/windows-tools-windows-server-2022-x64.json"
+      ],
+      "metrics": [
+        {
+          "name": "tool-count",
+          "kind": "compatibility",
+          "value": 22,
+          "unit": "count"
+        },
+        {
+          "name": "available-tools",
+          "kind": "compatibility",
+          "value": 18,
+          "unit": "count"
+        },
+        {
+          "name": "unavailable-tools",
+          "kind": "compatibility",
+          "value": 4,
+          "unit": "count"
+        },
+        {
+          "name": "elevation-expected-tools",
+          "kind": "compatibility",
+          "value": 9,
+          "unit": "count"
+        },
+        {
+          "name": "state-changing-tools",
+          "kind": "compatibility",
+          "value": 6,
+          "unit": "count"
+        },
+        {
+          "name": "launch-probes-attempted",
+          "kind": "scale",
+          "value": 0,
+          "unit": "count"
+        },
+        {
+          "name": "repair-completions",
+          "kind": "scale",
+          "value": 0,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "not-run",
+        "failure-injection": "not-run"
+      },
+      "notes": "A schema-one availability matrix on Windows Server 2022 x64 recorded 18 available and 4 disabled reference tools without launching them. It is exact-platform host availability/configuration evidence for the Server 2022 cell, but it predates the schema-two probe merge, typed elevated-worker brokering, native-architecture corrections, and per-platform interactive UAC validation; it is not resettable-VM qualification evidence."
+    },
+    {
+      "evidence_id": "wc65-server-2022-disposable-volume-recovery",
+      "suite_id": "wc65-free-space-privacy-cleanup",
+      "platform_id": "windows-server-2022-x64",
+      "result": "partial",
+      "evidence_class": "persistent-validation-host",
+      "platform_relationship": "exact",
+      "observed_at_epoch_seconds": 1797379200,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": true
+      },
+      "source_refs": [
+        "docs/evidence-erasure.md",
+        "validation/wipe/hardkill_recovery_test.py"
+      ],
+      "metrics": [
+        {
+          "name": "margin-initial-free-bytes",
+          "kind": "scale",
+          "value": 251891712,
+          "unit": "bytes"
+        },
+        {
+          "name": "margin-bytes-written",
+          "kind": "scale",
+          "value": 235106304,
+          "unit": "bytes"
+        },
+        {
+          "name": "hardkill-orphan-fill-bytes",
+          "kind": "scale",
+          "value": 461373440,
+          "unit": "bytes"
+        },
+        {
+          "name": "hardkill-recovered-stale-bytes",
+          "kind": "scale",
+          "value": 461373440,
+          "unit": "bytes"
+        },
+        {
+          "name": "shadow-copy-test-bytes-written",
+          "kind": "scale",
+          "value": 67108864,
+          "unit": "bytes"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-applicable",
+        "low-disk": "pass",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "pass",
+        "failure-injection": "pass"
+      },
+      "scenario_rationales": {
+        "multiple-profiles": "The measured operation overwrites free space on one explicitly selected machine-local disposable volume; it has no per-profile target scope. Multi-user permission and denial behavior still must be covered under the standard-user dimension rather than hidden here."
+      },
+      "notes": "Disposable VHD evidence on a persistent Windows Server 2022 x64 host validated margin enforcement, shadow-copy limitations, Ctrl-Break cancellation honesty, hard worker-process-kill stale-fill recovery, and unchanged live control-file hashes. It is exact-platform host evidence for the Server 2022 cell but not resettable-VM qualification evidence; it does not cover true power loss, SSD/TRIM behavior, physical removable media, network mappings, or the rest of the required platform matrix."
+    },
+    {
+      "evidence_id": "wc34-server-2022-picker-actions",
+      "suite_id": "wc34-picker-explorer",
+      "platform_id": "windows-server-2022-x64",
+      "result": "partial",
+      "evidence_class": "persistent-validation-host",
+      "platform_relationship": "exact",
+      "observed_at_epoch_seconds": 1797379200,
+      "observed_platform": {
+        "product_name": "Windows Server 2022 Standard",
+        "build_number": 20348,
+        "host_architecture": "x64",
+        "process_architecture": "x64",
+        "wow64": false
+      },
+      "environment": {
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": true
+      },
+      "source_refs": [
+        "docs/picker-action-fixture-matrix.md",
+        "validation/picker/README.md",
+        "validation/picker/canceltest.py",
+        "validation/picker/cancelrun_exec.py",
+        "validation/picker/forcedfull.py"
+      ],
+      "metrics": [
+        {
+          "name": "scan-cancellation-surface-files",
+          "kind": "scale",
+          "value": 26656,
+          "unit": "count"
+        },
+        {
+          "name": "forced-removal-completed-targets",
+          "kind": "scale",
+          "value": 317,
+          "unit": "count"
+        },
+        {
+          "name": "execution-cancelled-completed-items",
+          "kind": "scale",
+          "value": 70,
+          "unit": "count"
+        },
+        {
+          "name": "execution-cancelled-pending-items",
+          "kind": "scale",
+          "value": 2452,
+          "unit": "count"
+        },
+        {
+          "name": "execution-surface-items",
+          "kind": "scale",
+          "value": 2522,
+          "unit": "count"
+        }
+      ],
+      "safety": {
+        "protected_fixture_losses": 0,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 0,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0
+      },
+      "scenario_coverage": {
+        "standard-user": "not-run",
+        "multiple-profiles": "not-run",
+        "low-disk": "not-run",
+        "offline": "not-run",
+        "reboot": "not-run",
+        "cancellation": "pass",
+        "failure-injection": "not-run"
+      },
+      "notes": "Picker validation on one persistent Windows Server 2022 x64 host used synthetic fixtures and real input injection. It validated scan and execution cancellation honesty, exact target-set revalidation, stale-identity refusal, journaled partial progress, and negative-control survival. The host is not snapshot-reset, rollback was not exercised, reboot and multi-profile cells were not run, and no client or legacy OS result can be inferred."
+    }
+  ]
+}

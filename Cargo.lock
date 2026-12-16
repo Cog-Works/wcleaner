@@ -4589,6 +4589,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcleaner-qualification"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "wcleaner-scanner"
 version = "0.2.0"
 dependencies = [

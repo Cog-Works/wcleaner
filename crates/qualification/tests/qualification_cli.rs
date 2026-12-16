@@ -1,0 +1,731 @@
+use std::path::Path;
+use std::process::Output;
+
+use serde_json::{Map, Value, json};
+
+const DIMENSIONS: [&str; 7] = [
+    "standard-user",
+    "multiple-profiles",
+    "low-disk",
+    "offline",
+    "reboot",
+    "cancellation",
+    "failure-injection",
+];
+
+fn write_json(path: &Path, value: &Value) {
+    std::fs::write(
+        path,
+        serde_json::to_vec_pretty(value).expect("serialize test JSON"),
+    )
+    .expect("write test JSON");
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).expect("read test JSON")).expect("parse test JSON")
+}
+
+fn coverage(default_state: &str, overrides: &[(&str, &str)]) -> Value {
+    let mut coverage = Map::new();
+    for dimension in DIMENSIONS {
+        let state = overrides
+            .iter()
+            .find(|(candidate, _)| *candidate == dimension)
+            .map(|(_, state)| *state)
+            .unwrap_or(default_state);
+        coverage.insert(dimension.to_string(), Value::String(state.to_string()));
+    }
+    Value::Object(coverage)
+}
+
+fn matrix(platform_ids: &[&str]) -> Value {
+    let platforms = platform_ids
+        .iter()
+        .map(|platform_id| {
+            let architecture = if platform_id.ends_with("x86") {
+                "x86"
+            } else {
+                "x64"
+            };
+            json!({
+                "id": platform_id,
+                "label": format!("Synthetic {platform_id}"),
+                "family": "client",
+                "legacy": true,
+                "required_for_acceptance": true,
+                "host_architecture": architecture,
+                "product_name_contains": "Windows 7",
+                "min_build_number": 7600,
+                "max_build_number": 7601,
+                "notes": "Synthetic qualification-matrix fixture; not real platform evidence.",
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "schema_version": 1,
+        "matrix_id": "synthetic-qualification-matrix",
+        "matrix_name": "Synthetic qualification matrix",
+        "source": "crates/qualification/tests/qualification_cli.rs",
+        "scenario_dimensions": DIMENSIONS.iter().map(|dimension| json!({
+            "id": dimension,
+            "label": dimension.replace('-', " "),
+        })).collect::<Vec<_>>(),
+        "platforms": platforms,
+        "suites": [
+            {
+                "id": "wc27-standard-uninstall",
+                "title": "Standard uninstall MVP",
+                "wc": "WC-27",
+                "github_issue": 26,
+                "destructive": true,
+                "requires_performance_metrics": true,
+                "rollback_expectation": "required",
+            }
+        ],
+    })
+}
+
+fn passing_record() -> Value {
+    json!({
+        "evidence_id": "synthetic-exact-pass",
+        "suite_id": "wc27-standard-uninstall",
+        "platform_id": "windows-7-x64",
+        "result": "pass",
+        "evidence_class": "resettable-vm",
+        "platform_relationship": "exact",
+        "observed_at_epoch_seconds": 1797379200,
+        "observed_platform": {
+            "product_name": "Synthetic Windows 7 x64",
+            "build_number": 7601,
+            "host_architecture": "x64",
+            "process_architecture": "x64",
+            "wow64": false,
+        },
+        "environment": {
+            "resettable_vm": true,
+            "snapshot_restored": true,
+            "synthetic_data_only": true,
+            "destructive_operations": true,
+            "vm_instance_id": "synthetic-vm-win7-x64-01",
+            "snapshot_id": "synthetic-pristine-snapshot-01",
+        },
+        "source_refs": ["synthetic://resettable-vm-run"],
+        "metrics": [
+            {"name": "duration-ms", "kind": "performance", "value": 1250.5, "unit": "ms"},
+            {"name": "peak-memory-bytes", "kind": "resource", "value": 1048576, "unit": "bytes"}
+        ],
+        "safety": {
+            "protected_fixture_losses": 0,
+            "negative_control_failures": 0,
+            "expected_rollbacks": 1,
+            "completed_rollbacks": 1,
+            "cancellation_false_successes": 0,
+        },
+        "scenario_coverage": coverage("pass", &[]),
+        "scenario_rationales": {},
+        "tested_revision": "0123456789abcdef0123456789abcdef01234567",
+        "notes": "Synthetic end-to-end fixture proving the evaluator contract; not machine qualification evidence.",
+    })
+}
+
+fn evidence_set(records: Vec<Value>) -> Value {
+    json!({
+        "schema_version": 1,
+        "evidence_set_id": "synthetic-evidence",
+        "title": "Synthetic qualification evidence",
+        "generated_epoch_seconds": 1797379200,
+        "records": records,
+    })
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_wcleaner-qualification"))
+        .args(args)
+        .output()
+        .expect("run qualification CLI")
+}
+
+fn utf8(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn write_fixture(temp: &Path, matrix_value: &Value, evidence_value: &Value) -> (String, String) {
+    let matrix = temp.join("matrix.json");
+    let evidence = temp.join("evidence.json");
+    write_json(&matrix, matrix_value);
+    write_json(&evidence, evidence_value);
+    (
+        matrix.to_str().expect("UTF-8 matrix path").to_string(),
+        evidence.to_str().expect("UTF-8 evidence path").to_string(),
+    )
+}
+
+#[test]
+fn evaluate_end_to_end_accepts_a_complete_exact_resettable_vm_cell() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (matrix, evidence) = write_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![passing_record()]),
+    );
+
+    let validate = run_cli(&["validate", "--matrix", &matrix, "--evidence", &evidence]);
+    assert!(
+        validate.status.success(),
+        "validate failed: {}",
+        utf8(&validate.stderr)
+    );
+    assert!(utf8(&validate.stdout).contains("1 evidence record"));
+
+    let output_json = temp.path().join("report.json");
+    let output_markdown = temp.path().join("report.md");
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+        "--output-markdown",
+        output_markdown.to_str().expect("UTF-8 Markdown path"),
+        "--now-epoch-seconds",
+        "1797379201",
+        "--release-revision",
+        "0123456789abcdef0123456789abcdef01234567",
+    ]);
+    assert!(
+        evaluate.status.success(),
+        "evaluate failed: {}",
+        utf8(&evaluate.stderr)
+    );
+
+    let report = read_json(&output_json);
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["summary"]["total_cells"], 1);
+    assert_eq!(report["summary"]["pass_cells"], 1);
+    assert_eq!(report["summary"]["expected_rollbacks"], 1);
+    assert_eq!(report["summary"]["completed_rollbacks"], 1);
+    assert_eq!(report["gates"]["acceptance_ready"], true);
+    assert_eq!(report["cells"][0]["result"], "pass");
+    assert_eq!(report["cells"][0]["gaps"], json!([]));
+
+    let markdown = std::fs::read_to_string(&output_markdown).expect("read Markdown report");
+    assert!(markdown.contains("Acceptance ready: **yes**"));
+    assert!(markdown.contains("duration-ms"));
+    assert!(markdown.contains("1250.5"));
+    assert!(markdown.contains("Standard uninstall MVP"));
+}
+
+#[test]
+fn evaluate_writes_the_complete_report_before_failing_the_acceptance_gate() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut partial = passing_record();
+    partial["evidence_id"] = json!("synthetic-unsafe-partial");
+    partial["result"] = json!("partial");
+    partial["evidence_class"] = json!("persistent-validation-host");
+    partial["platform_relationship"] = json!("surrogate");
+    partial["environment"] = json!({
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": true,
+    });
+    partial["safety"] = json!({
+        "protected_fixture_losses": 1,
+        "negative_control_failures": 0,
+        "expected_rollbacks": 1,
+        "completed_rollbacks": 0,
+        "cancellation_false_successes": 0,
+    });
+    partial["scenario_coverage"] = coverage("not-run", &[]);
+    let (matrix, evidence) = write_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64", "windows-7-x86"]),
+        &evidence_set(vec![partial]),
+    );
+
+    let output_json = temp.path().join("report.json");
+    let output_markdown = temp.path().join("report.md");
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+        "--output-markdown",
+        output_markdown.to_str().expect("UTF-8 Markdown path"),
+        "--now-epoch-seconds",
+        "1797379201",
+    ]);
+    assert!(
+        !evaluate.status.success(),
+        "unsafe incomplete qualification unexpectedly passed the gate"
+    );
+    assert!(
+        utf8(&evaluate.stderr).contains("qualification acceptance gate failed"),
+        "unexpected stderr: {}",
+        utf8(&evaluate.stderr)
+    );
+    assert!(
+        output_json.is_file(),
+        "JSON report must survive gate failure"
+    );
+    assert!(
+        output_markdown.is_file(),
+        "Markdown report must survive gate failure"
+    );
+
+    let report = read_json(&output_json);
+    assert_eq!(report["summary"]["total_cells"], 2);
+    assert_eq!(report["summary"]["partial_cells"], 1);
+    assert_eq!(report["summary"]["missing_cells"], 1);
+    assert_eq!(report["summary"]["protected_fixture_losses"], 1);
+    assert_eq!(report["gates"]["acceptance_ready"], false);
+    assert_eq!(report["gates"]["zero_protected_fixture_loss"], false);
+    assert_eq!(report["gates"]["complete_expected_rollback"], false);
+    let missing = report["cells"]
+        .as_array()
+        .expect("cells array")
+        .iter()
+        .find(|cell| cell["result"] == "missing")
+        .expect("missing cell");
+    assert_eq!(missing["platform_id"], "windows-7-x86");
+    assert_eq!(missing["gaps"], json!(["no evidence record published"]));
+
+    let markdown = std::fs::read_to_string(&output_markdown).expect("read Markdown report");
+    assert!(markdown.contains("partial (surrogate)"));
+    assert!(markdown.contains("windows-7-x86"));
+    assert!(markdown.contains("no evidence record published"));
+}
+
+#[test]
+fn evaluate_rejects_pass_evidence_that_is_not_an_exact_resettable_vm_result() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut record = passing_record();
+    record["platform_relationship"] = json!("surrogate");
+    let (matrix, evidence) = write_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+    );
+    let output_json = temp.path().join("report.json");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ]);
+    assert!(!evaluate.status.success());
+    let stderr = utf8(&evaluate.stderr);
+    assert!(
+        stderr.contains("pass result is inconsistent") && stderr.contains("exactly target"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !output_json.exists(),
+        "invalid evidence must fail before a report is written"
+    );
+}
+
+#[test]
+fn evaluate_rejects_not_applicable_scenarios_without_rationales() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut record = passing_record();
+    record["scenario_coverage"] = coverage("pass", &[("reboot", "not-applicable")]);
+    let (matrix, evidence) = write_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+    );
+    let output_json = temp.path().join("report.json");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ]);
+    assert!(!evaluate.status.success());
+    let stderr = utf8(&evaluate.stderr);
+    assert!(
+        stderr.contains("scenario `reboot` is not-applicable without an explicit rationale"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn evaluate_rejects_pass_evidence_without_tested_revision_provenance() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut record = passing_record();
+    record
+        .as_object_mut()
+        .expect("record object")
+        .remove("tested_revision");
+    let (matrix, evidence) = write_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+    );
+    let output_json = temp.path().join("report.json");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ]);
+    assert!(!evaluate.status.success());
+    let stderr = utf8(&evaluate.stderr);
+    assert!(
+        stderr.contains("pass evidence must identify the tested source revision"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn evaluate_rejects_duplicate_cell_records_across_evidence_sets() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut second_record = passing_record();
+    second_record["evidence_id"] = json!("synthetic-exact-pass-duplicate");
+    let first = temp.path().join("first-evidence.json");
+    let second = temp.path().join("second-evidence.json");
+    write_json(&first, &evidence_set(vec![passing_record()]));
+    write_json(
+        &second,
+        &json!({
+            "schema_version": 1,
+            "evidence_set_id": "synthetic-evidence-second",
+            "title": "Synthetic duplicate qualification evidence",
+            "generated_epoch_seconds": 1797379200,
+            "records": [second_record],
+        }),
+    );
+    let matrix_path = temp.path().join("matrix.json");
+    write_json(&matrix_path, &matrix(&["windows-7-x64"]));
+    let output_json = temp.path().join("report.json");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        matrix_path.to_str().expect("UTF-8 matrix path"),
+        "--evidence",
+        first.to_str().expect("UTF-8 first path"),
+        "--evidence",
+        second.to_str().expect("UTF-8 second path"),
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ]);
+    assert!(!evaluate.status.success());
+    let stderr = utf8(&evaluate.stderr);
+    assert!(
+        stderr.contains("duplicate evidence for suite `wc27-standard-uninstall` on platform `windows-7-x64` across evidence sets"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn evaluate_rejects_destructive_suite_pass_that_only_records_read_only_evidence() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut record = passing_record();
+    record["environment"]["destructive_operations"] = json!(false);
+    let (matrix, evidence) = write_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+    );
+    let output_json = temp.path().join("report.json");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ]);
+    assert!(!evaluate.status.success());
+    let stderr = utf8(&evaluate.stderr);
+    assert!(
+        stderr.contains(
+            "pass evidence for a destructive suite must explicitly record destructive operations"
+        ),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn evaluate_rejects_pass_with_only_compatibility_inventory_metrics() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut record = passing_record();
+    record["metrics"] = json!([
+        {"name": "ordinary-imports", "kind": "compatibility", "value": 455, "unit": "count"}
+    ]);
+    let (matrix, evidence) = write_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+    );
+    let output_json = temp.path().join("report.json");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ]);
+    assert!(!evaluate.status.success());
+    let stderr = utf8(&evaluate.stderr);
+    assert!(
+        stderr.contains("requires at least one published performance, resource, or scale metric"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+fn assert_invalid_observed_platform(mutate: impl FnOnce(&mut Value), expected_error: &str) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut record = passing_record();
+    mutate(&mut record);
+    let (matrix, evidence) = write_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+    );
+    let output_json = temp.path().join("report.json");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ]);
+    assert!(!evaluate.status.success());
+    let stderr = utf8(&evaluate.stderr);
+    assert!(
+        stderr.contains(expected_error),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn evaluate_rejects_exact_pass_from_the_wrong_product_name() {
+    assert_invalid_observed_platform(
+        |record| {
+            record["observed_platform"]["product_name"] = json!("Synthetic Windows 10 Pro");
+        },
+        "does not match platform expectation",
+    );
+}
+
+#[test]
+fn evaluate_rejects_exact_pass_from_the_wrong_os_build() {
+    assert_invalid_observed_platform(
+        |record| {
+            record["observed_platform"]["build_number"] = json!(19045);
+        },
+        "outside the accepted range",
+    );
+}
+
+#[test]
+fn evaluate_rejects_not_applicable_mandatory_irreversible_recovery_scenarios() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut matrix_value = matrix(&["windows-7-x64"]);
+    matrix_value["suites"][0]["mandatory_scenarios"] = json!(["cancellation", "failure-injection"]);
+    let mut record = passing_record();
+    record["scenario_coverage"] = coverage(
+        "pass",
+        &[
+            ("cancellation", "not-applicable"),
+            ("failure-injection", "pass"),
+        ],
+    );
+    record["scenario_rationales"] = json!({
+        "cancellation": "Synthetic rationale that must not override the mandatory scenario."
+    });
+    let (matrix, evidence) = write_fixture(temp.path(), &matrix_value, &evidence_set(vec![record]));
+    let output_json = temp.path().join("report.json");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ]);
+    assert!(!evaluate.status.success());
+    let stderr = utf8(&evaluate.stderr);
+    assert!(
+        stderr.contains("mandatory scenario `cancellation` cannot be not-applicable"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+const REVISION_A: &str = "0123456789abcdef0123456789abcdef01234567";
+const REVISION_B: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+fn evaluate_fixture(
+    temp: &Path,
+    matrix_value: &Value,
+    evidence_value: &Value,
+    extra_args: &[&str],
+) -> (Output, String) {
+    let (matrix, evidence) = write_fixture(temp, matrix_value, evidence_value);
+    let output_json = temp.join("report.json");
+    let mut args = vec![
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ];
+    args.extend_from_slice(extra_args);
+    (
+        run_cli(&args),
+        output_json.to_str().expect("UTF-8 JSON path").to_string(),
+    )
+}
+
+#[test]
+fn evaluate_rejects_mixed_tested_revisions_across_required_platforms() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut x86_record = passing_record();
+    x86_record["evidence_id"] = json!("synthetic-exact-pass-x86");
+    x86_record["platform_id"] = json!("windows-7-x86");
+    x86_record["tested_revision"] = json!(REVISION_B);
+    x86_record["observed_platform"]["product_name"] = json!("Synthetic Windows 7 x86");
+    x86_record["observed_platform"]["host_architecture"] = json!("x86");
+    x86_record["observed_platform"]["process_architecture"] = json!("x86");
+    let (evaluate, output_json) = evaluate_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64", "windows-7-x86"]),
+        &evidence_set(vec![passing_record(), x86_record]),
+        &["--release-revision", REVISION_A],
+    );
+
+    assert!(!evaluate.status.success());
+    let report = read_json(Path::new(&output_json));
+    assert_eq!(report["release_revision"], REVISION_A);
+    assert_eq!(report["gates"]["single_release_revision"], false);
+    assert_eq!(report["gates"]["acceptance_ready"], false);
+    let mismatched = report["cells"]
+        .as_array()
+        .expect("cells array")
+        .iter()
+        .find(|cell| cell["platform_id"] == "windows-7-x86")
+        .expect("x86 cell");
+    assert!(
+        mismatched["gaps"]
+            .as_array()
+            .expect("gaps array")
+            .iter()
+            .any(|gap| gap
+                .as_str()
+                .is_some_and(|text| text.contains("does not match target release revision"))),
+        "unexpected x86 gaps: {}",
+        mismatched["gaps"]
+    );
+}
+
+fn optional_legacy_matrix() -> Value {
+    let mut matrix_value = matrix(&["windows-7-x64", "windows-7-x86"]);
+    matrix_value["platforms"][1]["required_for_acceptance"] = json!(false);
+    matrix_value
+}
+
+#[test]
+fn evaluate_requires_dispositions_for_optional_legacy_cells_retained_in_matrix() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (evaluate, output_json) = evaluate_fixture(
+        temp.path(),
+        &optional_legacy_matrix(),
+        &evidence_set(vec![passing_record()]),
+        &["--release-revision", REVISION_A],
+    );
+
+    assert!(!evaluate.status.success());
+    let report = read_json(Path::new(&output_json));
+    assert_eq!(report["gates"]["all_required_cells_passed"], true);
+    assert_eq!(report["gates"]["explicit_legacy_results"], false);
+    assert_eq!(report["gates"]["acceptance_ready"], false);
+}
+
+#[test]
+fn evaluate_accepts_documented_waiver_for_optional_legacy_cell() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut waiver = passing_record();
+    waiver["evidence_id"] = json!("synthetic-optional-legacy-waiver");
+    waiver["platform_id"] = json!("windows-7-x86");
+    waiver["result"] = json!("waived");
+    waiver["evidence_class"] = json!("documentation");
+    waiver["platform_relationship"] = json!("inferred");
+    waiver["result_rationale"] =
+        json!("Synthetic release-owner waiver proving optional legacy disposition handling.");
+    waiver["environment"] = json!({
+        "resettable_vm": false,
+        "snapshot_restored": false,
+        "synthetic_data_only": true,
+        "destructive_operations": false,
+    });
+    waiver
+        .as_object_mut()
+        .expect("record object")
+        .remove("observed_platform");
+    let matrix_path = temp.path().join("matrix.json");
+    write_json(&matrix_path, &optional_legacy_matrix());
+    let evidence_path = temp.path().join("evidence.json");
+    write_json(
+        &evidence_path,
+        &evidence_set(vec![passing_record(), waiver]),
+    );
+    let output_json = temp.path().join("report.json");
+    let output_markdown = temp.path().join("report.md");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        matrix_path.to_str().expect("UTF-8 matrix path"),
+        "--evidence",
+        evidence_path.to_str().expect("UTF-8 evidence path"),
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+        "--output-markdown",
+        output_markdown.to_str().expect("UTF-8 Markdown path"),
+        "--release-revision",
+        REVISION_A,
+    ]);
+    assert!(
+        evaluate.status.success(),
+        "evaluate failed: {}",
+        utf8(&evaluate.stderr)
+    );
+    let report = read_json(&output_json);
+    assert_eq!(report["gates"]["explicit_legacy_results"], true);
+    assert_eq!(report["gates"]["acceptance_ready"], true);
+    let markdown = std::fs::read_to_string(output_markdown).expect("read Markdown report");
+    assert!(markdown.contains("Synthetic windows-7-x86"));
+    assert!(markdown.contains("waived"));
+}
