@@ -2,7 +2,7 @@
   "schema_version": 1,
   "evidence_set_id": "committed-baseline-2026-12-16",
   "title": "Committed baseline qualification fragments; not a resettable cross-version qualification run",
-  "generated_epoch_seconds": 1797379200,
+  "generated_epoch_seconds": 1797395688,
   "records": [
     {
       "evidence_id": "wc03-server-2008-r2-static-imports",
@@ -11,7 +11,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -42,7 +42,7 @@
         {
           "name": "ordinary-imports",
           "kind": "compatibility",
-          "value": 455,
+          "value": 459,
           "unit": "count"
         },
         {
@@ -60,7 +60,7 @@
         {
           "name": "experimental-zgx-patches",
           "kind": "compatibility",
-          "value": 13,
+          "value": 14,
           "unit": "count"
         }
       ],
@@ -89,7 +89,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -122,7 +122,7 @@
         {
           "name": "ordinary-imports",
           "kind": "compatibility",
-          "value": 453,
+          "value": 457,
           "unit": "count"
         },
         {
@@ -140,61 +140,55 @@
         {
           "name": "experimental-zgx-patches",
           "kind": "compatibility",
-          "value": 13,
+          "value": 14,
           "unit": "count"
         },
         {
-          "name": "experimental-desktop-bytes",
+          "name": "experimental-win7-i686-desktop-bytes",
           "kind": "compatibility",
-          "value": 77357568,
+          "value": 78342656,
           "unit": "bytes"
         },
         {
-          "name": "experimental-wow64-legacy-render-modes-passed",
+          "name": "experimental-wow64-legacy-checked-tree-modes-passed",
           "kind": "compatibility",
-          "value": 3,
+          "value": 2,
           "unit": "count"
         },
         {
-          "name": "experimental-upstream-wow64-desktop-bytes",
-          "kind": "compatibility",
-          "value": 64357376,
-          "unit": "bytes"
-        },
-        {
-          "name": "experimental-upstream-wow64-ten-thousand-row-frames",
+          "name": "experimental-win7-i686-direct-ten-thousand-row-frames",
           "kind": "scale",
-          "value": 149,
+          "value": 107,
           "unit": "count"
         },
         {
-          "name": "experimental-upstream-wow64-ten-thousand-row-fps",
+          "name": "experimental-win7-i686-direct-ten-thousand-row-fps",
           "kind": "performance",
-          "value": 59.6,
+          "value": 42.8,
           "unit": "fps"
         },
         {
-          "name": "experimental-upstream-wow64-max-frame-gap-ms",
+          "name": "experimental-win7-i686-direct-max-frame-gap-ms",
           "kind": "performance",
-          "value": 33.33,
+          "value": 633.33,
           "unit": "ms"
         },
         {
-          "name": "experimental-upstream-wow64-memory-before-mib",
+          "name": "experimental-win7-i686-direct-memory-before-mib",
           "kind": "resource",
-          "value": 109.57,
+          "value": 75.6,
           "unit": "MiB"
         },
         {
-          "name": "experimental-upstream-wow64-memory-after-mib",
+          "name": "experimental-win7-i686-direct-memory-after-mib",
           "kind": "resource",
-          "value": 111.76,
+          "value": 100.6,
           "unit": "MiB"
         },
         {
-          "name": "experimental-upstream-wow64-memory-peak-mib",
+          "name": "experimental-win7-i686-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 116.17,
+          "value": 111.32,
           "unit": "MiB"
         }
       ],
@@ -214,7 +208,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with 13 unintegrated zgx patches plus a temporary windows-rs UiaRect repair passes the conservative known-startup-import checker for Windows 7/8/8.1. Under WOW64 on the current Server 2022 x64 host, explicit raster, Direct3D 11 direct-HWND bitblt with DirectComposition forced missing, and Auto GPU-failure-to-raster each pass checked-tree painted-pixel/UIA evidence. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent. Separately, unmodified upstream zgx c968d019 is still not x86-ready, but the target-conditional text-layout patch plus the existing pointer-width/stream-alignment patches and temporary windows-rs UiaRect repair produced a 64,357,376-byte I386 binary that passed GPU/raster checked-tree and 10k-row harnesses under WOW64. Those memory values are approximate published MiB conversions; the base upstream zgx revision has since been committed, but the x86 text-layout/pointer-width/stream-alignment/windows-rs repair set remains unintegrated and this remains neither integrated nor real 32-bit OS evidence."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, and a temporary windows-rs UiaRect repair passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass, and direct-HWND/D3D11-composition/raster 10k-row harnesses all reach size_of_set=10001. Frame pacing is materially worse than x64, however: direct bitblt repeated at 42.8/42.4 fps with 633.33/666.67 ms maximum gaps, with D3D11 composition and raster showing the same general shape. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, frame-pacing investigation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-server-2012-static-imports",
@@ -223,7 +217,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -254,7 +248,7 @@
         {
           "name": "ordinary-imports",
           "kind": "compatibility",
-          "value": 455,
+          "value": 459,
           "unit": "count"
         },
         {
@@ -272,7 +266,7 @@
         {
           "name": "experimental-zgx-patches",
           "kind": "compatibility",
-          "value": 13,
+          "value": 14,
           "unit": "count"
         }
       ],
@@ -301,7 +295,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -332,7 +326,7 @@
         {
           "name": "ordinary-imports",
           "kind": "compatibility",
-          "value": 455,
+          "value": 459,
           "unit": "count"
         },
         {
@@ -350,85 +344,55 @@
         {
           "name": "experimental-zgx-patches",
           "kind": "compatibility",
-          "value": 13,
+          "value": 14,
           "unit": "count"
         },
         {
-          "name": "experimental-current-host-bitblt-frames",
-          "kind": "scale",
-          "value": 106,
-          "unit": "count"
-        },
-        {
-          "name": "experimental-current-host-bitblt-fps",
-          "kind": "performance",
-          "value": 42.4,
-          "unit": "fps"
-        },
-        {
-          "name": "experimental-current-host-bitblt-max-frame-gap-ms",
-          "kind": "performance",
-          "value": 666.67,
-          "unit": "ms"
-        },
-        {
-          "name": "experimental-current-host-bitblt-memory-before-mib",
-          "kind": "resource",
-          "value": 76.32,
-          "unit": "MiB"
-        },
-        {
-          "name": "experimental-current-host-bitblt-memory-after-mib",
-          "kind": "resource",
-          "value": 109.05,
-          "unit": "MiB"
-        },
-        {
-          "name": "experimental-current-host-bitblt-memory-peak-mib",
-          "kind": "resource",
-          "value": 129.82,
-          "unit": "MiB"
-        },
-        {
-          "name": "experimental-current-host-raster-frames",
-          "kind": "scale",
-          "value": 107,
-          "unit": "count"
-        },
-        {
-          "name": "experimental-current-host-raster-fps",
-          "kind": "performance",
-          "value": 42.8,
-          "unit": "fps"
-        },
-        {
-          "name": "experimental-current-host-raster-max-frame-gap-ms",
-          "kind": "performance",
-          "value": 633.33,
-          "unit": "ms"
-        },
-        {
-          "name": "experimental-current-host-raster-memory-before-mib",
-          "kind": "resource",
-          "value": 92.43,
-          "unit": "MiB"
-        },
-        {
-          "name": "experimental-current-host-raster-memory-after-mib",
-          "kind": "resource",
-          "value": 123.05,
-          "unit": "MiB"
-        },
-        {
-          "name": "experimental-current-host-raster-memory-peak-mib",
-          "kind": "resource",
-          "value": 144.86,
-          "unit": "MiB"
-        },
-        {
-          "name": "experimental-current-host-lifecycle-modes-passed",
+          "name": "experimental-win7-x64-desktop-bytes",
           "kind": "compatibility",
-          "value": 3,
+          "value": 81902592,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-win7-x64-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 109,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-x64-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 43.6,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-x64-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 616.67,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-x64-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 77.14,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 111.46,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 130.9,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-lifecycle-modes-passed",
+          "kind": "compatibility",
+          "value": 1,
           "unit": "count"
         }
       ],
@@ -448,7 +412,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental x64 Win7-target desktop built with nightly build-std, static CRT/delay-loading, and 13 unintegrated zgx patches passes the conservative known-startup-import checker. On the current host, Direct3D 11 direct-HWND bitblt with DirectComposition forced missing and explicit raster both pass painted-pixel checked-tree and 10k-row harnesses, and three experimental modes survive basic occlusion/minimize/restore lifecycle probes. This is not execution on Windows 7; real Platform Update/driver behavior, unupdated-Windows-7 scope, transparent/high-DPI windows, signing, installer behavior, and resettable VM evidence remain absent."
+      "notes": "An experimental x64 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, and temporary d3d11 feature enablement passes the conservative known-startup-import checker. On the current host, default-GPU and Direct3D 11 direct-HWND bitblt checked-tree pass; direct bitblt also passes repeated 10k-row validation and reaches size_of_set=10001, but at only 43.6 fps with 616.67/600 ms maximum frame gaps rather than the normal current-target 60 fps shape. Direct-HWND lifecycle evidence survives full occlusion plus minimize/restore. This is not execution on Windows 7; real Platform Update/driver behavior, unupdated-Windows-7 scope, transparent/high-DPI windows, frame-pacing investigation, signing, installer behavior, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-x86-static-imports",
@@ -457,7 +421,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -490,7 +454,7 @@
         {
           "name": "ordinary-imports",
           "kind": "compatibility",
-          "value": 453,
+          "value": 457,
           "unit": "count"
         },
         {
@@ -508,61 +472,55 @@
         {
           "name": "experimental-zgx-patches",
           "kind": "compatibility",
-          "value": 13,
+          "value": 14,
           "unit": "count"
         },
         {
-          "name": "experimental-desktop-bytes",
+          "name": "experimental-win7-i686-desktop-bytes",
           "kind": "compatibility",
-          "value": 77357568,
+          "value": 78342656,
           "unit": "bytes"
         },
         {
-          "name": "experimental-wow64-legacy-render-modes-passed",
+          "name": "experimental-wow64-legacy-checked-tree-modes-passed",
           "kind": "compatibility",
-          "value": 3,
+          "value": 2,
           "unit": "count"
         },
         {
-          "name": "experimental-upstream-wow64-desktop-bytes",
-          "kind": "compatibility",
-          "value": 64357376,
-          "unit": "bytes"
-        },
-        {
-          "name": "experimental-upstream-wow64-ten-thousand-row-frames",
+          "name": "experimental-win7-i686-direct-ten-thousand-row-frames",
           "kind": "scale",
-          "value": 149,
+          "value": 107,
           "unit": "count"
         },
         {
-          "name": "experimental-upstream-wow64-ten-thousand-row-fps",
+          "name": "experimental-win7-i686-direct-ten-thousand-row-fps",
           "kind": "performance",
-          "value": 59.6,
+          "value": 42.8,
           "unit": "fps"
         },
         {
-          "name": "experimental-upstream-wow64-max-frame-gap-ms",
+          "name": "experimental-win7-i686-direct-max-frame-gap-ms",
           "kind": "performance",
-          "value": 33.33,
+          "value": 633.33,
           "unit": "ms"
         },
         {
-          "name": "experimental-upstream-wow64-memory-before-mib",
+          "name": "experimental-win7-i686-direct-memory-before-mib",
           "kind": "resource",
-          "value": 109.57,
+          "value": 75.6,
           "unit": "MiB"
         },
         {
-          "name": "experimental-upstream-wow64-memory-after-mib",
+          "name": "experimental-win7-i686-direct-memory-after-mib",
           "kind": "resource",
-          "value": 111.76,
+          "value": 100.6,
           "unit": "MiB"
         },
         {
-          "name": "experimental-upstream-wow64-memory-peak-mib",
+          "name": "experimental-win7-i686-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 116.17,
+          "value": 111.32,
           "unit": "MiB"
         }
       ],
@@ -582,7 +540,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "The experimental i686 Win7-target desktop passes the conservative known-startup-import checker for the win8 profile and the current-host WOW64 legacy rendering modes. Real Windows 8 x86 COM interface availability, DXGI/DirectComposition behavior, graphics correctness, runtime APIs, signing, installer behavior, and resettable VM evidence remain unmeasured. Separately, unmodified upstream zgx c968d019 is still not x86-ready, but the target-conditional text-layout patch plus the existing pointer-width/stream-alignment patches and temporary windows-rs UiaRect repair produced a 64,357,376-byte I386 binary that passed GPU/raster checked-tree and 10k-row harnesses under WOW64. Those memory values are approximate published MiB conversions; the base upstream zgx revision has since been committed, but the x86 text-layout/pointer-width/stream-alignment/windows-rs repair set remains unintegrated and this remains neither integrated nor real 32-bit OS evidence."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, and a temporary windows-rs UiaRect repair passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass, and direct-HWND/D3D11-composition/raster 10k-row harnesses all reach size_of_set=10001. Frame pacing is materially worse than x64, however: direct bitblt repeated at 42.8/42.4 fps with 633.33/666.67 ms maximum gaps, with D3D11 composition and raster showing the same general shape. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, frame-pacing investigation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-x64-static-imports",
@@ -591,7 +549,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -622,7 +580,7 @@
         {
           "name": "ordinary-imports",
           "kind": "compatibility",
-          "value": 455,
+          "value": 459,
           "unit": "count"
         },
         {
@@ -640,7 +598,7 @@
         {
           "name": "experimental-zgx-patches",
           "kind": "compatibility",
-          "value": 13,
+          "value": 14,
           "unit": "count"
         }
       ],
@@ -669,7 +627,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -702,7 +660,7 @@
         {
           "name": "ordinary-imports",
           "kind": "compatibility",
-          "value": 453,
+          "value": 457,
           "unit": "count"
         },
         {
@@ -720,61 +678,55 @@
         {
           "name": "experimental-zgx-patches",
           "kind": "compatibility",
-          "value": 13,
+          "value": 14,
           "unit": "count"
         },
         {
-          "name": "experimental-desktop-bytes",
+          "name": "experimental-win7-i686-desktop-bytes",
           "kind": "compatibility",
-          "value": 77357568,
+          "value": 78342656,
           "unit": "bytes"
         },
         {
-          "name": "experimental-wow64-legacy-render-modes-passed",
+          "name": "experimental-wow64-legacy-checked-tree-modes-passed",
           "kind": "compatibility",
-          "value": 3,
+          "value": 2,
           "unit": "count"
         },
         {
-          "name": "experimental-upstream-wow64-desktop-bytes",
-          "kind": "compatibility",
-          "value": 64357376,
-          "unit": "bytes"
-        },
-        {
-          "name": "experimental-upstream-wow64-ten-thousand-row-frames",
+          "name": "experimental-win7-i686-direct-ten-thousand-row-frames",
           "kind": "scale",
-          "value": 149,
+          "value": 107,
           "unit": "count"
         },
         {
-          "name": "experimental-upstream-wow64-ten-thousand-row-fps",
+          "name": "experimental-win7-i686-direct-ten-thousand-row-fps",
           "kind": "performance",
-          "value": 59.6,
+          "value": 42.8,
           "unit": "fps"
         },
         {
-          "name": "experimental-upstream-wow64-max-frame-gap-ms",
+          "name": "experimental-win7-i686-direct-max-frame-gap-ms",
           "kind": "performance",
-          "value": 33.33,
+          "value": 633.33,
           "unit": "ms"
         },
         {
-          "name": "experimental-upstream-wow64-memory-before-mib",
+          "name": "experimental-win7-i686-direct-memory-before-mib",
           "kind": "resource",
-          "value": 109.57,
+          "value": 75.6,
           "unit": "MiB"
         },
         {
-          "name": "experimental-upstream-wow64-memory-after-mib",
+          "name": "experimental-win7-i686-direct-memory-after-mib",
           "kind": "resource",
-          "value": 111.76,
+          "value": 100.6,
           "unit": "MiB"
         },
         {
-          "name": "experimental-upstream-wow64-memory-peak-mib",
+          "name": "experimental-win7-i686-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 116.17,
+          "value": 111.32,
           "unit": "MiB"
         }
       ],
@@ -794,7 +746,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "The experimental i686 Win7-target desktop passes the conservative known-startup-import checker for the win8.1 profile and the current-host WOW64 legacy rendering modes. Real Windows 8.1 x86 runtime, COM, graphics, signing, installer behavior, and resettable VM evidence remain unmeasured even though known ordinary-import blockers are zero in the experiment. Separately, unmodified upstream zgx c968d019 is still not x86-ready, but the target-conditional text-layout patch plus the existing pointer-width/stream-alignment patches and temporary windows-rs UiaRect repair produced a 64,357,376-byte I386 binary that passed GPU/raster checked-tree and 10k-row harnesses under WOW64. Those memory values are approximate published MiB conversions; the base upstream zgx revision has since been committed, but the x86 text-layout/pointer-width/stream-alignment/windows-rs repair set remains unintegrated and this remains neither integrated nor real 32-bit OS evidence."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, and a temporary windows-rs UiaRect repair passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass, and direct-HWND/D3D11-composition/raster 10k-row harnesses all reach size_of_set=10001. Frame pacing is materially worse than x64, however: direct bitblt repeated at 42.8/42.4 fps with 633.33/666.67 ms maximum gaps, with D3D11 composition and raster showing the same general shape. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, frame-pacing investigation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-1-x64-static-imports",
@@ -803,7 +755,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -834,7 +786,7 @@
         {
           "name": "ordinary-imports",
           "kind": "compatibility",
-          "value": 455,
+          "value": 459,
           "unit": "count"
         },
         {
@@ -852,7 +804,7 @@
         {
           "name": "experimental-zgx-patches",
           "kind": "compatibility",
-          "value": 13,
+          "value": 14,
           "unit": "count"
         }
       ],
@@ -881,7 +833,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -912,7 +864,7 @@
         {
           "name": "ordinary-imports",
           "kind": "compatibility",
-          "value": 455,
+          "value": 459,
           "unit": "count"
         },
         {
@@ -930,7 +882,7 @@
         {
           "name": "experimental-zgx-patches",
           "kind": "compatibility",
-          "value": 13,
+          "value": 14,
           "unit": "count"
         }
       ],
@@ -959,7 +911,7 @@
       "result": "partial",
       "evidence_class": "persistent-validation-host",
       "platform_relationship": "exact",
-      "observed_at_epoch_seconds": 1797379200,
+      "observed_at_epoch_seconds": 1797395688,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -982,8 +934,14 @@
         {
           "name": "experimental-upstream-desktop-bytes",
           "kind": "compatibility",
-          "value": 67963904,
+          "value": 68840960,
           "unit": "bytes"
+        },
+        {
+          "name": "experimental-rebased-zgx-patches",
+          "kind": "compatibility",
+          "value": 14,
+          "unit": "count"
         },
         {
           "name": "experimental-upstream-checked-tree-transitions",
@@ -1012,20 +970,62 @@
         {
           "name": "experimental-upstream-memory-before-mib",
           "kind": "resource",
-          "value": 124.56,
+          "value": 130.45,
           "unit": "MiB"
         },
         {
           "name": "experimental-upstream-memory-after-mib",
           "kind": "resource",
-          "value": 127.57,
+          "value": 130.72,
           "unit": "MiB"
         },
         {
           "name": "experimental-upstream-memory-peak-mib",
           "kind": "resource",
-          "value": 140.97,
+          "value": 145.91,
           "unit": "MiB"
+        },
+        {
+          "name": "experimental-direct-bitblt-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 151,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-direct-bitblt-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 60.0,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-direct-bitblt-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 16.67,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-direct-bitblt-memory-before-mib",
+          "kind": "resource",
+          "value": 101.3,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-direct-bitblt-memory-after-mib",
+          "kind": "resource",
+          "value": 106.3,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-direct-bitblt-memory-peak-mib",
+          "kind": "resource",
+          "value": 126.08,
+          "unit": "MiB"
+        },
+        {
+          "name": "transient-startup-geometry-failures",
+          "kind": "compatibility",
+          "value": 1,
+          "unit": "count"
         }
       ],
       "safety": {
@@ -1044,7 +1044,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "A temporary upstream zgx c968d019 experiment produced a clean x64 desktop check/build without WCleaner source changes and passed default-GPU, explicit-raster, and explicit-Auto checked-tree evidence plus the default 10k-row harness on this persistent Server 2022 x64 host. Memory values are approximate published MiB conversions. The measured revision has since become the committed zgx pin, but these measurements were made before that pin change and still require committed-tree regression review. This exact-platform host evidence is not resettable-VM qualification evidence; it does not cover real Windows client hardware, legacy OS cells, x86 upstream readiness, signing, installer behavior, scenario matrices, or product-wide regression review."
+      "notes": "The rebased 14-patch zgx series was measured against committed upstream zgx c968d019 on this persistent Server 2022 x64 host using only temporary dependency mutations. Default-GPU, explicit-raster, explicit-Auto, forced-chain1, experimental D3D11 composition, and direct-HWND bitblt checked-tree paths passed; default-GPU and direct-HWND 10k-row harnesses both passed at 60 fps, and direct-HWND lifecycle evidence survived full occlusion plus minimize/restore. One default-GPU checked-tree invocation hit a transient startup-geometry/UIA failure before two immediate passes, so that remains a regression-watch item. This exact-platform host evidence is not resettable-VM qualification evidence; it does not cover real Windows client hardware, legacy OS cells, integrated dependency behavior, signing, installer behavior, scenario matrices, or product-wide regression review."
     },
     {
       "evidence_id": "wc72-server-2022-rendering-accessibility",

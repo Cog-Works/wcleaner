@@ -1,6 +1,6 @@
 # Cross-version qualification report
 
-Generated at epoch seconds `1797379200` from matrix `wc77-cross-version-qualification` (WC-77 cross-version safety and performance qualification) and evidence set(s): `committed-baseline-2026-12-16`.
+Generated at epoch seconds `1797395688` from matrix `wc77-cross-version-qualification` (WC-77 cross-version safety and performance qualification) and evidence set(s): `committed-baseline-2026-12-16`.
 
 Acceptance ready: **no**.
 
@@ -22,11 +22,11 @@ Acceptance ready: **no**.
 
 | Platform | Family | Legacy | Pass | Partial | Fail | Blocked | Waived | N/A | Missing | Metrics | Protected loss | Rollback |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Windows 7 x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 14 | 0 | 0/0 |
-| Windows 7 x64 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 18 | 0 | 0/0 |
-| Windows 8 Pro x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 14 | 0 | 0/0 |
+| Windows 7 x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 13 | 0 | 0/0 |
+| Windows 7 x64 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 13 | 0 | 0/0 |
+| Windows 8 Pro x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 13 | 0 | 0/0 |
 | Windows 8 Pro x64 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 5 | 0 | 0/0 |
-| Windows 8.1 x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 14 | 0 | 0/0 |
+| Windows 8.1 x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 13 | 0 | 0/0 |
 | Windows 8.1 x64 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 5 | 0 | 0/0 |
 | Windows 10 x86 | client | false | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0/0 |
 | Windows 10 x64 | client | false | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0/0 |
@@ -36,7 +36,7 @@ Acceptance ready: **no**.
 | Windows Server 2012 R2 x64 | server | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 5 | 0 | 0/0 |
 | Windows Server 2016 x64 | server | false | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0/0 |
 | Windows Server 2019 x64 | server | false | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0/0 |
-| Windows Server 2022 x64 | server | false | 0 | 5 | 0 | 0 | 0 | 0 | 14 | 33 | 0 | 0/0 |
+| Windows Server 2022 x64 | server | false | 0 | 5 | 0 | 0 | 0 | 0 | 14 | 41 | 0 | 0/0 |
 | Windows Server 2025 x64 | server | false | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0/0 |
 
 ## Explicit legacy cell results
@@ -72,143 +72,143 @@ Each value is the curated evidence result. A parenthesized relationship such as 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | Legacy Windows and Server build feasibility | ordinary-dlls | compatibility | 27 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 453 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 457 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-dlls | compatibility | 3 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-imports | compatibility | 7 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 13 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-desktop-bytes | compatibility | 77357568 | bytes | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-wow64-legacy-render-modes-passed | compatibility | 3 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-desktop-bytes | compatibility | 64357376 | bytes | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-ten-thousand-row-frames | scale | 149 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-ten-thousand-row-fps | performance | 59.6 | fps | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-max-frame-gap-ms | performance | 33.33 | ms | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-memory-before-mib | resource | 109.57 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-memory-after-mib | resource | 111.76 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-memory-peak-mib | resource | 116.17 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 14 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-desktop-bytes | compatibility | 78342656 | bytes | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-wow64-legacy-checked-tree-modes-passed | compatibility | 2 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-ten-thousand-row-frames | scale | 107 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-ten-thousand-row-fps | performance | 42.8 | fps | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-max-frame-gap-ms | performance | 633.33 | ms | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-before-mib | resource | 75.6 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-after-mib | resource | 100.6 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-peak-mib | resource | 111.32 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
 
 ### Windows 7 x64
 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | Legacy Windows and Server build feasibility | ordinary-dlls | compatibility | 27 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 455 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 459 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-dlls | compatibility | 3 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-imports | compatibility | 7 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 13 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-bitblt-frames | scale | 106 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-bitblt-fps | performance | 42.4 | fps | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-bitblt-max-frame-gap-ms | performance | 666.67 | ms | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-bitblt-memory-before-mib | resource | 76.32 | MiB | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-bitblt-memory-after-mib | resource | 109.05 | MiB | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-bitblt-memory-peak-mib | resource | 129.82 | MiB | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-raster-frames | scale | 107 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-raster-fps | performance | 42.8 | fps | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-raster-max-frame-gap-ms | performance | 633.33 | ms | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-raster-memory-before-mib | resource | 92.43 | MiB | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-raster-memory-after-mib | resource | 123.05 | MiB | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-raster-memory-peak-mib | resource | 144.86 | MiB | static-analysis | static-target | wc03-windows-7-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-current-host-lifecycle-modes-passed | compatibility | 3 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 14 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-x64-desktop-bytes | compatibility | 81902592 | bytes | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-x64-direct-ten-thousand-row-frames | scale | 109 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-x64-direct-ten-thousand-row-fps | performance | 43.6 | fps | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-x64-direct-max-frame-gap-ms | performance | 616.67 | ms | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-x64-direct-memory-before-mib | resource | 77.14 | MiB | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-x64-direct-memory-after-mib | resource | 111.46 | MiB | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-x64-direct-memory-peak-mib | resource | 130.9 | MiB | static-analysis | static-target | wc03-windows-7-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-x64-lifecycle-modes-passed | compatibility | 1 | count | static-analysis | static-target | wc03-windows-7-x64-static-imports |
 
 ### Windows 8 Pro x86
 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | Legacy Windows and Server build feasibility | ordinary-dlls | compatibility | 27 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 453 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 457 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-dlls | compatibility | 3 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-imports | compatibility | 7 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 13 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-desktop-bytes | compatibility | 77357568 | bytes | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-wow64-legacy-render-modes-passed | compatibility | 3 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-desktop-bytes | compatibility | 64357376 | bytes | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-ten-thousand-row-frames | scale | 149 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-ten-thousand-row-fps | performance | 59.6 | fps | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-max-frame-gap-ms | performance | 33.33 | ms | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-memory-before-mib | resource | 109.57 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-memory-after-mib | resource | 111.76 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-memory-peak-mib | resource | 116.17 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 14 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-desktop-bytes | compatibility | 78342656 | bytes | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-wow64-legacy-checked-tree-modes-passed | compatibility | 2 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-ten-thousand-row-frames | scale | 107 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-ten-thousand-row-fps | performance | 42.8 | fps | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-max-frame-gap-ms | performance | 633.33 | ms | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-before-mib | resource | 75.6 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-after-mib | resource | 100.6 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-peak-mib | resource | 111.32 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
 
 ### Windows 8 Pro x64
 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | Legacy Windows and Server build feasibility | ordinary-dlls | compatibility | 27 | count | static-analysis | static-target | wc03-windows-8-x64-static-imports |
-| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 455 | count | static-analysis | static-target | wc03-windows-8-x64-static-imports |
+| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 459 | count | static-analysis | static-target | wc03-windows-8-x64-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-dlls | compatibility | 3 | count | static-analysis | static-target | wc03-windows-8-x64-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-imports | compatibility | 7 | count | static-analysis | static-target | wc03-windows-8-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 13 | count | static-analysis | static-target | wc03-windows-8-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 14 | count | static-analysis | static-target | wc03-windows-8-x64-static-imports |
 
 ### Windows 8.1 x86
 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | Legacy Windows and Server build feasibility | ordinary-dlls | compatibility | 27 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 453 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 457 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-dlls | compatibility | 3 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-imports | compatibility | 7 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 13 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-desktop-bytes | compatibility | 77357568 | bytes | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-wow64-legacy-render-modes-passed | compatibility | 3 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-desktop-bytes | compatibility | 64357376 | bytes | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-ten-thousand-row-frames | scale | 149 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-ten-thousand-row-fps | performance | 59.6 | fps | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-max-frame-gap-ms | performance | 33.33 | ms | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-memory-before-mib | resource | 109.57 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-memory-after-mib | resource | 111.76 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
-| Legacy Windows and Server build feasibility | experimental-upstream-wow64-memory-peak-mib | resource | 116.17 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 14 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-desktop-bytes | compatibility | 78342656 | bytes | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-wow64-legacy-checked-tree-modes-passed | compatibility | 2 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-ten-thousand-row-frames | scale | 107 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-ten-thousand-row-fps | performance | 42.8 | fps | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-max-frame-gap-ms | performance | 633.33 | ms | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-before-mib | resource | 75.6 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-after-mib | resource | 100.6 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-peak-mib | resource | 111.32 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
 
 ### Windows 8.1 x64
 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | Legacy Windows and Server build feasibility | ordinary-dlls | compatibility | 27 | count | static-analysis | static-target | wc03-windows-8-1-x64-static-imports |
-| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 455 | count | static-analysis | static-target | wc03-windows-8-1-x64-static-imports |
+| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 459 | count | static-analysis | static-target | wc03-windows-8-1-x64-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-dlls | compatibility | 3 | count | static-analysis | static-target | wc03-windows-8-1-x64-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-imports | compatibility | 7 | count | static-analysis | static-target | wc03-windows-8-1-x64-static-imports |
-| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 13 | count | static-analysis | static-target | wc03-windows-8-1-x64-static-imports |
+| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 14 | count | static-analysis | static-target | wc03-windows-8-1-x64-static-imports |
 
 ### Windows Server 2008 R2 x64
 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | Legacy Windows and Server build feasibility | ordinary-dlls | compatibility | 27 | count | static-analysis | static-target | wc03-server-2008-r2-static-imports |
-| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 455 | count | static-analysis | static-target | wc03-server-2008-r2-static-imports |
+| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 459 | count | static-analysis | static-target | wc03-server-2008-r2-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-dlls | compatibility | 3 | count | static-analysis | static-target | wc03-server-2008-r2-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-imports | compatibility | 7 | count | static-analysis | static-target | wc03-server-2008-r2-static-imports |
-| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 13 | count | static-analysis | static-target | wc03-server-2008-r2-static-imports |
+| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 14 | count | static-analysis | static-target | wc03-server-2008-r2-static-imports |
 
 ### Windows Server 2012 x64
 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | Legacy Windows and Server build feasibility | ordinary-dlls | compatibility | 27 | count | static-analysis | static-target | wc03-server-2012-static-imports |
-| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 455 | count | static-analysis | static-target | wc03-server-2012-static-imports |
+| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 459 | count | static-analysis | static-target | wc03-server-2012-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-dlls | compatibility | 3 | count | static-analysis | static-target | wc03-server-2012-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-imports | compatibility | 7 | count | static-analysis | static-target | wc03-server-2012-static-imports |
-| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 13 | count | static-analysis | static-target | wc03-server-2012-static-imports |
+| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 14 | count | static-analysis | static-target | wc03-server-2012-static-imports |
 
 ### Windows Server 2012 R2 x64
 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | Legacy Windows and Server build feasibility | ordinary-dlls | compatibility | 27 | count | static-analysis | static-target | wc03-server-2012-r2-static-imports |
-| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 455 | count | static-analysis | static-target | wc03-server-2012-r2-static-imports |
+| Legacy Windows and Server build feasibility | ordinary-imports | compatibility | 459 | count | static-analysis | static-target | wc03-server-2012-r2-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-dlls | compatibility | 3 | count | static-analysis | static-target | wc03-server-2012-r2-static-imports |
 | Legacy Windows and Server build feasibility | delay-load-imports | compatibility | 7 | count | static-analysis | static-target | wc03-server-2012-r2-static-imports |
-| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 13 | count | static-analysis | static-target | wc03-server-2012-r2-static-imports |
+| Legacy Windows and Server build feasibility | experimental-zgx-patches | compatibility | 14 | count | static-analysis | static-target | wc03-server-2012-r2-static-imports |
 
 ### Windows Server 2022 x64
 
 | Suite | Metric | Kind | Value | Unit | Evidence class | Relationship | Evidence |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| Legacy Windows and Server build feasibility | experimental-upstream-desktop-bytes | compatibility | 67963904 | bytes | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-upstream-desktop-bytes | compatibility | 68840960 | bytes | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-rebased-zgx-patches | compatibility | 14 | count | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
 | Legacy Windows and Server build feasibility | experimental-upstream-checked-tree-transitions | scale | 9 | count | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
 | Legacy Windows and Server build feasibility | experimental-upstream-ten-thousand-row-frames | scale | 151 | count | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
 | Legacy Windows and Server build feasibility | experimental-upstream-ten-thousand-row-fps | performance | 60 | fps | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
 | Legacy Windows and Server build feasibility | experimental-upstream-max-frame-gap-ms | performance | 16.67 | ms | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
-| Legacy Windows and Server build feasibility | experimental-upstream-memory-before-mib | resource | 124.56 | MiB | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
-| Legacy Windows and Server build feasibility | experimental-upstream-memory-after-mib | resource | 127.57 | MiB | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
-| Legacy Windows and Server build feasibility | experimental-upstream-memory-peak-mib | resource | 140.97 | MiB | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-upstream-memory-before-mib | resource | 130.45 | MiB | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-upstream-memory-after-mib | resource | 130.72 | MiB | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-upstream-memory-peak-mib | resource | 145.91 | MiB | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-direct-bitblt-ten-thousand-row-frames | scale | 151 | count | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-direct-bitblt-ten-thousand-row-fps | performance | 60 | fps | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-direct-bitblt-max-frame-gap-ms | performance | 16.67 | ms | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-direct-bitblt-memory-before-mib | resource | 101.3 | MiB | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-direct-bitblt-memory-after-mib | resource | 106.3 | MiB | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | experimental-direct-bitblt-memory-peak-mib | resource | 126.08 | MiB | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
+| Legacy Windows and Server build feasibility | transient-startup-geometry-failures | compatibility | 1 | count | persistent-validation-host | exact | wc03-server-2022-upstream-zgx-experiment |
 | Picker actions and Explorer integration | scan-cancellation-surface-files | scale | 26656 | count | persistent-validation-host | exact | wc34-server-2022-picker-actions |
 | Picker actions and Explorer integration | forced-removal-completed-targets | scale | 317 | count | persistent-validation-host | exact | wc34-server-2022-picker-actions |
 | Picker actions and Explorer integration | execution-cancelled-completed-items | scale | 70 | count | persistent-validation-host | exact | wc34-server-2022-picker-actions |
