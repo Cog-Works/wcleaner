@@ -78,15 +78,15 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
 walkdir = "2.5.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
-zgx = { git = "https://github.com/zeronsh/zgx", rev = "a8acdd717cf6ab8dbc9510875bda1fe337113c69" }
-zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "a8acdd717cf6ab8dbc9510875bda1fe337113c69" }
-zgx-components = { git = "https://github.com/zeronsh/zgx", rev = "a8acdd717cf6ab8dbc9510875bda1fe337113c69" }
+zgx = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
+zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
+zgx-components = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/zeronsh/zgx", rev = "a8acdd717cf6ab8dbc9510875bda1fe337113c69" }
-winit = { git = "https://github.com/zeronsh/zgx", rev = "a8acdd717cf6ab8dbc9510875bda1fe337113c69" }
-accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "a8acdd717cf6ab8dbc9510875bda1fe337113c69" }
-accesskit_consumer = { git = "https://github.com/zeronsh/zgx", rev = "a8acdd717cf6ab8dbc9510875bda1fe337113c69" }
+wgpu-hal = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
+winit = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
+accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
+accesskit_consumer = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 
 [profile.dist]
 inherits = "release"
