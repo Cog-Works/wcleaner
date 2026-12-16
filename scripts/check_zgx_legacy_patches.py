@@ -30,6 +30,7 @@ PATCHES = [
     "docs/zgx-legacy-dxgi-chain1-fallback.patch",
     "docs/zgx-legacy-winrt-notify-gate.patch",
     "docs/zgx-legacy-dcomp-dynamic.patch",
+    "docs/zgx-auto-raster-fallback.patch",
 ]
 MANIFEST = "docs/zgx-legacy-patch-hashes.json"
 SCHEMA = 1

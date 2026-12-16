@@ -11,9 +11,11 @@
     "docs/zgx-legacy-dxgi-interfaces.patch",
     "docs/zgx-legacy-dxgi-chain1-fallback.patch",
     "docs/zgx-legacy-winrt-notify-gate.patch",
-    "docs/zgx-legacy-dcomp-dynamic.patch"
+    "docs/zgx-legacy-dcomp-dynamic.patch",
+    "docs/zgx-auto-raster-fallback.patch"
   ],
   "files": {
+    "crates/zgx-desktop/src/application.rs": "90bb2db35c1b0cbf1fdc9e2220bec46d5a32dc0b7d48ddc4eba23c1d44ae5352",
     "crates/zgx-desktop/src/dcomp_compat.rs": "0ce437fb7074387bda4b4448615cb461d261df213df581edce0612fa41a8a1e5",
     "crates/zgx-desktop/src/dpi_compat.rs": "405cd541bb78baa186ad517dbbd9d2a8529570f73fd37a675c73e28dcf93b548",
     "crates/zgx-desktop/src/lib.rs": "a81167b558315a948ef590481ade3f9962cad5d3a8f51c8a5cac82882ecf967e",
@@ -26,7 +28,7 @@
     "crates/zgx-desktop/src/window_place/win32.rs": "3c6c573ddd9143931c9647efd413a25c5986ec127bd870020fcb719f3c05ea91",
     "crates/zgx-gpu/src/d3d11_frame.rs": "f25c984761dc825da19d6f771deceb005c1cad59a961ce0445175d939b46d1a5",
     "crates/zgx-gpu/src/dxgi_present.rs": "607bebb1367f89ef85be485369f6dafb08cdeb1e2b64b4fe9197c348346b49ed",
-    "crates/zgx-gpu/src/lib.rs": "d9c7ad7c3d5bccb7177ca725a31f924d65182b71c9e0fa30a5bf60ff397d676d",
+    "crates/zgx-gpu/src/lib.rs": "c863f7387d48d78ff1a1c12e3412aa749bd8de82cd42ba3f62c2ab6585065f27",
     "vendor/wgpu-hal/src/dx12/pipeline_desc.rs": "b01f272b9f7f2822b13d4ad2372ec1edee910f7b218a8ef409a9cb956ee814a0"
   }
 }

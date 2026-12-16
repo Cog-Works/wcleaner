@@ -1,0 +1,39 @@
+--- a/crates/zgx-desktop/src/application.rs
++++ b/crates/zgx-desktop/src/application.rs
+@@ -4884,10 +4884,17 @@
+         // software after all (a driver that falls back to llvmpipe): its
+         // driver keeps some memory, but each frame costs a fraction.
+         let renderer = match (choice, drawable) {
+             (RendererChoice::Raster, true) => None,
+             (RendererChoice::Auto, true) if zgx_gpu::software_only() => None,
++            (RendererChoice::Auto, true) => match self.make_renderer(window) {
++                Ok(renderer) => Some(renderer),
++                Err(error) => {
++                    eprintln!("zgx: GPU renderer unavailable ({error}); using the raster");
++                    None
++                }
++            },
+             _ => Some(self.make_renderer(window)?),
+         };
+         let renderer = match renderer {
+             Some(renderer)
+                 if choice == RendererChoice::Auto && drawable && {
+--- a/crates/zgx-gpu/src/lib.rs
++++ b/crates/zgx-gpu/src/lib.rs
+@@ -5283,10 +5283,16 @@
+         #[cfg(not(d3d11))]
+         let noop = false;
+         // `ZGX_GPU_NOOP`: the renderer's CPU work with no driver or JIT, for
+         // the instruction gate (fx_bench).
+         let noop = noop || std::env::var_os("ZGX_GPU_NOOP").is_some();
++        // Validation-only adapter absence probe: platform compatibility
++        // experiments use this to prove Auto's raster fallback without
++        // removing the host's real Direct3D/Vulkan drivers.
++        if std::env::var_os("ZGX_GPU_UNAVAILABLE").is_some() {
++            return Err(GpuError("GPU availability forced off".into()));
++        }
+         let attempts: &[wgpu::Backends] = if noop {
+             &[wgpu::Backends::NOOP]
+         } else if cfg!(all(windows, feature = "vulkan")) {
+             &[wgpu::Backends::DX12, wgpu::Backends::VULKAN]
+         } else if cfg!(windows) {

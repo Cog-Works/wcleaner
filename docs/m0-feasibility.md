@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.20`
+Evidence version: `2026-12-16.21`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -552,16 +552,32 @@ was not changed.
   vendor supplies a Windows-7-compatible Vulkan driver; it is not a universal
   Windows 7 rendering solution and does not remove the need for a raster or
   Direct3D 11 non-composition fallback decision.
+- An eleventh experimental zgx patch,
+  `docs/zgx-auto-raster-fallback.patch`, makes `Auto` renderer selection use
+  the software raster when GPU renderer construction itself fails, but only
+  for the cases raster can actually draw (opaque 1x windows). Explicit
+  `gpu` remains fail-closed. The patch also adds a validation-only
+  `ZGX_GPU_UNAVAILABLE` probe. With the x64 Win7-target desktop rebuilt in
+  24.71 seconds, explicit `ZGX_RENDERER=gpu` plus the probe exited with
+  `GPU availability forced off`, while explicit `ZGX_RENDERER=auto` plus the
+  same probe stayed alive and created a visible HWND. Normal `Auto` without
+  the probe also stayed alive. This proves fallback selection, not painted
+  raster pixels: raster presentation remains unpainted/transparent on this
+  VM's display stack. It is architecturally important for Windows 7 because
+  softbuffer's Win32 backend uses legacy GDI raster presentation, but
+  WCleaner currently forces `gpu` when `ZGX_RENDERER` is unset, so product
+  integration remains a separate decision. High-DPI/transparent windows
+  still require a non-raster answer.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
   reads pristine files from the checkout's `HEAD` objects rather than mutable
   working-tree files, copies only files touched by the patches into a
-  temporary directory, applies all ten zgx patches in order, and compares the resulting file
+  temporary directory, applies all eleven zgx patches in order, and compares the resulting file
   set byte-for-byte through SHA-256 entries in
   `docs/zgx-legacy-patch-hashes.json`. `git apply` is run with
   `core.autocrlf=false` so hashes cannot depend on host line-ending policy.
-  Positive validation passed locally (10 patches, 14 hashed paths), and a
+  Positive validation passed locally (11 patches, 15 hashed paths), and a
   deliberately corrupted manifest digest failed with the exact differing
   path. The checker is wired into CI after Cargo has fetched the dependency.
   This is a reproducibility gate only; compile and runtime evidence remain
