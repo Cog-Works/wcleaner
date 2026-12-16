@@ -181,6 +181,10 @@ pub struct MonitoredInstallerCaptureSpec {
     pub exclude_file_root: Vec<String>,
     pub exclude_registry_root: Vec<String>,
     pub exclude_process_name: Vec<String>,
+    #[serde(default)]
+    pub exclude_process_path: Vec<String>,
+    #[serde(default)]
+    pub include_process_path: Vec<String>,
     pub scope_process_pid: Option<u32>,
     pub scope_to_installer: bool,
     pub include_descendants: bool,
@@ -253,6 +257,16 @@ impl MonitoredInstallerCaptureSpec {
                 .exclude_process_name
                 .iter()
                 .all(|value| valid_text(value, 256))
+            && self.exclude_process_path.len() <= 64
+            && self
+                .exclude_process_path
+                .iter()
+                .all(|value| valid_absolute_path(value, 1024))
+            && self.include_process_path.len() <= 64
+            && self
+                .include_process_path
+                .iter()
+                .all(|value| valid_absolute_path(value, 1024))
             && self.post_install_capture_seconds <= 3600
     }
 }
@@ -2441,6 +2455,8 @@ mod tests {
             exclude_file_root: vec![],
             exclude_registry_root: vec![],
             exclude_process_name: vec![],
+            exclude_process_path: vec![],
+            include_process_path: vec![],
             scope_process_pid: None,
             scope_to_installer: true,
             include_descendants: true,

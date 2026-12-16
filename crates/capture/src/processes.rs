@@ -185,6 +185,7 @@ impl ProcessInstanceTable {
         attribution: &CaptureAttribution,
         process_image_paths: &BTreeSet<String>,
         process_image_names: &BTreeSet<String>,
+        volume_map: &BTreeMap<String, String>,
     ) -> bool {
         if process_image_paths.is_empty() && process_image_names.is_empty() {
             return false;
@@ -198,8 +199,10 @@ impl ProcessInstanceTable {
                 return false;
             }
             let instance = &self.instances[current_index];
-            if let Some(image_identity) =
-                instance.image_path.as_deref().map(normalize_path_identity)
+            if let Some(image_identity) = instance
+                .image_path
+                .as_deref()
+                .map(|image| canonical_file_identity_with_volume_map(image, volume_map))
             {
                 if process_image_paths.contains(&image_identity) {
                     return true;
@@ -289,10 +292,33 @@ impl ProcessInstanceTable {
         self.instances[index].started_system_time.as_str() >= ended
     }
 
-    pub(crate) fn is_in_process_scope(
+    pub(crate) fn process_instance_indices_matching_image_paths(
+        &self,
+        process_image_paths: &BTreeSet<String>,
+        volume_map: &BTreeMap<String, String>,
+    ) -> Vec<usize> {
+        if process_image_paths.is_empty() {
+            return Vec::new();
+        }
+        self.instances
+            .iter()
+            .enumerate()
+            .filter_map(|(index, instance)| {
+                let image_identity = instance
+                    .image_path
+                    .as_deref()
+                    .map(|image| canonical_file_identity_with_volume_map(image, volume_map))?;
+                process_image_paths
+                    .contains(&image_identity)
+                    .then_some(index)
+            })
+            .collect()
+    }
+
+    pub(crate) fn is_in_any_process_root(
         &self,
         attribution: &CaptureAttribution,
-        root_instance_index: usize,
+        root_instance_indices: &[usize],
         include_descendants: bool,
     ) -> bool {
         let Some(mut current_index) = self.attributed_instance_index(attribution) else {
@@ -300,7 +326,7 @@ impl ProcessInstanceTable {
         };
         let mut visited = BTreeSet::new();
         loop {
-            if current_index == root_instance_index {
+            if root_instance_indices.contains(&current_index) {
                 return true;
             }
             if !include_descendants || !visited.insert(current_index) {
@@ -312,6 +338,15 @@ impl ProcessInstanceTable {
             };
             current_index = parent_index;
         }
+    }
+
+    pub(crate) fn is_in_process_scope(
+        &self,
+        attribution: &CaptureAttribution,
+        root_instance_index: usize,
+        include_descendants: bool,
+    ) -> bool {
+        self.is_in_any_process_root(attribution, &[root_instance_index], include_descendants)
     }
 
     fn attributed_instance_index(&self, attribution: &CaptureAttribution) -> Option<usize> {

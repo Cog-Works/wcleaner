@@ -351,6 +351,7 @@ preserving all 6 records of a captured log.
 `trace monitor-installer [--log-id <id>] [--display-name <name>]
 [--product-id <id>] [--exclude-file-root <dir>]
 [--exclude-registry-root <hive\path>] [--exclude-process-name <name>]
+[--exclude-process-path <exe>] [--include-process-path <exe>]
 --installer <exe> [args...]` is the product-facing monitored-setup entry
 point. It generates a collision-resistant `monitor-<millis>-<pid>` log id when
 none is supplied, derives the display name from the installer file stem when
@@ -359,9 +360,14 @@ none is supplied, and invokes the same capture implementation as
 descendant inclusion fixed on. This removes the need for an operator or shell
 verb to invent a log id or know install roots in advance. Optional exclusion
 filters remain conversion-time noise controls only; raw capture artifacts can
-still contain those events. The command remains synchronous and console-bound:
-Explorer integration can launch it, but it does not yet provide a zgx progress
-or cancellation surface.
+still contain those events. Each `--exclude-process-path` value matches one
+exact process image path rather than a name prefix, while repeatable
+`--include-process-path` adds exact observed process images, including images
+outside the installer tree, to conversion; descendants of those images follow
+the fixed descendant-inclusion mode, exclusions win, and records admitted
+solely by the inclusion remain review-only evidence. The command remains
+synchronous and console-bound: Explorer integration can launch it, but it does
+not yet provide a zgx progress or cancellation surface.
 
 Kernel ETW capture requires an administrative capture context. In an elevated
 CLI the capture executes in-process. In a non-elevated CLI (or with the hidden
@@ -370,13 +376,14 @@ and artifact root, hashes the installer, and sends one exact
 `RunMonitoredInstallerCapture` typed operation through the existing
 authenticated worker IPC flow. The approved data is the full capture spec:
 installer path, SHA-256, arguments, artifact root, session name, broad/scope
-mode, exclusion filters, process-scope mode, and descendant inclusion. The
-worker revalidates the exact approved spec, canonical path identity, and hash;
-the capture layer then pins the installer open with read-only sharing and pins
-the artifact directory open without delete sharing while capture and handoff
-writes occur. A changed installer, non-canonical/rebound path, reparse-point
-artifact root, preexisting handoff, malformed spec, or mismatched typed target
-fails closed before launch/mutation. The worker writes a durable schema-one
+mode, exclusion filters, exact process include/exclude image paths,
+process-scope mode, and descendant inclusion. The worker revalidates the exact
+approved spec, canonical path identity, and hash; the capture layer then pins
+the installer open with read-only sharing and pins the artifact directory open
+without delete sharing while capture and handoff writes occur. A changed
+installer, non-canonical/rebound path, reparse-point artifact root, preexisting
+handoff, malformed spec, or mismatched typed target fails closed before
+launch/mutation. The worker writes a durable schema-one
 `monitored-capture.json` handoff; the unelevated parent bounds it at 256 MiB,
 checks the schema version, and treats all records as untrusted data before
 normalization and immutable trace-library install. The handoff is integrity-
@@ -421,6 +428,7 @@ MSI/package launch coverage.
 [--artifact-root <dir>] [--post-install-capture-seconds <0..=3600>]
 [--product-id <id>] [--exclude-file-root <dir>]
 [--exclude-registry-root <hive\path>] [--exclude-process-name <name>]
+[--exclude-process-path <exe>] [--include-process-path <exe>]
 [--scope-process-pid <pid> | --scope-to-installer]
 [--scope-include-descendants] --installer <exe> [args...]`
 starts a journaled ETW capture session, launches the installer, waits for it,
@@ -509,6 +517,18 @@ Conversion honesty rules:
   resolution — an unobserved start or reused pid yields zero scoped records
   with explicit reasons in the output rather than attribution guesses, and
   parent-child inference never crosses an observed token privilege boundary.
+  Repeatable `--include-process-path` requires `--scope-to-installer` or
+  `--scope-process-pid` and additively monitors exact process images observed
+  to start during capture, including images outside the installer tree. It is
+  not a wildcard or name-prefix rule. Descendants of included images are
+  admitted only when descendant inclusion is enabled, explicit process
+  exclusions still win, and an unresolved/ambiguous primary process root stays
+  fail-closed. Records admitted solely through this option carry
+  `capture_process_include_option=exact-image-path` provenance and normalize as
+  low-confidence review items because another concurrent instance of the same
+  image cannot be distinguished from the requested process evidence. Process
+  inclusion expands only process attribution; it does not weaken the explicit
+  file/registry target scope or broad-capture portable-identity filtering.
 - Capture completeness propagates: incomplete/cancelled captures mark every
   record with `CaptureIncomplete` and `RequiresReview` through the
   normalization pipeline. This preserves honest coverage semantics while
@@ -518,10 +538,12 @@ Conversion honesty rules:
   output reports `paused_events_excluded` and conversion notes when pause
   boundaries removed buffered system-wide events.
 - Exclusion flags are conversion-time filters only. They omit matching file,
-  registry, process-image, or process-name records from the normalized trace,
-  but raw ETL/XML capture artifacts are system-wide and can still contain the
-  excluded events; artifact retention remains a privacy-sensitive operator
-  decision.
+  registry, exact process-image-path, or process-name records from the
+  normalized trace, but raw ETL/XML capture artifacts are system-wide and can
+  still contain the excluded events; artifact retention remains a
+  privacy-sensitive operator decision. Exact path exclusions and inclusions
+  accept at most 64 absolute paths each, reject wildcards/control characters,
+  and exclusions take precedence over inclusions.
 
 Live evidence (Windows Server 2022 x64, elevated, synthetic Rust installer):
 a real kernel ETW capture (1,867 events) of an installer writing two files,

@@ -8,7 +8,8 @@ use crate::paths::{
 use crate::processes::ProcessInstanceTable;
 use crate::time::{capture_system_time_epoch_nanoseconds, normalized_capture_system_time};
 use crate::types::{
-    CaptureEvent, CaptureOperation, CaptureProcessScopeReport, CaptureRecordConversion,
+    CAPTURE_PROCESS_INCLUDE_METADATA_KEY, CaptureEvent, CaptureOperation,
+    CaptureProcessInclusionReport, CaptureProcessScopeReport, CaptureRecordConversion,
     CaptureRecordConversionOptions, CaptureRecordExclusions, CaptureRecordScope,
     CapturedChangeRecord, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_REGISTRY_PROVIDER,
 };
@@ -49,6 +50,7 @@ pub fn captured_change_records_with_exclusions(
             process_scope: None,
             volume_device_map: None,
             include_post_install_processes: false,
+            process_options: Default::default(),
         },
     )
     .records
@@ -78,12 +80,7 @@ pub fn captured_change_records_with_options(
     let file_roots = exclusions
         .file_roots
         .iter()
-        .map(|root| {
-            normalize_path_identity_with_volume_map(
-                &canonicalize_path_for_identity(root).display().to_string(),
-                &volume_map,
-            )
-        })
+        .map(|root| monitor_path_identity(root, &volume_map))
         .collect::<BTreeSet<_>>();
     let registry_roots = exclusions
         .registry_roots
@@ -93,9 +90,7 @@ pub fn captured_change_records_with_options(
     let process_image_paths = exclusions
         .process_image_paths
         .iter()
-        .map(|path| {
-            normalize_path_identity_with_volume_map(&path.display().to_string(), &volume_map)
-        })
+        .map(|path| monitor_path_identity(path, &volume_map))
         .collect::<BTreeSet<_>>();
     let process_image_names = exclusions
         .process_image_names
@@ -103,6 +98,20 @@ pub fn captured_change_records_with_options(
         .map(|name| name.trim().to_ascii_lowercase())
         .filter(|name| !name.is_empty())
         .collect::<BTreeSet<_>>();
+    let include_image_paths = options
+        .process_options
+        .include_image_paths
+        .iter()
+        .map(|path| monitor_path_identity(path, &volume_map))
+        .collect::<BTreeSet<_>>();
+    let included_process_roots = process_instances
+        .process_instance_indices_matching_image_paths(&include_image_paths, &volume_map);
+    let mut process_inclusions =
+        (!include_image_paths.is_empty()).then(|| CaptureProcessInclusionReport {
+            configured_image_paths: include_image_paths.len(),
+            matched_process_instances: included_process_roots.len(),
+            ..CaptureProcessInclusionReport::default()
+        });
     let records = records
         .into_iter()
         .filter(|record| {
@@ -111,12 +120,25 @@ pub fn captured_change_records_with_options(
                     &record.attribution,
                     &process_image_paths,
                     &process_image_names,
+                    &volume_map,
                 )
         })
         .collect::<Vec<_>>();
     let exclusion_filtered_records = input_records - records.len();
 
     let Some(process_scope) = options.process_scope else {
+        if let Some(report) = &mut process_inclusions {
+            report.matching_records = records
+                .iter()
+                .filter(|record| {
+                    process_instances.is_in_any_process_root(
+                        &record.attribution,
+                        &included_process_roots,
+                        true,
+                    )
+                })
+                .count();
+        }
         return CaptureRecordConversion {
             records,
             input_records,
@@ -125,21 +147,22 @@ pub fn captured_change_records_with_options(
             unresolved_registry_mutation_events,
             unresolved_file_mutation_events,
             process_scope: None,
+            process_inclusions,
         };
     };
     let (resolution, root_instance_index, observed_root_instances) =
         process_instances.root_instance_resolution(process_scope.root_process_id);
     let scoped_file_root_identity = if options.include_post_install_processes {
-        scope.file_root.as_ref().map(|root| {
-            normalize_path_identity_with_volume_map(
-                &canonicalize_path_for_identity(root).display().to_string(),
-                &volume_map,
-            )
-        })
+        scope
+            .file_root
+            .as_ref()
+            .map(|root| monitor_path_identity(root, &volume_map))
     } else {
         None
     };
     let before_process_scope = records.len();
+    let mut inclusion_matching_records = 0usize;
+    let mut inclusion_additional_records = 0usize;
     let records = match root_instance_index {
         Some(root_instance_index) => {
             // First-launch inference for broad captures: an installer often
@@ -174,14 +197,15 @@ pub fn captured_change_records_with_options(
             } else {
                 BTreeSet::new()
             };
-            records
-                .into_iter()
-                .filter(|record| {
-                    process_instances.is_in_process_scope(
-                        &record.attribution,
-                        root_instance_index,
-                        process_scope.include_descendants,
-                    ) || scoped_file_root_identity
+            let mut scoped_records = Vec::new();
+            for mut record in records {
+                let in_installer_process_scope = process_instances.is_in_process_scope(
+                    &record.attribution,
+                    root_instance_index,
+                    process_scope.include_descendants,
+                );
+                let in_post_install_file_scope =
+                    scoped_file_root_identity
                         .as_deref()
                         .is_some_and(|file_root_identity| {
                             process_instances.attributed_image_is_within_root(
@@ -189,20 +213,49 @@ pub fn captured_change_records_with_options(
                                 file_root_identity,
                                 &volume_map,
                             )
-                        })
-                        || (process_instances.attribution_started_after_instance_end(
-                            &record.attribution,
-                            root_instance_index,
-                        ) && process_instances
-                            .attributed_image_identity(&record.attribution, &volume_map)
-                            .is_some_and(|image_identity| {
-                                installer_written_image_identities.contains(&image_identity)
-                            }))
-                })
-                .collect()
+                        });
+                let in_installer_written_post_install =
+                    process_instances.attribution_started_after_instance_end(
+                        &record.attribution,
+                        root_instance_index,
+                    ) && process_instances
+                        .attributed_image_identity(&record.attribution, &volume_map)
+                        .is_some_and(|image_identity| {
+                            installer_written_image_identities.contains(&image_identity)
+                        });
+                let in_configured_process = !included_process_roots.is_empty()
+                    && process_instances.is_in_any_process_root(
+                        &record.attribution,
+                        &included_process_roots,
+                        process_scope.include_descendants,
+                    );
+                let installer_evidence_admission = in_installer_process_scope
+                    || in_post_install_file_scope
+                    || in_installer_written_post_install;
+                if in_configured_process {
+                    inclusion_matching_records += 1;
+                    if !installer_evidence_admission {
+                        inclusion_additional_records += 1;
+                        record.metadata.insert(
+                            CAPTURE_PROCESS_INCLUDE_METADATA_KEY.to_string(),
+                            "exact-image-path".to_string(),
+                        );
+                    }
+                }
+                if installer_evidence_admission || in_configured_process {
+                    scoped_records.push(record);
+                }
+            }
+            scoped_records
         }
         None => Vec::new(),
     };
+    if root_instance_index.is_some()
+        && let Some(report) = &mut process_inclusions
+    {
+        report.matching_records = inclusion_matching_records;
+        report.additional_scoped_records = inclusion_additional_records;
+    }
     CaptureRecordConversion {
         process_scope_excluded_records: before_process_scope - records.len(),
         records,
@@ -216,7 +269,15 @@ pub fn captured_change_records_with_options(
             resolution,
             observed_root_instances,
         }),
+        process_inclusions,
     }
+}
+
+fn monitor_path_identity(path: &std::path::Path, volume_map: &BTreeMap<String, String>) -> String {
+    normalize_path_identity_with_volume_map(
+        &canonicalize_path_for_identity(path).display().to_string(),
+        volume_map,
+    )
 }
 
 fn target_is_excluded(
@@ -745,6 +806,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn short_scope_root_matches_long_capture_path_identity() {
         let short_temp = std::env::temp_dir();

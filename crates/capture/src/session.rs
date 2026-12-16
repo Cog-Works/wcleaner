@@ -218,6 +218,7 @@ impl CaptureSession {
         self.cancel_in_place()
     }
 
+    #[cfg(windows)]
     pub(crate) fn cancel_from_control_request(&mut self) -> Result<(), CaptureError> {
         self.cancel_in_place()
     }
@@ -1165,7 +1166,7 @@ fn run_command(program: &str, args: &[&str]) -> Result<(), CaptureError> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 fn run_command_with_working_set_limit(
     program: &str,
     args: &[&str],

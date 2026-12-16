@@ -1986,6 +1986,9 @@ fn convert_captured_records(
         }
         metadata.insert("provider_task".to_string(), record.provider_task.clone());
         let attributed_to_installer = record.attribution.process_id == Some(installer_pid);
+        let included_only_by_process_option = record
+            .metadata
+            .contains_key(wcleaner_capture::CAPTURE_PROCESS_INCLUDE_METADATA_KEY);
         let before_state = match operation {
             TraceOperation::Create => Some(TraceBeforeState::Absent),
             _ => None,
@@ -1997,7 +2000,9 @@ fn convert_captured_records(
             operation,
             target,
             before_state,
-            ownership_confidence: if attributed_to_installer {
+            ownership_confidence: if included_only_by_process_option {
+                Confidence::Low
+            } else if attributed_to_installer {
                 Confidence::High
             } else {
                 Confidence::Medium
@@ -2287,6 +2292,12 @@ enum TraceCommand {
         /// Process image file names excluded from converted records.
         #[arg(long)]
         exclude_process_name: Vec<String>,
+        /// Exact process image paths excluded from converted records. Exclusions win over inclusions.
+        #[arg(long)]
+        exclude_process_path: Vec<PathBuf>,
+        /// Exact process image paths additionally included in converted records when observed during capture.
+        #[arg(long)]
+        include_process_path: Vec<PathBuf>,
         /// Force the authenticated elevated-worker capture path (test/support use).
         #[arg(long, hide = true)]
         use_elevated_worker: bool,
@@ -2333,6 +2344,12 @@ enum TraceCommand {
         /// Process image file names excluded from converted records.
         #[arg(long)]
         exclude_process_name: Vec<String>,
+        /// Exact process image paths excluded from converted records. Exclusions win over inclusions.
+        #[arg(long)]
+        exclude_process_path: Vec<PathBuf>,
+        /// Exact process image paths additionally included in converted records when observed during capture.
+        #[arg(long)]
+        include_process_path: Vec<PathBuf>,
         /// Restrict converted records to this process id (the installer),
         /// fail-closed when its start was not observed or the pid was reused.
         #[arg(long)]
@@ -9097,6 +9114,8 @@ struct TraceCaptureRunOptions {
     exclude_file_root: Vec<PathBuf>,
     exclude_registry_root: Vec<String>,
     exclude_process_name: Vec<String>,
+    exclude_process_path: Vec<PathBuf>,
+    include_process_path: Vec<PathBuf>,
     scope_process_pid: Option<u32>,
     scope_include_descendants: bool,
     scope_to_installer: bool,
@@ -9338,6 +9357,34 @@ fn cleanup_successful_capture_artifacts(artifact_root: &std::path::Path) -> serd
     })
 }
 
+fn validate_monitor_process_path_options(paths: &[PathBuf], flag: &str) -> anyhow::Result<()> {
+    if paths.len() > 64 {
+        return Err(target_invalid(format!(
+            "{flag} accepts at most 64 exact process image paths"
+        )));
+    }
+    for path in paths {
+        let Some(text) = path.to_str() else {
+            return Err(target_invalid(format!(
+                "{flag} paths must be valid Unicode: {}",
+                path.display()
+            )));
+        };
+        if text.is_empty()
+            || text.len() > 1024
+            || !path.is_absolute()
+            || text.chars().any(|character| {
+                character.is_control() || matches!(character, '"' | '*' | '?' | '<' | '>' | '|')
+            })
+        {
+            return Err(target_invalid(format!(
+                "{flag} requires exact absolute process image paths without wildcards or control characters: {text}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn execute_worker_monitored_capture(
     spec: wcleaner_core::MonitoredInstallerCaptureSpec,
 ) -> anyhow::Result<wcleaner_capture::MonitoredInstallerCaptureBundle> {
@@ -9472,6 +9519,8 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
         exclude_file_root,
         exclude_registry_root,
         exclude_process_name,
+        exclude_process_path,
+        include_process_path,
         scope_process_pid,
         scope_include_descendants,
         scope_to_installer,
@@ -9522,6 +9571,13 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
     if post_install_capture_seconds > 3600 {
         return Err(target_invalid(
             "--post-install-capture-seconds must be at most 3600 seconds",
+        ));
+    }
+    validate_monitor_process_path_options(&exclude_process_path, "--exclude-process-path")?;
+    validate_monitor_process_path_options(&include_process_path, "--include-process-path")?;
+    if !include_process_path.is_empty() && scope_process_pid.is_none() && !scope_to_installer {
+        return Err(target_invalid(
+            "--include-process-path requires --scope-to-installer or --scope-process-pid because additive process monitoring needs a primary process scope",
         ));
     }
 
@@ -9575,8 +9631,11 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
     let exclusions = wcleaner_capture::CaptureRecordExclusions {
         file_roots: exclude_file_root.clone(),
         registry_roots: exclude_registry_root.clone(),
-        process_image_paths: Vec::new(),
+        process_image_paths: exclude_process_path.clone(),
         process_image_names: exclude_process_name.clone(),
+    };
+    let process_options = wcleaner_capture::CaptureRecordProcessOptions {
+        include_image_paths: include_process_path.clone(),
     };
 
     let bundle = if use_worker {
@@ -9595,6 +9654,14 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
                 .collect(),
             exclude_registry_root: exclude_registry_root.clone(),
             exclude_process_name: exclude_process_name.clone(),
+            exclude_process_path: exclude_process_path
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+            include_process_path: include_process_path
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
             scope_process_pid,
             scope_to_installer,
             include_descendants: scope_include_descendants,
@@ -9612,6 +9679,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             scope_root: scope_root.clone(),
             registry_scope: registry_scope.first().cloned(),
             exclusions: exclusions.clone(),
+            process_options: process_options.clone(),
             scope_process_pid,
             scope_to_installer,
             include_descendants: scope_include_descendants,
@@ -9634,6 +9702,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
 
     let conversion = bundle.conversion;
     let scope_report = conversion.process_scope;
+    let process_inclusion_report = conversion.process_inclusions;
     let unresolved_file_mutations = conversion.unresolved_file_mutation_events;
     let unresolved_registry_mutations = conversion.unresolved_registry_mutation_events;
     let records = conversion.records;
@@ -9715,6 +9784,7 @@ fn run_trace_capture(options: TraceCaptureRunOptions) -> anyhow::Result<()> {
             "capture_events": bundle.capture_events,
             "paused_events_excluded": bundle.paused_events_excluded,
             "process_scope": scope_report,
+            "process_inclusions": process_inclusion_report,
             "hashed_file_records": hashed_records,
             "skipped_unscoped_records": skipped_unscoped,
             "conversion_notes": conversion_notes,
@@ -15032,6 +15102,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     exclude_file_root,
                     exclude_registry_root,
                     exclude_process_name,
+                    exclude_process_path,
+                    include_process_path,
                     use_elevated_worker,
                     installer,
                 },
@@ -15065,6 +15137,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 exclude_file_root,
                 exclude_registry_root,
                 exclude_process_name,
+                exclude_process_path,
+                include_process_path,
                 scope_process_pid: None,
                 scope_include_descendants: true,
                 scope_to_installer: true,
@@ -15086,6 +15160,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     exclude_file_root,
                     exclude_registry_root,
                     exclude_process_name,
+                    exclude_process_path,
+                    include_process_path,
                     scope_process_pid,
                     scope_include_descendants,
                     scope_to_installer,
@@ -15105,6 +15181,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 exclude_file_root,
                 exclude_registry_root,
                 exclude_process_name,
+                exclude_process_path,
+                include_process_path,
                 scope_process_pid,
                 scope_include_descendants,
                 scope_to_installer,

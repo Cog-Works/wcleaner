@@ -381,6 +381,13 @@ fn validate_record_metadata(record: &NormalizedTraceRecord) -> Result<(), TraceV
             "capture attribution image path is malformed".into(),
         ));
     }
+    if let Some(value) = record.metadata.get("capture_process_include_option")
+        && value != "exact-image-path"
+    {
+        return Err(TraceValidationError::InvalidNormalizedTrace(
+            "capture process-inclusion provenance is malformed".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -917,6 +924,7 @@ fn retained_metadata_key(key: &str) -> bool {
             | "attribution_process_id"
             | "attribution_process_sequence"
             | "attribution_process_start_time"
+            | "capture_process_include_option"
     )
 }
 
