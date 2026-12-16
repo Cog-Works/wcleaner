@@ -71,17 +71,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sections,
     };
     let prepared = prepare_export(input)?;
-    println!("{}", prepared.review_text);
-    eprintln!(
-        "\nType EXPORT to write exactly these reviewed bytes to {}. Any other input cancels without writing.",
-        cli.output.display()
-    );
-    let mut confirmation = String::new();
-    std::io::stdin().read_line(&mut confirmation)?;
-    if confirmation.trim() != "EXPORT" {
-        return Err("diagnostic export cancelled; nothing was written".into());
-    }
-    write_approved_export(&cli.output, &prepared, &prepared.approval())?;
+    let approval = wcleaner_diagnostics::review_in_terminal(&prepared, &cli.output)?
+        .ok_or("diagnostic export cancelled; nothing was written")?;
+    write_approved_export(&cli.output, &prepared, &approval)?;
     eprintln!(
         "wrote reviewed diagnostic export to {}",
         cli.output.display()

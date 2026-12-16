@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::{
+    io::{self, IsTerminal as _, Write},
+    path::Path,
+};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -80,7 +83,7 @@ pub struct ReviewApproval {
     digest: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedDiagnosticExport {
     pub export: DiagnosticExport,
     pub review_text: String,
@@ -104,6 +107,10 @@ pub enum DiagnosticError {
     InvalidInput(String),
     #[error("diagnostic approval does not match the reviewed export")]
     ApprovalMismatch,
+    #[error("diagnostic export destination already exists; choose a new filename")]
+    DestinationExists,
+    #[error("an interactive terminal is required to confirm this export; nothing was written")]
+    InteractiveReviewRequired,
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
@@ -152,46 +159,52 @@ pub fn write_approved_export(
     if approval.digest != digest_bytes(&prepared.canonical_json) {
         return Err(DiagnosticError::ApprovalMismatch);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if path.file_name().is_none() {
+        return Err(DiagnosticError::InvalidInput(
+            "a new export filename is required".into(),
+        ));
     }
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("diagnostics.json");
-    let temporary = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
-    write_durable_file(&temporary, &prepared.canonical_json)?;
-    let replace_result = replace_temporary_file(&temporary, path);
-    if replace_result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    match path.symlink_metadata() {
+        Ok(_) => return Err(DiagnosticError::DestinationExists),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-    replace_result?;
-    sync_parent_directory(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".wcleaner-diagnostics-")
+        .suffix(".tmp")
+        .rand_bytes(18)
+        .make_in(parent, |path| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+                options.custom_flags(FILE_FLAG_WRITE_THROUGH);
+            }
+            options.open(path)
+        })?;
+    temporary.write_all(&prepared.canonical_json)?;
+    temporary.as_file().sync_all()?;
+    persist_new_export(temporary, path).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => DiagnosticError::DestinationExists,
+        _ => error.into(),
+    })?;
+    sync_parent_directory(parent)?;
     Ok(())
 }
 
-fn write_durable_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
-        options.custom_flags(FILE_FLAG_WRITE_THROUGH);
-    }
-    let mut file = options.open(path)?;
-    use std::io::Write as _;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
-    let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    else {
-        return Ok(());
-    };
+fn sync_parent_directory(parent: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
@@ -209,38 +222,113 @@ fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
+fn persist_new_export(temporary: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let mut temporary = temporary.into_temp_path();
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut units = path.as_os_str().encode_wide().collect::<Vec<_>>();
+        if units.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NUL in export path",
+            ));
+        }
+        units.push(0);
+        Ok(units)
     }
-
-    let source = wide(temporary);
-    let destination = wide(path);
-    // SAFETY: both pointers reference null-terminated UTF-16 buffers that live for the call.
-    // Same-directory replacement uses the documented replace-existing and write-through flags.
-    let moved = unsafe {
+    let source = wide(&temporary)?;
+    let destination = wide(path)?;
+    // SAFETY: both pointers reference null-terminated buffers live for the
+    // call. Without REPLACE_EXISTING, a concurrently created destination survives.
+    if unsafe {
         MoveFileExW(
             source.as_ptr(),
             destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_WRITE_THROUGH,
         )
-    };
-    if moved == 0 {
-        Err(std::io::Error::last_os_error())
+    } == 0
+    {
+        Err(io::Error::last_os_error())
     } else {
+        temporary.disable_cleanup(true);
         Ok(())
     }
 }
 
 #[cfg(not(windows))]
-fn replace_temporary_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
-    std::fs::rename(temporary, path)
+fn persist_new_export(temporary: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    temporary
+        .persist_noclobber(path)
+        .map(drop)
+        .map_err(|e| e.error)
+}
+
+/// Use an identical bounded read-only history snapshot in both product surfaces.
+pub fn support_sections(
+    default_history: &Path,
+    requested_history: Option<&Path>,
+) -> Result<Vec<DiagnosticSection>, DiagnosticError> {
+    let history = requested_history.unwrap_or(default_history);
+    let mut notice = DiagnosticSection {
+        section_id: "export-notice".into(),
+        title: "Export notice".into(),
+        entries: vec![DiagnosticEntry::Text {
+            label: "boundary".into(),
+            value: "local review export only; no automatic upload or telemetry".into(),
+        }],
+    };
+    if requested_history.is_none() && !history.try_exists()? {
+        notice.entries.push(DiagnosticEntry::Text {
+            label: "history-unavailable".into(),
+            value: "No default history database found; this preview contains no operations.".into(),
+        });
+        return Ok(vec![notice]);
+    }
+    Ok(vec![
+        notice,
+        operation_history_section_from_store(history, 100)?,
+    ])
+}
+
+/// Confirm only after showing the exact snapshot that will be written.
+pub fn review_in_terminal(
+    prepared: &PreparedDiagnosticExport,
+    output: &Path,
+) -> Result<Option<ReviewApproval>, DiagnosticError> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    if !stdin.is_terminal() || !stdout.is_terminal() || !stderr.is_terminal() {
+        return Err(DiagnosticError::InteractiveReviewRequired);
+    }
+    Ok(review_with_io(
+        prepared,
+        output,
+        stdout.lock(),
+        stderr.lock(),
+        stdin.lock(),
+    )?)
+}
+
+fn review_with_io(
+    prepared: &PreparedDiagnosticExport,
+    output: &Path,
+    mut preview: impl Write,
+    mut prompt: impl Write,
+    mut input: impl io::BufRead,
+) -> io::Result<Option<ReviewApproval>> {
+    writeln!(preview, "{}", prepared.review_text)?;
+    preview.flush()?;
+    writeln!(
+        prompt,
+        "Type EXPORT to write exactly this preview to {}. Anything else cancels without writing.",
+        output.display()
+    )?;
+    prompt.flush()?;
+    let mut response = String::new();
+    io::BufRead::read_line(&mut io::Read::take(&mut input, 16), &mut response)?;
+    Ok(matches!(response.as_str(), "EXPORT\n" | "EXPORT\r\n").then(|| prepared.approval()))
 }
 
 pub fn operation_history_section_from_store(
@@ -767,9 +855,130 @@ mod tests {
         write_approved_export(&path, &prepared, &prepared.approval()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), prepared.canonical_json());
 
-        std::fs::write(&path, b"previous export").unwrap();
-        write_approved_export(&path, &prepared, &prepared.approval()).unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), prepared.canonical_json());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cannot_overwrite_existing_history_or_export() {
+        let directory = tempdir().unwrap();
+        let history = directory.path().join("history.db");
+        drop(Store::open(&history).unwrap());
+        let export = directory.path().join("prior.json");
+        std::fs::write(&export, b"prior bytes").unwrap();
+        let prepared = prepare_export(input()).unwrap();
+        for path in [&history, &export] {
+            let original = std::fs::read(path).unwrap();
+            assert!(matches!(
+                write_approved_export(path, &prepared, &prepared.approval()),
+                Err(DiagnosticError::DestinationExists)
+            ));
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn racing_publications_leave_one_exact_export_and_no_temporary() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("diagnostics.json");
+        let first = prepare_export(input()).unwrap();
+        let mut next = input();
+        next.export_id = "second".into();
+        let next = prepare_export(next).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (one, two) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                barrier.wait();
+                write_approved_export(&path, &first, &first.approval())
+            });
+            let two = scope.spawn(|| {
+                barrier.wait();
+                write_approved_export(&path, &next, &next.approval())
+            });
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        let reviewed = match (one, two) {
+            (Ok(()), Err(DiagnosticError::DestinationExists)) => first,
+            (Err(DiagnosticError::DestinationExists), Ok(())) => next,
+            outcomes => panic!("exactly one should publish: {outcomes:?}"),
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), reviewed.canonical_json());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn supports_failed_operation_from_default_history_without_creating_a_missing_db() {
+        let directory = tempdir().unwrap();
+        let history = directory.path().join("history.db");
+        assert!(
+            serde_json::to_string(&support_sections(&history, None).unwrap())
+                .unwrap()
+                .contains("history-unavailable")
+        );
+        assert!(support_sections(&history, Some(&history)).is_err());
+        assert!(!history.exists());
+        let plan = storage_plan("test-operation");
+        {
+            let mut store = Store::open(&history).unwrap();
+            store
+                .record_operation(&plan, OperationState::Failed, 20)
+                .unwrap();
+            store.record_item_checkpoint("test-operation", &plan.targets[0],
+                wcleaner_storage::OperationItemState::Failed,
+                &serde_json::json!({"error":"Access denied in C:\\Users\\alice\\fixture.dat","token":"private-token"}), 21).unwrap();
+        }
+        let original = std::fs::read(&history).unwrap();
+        let mut fixture = input();
+        fixture.sections = support_sections(&history, None).unwrap();
+        let reviewed = prepare_export(fixture).unwrap();
+        for good in [
+            "test-operation",
+            "Access denied",
+            "operation-item-failed",
+            "<local-path>",
+        ] {
+            assert!(reviewed.review_text.contains(good), "{good}");
+        }
+        for secret in ["private-token", "fixture.dat", "secret.dll", "alice"] {
+            assert!(!reviewed.review_text.contains(secret), "{secret}");
+        }
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+    }
+
+    #[test]
+    fn terminal_review_rejects_eof_decline_and_unterminated_approval() {
+        let snapshot = prepare_export(input()).unwrap();
+        for no in ["", "NO\n", "EXPORT", "EXPORT EXTRA\n"] {
+            let mut preview = Vec::new();
+            assert!(
+                review_with_io(
+                    &snapshot,
+                    Path::new("unused.json"),
+                    &mut preview,
+                    Vec::new(),
+                    no.as_bytes()
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                preview
+                    .strip_suffix(b"\n")
+                    .unwrap()
+                    .ends_with(snapshot.canonical_json())
+            );
+        }
+        assert_eq!(
+            review_with_io(
+                &snapshot,
+                Path::new("unused.json"),
+                Vec::new(),
+                Vec::new(),
+                &b"EXPORT\r\n"[..]
+            )
+            .unwrap(),
+            Some(snapshot.approval()),
+        );
     }
 
     fn storage_plan(id: &str) -> OperationPlan {

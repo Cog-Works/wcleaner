@@ -2,6 +2,10 @@
 
 Use selective restore when a cleanup removed files that should be returned, but you do not want to restore unrelated entries from the same backup.
 
+## In Backup Manager
+
+Search by exact backup ID, original path or operation ID. Check the original path, operation ID and **verified** state on the same row. **Restore item → Confirm item restore** selects the whole backup on that row. Do not choose **Restore operation** for one item; it processes the rest of the operation. If the backup has several files and you need one, use the CLI preview below. Check the restored bytes and make sure an unrelated item wasn't restored.
+
 ## Before restoring
 
 1. Open a local shell in the repository or installed CLI environment.
@@ -40,13 +44,22 @@ Rollback is restart-safe and journals per-backup recovery evidence. It restores 
 
 ## Restore a selected file path directly
 
-Use the lower-level file restore command when you intentionally want paths from one verified file backup rather than the operation remainder:
+Pick the exact `relative_path` from the verified backup manifest, not the absolute path. Use a file, not a directory. A single-file backup may name its vault entry `content`; copy that label only if it is in the verified manifest. Add the same `--vault` used when the backup was made if you used a custom vault.
 
 ```powershell
-wcleaner-cli backup restore-file --backup-id <BACKUP_ID> --select <VAULT_RELATIVE_PATH>
+$id = 'BACKUP_ID'
+$entry = 'VAULT_RELATIVE_PATH'
+wcleaner-cli backup verify-file --backup-id $id
+wcleaner-cli backup restore-file --backup-id $id --select $entry --preview
 ```
 
-Repeat with additional `--select` values or additional commands only after checking the first result. Existing files are not replaced. If a restore reports a conflict, stop and choose a narrower path or manually preserve the current file before retrying.
+Check `read_only: true`, `selected_file_count: 1`, the destination and byte count, `root_conflict: false`, and an empty `conflicts` list. Stop if any check fails. To restore, repeat the same command without `--preview`:
+
+```powershell
+wcleaner-cli backup restore-file --backup-id $id --select $entry
+```
+
+Do not omit `--select` unless you deliberately want the whole backup. If a current file conflicts, keep it and inspect the failure rather than retrying more broadly.
 
 ## Registry rollback caution
 
@@ -67,7 +80,7 @@ Do not treat registry rollback as a reversal of the vendor uninstaller. Vendor u
 ## If something fails
 
 - Stop rather than retrying broadly.
-- Check operation history and the exact failure message.
+- Check the exact error with **Operation history → Help** or `wcleaner-cli topics operation-history --full`.
 - Do not delete corrupt backups; they are evidence and are retained rather than silently discarded.
 - Do not run repeated restores after changing the target manually unless you understand which state should win.
 

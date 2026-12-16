@@ -64,6 +64,46 @@ A `pass` result is rejected by the validator unless all of the following are tru
 
 Rollback means restoring WCleaner-owned recoverable leftovers or configuration changes. It never implies that a vendor uninstaller, Store package removal, secure erasure, or free-space wipe can be reversed.
 
+## Standard uninstall differential (WC-27, #26)
+
+A generic timing and a positive rollback count do **not** qualify standard uninstall.
+For a pass, restore the same pristine disposable VM snapshot before each independent
+run of **installed** Revo Uninstaller Pro 5.5.6 and the candidate revision. Use the
+same synthetic workload and account scope. Measure Safe, Moderate and Advanced
+separately, with a normal run and at least one independently reset cancellation
+trial per side and level. Never run the comparison on a developer machine.
+
+The `wc27-standard-uninstall` record requires a `standard_uninstall` object for a
+pass. The [synthetic CLI fixture](../crates/qualification/tests/qualification_cli.rs)
+shows the wire format; it is **not** measured evidence. Set:
+
+- `installed_reference_version` to `5.5.6`. Define nonempty, disjoint
+  `recoverable_ids` and `protected_ids` from the pristine fixture manifest. Use
+  unique lowercase kebab-case aliases, never real paths or registry keys.
+- `safe`, `moderate`, `advanced` each contain `reference` and `candidate`. Each
+  side identifies its `snapshot_id` matching the record and a distinct `source_ref`
+  listed in the record's `source_refs`. Cite the corresponding normal and cancelled
+  run evidence as one bundle per side, retaining the reference edition, build
+  identifiers, VM restore logs, fixture digests and status observations for review.
+- For each side supply positive `elapsed_ms` for the normal scan, `detected_ids`
+  from scan results, `selected_ids`
+  from the reviewed selection, `removed_ids` observed after cleanup and
+  `restored_ids` verified against the pristine values/content after recovery.
+  Record cancellation trials in `cancelled_runs` and count any reported successes
+  among them in `cancellation_false_successes`.
+
+Markdown reports misses (recoverable IDs not detected), unintended selections
+(selected IDs outside that set), time, protected losses, exact restoration and
+false-success counts side by side. JSON preserves the raw comparison. The
+reference is not the safety oracle: WCleaner must remove and restore exactly the
+selected recoverable IDs, at least one per level, preserve all protected items
+and never report a cancelled run as success. Count each verified item restoration
+per level in the cell's rollback totals, including additional recovery exercises.
+Document incomplete trials as non-passing records; omit the comparison if not all
+six bundles are available. The evaluator checks consistency, not whether the VM
+was actually restored or that any cited artifact exists. Review the originals
+before accepting evidence. This does not establish full product parity.
+
 ## Running the evaluator
 
 Validate inputs without writing a report:

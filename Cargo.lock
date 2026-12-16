@@ -4547,8 +4547,12 @@ dependencies = [
 name = "wcleaner-exporters"
 version = "0.2.0"
 dependencies = [
+ "roxmltree",
  "serde",
+ "tempfile",
  "wcleaner-core",
+ "wcleaner-trace-library",
+ "wcleaner-tracing",
 ]
 
 [[package]]

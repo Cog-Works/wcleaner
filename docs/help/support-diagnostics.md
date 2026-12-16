@@ -28,22 +28,20 @@ The Settings module includes a Support diagnostics section. Preparing an export 
 
 ## Product CLI review workflow
 
-The product CLI can prepare a reviewed local export:
+The preview-only command cannot create a file:
 
 ```powershell
 wcleaner-cli diagnostics export --output diagnostics.json
 ```
 
-Without `--confirm-reviewed`, the command prints the complete redacted export and does not write the output file. Read the entire preview first. If it is acceptable, repeat the command with explicit approval:
+To save a new file, run this directly in a normal terminal:
 
 ```powershell
 wcleaner-cli diagnostics export --output diagnostics.json --confirm-reviewed
 ```
 
-The optional `--database <HISTORY_DATABASE>` selects the same operation-history database used by the original command. It is opened through the read-only storage interface and is never created, migrated, written, or checkpointed by diagnostics.
+Inspect the **fresh** preview and destination, then type `EXPORT` and press Enter. Any other answer or EOF cancels. Piped or redirected streams cannot approve a write. An existing destination, including the history database, is refused. Use a new filename in a private local folder, not a backup, network share or synced directory.
 
-A crate-local `wcleaner-diagnostics-export` validation utility also exists for library testing. It demonstrates typed `EXPORT` confirmation, but it is not the product command users should rely on.
+Use `--database` to select the existing journal used for the original operation. The default is the same journal as desktop Operation history. A fresh profile with no default history shows a notice; a bad existing journal or missing explicit journal stops preparation. Diagnostics never creates or repairs the journal.
 
-## Current availability
-
-Reviewed diagnostic export is integrated in the product CLI. Desktop contextual/help integration and independent end-to-end usability validation remain incomplete. Redaction is conservative rather than a formal guarantee, so the complete preview must still be reviewed before sharing.
+To find a cause in the desktop, search the preview for the operation ID, read its `operation-item-failed` entry, then choose **Discard**. The same details appear in the CLI preview. The cause is bounded and may be absent if the application did not record it. Do not share original command output or raw history without reviewing it privately.

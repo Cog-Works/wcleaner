@@ -8,10 +8,12 @@
 param(
     [string]$Exe = 'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe',
     [int]$Rows = 10000,
-    [string]$CapturePath = (Join-Path $env:TEMP 'wcleaner-wc02-10k-render.png')
+    [string]$CapturePath = (Join-Path $env:TEMP 'wcleaner-wc02-10k-render.png'),
+    [ValidateRange(96,192)][int]$ExpectedDpi = 0
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'wc02_window_dpi.ps1')
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient
 
@@ -58,6 +60,7 @@ function Capture-Window {
         throw 'window client center is occluded by another topmost window; capture would not be evidence'
     }
 
+    $dpiSample = Get-Wc02WindowDpi $Hwnd
     $bitmap = New-Object System.Drawing.Bitmap($width, $height)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     $graphics.CopyFromScreen([int]$rect.Left, [int]$rect.Top, 0, 0, $bitmap.Size)
@@ -100,6 +103,7 @@ function Capture-Window {
     $bitmap.Dispose()
 
     return @{
+        DpiSample = $dpiSample
         Width = $width
         Height = $height
         ContentPct = $contentPct
@@ -203,6 +207,7 @@ try {
             continue
         }
         if ($metrics.InkPct -ge 0.20 -and $metrics.ContentPct -gt 20.0 -and $metrics.NavPct -gt 2.0) {
+            Confirm-Wc02WindowDpi $metrics.DpiSample $ExpectedDpi | Out-Null
             $visibleRows = $true
             # Persistence probe: rows must still be visible after a settle
             # delay, not just in one transient frame.
@@ -293,12 +298,9 @@ try {
     }
 
     Write-Output "capture: $CapturePath"
-    $desktopGraphics = [System.Drawing.Graphics]::FromHwnd([System.IntPtr]::Zero)
-    $dpiX = $desktopGraphics.DpiX
-    $desktopGraphics.Dispose()
-    Write-Output ("window: {0}x{1}; system dpi {2} ({3}%); palette content-bg {4}% nav-bg {5}%; lower-content dark ink {6}%" -f
-        $bestMetrics.Width, $bestMetrics.Height,
-        $dpiX.ToString('0'), ($dpiX / 0.96).ToString('0'),
+    $dpiLabel = Confirm-Wc02WindowDpi $bestMetrics.DpiSample $ExpectedDpi
+    Write-Output ("window: {0}x{1}; {2}; palette content-bg {3}% nav-bg {4}%; lower-content dark ink {5}%" -f
+        $bestMetrics.Width, $bestMetrics.Height, $dpiLabel,
         $bestMetrics.ContentPct.ToString('0.00'), $bestMetrics.NavPct.ToString('0.00'),
         $bestMetrics.InkPct.ToString('0.000'))
     if ($frameMatch.Success) {

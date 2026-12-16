@@ -114,7 +114,7 @@
       ],
       "destructive": false,
       "requires_elevation": true,
-      "cli_command": null
+      "cli_command": "wcleaner-cli backup restore-file --backup-id <BACKUP_ID> --select <VAULT_RELATIVE_PATH> --preview"
     },
     {
       "topic_id": "backup-verification",
@@ -211,7 +211,7 @@
       ],
       "destructive": false,
       "requires_elevation": false,
-      "cli_command": "wcleaner-cli history export --database <DATABASE> --output history.json"
+      "cli_command": "wcleaner-cli history details --operation-id <OPERATION_ID>"
     },
     {
       "topic_id": "traced-programs",

@@ -13,6 +13,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 wcleaner-capture.workspace = true
 wcleaner-scanner.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
