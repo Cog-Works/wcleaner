@@ -1,6 +1,6 @@
 # Cross-version qualification report
 
-Generated at epoch seconds `1797400359` from matrix `wc77-cross-version-qualification` (WC-77 cross-version safety and performance qualification) and evidence set(s): `committed-baseline-2026-12-16`.
+Generated at epoch seconds `1797401562` from matrix `wc77-cross-version-qualification` (WC-77 cross-version safety and performance qualification) and evidence set(s): `committed-baseline-2026-12-16`.
 
 Acceptance ready: **no**.
 
@@ -23,11 +23,11 @@ Acceptance ready: **no**.
 
 | Platform | Family | Legacy | Pass | Partial | Fail | Blocked | Waived | N/A | Missing | Metrics | Protected loss | Rollback |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Windows 7 x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 13 | 0 | 0/0 |
+| Windows 7 x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 20 | 0 | 0/0 |
 | Windows 7 x64 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 20 | 0 | 0/0 |
-| Windows 8 Pro x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 13 | 0 | 0/0 |
+| Windows 8 Pro x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 20 | 0 | 0/0 |
 | Windows 8 Pro x64 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 5 | 0 | 0/0 |
-| Windows 8.1 x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 13 | 0 | 0/0 |
+| Windows 8.1 x86 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 20 | 0 | 0/0 |
 | Windows 8.1 x64 | client | true | 0 | 1 | 0 | 0 | 0 | 0 | 18 | 5 | 0 | 0/0 |
 | Windows 10 x86 | client | false | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0/0 |
 | Windows 10 x64 | client | false | 0 | 0 | 0 | 0 | 0 | 0 | 19 | 0 | 0 | 0/0 |
@@ -85,6 +85,13 @@ Each value is the curated evidence result. A parenthesized relationship such as 
 | Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-before-mib | resource | 71.72 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
 | Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-after-mib | resource | 76.86 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
 | Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-peak-mib | resource | 87.96 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-desktop-bytes | compatibility | 32223744 | bytes | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-ten-thousand-row-frames | scale | 149 | count | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-ten-thousand-row-fps | performance | 59.2 | fps | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-max-frame-gap-ms | performance | 33.33 | ms | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-memory-before-mib | resource | 69.86 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-memory-after-mib | resource | 75.42 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-memory-peak-mib | resource | 85.98 | MiB | static-analysis | static-target | wc03-windows-7-x86-static-imports |
 
 ### Windows 7 x64
 
@@ -128,6 +135,13 @@ Each value is the curated evidence result. A parenthesized relationship such as 
 | Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-before-mib | resource | 71.72 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
 | Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-after-mib | resource | 76.86 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
 | Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-peak-mib | resource | 87.96 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-desktop-bytes | compatibility | 32223744 | bytes | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-ten-thousand-row-frames | scale | 149 | count | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-ten-thousand-row-fps | performance | 59.2 | fps | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-max-frame-gap-ms | performance | 33.33 | ms | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-memory-before-mib | resource | 69.86 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-memory-after-mib | resource | 75.42 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-memory-peak-mib | resource | 85.98 | MiB | static-analysis | static-target | wc03-windows-8-x86-static-imports |
 
 ### Windows 8 Pro x64
 
@@ -156,6 +170,13 @@ Each value is the curated evidence result. A parenthesized relationship such as 
 | Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-before-mib | resource | 71.72 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
 | Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-after-mib | resource | 76.86 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
 | Legacy Windows and Server build feasibility | experimental-win7-i686-direct-memory-peak-mib | resource | 87.96 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-desktop-bytes | compatibility | 32223744 | bytes | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-ten-thousand-row-frames | scale | 149 | count | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-ten-thousand-row-fps | performance | 59.2 | fps | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-max-frame-gap-ms | performance | 33.33 | ms | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-memory-before-mib | resource | 69.86 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-memory-after-mib | resource | 75.42 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
+| Legacy Windows and Server build feasibility | experimental-win7-i686-release-direct-memory-peak-mib | resource | 85.98 | MiB | static-analysis | static-target | wc03-windows-8-1-x86-static-imports |
 
 ### Windows 8.1 x64
 

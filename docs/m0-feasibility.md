@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.40`
+Evidence version: `2026-12-16.41`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `c968d019a086c375b345ebcec71b0d2d85b5cc93` (0.3.0)
@@ -388,6 +388,22 @@ This supersedes the manual minimized-Chrome release smoke probe as the
 stronger harness-level current-host release-shaped evidence. It remains
 experimental and unintegrated, with real legacy OS/driver validation still
 absent.
+
+Follow-up evidence `2026-12-16.41`: the same corrected-harness baseline was
+repeated for the release-shaped i686 Win7-target direct-HWND prototype under
+WOW64. The binary was 32,223,744 bytes, machine `0x14c`, SHA-256
+`cbcc61baa9488f79f7e36cd561619bcff663b3c2d2dac8e3be1a3027d0d14270`.
+The committed occlusion-proof 10k-row harness passed twice without manual
+window control: first 150 frames at 60.0 fps with a 16.67 ms maximum frame
+gap, then 149 frames at 59.2 fps with a 33.33 ms maximum frame gap. Both runs
+reached `size_of_set=10001`; first/second memory was approximately
+70.15/75.55/86.54 MiB and 69.86/75.42/85.98 MiB before/after/peak. The
+persistence captures were 1120x720 with about 65.90/66.03% content
+background, 9.20% navigation background, and 0.458/0.671% lower-content dark
+ink; visual inspection shows populated fixture rows. This removes the
+remaining release-shape uncertainty in the i686 direct-HWND comparison on
+this host, but remains experimental/unintegrated WOW64 evidence rather than
+real 32-bit legacy-OS validation.
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.

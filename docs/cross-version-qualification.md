@@ -95,7 +95,7 @@ cargo run -p wcleaner-qualification --bin wcleaner-qualification -- evaluate `
   --evidence validation/qualification/evidence-baseline.json `
   --output-json validation/qualification/report.json `
   --output-markdown docs/cross-version-qualification-report.md `
-  --now-epoch-seconds 1797400359 `
+  --now-epoch-seconds 1797401562 `
   --no-gate
 python scripts/check_cross_version_qualification.py
 ```
@@ -106,7 +106,7 @@ Multiple `--evidence` arguments are accepted for organization by platform or lab
 
 The checked-in baseline intentionally preserves the difference between engineering evidence and qualification evidence:
 
-- Legacy Windows evidence is static compile/link/import plus current-host/WOW64 painted-pixel, UIA, rendering-mode, and basic lifecycle evidence from experimental, unintegrated zgx/windows-rs repair prototypes. It is not real legacy OS launch, graphics-driver, signing, installer, or runtime evidence. The current Win7-target 10k-row evidence uses an explicit dev opt-level-1 control in both x64 and i686 forms; the corrected persistent-buffer direct-HWND artifact is now included, and the x64 record also includes a release-shaped measurement validated by the committed occlusion-proof visible-rendering harness. Earlier transparent-looking release captures are documented as z-order/occlusion measurement artifacts rather than rendering evidence.
+- Legacy Windows evidence is static compile/link/import plus current-host/WOW64 painted-pixel, UIA, rendering-mode, and basic lifecycle evidence from experimental, unintegrated zgx/windows-rs repair prototypes. It is not real legacy OS launch, graphics-driver, signing, installer, or runtime evidence. The current Win7-target 10k-row evidence uses an explicit dev opt-level-1 control in both x64 and i686 forms; the corrected persistent-buffer direct-HWND artifact is now included, and both x64 and i686 records also include release-shaped measurements validated by the committed occlusion-proof visible-rendering harness. Earlier transparent-looking release captures are documented as z-order/occlusion measurement artifacts rather than rendering evidence.
 - The 10k-row rendering, checked-tree, picker, Windows Tools, and free-space recovery measurements were made on one persistent Windows Server 2022 x64 validation host. They now map exactly to the Server 2022 platform cell, but they remain partial evidence because the host is not snapshot-reset and the required user/profile, low-disk, offline, reboot, rollback, and failure-injection matrix was not run.
 - The free-space disposable-VHD evidence validates margin enforcement, cancellation honesty, shadow-copy limitations, and hard worker-process-kill recovery for synthetic data. It does not cover true power loss, SSD/TRIM behavior, physical removable media, network mappings, or the rest of the required platform matrix.
 - No resettable multi-OS VM lab, multi-profile destructive matrix, low-disk matrix, offline matrix, reboot matrix, or full rollback drill has been run for WC-77.

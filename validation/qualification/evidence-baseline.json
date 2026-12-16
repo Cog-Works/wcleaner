@@ -2,7 +2,7 @@
   "schema_version": 1,
   "evidence_set_id": "committed-baseline-2026-12-16",
   "title": "Committed baseline qualification fragments; not a resettable cross-version qualification run",
-  "generated_epoch_seconds": 1797400359,
+  "generated_epoch_seconds": 1797401562,
   "records": [
     {
       "evidence_id": "wc03-server-2008-r2-static-imports",
@@ -89,7 +89,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797400161,
+      "observed_at_epoch_seconds": 1797401562,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -190,6 +190,48 @@
           "kind": "resource",
           "value": 87.96,
           "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-release-desktop-bytes",
+          "kind": "compatibility",
+          "value": 32223744,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 149,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 59.2,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 33.33,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 69.86,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 75.42,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 85.98,
+          "unit": "MiB"
         }
       ],
       "safety": {
@@ -208,7 +250,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; a topmost-pinned capture showed the populated fixture shell. The measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; the dev-profile measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. Rebuilt as a release-shaped binary cbcc61baa9488f79f7e36cd561619bcff663b3c2d2dac8e3be1a3027d0d14270, the same prototype passed the committed occlusion-proof visible-rendering harness twice without manual window control: 150 frames at 60.0 fps with a 16.67 ms maximum frame gap, then 149 frames at 59.2 fps with a 33.33 ms maximum frame gap; both reached size_of_set=10001 and the second persistence capture showed populated fixture rows. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-server-2012-static-imports",
@@ -463,7 +505,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797400161,
+      "observed_at_epoch_seconds": 1797401562,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -564,6 +606,48 @@
           "kind": "resource",
           "value": 87.96,
           "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-release-desktop-bytes",
+          "kind": "compatibility",
+          "value": 32223744,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 149,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 59.2,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 33.33,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 69.86,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 75.42,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 85.98,
+          "unit": "MiB"
         }
       ],
       "safety": {
@@ -582,7 +666,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; a topmost-pinned capture showed the populated fixture shell. The measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; the dev-profile measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. Rebuilt as a release-shaped binary cbcc61baa9488f79f7e36cd561619bcff663b3c2d2dac8e3be1a3027d0d14270, the same prototype passed the committed occlusion-proof visible-rendering harness twice without manual window control: 150 frames at 60.0 fps with a 16.67 ms maximum frame gap, then 149 frames at 59.2 fps with a 33.33 ms maximum frame gap; both reached size_of_set=10001 and the second persistence capture showed populated fixture rows. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-x64-static-imports",
@@ -669,7 +753,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797400161,
+      "observed_at_epoch_seconds": 1797401562,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -770,6 +854,48 @@
           "kind": "resource",
           "value": 87.96,
           "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-release-desktop-bytes",
+          "kind": "compatibility",
+          "value": 32223744,
+          "unit": "bytes"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 149,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 59.2,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 33.33,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 69.86,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 75.42,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-i686-release-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 85.98,
+          "unit": "MiB"
         }
       ],
       "safety": {
@@ -788,7 +914,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; a topmost-pinned capture showed the populated fixture shell. The measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; the dev-profile measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. Rebuilt as a release-shaped binary cbcc61baa9488f79f7e36cd561619bcff663b3c2d2dac8e3be1a3027d0d14270, the same prototype passed the committed occlusion-proof visible-rendering harness twice without manual window control: 150 frames at 60.0 fps with a 16.67 ms maximum frame gap, then 149 frames at 59.2 fps with a 33.33 ms maximum frame gap; both reached size_of_set=10001 and the second persistence capture showed populated fixture rows. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-1-x64-static-imports",
