@@ -697,7 +697,11 @@ runs mutation negative controls for unsafe downgrade, ownership, repair,
 registry, payload, and broad-removal authoring changes. CI also installs the
 pinned WiX tool and builds an unsigned smoke MSI without installing or
 publishing it; that is compile evidence only, not resettable-VM
-install/upgrade/remove qualification.
+install/upgrade/remove qualification. `validation/installer/msi_lifecycle_test.ps1`
+is the guarded disposable-VM harness for the missing real install, upgrade,
+repair, removal, registration, retention, and orphan-process evidence. It
+requires `-ConfirmDisposableVM`, refuses non-pristine existing installations,
+and is intentionally not run in CI.
 
 ## Update trust chain
 

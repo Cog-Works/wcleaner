@@ -4,12 +4,27 @@ import io
 import unittest
 import xml.etree.ElementTree as ET
 
-from check_installer_authoring import NS, WXS, validate_wxs
+from check_installer_authoring import (
+    LIFECYCLE_TEST,
+    NS,
+    WXS,
+    validate_lifecycle_harness,
+    validate_wxs,
+)
 
 
 class InstallerAuthoringTests(unittest.TestCase):
     def test_committed_package(self):
         validate_wxs(WXS)
+
+    def test_committed_lifecycle_harness(self):
+        validate_lifecycle_harness(LIFECYCLE_TEST.read_text(encoding="utf-8"))
+
+    def test_rejects_lifecycle_harness_without_disposable_guard(self):
+        text = LIFECYCLE_TEST.read_text(encoding="utf-8")
+        text = text.replace("-ConfirmDisposableVM", "-ConfirmUnsafeHost")
+        with self.assertRaisesRegex(ValueError, "ConfirmDisposableVM"):
+            validate_lifecycle_harness(text)
 
     def test_rejects_unsafe_or_unserviceable_package(self):
         for path, field, value in [

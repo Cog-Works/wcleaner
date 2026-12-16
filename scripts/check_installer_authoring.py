@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "installer" / "build.ps1"
 CHECK_MSI = ROOT / "installer" / "check_msi.ps1"
+LIFECYCLE_TEST = ROOT / "validation" / "installer" / "msi_lifecycle_test.ps1"
 WXS = ROOT / "installer" / "wcleaner.wxs"
 NS = {"wix": "http://wixtoolset.org/schemas/v4/wxs"}
 
@@ -113,6 +114,28 @@ def validate_check_msi_script(text):
     ]
     for fragment in required_fragments:
         require(fragment in text, f"MSI database validation script missing invariant: {fragment}")
+
+
+def validate_lifecycle_harness(text):
+    required_fragments = [
+        "-ConfirmDisposableVM",
+        "-PlanOnly",
+        "real MSI lifecycle validation requires -ConfirmDisposableVM inside a disposable Windows VM",
+        "refusing to test over non-pristine state",
+        "function Invoke-MsiExec",
+        "function Get-WCleanerRegistration",
+        "function Assert-InstalledVersion",
+        "install older MSI",
+        "upgrade to newer MSI",
+        "repair newer installation",
+        "uninstall newer MSI",
+        "backup-retention sentinel hash changed during uninstall",
+        "WCleaner processes survived uninstall",
+        "cleanup uninstall succeeded",
+        "schema = 1",
+    ]
+    for fragment in required_fragments:
+        require(fragment in text, f"MSI lifecycle harness missing invariant: {fragment}")
 
 
 def validate_wxs(path):
@@ -239,8 +262,10 @@ def main():
     try:
         validate_powershell_syntax(BUILD)
         validate_powershell_syntax(CHECK_MSI)
+        validate_powershell_syntax(LIFECYCLE_TEST)
         validate_build_script(BUILD.read_text(encoding="utf-8"))
         validate_check_msi_script(CHECK_MSI.read_text(encoding="utf-8"))
+        validate_lifecycle_harness(LIFECYCLE_TEST.read_text(encoding="utf-8"))
         validate_wxs(WXS)
     except (OSError, ValueError, ET.ParseError) as error:
         return fail(str(error))
