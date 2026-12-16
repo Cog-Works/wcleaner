@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.35`
+Evidence version: `2026-12-16.36`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `c968d019a086c375b345ebcec71b0d2d85b5cc93` (0.3.0)
@@ -270,6 +270,21 @@ and UIA correctness blockers are small and measured, but i686 10k-row frame
 pacing is a real performance/validation concern even on the x64 host. It is
 still not real 32-bit OS or legacy GPU evidence, and the windows-rs repair
 remains an unintegrated experiment.
+
+Follow-up evidence `2026-12-16.36`: the same frame-pacing boundary is not
+unique to i686. The x64 `x86_64-win7-windows-msvc` direct-HWND bitblt binary
+from evidence `.34` passed the 10k-row harness twice under native x64
+execution on the current Server 2022 host, reaching
+`size_of_set=10001` and painted-pixel/content thresholds both times. However
+it produced only 109 frames at 43.6 fps with a 616.67 ms maximum frame gap,
+then 109 frames at 43.6 fps with a 600 ms maximum gap. First-run memory was
+approximately 77.14/111.46/130.90 MiB before/after/peak. This contrasts with
+the normal current-target x64 patched binary's 151 frames, 60 fps, and
+16.67 ms maximum gap in evidence `.33`. The difference therefore correlates
+with the Win7 `-Zbuild-std`/static-CRT/target-shape experiment rather than
+with i686 alone or with the direct-HWND presenter alone. Rendering/UIA
+correctness still passes, but the frame-time cost must be isolated before
+legacy runtime performance can be estimated honestly.
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
