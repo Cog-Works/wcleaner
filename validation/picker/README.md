@@ -51,8 +51,9 @@ coordinates match the picker under test.
 | `shortcuttest.py` | Crosshair drag onto a real desktop `.lnk`; resolution is `path`/`desktop_shortcut` through the shortcut target, never the label. Auto-arrange attribution failure is inconclusive. |
 | `traytest.py` | Crosshair drag onto a real notification-area icon owned by the fixture process; expected `process`/`tray_icon` resolution by executable path, or explicit safe-unresolved negative evidence on unsupported shell layouts. |
 | `filedroptest.py` | Real shell drag-and-drop of the fixture `.lnk` into the picker; expected `path`/`dropped_file` resolution through the shortcut target. |
-| `trayreturntest.py` | Minimize the picker, click the picker’s own tray icon through its documented shell rectangle, and require the real picker window to restore. Overflow-hidden icon geometry is inconclusive. |
-| `escapetest.py` | Send real Escape input to the focused picker; process exit is required and the picker-owned tray icon must disappear through lifecycle cleanup. |
+| `trayreturntest.py` | Minimize the picker, click the picker’s own tray icon through its documented shell rectangle, and require the real picker window to restore. Overflow-hidden icon geometry is inconclusive. The harness enables the preference only inside an isolated `LOCALAPPDATA` tree. |
+| `traypreferencetest.py` | Launch the picker against isolated synthetic settings with `minimize_to_tray` false and true; require `tray_return_disabled` versus `tray_return_ready` lifecycle evidence without touching real user settings. |
+| `escapetest.py` | Send real Escape input to the focused picker; process exit is required and the picker-owned tray icon must disappear through lifecycle cleanup. The harness enables the preference only inside an isolated `LOCALAPPDATA` tree. |
 | `multimontest.py` | Requires two physical monitors with different effective DPI. Places target windows on both, performs real drags, and requires executable-path resolution spanning distinct monitor coordinate spaces. Exits inconclusive without suitable hardware/scaling. |
 | `actiontest.py` | Open-location (L), confirmed close (C x2), details (D), uninstall arm/confirm (U x2) with journaled evidence; stale identity rejection. |
 | `ambtest.py` | Ambiguous-resolution safe state: multiple matching installs never auto-execute. |
@@ -63,7 +64,7 @@ coordinates match the picker under test.
 | `forcedfull.py` | Forced removal end to end: F arms a cancellable background scan, the second F confirms the exact target-set fingerprint, execution is journaled and removes all remnants. |
 | `canceltest.py` | Scan cancellation (F during scan) is cooperative and non-mutating on the enlarged 26k-file fixture. |
 | `cancelrun_exec.py` | Execution cancellation (F during execution) stops at the next item boundary, honestly journaled `cancelled` with completed vs pending counts. |
-| `germansettings.py` | German overlay rendering smoke: settings module tree contains German strings, no English leaks. Flaky on the GPU-less validation VM (documented in the matrix). |
+| `germansettings.py` | German overlay rendering smoke in an isolated `LOCALAPPDATA` tree: settings module semantic labels contain German strings with no English leaks. Flaky on the GPU-less validation VM (documented in the matrix). |
 
 ## Cleanup
 

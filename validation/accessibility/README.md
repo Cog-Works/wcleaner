@@ -38,6 +38,14 @@ Do not use these checks as evidence for those paths or a release decision.
   tree: UIA InvokePattern on nav buttons (authoritative; the interface
   assistive technology actually uses) plus best-effort Ctrl+digit injection;
   nav-button naming coverage and zero unnamed interactive controls.
+- `uia_shortcuts_test.ps1` — exact accelerator validation through real
+  keyboard input in an isolated default-English session: Ctrl+1..Ctrl+0 must
+  follow navigation order, the implemented Alt accelerators and Ctrl+Alt+T
+  must expose their module titles in UIA, Ctrl+U outside Programs must expose
+  the contextual refusal without arming, exactly one Ctrl+U activation inside
+  Programs must expose the armed Confirm uninstall state, and Alt+X must
+  close through the normal close path. Ctrl+U is never injected twice in the
+  armed Programs context, so no uninstall starts.
 - `uia_tabfocus_test.ps1` — Tab focus order: injected Tab keystrokes walk
   programmatic focus through the navigation in canonical order, verified via
   the system-wide UIA focused element after each press.
@@ -58,9 +66,12 @@ Do not use these checks as evidence for those paths or a release decision.
   English and German across all 11 modules. Waits for real inventory content
   before measuring (empty modules cannot exhibit the defect), compares
   against each run's own window bounds, and names exact offending controls.
-- `uia_settings_roundtrip_test.ps1` — settings round-trip through the UI:
-  Settings -> Deutsch -> English invoked through the accessibility tree,
-  verified in settings.json each way. Nothing is harness-written.
+- `uia_settings_roundtrip_test.ps1` — broad settings round-trip through the
+  UI in an isolated initially empty `LOCALAPPDATA` tree: theme, font scale,
+  language, start module, font family, picker density, picker tray preference,
+  and module visibility are invoked through their contextual accessible controls and
+  verified in `settings.json` each way. Hiding the configured start module is
+  a negative validation probe and must leave the document unchanged.
 - `uia_diagnostics_test.ps1` — operator-reviewed diagnostics export: review
   text appears after prepare, zero export files exist before confirm
   (the privacy boundary), exactly one redacted export after confirm.
@@ -71,6 +82,11 @@ Do not use these checks as evidence for those paths or a release decision.
   the window rectangle must show the shell palette. The default GPU path is
   expected to pass on this VM through the CPU/Dx12 adapter; forcing the
   raster path exits 2 for the documented raster presentation boundary.
+- `pixel_theme_test.ps1` — live theme repaint evidence in an isolated
+  default-light session: invoking Dark, High contrast, and Light through the
+  Settings accessibility controls must repaint the captured shell to each
+  exact content/navigation palette. This covers manual live theme changes,
+  not OS light/dark flipping or Narrator.
 - `wc02_10k_render_test.ps1` — WC-02 10k-row visible-rendering evidence:
   launches `--smoke-test --fixture-rows=10000`, captures the painted window
   after rows load, requires shell palette and lower-content row ink, and

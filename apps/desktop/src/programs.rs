@@ -194,16 +194,21 @@ fn selection_button(
     row: &InventoryRow,
     view_state: Signal<InventoryViewState>,
     status: Signal<String>,
+    language: &str,
 ) -> View {
     let stable_id = row.entry.stable_id.clone();
     let selected = row.selected;
     button()
         .px(5.)
         .py(3.)
-        .accessible_label(format!(
-            "{} {}",
-            if selected { "Deselect" } else { "Select" },
-            row.entry.display_name
+        .accessible_label(wcleaner_core::resources::trf(
+            language,
+            if selected {
+                "programs.deselect-entry"
+            } else {
+                "programs.select-entry"
+            },
+            &[&row.entry.display_name],
         ))
         .child(text(if selected { "[x]" } else { "[ ]" }).text_size(scaled_font(12.)))
         .on_click(move || {
@@ -214,19 +219,19 @@ fn selection_button(
         })
 }
 
-fn entry_badges(row: &InventoryRow) -> String {
+fn entry_badges(row: &InventoryRow, language: &str) -> String {
     let mut badges = Vec::new();
     if row.is_new {
-        badges.push("New");
+        badges.push(tr(language, "programs.badge-new"));
     }
     if row.is_update {
-        badges.push("Update");
+        badges.push(tr(language, "programs.badge-update"));
     }
     if row.entry.hidden {
-        badges.push("Hidden");
+        badges.push(tr(language, "programs.badge-hidden"));
     }
     if row.entry.system_component {
-        badges.push("System");
+        badges.push(tr(language, "programs.badge-system"));
     }
     badges.join(" · ")
 }
@@ -247,6 +252,41 @@ fn detail_candidate(projection: &InventoryProjection) -> Option<InventoryRow> {
         .cloned()
 }
 
+pub(super) fn detail_target(
+    entries: &[InstallEntry],
+    metadata: &BTreeMap<String, InventoryEntryMetadata>,
+    state: &InventoryViewState,
+    search: &str,
+) -> Option<InventoryRow> {
+    let projection = project_inventory(state, entries, metadata, search, now_epoch_seconds());
+    detail_candidate(&projection)
+}
+
+pub(super) fn execute_confirmed_vendor_uninstall(
+    exec: Rc<DesktopExec>,
+    entry: InstallEntry,
+    armed_state: Signal<Option<String>>,
+    in_progress: String,
+) {
+    armed_state.set(None);
+    let entry_operation = entry;
+    // Keep the original scan roots even if the vendor removes its inventory
+    // registration.
+    let review_entry = entry_operation.clone();
+    let review_armed = armed_state.clone();
+    spawn_desktop_operation(
+        &exec,
+        in_progress,
+        move || execute_vendor_uninstall_entry(&entry_operation),
+        move |exec| {
+            exec.running.set(false);
+            if !exec.review.is_open() {
+                exec.open_review(review_entry, &review_armed);
+            }
+        },
+    );
+}
+
 fn uninstall_action(
     inventory_row: &InventoryRow,
     exec: Rc<DesktopExec>,
@@ -258,6 +298,11 @@ fn uninstall_action(
     let armed_now =
         armed_uninstall.with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
     let armed_state = armed_uninstall.clone();
+    let in_progress = wcleaner_core::resources::trf(
+        language,
+        "programs.running-vendor-uninstall",
+        &[&entry.display_name],
+    );
     button()
         .px(10.)
         .py(5.)
@@ -277,25 +322,11 @@ fn uninstall_action(
                 armed_state.set(Some(row_id_click));
                 return;
             }
-            armed_state.set(None);
-            let entry_operation = entry.clone();
-            // Keep the original scan roots even if the vendor removes its
-            // inventory registration.
-            let review_entry = entry_operation.clone();
-            let review_armed = armed_state.clone();
-            spawn_desktop_operation(
-                &exec,
-                format!(
-                    "Running vendor uninstaller for {}...",
-                    entry_operation.display_name
-                ),
-                move || execute_vendor_uninstall_entry(&entry_operation),
-                move |exec| {
-                    exec.running.set(false);
-                    if !exec.review.is_open() {
-                        exec.open_review(review_entry, &review_armed);
-                    }
-                },
+            execute_confirmed_vendor_uninstall(
+                exec.clone(),
+                entry.clone(),
+                armed_state.clone(),
+                in_progress.clone(),
             );
         })
 }
@@ -400,7 +431,7 @@ fn details_panel(
             .text_size(scaled_font(12.)),
         );
     }
-    let badges = entry_badges(&inventory_row);
+    let badges = entry_badges(&inventory_row, language);
     if !badges.is_empty() {
         panel = panel.child(text(badges).text_size(scaled_font(12.)));
     }
@@ -444,6 +475,7 @@ fn icon_card(
     inventory_row: &InventoryRow,
     view_state: Signal<InventoryViewState>,
     status: Signal<String>,
+    language: &str,
 ) -> View {
     let initial = inventory_row
         .entry
@@ -463,7 +495,12 @@ fn icon_card(
                 .items_center()
                 .gap(8.)
                 .child(text(initial).text_size(scaled_font(28.)))
-                .child(selection_button(inventory_row, view_state, status)),
+                .child(selection_button(
+                    inventory_row,
+                    view_state,
+                    status,
+                    language,
+                )),
         )
         .child(text(inventory_row.entry.display_name.clone()).text_size(scaled_font(14.)))
         .child(
@@ -478,7 +515,7 @@ fn icon_card(
             ))
             .text_size(scaled_font(11.)),
         )
-        .child(text(entry_badges(inventory_row)).text_size(scaled_font(11.)))
+        .child(text(entry_badges(inventory_row, language)).text_size(scaled_font(11.)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -847,6 +884,7 @@ pub(super) fn inventory_list_filtered(
     let list_status = export_status.clone();
     let visible_columns = state.visible_columns.clone();
     let mode = state.view_mode;
+    let row_language: Rc<str> = Rc::from(language);
     page.child(
         virtual_list(
             offset,
@@ -873,6 +911,7 @@ pub(super) fn inventory_list_filtered(
                                 inventory_row,
                                 list_view_state.clone(),
                                 list_status.clone(),
+                                row_language.as_ref(),
                             ),
                         );
                         for column in &visible_columns {
@@ -894,6 +933,7 @@ pub(super) fn inventory_list_filtered(
                             inventory_row,
                             list_view_state.clone(),
                             list_status.clone(),
+                            row_language.as_ref(),
                         ))
                         .child(
                             text(inventory_row.entry.display_name.clone())
@@ -911,7 +951,7 @@ pub(super) fn inventory_list_filtered(
                                 .text_size(scaled_font(12.)),
                         )
                         .child(
-                            text(entry_badges(inventory_row))
+                            text(entry_badges(inventory_row, row_language.as_ref()))
                                 .w_full()
                                 .text_size(scaled_font(11.)),
                         ),
@@ -923,6 +963,7 @@ pub(super) fn inventory_list_filtered(
                                     inventory_row,
                                     list_view_state.clone(),
                                     list_status.clone(),
+                                    row_language.as_ref(),
                                 )
                             })
                             .collect::<Vec<_>>();
