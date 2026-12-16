@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.19`
+Evidence version: `2026-12-16.20`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -536,6 +536,22 @@ was not changed.
   legacy OS validation. The fact that prebuilt-std binaries do not abort
   does not prove the unaligned write is defined; x86 merely tolerates it when
   optional UB checks are absent.
+- zgx already has an optional Windows Vulkan fallback intended for systems
+  where Direct3D 12 has no adapter. Measuring it with the experimental
+  Win7-target desktop passed the x64 build in 46.42 seconds. The executable
+  grew from 80,650,240 to 83,344,384 bytes (+2,694,144), passed the
+  conservative startup-import checker for `win7`, `win8`, and `win8.1` with
+  the same 27 ordinary DLLs/455 imports and 3 delay-load DLLs/7 imports, and
+  had no Vulkan/Vulkan-loader, D3D12, or DirectComposition DLL entry in
+  either import table. The same binary passed the current-host checked-tree
+  harness normally: 9/9 transitions, 1120x720, 96.96% fixture background,
+  and 0.540% dark ink. Forcing `WGPU_BACKEND=vulkan` on this VM exited
+  gracefully because the Vulkan loader found no ICD/driver (`vkCreateInstance:
+  Found no drivers`), so Vulkan rendering itself remains unproven here. The
+  evidence supports Vulkan as an optional legacy adapter only when the GPU
+  vendor supplies a Windows-7-compatible Vulkan driver; it is not a universal
+  Windows 7 rendering solution and does not remove the need for a raster or
+  Direct3D 11 non-composition fallback decision.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
