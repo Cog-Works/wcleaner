@@ -1,0 +1,18 @@
+--- a/src/Windows/Win32/UI/Accessibility/mod.rs
++++ b/src/Windows/Win32/UI/Accessibility/mod.rs
+@@ -4099,11 +4099,14 @@
+         unsafe extern "system" fn BoundingRectangle<Identity: IRawElementProviderFragment_Impl, const OFFSET: isize>(this: *mut core::ffi::c_void, pretval: *mut UiaRect) -> windows_core::HRESULT {
+             unsafe {
+                 let this: &Identity = &*((this as *const *const ()).offset(OFFSET) as *const Identity);
+                 match IRawElementProviderFragment_Impl::BoundingRectangle(this) {
+                     Ok(ok__) => {
+-                        pretval.write(core::mem::transmute(ok__));
++                        // Experimental x86 proof: COM/UIA may provide this
++                        // out-pointer at the wire alignment rather than the
++                        // Rust alignment of a f64-bearing UiaRect.
++                        pretval.write_unaligned(core::mem::transmute(ok__));
+                         windows_core::HRESULT(0)
+                     }
+                     Err(err) => err.into(),
+                 }
+             }

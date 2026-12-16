@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.17`
+Evidence version: `2026-12-16.18`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -482,9 +482,8 @@ was not changed.
   initial automation element and then hit the same error. A manual
   Win32-coordinate keyboard probe that corrected the harness's click position
   did reach application state: the tree selected/opened nodes and checked the
-  first batch box. Thus core painting and keyboard input work, while the UIA
-  provider/geometry boundary remains before even considering actual legacy OS
-  validation.
+  first batch box. Thus core painting and keyboard input already worked; the
+  UIA provider/geometry boundary remained unresolved at that point.
 - A target/runtime matrix then isolated the UIA failure more precisely:
   - ordinary `i686-pc-windows-msvc` using Rust 1.100.1's prebuilt standard
     library built in 1m21s and passed the checked-tree harness under WOW64
@@ -497,12 +496,38 @@ was not changed.
   - even ordinary `i686-pc-windows-msvc` rebuilt with nightly `-Zbuild-std`
     failed the same way, ruling out the win7 vendor adaptations as the sole
     cause.
-  The isolated variable is therefore the i686 nightly `-Zbuild-std` standard
-  library/runtime build (rustc 1.102.0-nightly, 2026-12-14), not generic
-  32-bit zgx compilation, the x86 patch artifacts, static CRT, or WinRT
-  delay-loading. Binary hashes for the matrix are recorded in the issue
-  evidence. This is still a current-host compatibility boundary; it is not
-  proof of behavior on a real legacy OS.
+  The matrix initially isolated the trigger to i686 nightly `-Zbuild-std`
+  output (rustc 1.102.0-nightly, 2026-12-14), not generic 32-bit zgx
+  compilation, the x86 patch artifacts, static CRT, or WinRT delay-loading.
+  Binary hashes for the matrix are recorded in the issue evidence. Follow-up
+  root-cause evidence below further refined this: `-Zbuild-std` was exposing
+  latent upstream windows-rs undefined behavior through optional unsafe
+  precondition checks rather than causing a standard-library runtime
+  incompatibility.
+- The exact UIA failure is now root-caused. The process aborts in
+  windows-rs 0.62.2's generated `IRawElementProviderFragment::BoundingRectangle`
+  COM shim at `Windows/Win32/UI/Accessibility/mod.rs:4104`: `ptr::write`
+  requires an aligned, non-null `UiaRect` out-pointer. On i686,
+  `align_of::<f64>` and `align_of::<UiaRect>` are both 8. Because the
+  experimental `write_unaligned` version succeeds, the system-provided
+  out-pointer is non-null but not aligned to 8; this is a cross-process COM/UIA
+  wire-alignment ABI mismatch on x86. Optimization is irrelevant: dev
+  opt-level 1 failed identically before the repair. A two-line experimental
+  repair is committed as `docs/windows-rs-uia-rect-unaligned-x86.patch` and
+  applies cleanly to the pristine windows-rs source.
+- With that temporary windows-rs repair, both failing i686 `-Zbuild-std`
+  configurations passed current-host UIA validation. The ordinary
+  i686 `-Zbuild-std` binary rebuilt in 1m37 and returned exact
+  `242,265,1120,720` bounding rectangles on 8/8 probes, then passed
+  checked-tree 9/9 with exact 1120x720 geometry, 96.96% fixture background,
+  and 0.540% dark ink. The static-CRT/delay-load i686 Win7-target binary
+  rebuilt in 1m05 and returned exact `86,109,1120,720` rectangles on 8/8
+  probes, then passed the same checked-tree thresholds and transitions. This
+  resolves the current-host UIA crash/geometry boundary for the experimental
+  i686 Win7 target, but it is not integrated, not an upstream fix, and not
+  real legacy OS validation. The fact that prebuilt-std binaries do not abort
+  does not prove the unaligned write is defined; x86 merely tolerates it when
+  optional UB checks are absent.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
