@@ -1532,6 +1532,32 @@ fn forced_trace_log() -> wcleaner_trace_library::TraceLog {
     }
 }
 
+fn contoso_widget_log_id(version: &str) -> String {
+    format!("contoso-widget-{}", version.replace('.', "-"))
+}
+
+fn contoso_trace_log(version: &str) -> wcleaner_trace_library::TraceLog {
+    let mut log = forced_trace_log();
+    log.log_id = contoso_widget_log_id(version);
+    log.display_name = "Contoso Widget".into();
+    log.product_id = Some("contoso-widget".into());
+    log.version = Some(version.into());
+    log.normalized_trace.trace_id = format!("local-trace-{}", log.log_id);
+    if let wcleaner_tracing::NormalizedTarget::RegistryKey { key_path, .. } =
+        &mut log.normalized_trace.records[0].target
+    {
+        *key_path = r"HKCU\Software\ContosoWidget".into();
+    }
+    log
+}
+
+fn install_contoso_local_trace_log(localappdata: &Path, version: &str) -> PathBuf {
+    let library_root = localappdata.join("WCleaner").join("TraceLibrary");
+    let library = wcleaner_trace_library::TraceLibrary::new(&library_root);
+    library.install_log(&contoso_trace_log(version)).unwrap();
+    library_root
+}
+
 #[test]
 fn cli_trace_plan_resolves_exact_log_name_and_rejects_ambiguity() {
     let temp = tempfile::tempdir().unwrap();
@@ -3321,5 +3347,374 @@ fn cli_catalog_search_refuses_revoked_record_replay() {
     assert!(
         revoked["explanations"].to_string().contains("revoked"),
         "revoked record behavior was not explained: {revoked}"
+    );
+}
+
+#[test]
+fn cli_catalog_search_includes_local_trace_log_suggestions() {
+    let temp = tempfile::tempdir().unwrap();
+    let localappdata = temp.path().join("catalog-local-suggestions");
+    std::fs::create_dir_all(&localappdata).unwrap();
+    install_catalog_match_fixture(&localappdata);
+    install_contoso_local_trace_log(&localappdata, "1.0");
+
+    let result = cli_json_with_localappdata(
+        &[
+            "catalog",
+            "search",
+            "--name",
+            "Contoso Widget",
+            "--version",
+            "1.0",
+            "--locale",
+            "en-US",
+            "--architecture",
+            "x64",
+            "--product-id",
+            "contoso-widget",
+        ],
+        &localappdata,
+    );
+
+    assert_eq!(result["outcome"].as_str(), Some("exact"));
+    let local = &result["local_trace_logs"];
+    assert_eq!(local["available"].as_bool(), Some(true));
+    assert_eq!(local["read_only"].as_bool(), Some(true));
+    assert_eq!(local["execution_authorized"].as_bool(), Some(false));
+    assert_eq!(local["match_count"].as_u64(), Some(1));
+    assert_eq!(local["exact_identity_count"].as_u64(), Some(1));
+    assert_eq!(local["mismatch_count"].as_u64(), Some(0));
+    let candidates = local["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{result}");
+    assert_eq!(
+        candidates[0]["summary"]["log_id"].as_str(),
+        Some("contoso-widget-1-0")
+    );
+    assert_eq!(
+        candidates[0]["summary"]["architecture"].as_str(),
+        Some("X64")
+    );
+    assert!(
+        candidates[0]["missing_dimensions"]
+            .as_array()
+            .is_some_and(|dimensions| dimensions
+                .iter()
+                .any(|dimension| dimension.as_str() == Some("Locale"))),
+        "local logs must keep locale unverified rather than inventing it: {result}"
+    );
+    assert!(
+        !result.to_string().contains("local-trace-contoso-widget")
+            && !result.to_string().contains("trace-contoso-widget"),
+        "local/remote log suggestions embedded normalized trace payloads: {result}"
+    );
+}
+
+#[test]
+fn cli_forced_scan_unregistered_exact_name_suggests_local_and_catalog_logs() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+    install_catalog_match_fixture(&env.local_app_data);
+    install_contoso_local_trace_log(&env.local_app_data, "1.0");
+    let fixture = empty_inventory_fixture(&temp);
+    let fixture_arg = fixture.display().to_string();
+    let search_root = temp.path().join("forced-catalog-search-root");
+    let orphan = search_root.join("Contoso Widget");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("orphan.dat"), "synthetic orphan").unwrap();
+    let search_root_arg = search_root.display().to_string();
+
+    let scan = cli_json_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--exact-name",
+            "Contoso Widget",
+            "--search-location",
+            &search_root_arg,
+            "--inventory-fixture",
+            &fixture_arg,
+        ],
+    );
+
+    assert_eq!(scan["scan_only"].as_bool(), Some(true));
+    assert_eq!(
+        scan["target_kind"].as_str(),
+        Some("unregistered-exact-name")
+    );
+    assert_eq!(
+        scan["log_suggestions"]["identity_source"].as_str(),
+        Some("exact-unregistered-name")
+    );
+    assert_eq!(
+        scan["log_suggestions"]["execution_authorized"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        scan["catalog_match"]["available"].as_bool(),
+        Some(true),
+        "unregistered exact-name forced scans must consult the offline catalog: {scan}"
+    );
+    assert_eq!(
+        scan["catalog_match"]["report"]["outcome"].as_str(),
+        Some("ambiguous"),
+        "missing version/locale/architecture evidence must stay review-only: {scan}"
+    );
+    let local = &scan["log_suggestions"]["local_trace_logs"];
+    assert_eq!(local["available"].as_bool(), Some(true));
+    assert_eq!(local["match_count"].as_u64(), Some(1));
+    assert_eq!(
+        local["candidates"][0]["summary"]["log_id"].as_str(),
+        Some("contoso-widget-1-0")
+    );
+    assert!(
+        scan["trace_log_lookup"].is_null(),
+        "automatic suggestions must not require the legacy manual lookup query: {scan}"
+    );
+    assert!(
+        !scan.to_string().contains("local-trace-contoso-widget")
+            && !scan.to_string().contains("trace-contoso-widget"),
+        "forced-removal log suggestions embedded normalized trace payloads: {scan}"
+    );
+}
+
+#[test]
+fn cli_uninstall_plan_suggests_local_and_catalog_logs_before_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+    install_catalog_match_fixture(&env.local_app_data);
+    install_contoso_local_trace_log(&env.local_app_data, "2.0");
+    let app = temp.path().join("ContosoWidget");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("app.exe"), "synthetic application").unwrap();
+    let uninstaller = app.join("uninstall.exe");
+    std::fs::write(&uninstaller, "synthetic uninstaller").unwrap();
+
+    let mut record = forced_scan_record(
+        "Contoso Widget",
+        "ContosoWidgetPlan",
+        RegistryView::X64,
+        &app,
+    );
+    if let DesktopInstallSourceRecord::UninstallRegistry {
+        uninstall_command,
+        version,
+        ..
+    } = &mut record
+    {
+        *version = Some("1.0".into());
+        *uninstall_command = Some(format!("\"{}\" /S", uninstaller.display()));
+    }
+    let fixture = write_fixture(&temp, &DesktopInstallDiscoveryFixture::new(vec![record]));
+    let fixture_arg = fixture.display().to_string();
+    let inventory = cli_json_forced_env(
+        &env,
+        &[
+            "inventory",
+            "list",
+            "--format",
+            "json",
+            "--inventory-fixture",
+            &fixture_arg,
+        ],
+    );
+    let stable_id = inventory.as_array().unwrap()[0]["stable_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let plan = cli_json_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "plan",
+            "--stable-id",
+            &stable_id,
+            "--inventory-fixture",
+            &fixture_arg,
+        ],
+    );
+
+    assert_eq!(plan["execution_enabled"].as_bool(), Some(false));
+    assert_eq!(
+        plan["log_suggestions"]["identity_source"].as_str(),
+        Some("registered-inventory")
+    );
+    assert_eq!(
+        plan["log_suggestions"]["execution_authorized"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        plan["catalog_match"]["report"]["outcome"].as_str(),
+        Some("ambiguous"),
+        "registry inventory must not fabricate locale/architecture evidence: {plan}"
+    );
+    let local = &plan["log_suggestions"]["local_trace_logs"];
+    assert_eq!(local["available"].as_bool(), Some(true));
+    assert_eq!(local["match_count"].as_u64(), Some(1));
+    assert_eq!(local["mismatch_count"].as_u64(), Some(1));
+    assert_eq!(
+        local["candidates"][0]["summary"]["log_id"].as_str(),
+        Some("contoso-widget-2-0")
+    );
+    assert!(
+        local["candidates"][0]["mismatches"]
+            .as_array()
+            .is_some_and(|mismatches| mismatches.iter().any(|mismatch| {
+                mismatch["Version"]["installed"].as_str() == Some("1.0")
+                    && mismatch["Version"]["log"].as_str() == Some("2.0")
+            })),
+        "normal-removal review did not explain both sides of the local version mismatch: {plan}"
+    );
+    assert!(
+        local["candidates"][0]["missing_dimensions"]
+            .as_array()
+            .is_some_and(|dimensions| dimensions
+                .iter()
+                .any(|dimension| dimension.as_str() == Some("Architecture"))
+                && dimensions
+                    .iter()
+                    .any(|dimension| dimension.as_str() == Some("Locale"))),
+        "local review must expose missing architecture/locale evidence: {plan}"
+    );
+    assert!(
+        !plan.to_string().contains("local-trace-contoso-widget")
+            && !plan.to_string().contains("trace-contoso-widget"),
+        "normal-removal log suggestions embedded normalized trace payloads: {plan}"
+    );
+}
+
+#[test]
+fn cli_trace_plan_uninstall_explains_catalog_dimension_mismatches_before_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let localappdata = temp.path().join("trace-catalog-localappdata");
+    std::fs::create_dir_all(&localappdata).unwrap();
+    install_catalog_match_fixture(&localappdata);
+    let library_root = temp.path().join("trace-library");
+    let library = wcleaner_trace_library::TraceLibrary::new(&library_root);
+    let mut incompatible_log = contoso_trace_log("2.0");
+    incompatible_log.normalized_trace.architecture = wcleaner_tracing::TraceArchitecture::X86;
+    library.install_log(&incompatible_log).unwrap();
+    let library_arg = library_root.display().to_string();
+    let log_id = contoso_widget_log_id("2.0");
+
+    let plan = cli_json_with_localappdata(
+        &[
+            "trace",
+            "plan-uninstall",
+            "--log-id",
+            &log_id,
+            "--library",
+            &library_arg,
+        ],
+        &localappdata,
+    );
+
+    assert_eq!(plan["read_only"].as_bool(), Some(true));
+    assert_eq!(
+        plan["catalog_match"]["available"].as_bool(),
+        Some(true),
+        "traced-uninstall review must consult offline catalog evidence without failing the plan: {plan}"
+    );
+    assert_eq!(
+        plan["catalog_match"]["report"]["outcome"].as_str(),
+        Some("mismatched")
+    );
+    assert_eq!(
+        plan["catalog_match"]["report"]["recommendation"].as_str(),
+        Some("ReviewMismatchedRecords")
+    );
+    assert_eq!(
+        plan["catalog_match"]["execution_authorized"].as_bool(),
+        Some(false)
+    );
+    let candidates = plan["catalog_match"]["report"]["candidates"]
+        .as_array()
+        .unwrap();
+    assert_eq!(candidates.len(), 1, "{plan}");
+    assert!(
+        candidates[0]["mismatches"]
+            .as_array()
+            .is_some_and(|mismatches| mismatches.iter().any(|mismatch| {
+                mismatch["Version"]["installed"].as_str() == Some("2.0")
+                    && mismatch["Version"]["catalog"].as_str() == Some("1.0")
+            })),
+        "trace review did not explain both sides of the version mismatch: {plan}"
+    );
+    assert!(
+        candidates[0]["mismatches"]
+            .as_array()
+            .is_some_and(|mismatches| mismatches.iter().any(|mismatch| {
+                mismatch["Architecture"]["installed"].as_str() == Some("X86")
+                    && mismatch["Architecture"]["catalog"].as_str() == Some("X64")
+            })),
+        "trace review did not explain both sides of the architecture mismatch: {plan}"
+    );
+    assert!(
+        candidates[0]["missing_dimensions"]
+            .as_array()
+            .is_some_and(|dimensions| dimensions
+                .iter()
+                .any(|dimension| dimension.as_str() == Some("Locale"))),
+        "local trace logs do not carry locale evidence, so review must keep it explicit: {plan}"
+    );
+    assert!(
+        !plan["catalog_match"]
+            .to_string()
+            .contains("trace-contoso-widget"),
+        "catalog evidence embedded the normalized trace payload: {plan}"
+    );
+}
+
+#[test]
+fn cli_forced_scan_path_only_does_not_infer_log_identity_from_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ForcedScanIsolatedEnv::new(temp.path());
+    install_catalog_match_fixture(&env.local_app_data);
+    install_contoso_local_trace_log(&env.local_app_data, "1.0");
+    let fixture = empty_inventory_fixture(&temp);
+    let fixture_arg = fixture.display().to_string();
+    let remnant = temp.path().join("Contoso Widget");
+    std::fs::create_dir_all(&remnant).unwrap();
+    std::fs::write(remnant.join("leftover.dat"), "synthetic remnant").unwrap();
+    let remnant_arg = remnant.display().to_string();
+
+    let scan = cli_json_forced_env(
+        &env,
+        &[
+            "uninstall",
+            "forced-scan",
+            "--path",
+            &remnant_arg,
+            "--inventory-fixture",
+            &fixture_arg,
+        ],
+    );
+
+    assert_eq!(scan["scan_only"].as_bool(), Some(true));
+    assert_eq!(scan["target_kind"].as_str(), Some("exact-path"));
+    assert!(
+        scan["catalog_match"].is_null(),
+        "path-only forced scans must not fabricate catalog identity: {scan}"
+    );
+    let suggestions = &scan["log_suggestions"];
+    assert_eq!(
+        suggestions["identity_source"].as_str(),
+        Some("path-only-no-display-name")
+    );
+    assert!(suggestions["query"].is_null(), "{scan}");
+    assert_eq!(
+        suggestions["local_trace_logs"]["available"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        suggestions["catalog_match"]["available"].as_bool(),
+        Some(false)
+    );
+    assert!(
+        suggestions["review_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("does not prove product identity")),
+        "path-only identity boundary was not explained: {scan}"
     );
 }

@@ -28,9 +28,9 @@ Explicit gaps:
 ## Standard uninstall planning
 
 
-`uninstall plan` and registered-install `uninstall forced-scan` now include read-only `catalog_match` evidence from the locally cached signed catalog. The field is advisory only (`execution_authorized: false`), degrades to `available: false` when no valid trust/cache exists, and carries bounded candidate metadata rather than embedded trace payloads. Registry bitness is not treated as product architecture evidence, so missing architecture/locale dimensions force review rather than exact replay authority.
+`uninstall plan` and `uninstall forced-scan` now include read-only `catalog_match` evidence from the locally cached signed catalog plus unified `log_suggestions` containing both local trace-library candidates and signed catalog candidates. The evidence is advisory only (`execution_authorized: false`), degrades to `available: false` when no valid trust/cache exists, and carries bounded candidate metadata rather than embedded trace payloads. Registry bitness is not treated as product architecture evidence, so missing architecture/locale dimensions force review rather than exact replay authority. Unregistered exact-name forced scans use the reviewed exact name for suggestions; path-only scans do not infer product identity from path or executable names.
 
-`catalog search --name <display>` is the offline operator search surface over that validated signed cache. Optional `--version`, `--locale`, `--architecture`, and `--product-id` inputs become explicit match dimensions. Output carries bounded candidate summaries, both sides of machine-readable mismatches, missing dimensions, freshness, explanations, cache issues, nearest no-match evidence, and the signed index version. It never uploads inventory, never embeds normalized trace payloads, and always reports `execution_authorized: false`; missing trust/cache data fails closed rather than inventing matches. Signed synthetic CLI fixtures now cover exact match, two-record ambiguous version review, no-match fallback, stale offline-cache downgrade to review even when dimensions are exact, and exact revoked-record refusal.
+`catalog search --name <display>` is the offline operator search surface over that validated signed cache. Optional `--version`, `--locale`, `--architecture`, and `--product-id` inputs become explicit match dimensions. Output carries bounded candidate summaries, both sides of machine-readable mismatches, missing dimensions, freshness, explanations, cache issues, nearest no-match evidence, the signed index version, and bounded `local_trace_logs` review evidence from the local library (`--trace-library` overrides the default). It never uploads inventory, never embeds normalized trace payloads, and always reports `execution_authorized: false`; missing trust/cache data fails closed rather than inventing matches. Signed synthetic CLI fixtures now cover exact match, two-record ambiguous version review, no-match fallback, stale offline-cache downgrade to review even when dimensions are exact, exact revoked-record refusal, combined local/remote search suggestions, normal and forced-removal suggestion surfacing, and traced-uninstall catalog mismatch explanations before review.
 
 `wcleaner-cli uninstall plan --stable-id <id>` performs a read-only standard-uninstall preview. It resolves exactly one inventory entry, validates the vendor command conservatively, creates an approval fingerprint containing the install identity hash, and summarizes bounded file/registry scan roots without deleting anything. It also derives automatic cleanup target candidates only from policy-approved evidence, suppressing descendants already covered by selected parent directories/keys and counting manual-review items separately. The first 100 automatic targets include stable machine-readable `target_identity_preview` values such as `file:<path>`, `directory:<path>`, `registry-key:<view>:<key>`, and `registry-value:<view>:<key>::<value>`. Inventory list output now starts with the stable ID required by this command.
 
@@ -133,11 +133,11 @@ Still unverified: actual Explorer shell UX (right-click rendering, icon resoluti
 ## Traced uninstall (WC-53 slice)
 
 `trace logs` lists installed trace logs from the local trace library
-(`%LOCALAPPDATA%\WCleaner\TraceLibrary` by default). `--export txt|html|xls
+(`%LOCALAPPDATA%\WCleaner\TraceLibrary` by default), including trace architecture in machine-readable summaries. `--export txt|html|xls
 --output <path>` writes the list through the shared escaping exporters
 (verified live in all three formats; `--export` without `--output` exits 4). `trace plan-uninstall
---log-id <id>` is read-only: it decodes and revalidates the versioned log and
-shows exactly which records would become deletion targets. `trace
+--log-id <id>` is read-only: it decodes and revalidates the versioned log,
+shows exactly which records would become deletion targets, and emits bounded `catalog_match` review evidence using the log's product/display/version and trace architecture. `trace
 execute-uninstall --log-id <id> --approve` executes only the
 automatic deletion targets through the shared journaled engine (backup before
 mutation, quarantined recovery data). Both plan and execution also accept

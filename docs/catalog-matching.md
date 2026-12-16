@@ -16,13 +16,16 @@ WC-56 adds `wcleaner-catalog-matching`, a local-only matcher over the validated 
 - Offline freshness propagation. A stale last-known-good cache can still be inspected offline, but even exact matches are downgraded to review rather than automatic catalog use.
 - Cache integrity issues are carried into match reports as explanations.
 - The cache now retains validated revoked records separately from active records so the matcher can explain revoked logs instead of silently treating them as absent.
+- Local trace-library suggestions over validated trace-log summaries. Local candidates are bounded to 20, deterministic, and advisory only. Exact display/product identity is distinguished from fuzzy containment or token overlap; version and architecture mismatches carry both values, while missing target/log dimensions remain explicit. Local trace summaries now expose trace architecture. The schema-one local log format does not record product locale, so locale always remains review evidence rather than being invented.
 
 
 ## Product CLI surface
 
-`wcleaner-cli catalog search` performs the same offline match against the validated signed cache. It accepts exact display `--name` plus optional `--version`, `--locale`, `--architecture`, and `--product-id` filters/evidence. Output is machine-readable and bounded: record IDs, product/display identity, version, locale, architecture, score, exact-identity state, mismatch dimensions with both installed and catalog values, missing dimensions, freshness, cache issues, explanations, candidates, nearest no-match candidate, and the signed index version. Normalized trace payloads are never embedded, `execution_authorized` is always false, and a missing/invalid trust store or cache fails closed rather than fabricating matches.
+`wcleaner-cli catalog search` performs the same offline match against the validated signed cache. It accepts exact display `--name` plus optional `--version`, `--locale`, `--architecture`, and `--product-id` filters/evidence. Output is machine-readable and bounded: record IDs, product/display identity, version, locale, architecture, score, exact-identity state, mismatch dimensions with both installed and catalog values, missing dimensions, freshness, cache issues, explanations, candidates, nearest no-match candidate, and the signed index version. The same output also contains `local_trace_logs` from the local library (override with `--trace-library`) so local and remote records can be reviewed together. Normalized trace payloads are never embedded, `execution_authorized` is always false, and a missing/invalid trust store or cache fails closed rather than fabricating matches.
 
-Regression evidence uses locally signed synthetic cache fixtures and proves exact candidate reporting, a version mismatch explaining both installed `2.0` and catalog `1.0`, two-record ambiguous version review, no-match fallback, stale offline-cache downgrade to review even when dimensions are exact, and exact revoked-record refusal; no trace payload crosses the CLI boundary.
+`uninstall plan` and `uninstall forced-scan` now emit a unified read-only `log_suggestions` object. Registered inventory uses display name/version evidence; unregistered exact-name forced scans use the reviewed exact name without inventing version, locale, or architecture; path-only scans do not infer a product identity from a path stem. The object combines bounded local trace-log candidates with signed catalog-match evidence and keeps `execution_authorized: false`. `trace plan-uninstall` also compares the selected local log's product/display/version and trace architecture with the signed catalog so version, locale, and architecture evidence is explained before cleanup review.
+
+Regression evidence uses locally signed synthetic cache fixtures and proves exact candidate reporting, a version mismatch explaining both installed `2.0` and catalog `1.0`, two-record ambiguous version review, no-match fallback, stale offline-cache downgrade to review even when dimensions are exact, and exact revoked-record refusal; no trace payload crosses the CLI boundary. Additional end-to-end synthetic fixtures cover combined local/remote search output, normal uninstall planning suggestions, unregistered exact-name forced-removal suggestions, path-only forced scans refusing to infer product identity, and catalog version/architecture mismatch explanations in traced-uninstall review.
 
 ## Safety rules
 
@@ -34,6 +37,6 @@ Regression evidence uses locally signed synthetic cache fixtures and proves exac
 
 ## Current gaps
 
-- Desktop planner surfacing remains partial, and forced-removal/traced-uninstall flows do not yet consume catalog matches beyond read-only registered-install scan evidence.
+- Desktop planner surfacing remains partial, and catalog records still cannot be selected as executable cleanup input; all current product integration is advisory and read-only. Path-only forced scans deliberately do not infer product identity from path or executable names.
 - False-positive/false-negative rates have not been benchmarked against a real catalog corpus because no production catalog records exist yet.
 - Remote/static catalog transport and update scheduling are outside this crate; it expects an already validated `CachedCatalog`.

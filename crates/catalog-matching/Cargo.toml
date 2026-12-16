@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 serde.workspace = true
 wcleaner-catalog.workspace = true
+wcleaner-trace-library.workspace = true
 wcleaner-tracing.workspace = true
 
 [dev-dependencies]

@@ -4361,6 +4361,7 @@ dependencies = [
  "serde",
  "wcleaner-catalog",
  "wcleaner-core",
+ "wcleaner-trace-library",
  "wcleaner-tracing",
 ]
 
