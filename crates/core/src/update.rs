@@ -594,8 +594,9 @@ mod recovery_notice_tests {
 
     #[test]
     fn rejects_stale_missing_and_unreadable_markers() {
-        let encoded = encode_update_recovery_notice(CURRENT, Some(UpdateRecoveryNotice::ApplyStarted))
-            .unwrap();
+        let encoded =
+            encode_update_recovery_notice(CURRENT, Some(UpdateRecoveryNotice::ApplyStarted))
+                .unwrap();
         assert_eq!(notice(Ok(Some(&encoded)), Ok(Some(OLD))), None);
         assert_eq!(notice(Ok(Some(&encoded)), Ok(None)), None);
         assert_eq!(notice(Ok(Some(&encoded)), Err(())), None);
@@ -633,10 +634,13 @@ mod recovery_notice_tests {
                     None,
                     |key| {
                         assert_eq!(key, UPDATE_JOURNAL_FINGERPRINT_MARKER);
-                        provenance.map(|value| value.map(str::to_owned)).map_err(str::to_owned)
+                        provenance
+                            .map(|value| value.map(str::to_owned))
+                            .map_err(str::to_owned)
                     },
                     |_, _| panic!("must not write on missing, stale, or unreadable provenance"),
-                ).is_err()
+                )
+                .is_err()
             );
         }
         let result = publish_update_recovery_notice(

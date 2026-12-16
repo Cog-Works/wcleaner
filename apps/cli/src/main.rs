@@ -6076,10 +6076,10 @@ fn apply_staged_update(
     let generation = update_journal_key_fingerprint(&apply_key);
     wcleaner_windows::write_machine_wcleaner_marker(UPDATE_JOURNAL_FINGERPRINT_MARKER, &generation)
         .map_err(|error| {
-        operational_trace_error(format!(
-            "update journal machine provenance marker write failed: {error}"
-        ))
-    })?;
+            operational_trace_error(format!(
+                "update journal machine provenance marker write failed: {error}"
+            ))
+        })?;
     let notice = wcleaner_windows::write_update_recovery_notice(
         &generation,
         Some(UpdateRecoveryNotice::ApplyStarted),
@@ -6120,13 +6120,16 @@ fn apply_staged_update(
     command.spawn().map_err(|error| {
         operational_trace_error(format!("update installer launch failed: {error}"))
     })?;
-    Ok(with_desktop_notice_warning(serde_json::json!({
-        "outcome": "apply_launched",
-        "version": expected_version,
-        "silent": silent,
-        "journal": journal_path.display().to_string(),
-        "note": "installer launched detached; restart may be required; run `update recover` after restart to confirm completion",
-    }), notice))
+    Ok(with_desktop_notice_warning(
+        serde_json::json!({
+            "outcome": "apply_launched",
+            "version": expected_version,
+            "silent": silent,
+            "journal": journal_path.display().to_string(),
+            "note": "installer launched detached; restart may be required; run `update recover` after restart to confirm completion",
+        }),
+        notice,
+    ))
 }
 
 fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
@@ -7388,22 +7391,25 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         // ACL fidelity degradation must be visible: an uncaptured-descriptor
         // count above zero means the restore is byte-and-attribute exact but
         // not ACL exact, and reporting plain restored would overstate it.
-        return Ok(with_desktop_notice_warning(serde_json::json!({
-            "outcome": typed_outcome,
-            "acl_uncaptured": acl_uncaptured,
-            "acl_malformed": acl_malformed,
-            "time_malformed": time_malformed,
-            "time_mismatch": time_mismatch,
-            "acl_warning": acl_note,
-            "files_restored": restored,
-            "introduced_files_removed": removed_new,
-            "deferred_locked_files": deferred.iter().map(|(path, kind)| format!("{kind}:{path}")).collect::<Vec<_>>(),
-            "boot_replacements_scheduled": boot_scheduled,
-            "boot_deletions_scheduled": boot_deletions_scheduled,
-            "reparse_points_restored": reparse_restored,
-            "boot_replacement_failures": boot_schedule_failures,
-            "note": "locked running files are replaced at next boot via MoveFileEx; journal clears only when no deferred files remain",
-        }), notice));
+        return Ok(with_desktop_notice_warning(
+            serde_json::json!({
+                "outcome": typed_outcome,
+                "acl_uncaptured": acl_uncaptured,
+                "acl_malformed": acl_malformed,
+                "time_malformed": time_malformed,
+                "time_mismatch": time_mismatch,
+                "acl_warning": acl_note,
+                "files_restored": restored,
+                "introduced_files_removed": removed_new,
+                "deferred_locked_files": deferred.iter().map(|(path, kind)| format!("{kind}:{path}")).collect::<Vec<_>>(),
+                "boot_replacements_scheduled": boot_scheduled,
+                "boot_deletions_scheduled": boot_deletions_scheduled,
+                "reparse_points_restored": reparse_restored,
+                "boot_replacement_failures": boot_schedule_failures,
+                "note": "locked running files are replaced at next boot via MoveFileEx; journal clears only when no deferred files remain",
+            }),
+            notice,
+        ));
     }
     Ok(serde_json::json!({
         "outcome": "interrupted_upgrade_detected",

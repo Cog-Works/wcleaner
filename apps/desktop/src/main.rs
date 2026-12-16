@@ -3040,9 +3040,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // so reactive palette closures re-resolve while following system.
             let system_dark_signal = cx.ui.signal(system_prefers_dark());
             {
-                let dark_atomic = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                    system_prefers_dark(),
-                ));
+                let dark_atomic =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(system_prefers_dark()));
                 let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let watch_dark = dark_atomic.clone();
                 let watch_dirty = dirty.clone();
@@ -3088,10 +3087,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     other => other,
                 }
             }
-            let _ = cx
-                .ui
-                .theme()
-                .set(zgx_theme_name(resolve_app_theme(ui_settings.theme, system_prefers_dark())));
+            let _ = cx.ui.theme().set(zgx_theme_name(resolve_app_theme(
+                ui_settings.theme,
+                system_prefers_dark(),
+            )));
             {
                 let theme_watch = theme_signal.clone();
                 let dark_watch = system_dark_signal.clone();
@@ -3262,7 +3261,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .py(7.)
                         .bg(rgb(0x1b2733))
                         .text_color(rgb(0xf4f7fa))
-                        .child(text(tr(&language, "action.cancel-scan")).text_size(scaled_font(14.)))
+                        .child(
+                            text(tr(&language, "action.cancel-scan")).text_size(scaled_font(14.)),
+                        )
                         .on_click(move || {
                             if !cancel_running.with_untracked(|running| *running) {
                                 return;
@@ -3278,9 +3279,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cancel_running.set(false);
 
                             cancel_status.set(wcleaner_core::resources::tr(
-        &wcleaner_core::settings::load_settings().language,
-        "status.cancellation-requested",
-    ));
+                                &wcleaner_core::settings::load_settings().language,
+                                "status.cancellation-requested",
+                            ));
                         });
 
                     column()
@@ -3292,17 +3293,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 Err(error) => {
                     inventory_status.set(wcleaner_core::resources::trf(
-        &wcleaner_core::settings::load_settings().language,
-        "status.inventory-worker-error",
-        &[&error.to_string()],
-    ));
+                        &wcleaner_core::settings::load_settings().language,
+                        "status.inventory-worker-error",
+                        &[&error.to_string()],
+                    ));
 
-                    button()
-                        .w_full()
-                        .px(10.)
-                        .py(7.)
-                        .disabled(true)
-                        .child(text(tr(&language, "action.refresh-unavailable")).text_size(scaled_font(14.)))
+                    button().w_full().px(10.).py(7.).disabled(true).child(
+                        text(tr(&language, "action.refresh-unavailable"))
+                            .text_size(scaled_font(14.)),
+                    )
                 }
             };
 
@@ -3370,26 +3369,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let digit_keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
             let help_open_action = help_open.clone();
-            let mut keymap = zgx::actions::Keymap::new().bind(
-                zgx::actions::KeyBinding::new(
-                    [zgx::actions::Keystroke::new(
-                        zgx::input::Key::Function(5),
-                        zgx::input::Modifiers::default(),
-                    )],
-                    zgx::actions::Action::new(RefreshInventoryAction),
+            let mut keymap = zgx::actions::Keymap::new()
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Function(5),
+                            zgx::input::Modifiers::default(),
+                        )],
+                        zgx::actions::Action::new(RefreshInventoryAction),
+                    )
+                    .expect("single-stroke F5 binding"),
                 )
-                .expect("single-stroke F5 binding"),
-            )
-            .bind(
-                zgx::actions::KeyBinding::new(
-                    [zgx::actions::Keystroke::new(
-                        zgx::input::Key::Function(1),
-                        zgx::input::Modifiers::default(),
-                    )],
-                    zgx::actions::Action::new(ToggleHelpAction),
-                )
-                .expect("single-stroke F1 binding"),
-            );
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Function(1),
+                            zgx::input::Modifiers::default(),
+                        )],
+                        zgx::actions::Action::new(ToggleHelpAction),
+                    )
+                    .expect("single-stroke F1 binding"),
+                );
             for (index, module_kind) in modules_in_order.iter().enumerate() {
                 let Some(digit) = digit_keys.get(index) else {
                     break;
@@ -3431,10 +3431,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let theme = theme_signal.clone();
                         let system_dark = system_dark_signal.clone();
                         move || {
-                            Styles::new().bg(rgb(
-                                palette_for(resolve_live_theme(theme.get(), system_dark.get()))
-                                    .content_bg,
+                            Styles::new().bg(rgb(palette_for(resolve_live_theme(
+                                theme.get(),
+                                system_dark.get(),
                             ))
+                            .content_bg))
                         }
                     })
                     .keymap(keymap)
@@ -3487,245 +3488,261 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         theme_signal.clone(),
                         (system_dark_signal.clone(), help_open.clone()),
                     ))
-                    .child(switch(
-                        move || {
-                            (
+                    .child(
+                        switch(
+                            move || {
                                 (
-                                    content_module.get(),
-                                    content_query.get().to_lowercase(),
-                                    content_data.get(),
-                                    content_status.get(),
-                                    tuple_settings_status.get(),
-                                    review_revision.get(),
-                                    help_open_key.get(),
-                                    tuple_diag_state.get(),
-                                ),
-                                inventory_view_for_key.get(),
-                                (theme_key.get(), system_dark_key.get()),
+                                    (
+                                        content_module.get(),
+                                        content_query.get().to_lowercase(),
+                                        content_data.get(),
+                                        content_status.get(),
+                                        tuple_settings_status.get(),
+                                        review_revision.get(),
+                                        help_open_key.get(),
+                                        tuple_diag_state.get(),
+                                    ),
+                                    inventory_view_for_key.get(),
+                                    (theme_key.get(), system_dark_key.get()),
+                                    (
+                                        content_trace_ui_key.detail_revision.get(),
+                                        content_trace_ui_key.monitor_revision.get(),
+                                        content_trace_ui_key.armed_delete.get(),
+                                        content_armed_key.get(),
+                                    ),
+                                )
+                            },
+                            move |(
                                 (
-                                    content_trace_ui_key.detail_revision.get(),
-                                    content_trace_ui_key.monitor_revision.get(),
-                                    content_trace_ui_key.armed_delete.get(),
-                                    content_armed_key.get(),
+                                    selected,
+                                    search,
+                                    data,
+                                    status,
+                                    settings_status_text,
+                                    _,
+                                    help_shown,
+                                    diag_state_text,
                                 ),
-                            )
-                        },
-                        move |((selected, search, data, status, settings_status_text, _, help_shown, diag_state_text), _, (live_theme, live_system_dark), _), _cx| {
-                            // Recomputed inside the reactive closure so a live
-                            // theme change rethemes every content surface, not
-                            // just the chrome.
-                            let palette =
-                                palette_for(resolve_live_theme(live_theme, live_system_dark));
-                            if let Some(exec) = &content_exec {
-                                if selected != DesktopModule::Programs {
-                                    exec.review.close();
-                                } else if let Some(view) = exec.review_view() {
-                                    return view;
+                                _,
+                                (live_theme, live_system_dark),
+                                _,
+                            ),
+                                  _cx| {
+                                // Recomputed inside the reactive closure so a live
+                                // theme change rethemes every content surface, not
+                                // just the chrome.
+                                let palette =
+                                    palette_for(resolve_live_theme(live_theme, live_system_dark));
+                                if let Some(exec) = &content_exec {
+                                    if selected != DesktopModule::Programs {
+                                        exec.review.close();
+                                    } else if let Some(view) = exec.review_view() {
+                                        return view;
+                                    }
                                 }
-                            }
-                            if help_shown {
-                                return help_content::help_panel(
-                                    module_help_ids(&selected),
-                                    help_open_panel.clone(),
-                                    help_scroll_panel.clone(),
-                                    &language,
-                                );
-                            }
-                            let page = match selected {
-                                DesktopModule::Programs => module_shell(
-                                    tr(&language, "nav.programs"),
-                                    query.clone(),
-                                    &status,
-                                    programs::inventory_list_filtered(
-                                        data.entries.clone(),
-                                        data.entries_metadata.clone(),
-                                        data.inventory_error.clone(),
-                                        data.inventory_merge,
-                                        &search,
-                                        content_offset.clone(),
-                                        inventory_status.clone(),
-                                        content_inventory_view.clone(),
-                                        content_inventory_group_input.clone(),
-                                        content_inventory_comment_input.clone(),
-                                        content_exec.clone(),
-                                        content_armed.clone(),
-
+                                if help_shown {
+                                    return help_content::help_panel(
+                                        module_help_ids(&selected),
+                                        help_open_panel.clone(),
+                                        help_scroll_panel.clone(),
                                         &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::Hunter => module_shell(
-                                    tr(&language, "nav.hunter"),
-                                    query.clone(),
-                                    &status,
-                                    hunter_windows_list(
-                                        data.hunter_windows.clone(),
-                                        &search,
-                                        content_exec.clone(),
-                                        content_armed.clone(),
-                                        &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::WindowsApps => module_shell(
-                                    tr(&language, "nav.windows-apps"),
-                                    query.clone(),
-                                    &status,
-                                    windows_apps_list(
-                                        data.windows_apps.clone(),
-                                        &search,
-                                        content_exec.clone(),
-                                        content_armed.clone(),
-                                        &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::OperationHistory => module_shell(
-                                    tr(&language, "nav.operation-history"),
-                                    query.clone(),
-                                    &status,
-                                    operation_history_list(
-                                        data.operation_history.clone(),
-                                        &search,
-                                        &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::BrowserExtensions => module_shell(
-                                    tr(&language, "nav.browser-extensions"),
-                                    query.clone(),
-                                    &status,
-                                    browser_extensions_list(
-                                        data.browser_inventory.clone(),
-                                        &search,
-                                        content_exec.clone(),
-                                        content_armed.clone(),
-                                        &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::BrowserCleaner => module_shell(
-                                    tr(&language, "nav.browser-cleaner"),
-                                    query.clone(),
-                                    &status,
-                                    browser_privacy_list(
-                                        data.privacy_rows.clone(),
-                                        &search,
-                                        content_exec.clone(),
-                                        content_armed.clone(),
-                                        &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::Backups => module_shell(
-                                    tr(&language, "nav.backups"),
-                                    query.clone(),
-                                    &status,
-                                    backup_list(
-                                        data.backup_rows.clone(),
-                                        &search,
-                                        content_exec.clone(),
-                                        content_armed.clone(),
-                                        &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::JunkFiles => module_shell(
-                                    tr(&language, "nav.junk-files"),
-                                    query.clone(),
-                                    &status,
-                                    junk_files_list(
-                                        data.junk_inventory.clone(),
-                                        &search,
-                                        content_exec.clone(),
-                                        content_armed.clone(),
-                                        &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::Tools => module_shell(
-                                    tr(&language, "nav.windows-tools"),
-                                    query.clone(),
-                                    &status,
-                                    windows_tools_list(
-                                        tools_offset.clone(),
-                                        data.tools.clone(),
-                                        data.tools_error.clone(),
-                                        &search,
-                                        content_exec.clone(),
-                                        &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::Autoruns => module_shell(
-                                    tr(&language, "nav.autoruns"),
-                                    query.clone(),
-                                    &status,
-                                    autoruns_list(
-                                        data.autoruns.clone(),
-                                        data.services.clone(),
-                                        data.scheduled_tasks.clone(),
-                                        &search,
-                                        content_exec.clone(),
-                                        &language,
-                                    ),
-                                &language
-),
-
-                                DesktopModule::TraceLogs => module_shell(
-                                    tr(&language, "nav.trace-logs"),
-                                    query.clone(),
-                                    &status,
-                                    trace_logs_list(
-                                        palette,
-                                        data.trace_logs.clone(),
-                                        data.trace_logs_error.as_deref(),
-                                        &search,
-                                        TraceListContext {
-                                            exec: content_exec.clone(),
-                                            trace_ui: Some(content_trace_ui.clone()),
-                                            armed_uninstall: content_armed.clone(),
-                                        },
-                                        &language,
-                                    ),
-                                &language
-),
-                                DesktopModule::Settings => module_shell(
-                                    tr(&language, "nav.settings"),
-                                    query.clone(),
-                                    &status,
-                                    settings_view(
-                                        content_settings_status.clone(),
-                                        &settings_status_text,
-                                        theme_signal.clone(),
-                                        &language,
-                                        (
-                                            (
-                                                content_diag_state.clone(),
-                                                content_diag_prepared.clone(),
-                                                content_diag_scroll.clone(),
-                                            ),
-                                            &diag_state_text,
+                                    );
+                                }
+                                let page = match selected {
+                                    DesktopModule::Programs => module_shell(
+                                        tr(&language, "nav.programs"),
+                                        query.clone(),
+                                        &status,
+                                        programs::inventory_list_filtered(
+                                            data.entries.clone(),
+                                            data.entries_metadata.clone(),
+                                            data.inventory_error.clone(),
+                                            data.inventory_merge,
+                                            &search,
+                                            content_offset.clone(),
+                                            inventory_status.clone(),
+                                            content_inventory_view.clone(),
+                                            content_inventory_group_input.clone(),
+                                            content_inventory_comment_input.clone(),
+                                            content_exec.clone(),
+                                            content_armed.clone(),
+                                            &language,
                                         ),
+                                        &language,
                                     ),
-                                &language
-),
-                            };
-                            with_update_advisory(page, update_advisory.as_deref())
-                        },
-                    )
-                    .grow()
-                    .flex_basis(0.)
-                    .overflow_hidden()),
+
+                                    DesktopModule::Hunter => module_shell(
+                                        tr(&language, "nav.hunter"),
+                                        query.clone(),
+                                        &status,
+                                        hunter_windows_list(
+                                            data.hunter_windows.clone(),
+                                            &search,
+                                            content_exec.clone(),
+                                            content_armed.clone(),
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+
+                                    DesktopModule::WindowsApps => module_shell(
+                                        tr(&language, "nav.windows-apps"),
+                                        query.clone(),
+                                        &status,
+                                        windows_apps_list(
+                                            data.windows_apps.clone(),
+                                            &search,
+                                            content_exec.clone(),
+                                            content_armed.clone(),
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+
+                                    DesktopModule::OperationHistory => module_shell(
+                                        tr(&language, "nav.operation-history"),
+                                        query.clone(),
+                                        &status,
+                                        operation_history_list(
+                                            data.operation_history.clone(),
+                                            &search,
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+
+                                    DesktopModule::BrowserExtensions => module_shell(
+                                        tr(&language, "nav.browser-extensions"),
+                                        query.clone(),
+                                        &status,
+                                        browser_extensions_list(
+                                            data.browser_inventory.clone(),
+                                            &search,
+                                            content_exec.clone(),
+                                            content_armed.clone(),
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+
+                                    DesktopModule::BrowserCleaner => module_shell(
+                                        tr(&language, "nav.browser-cleaner"),
+                                        query.clone(),
+                                        &status,
+                                        browser_privacy_list(
+                                            data.privacy_rows.clone(),
+                                            &search,
+                                            content_exec.clone(),
+                                            content_armed.clone(),
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+
+                                    DesktopModule::Backups => module_shell(
+                                        tr(&language, "nav.backups"),
+                                        query.clone(),
+                                        &status,
+                                        backup_list(
+                                            data.backup_rows.clone(),
+                                            &search,
+                                            content_exec.clone(),
+                                            content_armed.clone(),
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+
+                                    DesktopModule::JunkFiles => module_shell(
+                                        tr(&language, "nav.junk-files"),
+                                        query.clone(),
+                                        &status,
+                                        junk_files_list(
+                                            data.junk_inventory.clone(),
+                                            &search,
+                                            content_exec.clone(),
+                                            content_armed.clone(),
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+
+                                    DesktopModule::Tools => module_shell(
+                                        tr(&language, "nav.windows-tools"),
+                                        query.clone(),
+                                        &status,
+                                        windows_tools_list(
+                                            tools_offset.clone(),
+                                            data.tools.clone(),
+                                            data.tools_error.clone(),
+                                            &search,
+                                            content_exec.clone(),
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+
+                                    DesktopModule::Autoruns => module_shell(
+                                        tr(&language, "nav.autoruns"),
+                                        query.clone(),
+                                        &status,
+                                        autoruns_list(
+                                            data.autoruns.clone(),
+                                            data.services.clone(),
+                                            data.scheduled_tasks.clone(),
+                                            &search,
+                                            content_exec.clone(),
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+
+                                    DesktopModule::TraceLogs => module_shell(
+                                        tr(&language, "nav.trace-logs"),
+                                        query.clone(),
+                                        &status,
+                                        trace_logs_list(
+                                            palette,
+                                            data.trace_logs.clone(),
+                                            data.trace_logs_error.as_deref(),
+                                            &search,
+                                            TraceListContext {
+                                                exec: content_exec.clone(),
+                                                trace_ui: Some(content_trace_ui.clone()),
+                                                armed_uninstall: content_armed.clone(),
+                                            },
+                                            &language,
+                                        ),
+                                        &language,
+                                    ),
+                                    DesktopModule::Settings => module_shell(
+                                        tr(&language, "nav.settings"),
+                                        query.clone(),
+                                        &status,
+                                        settings_view(
+                                            content_settings_status.clone(),
+                                            &settings_status_text,
+                                            theme_signal.clone(),
+                                            &language,
+                                            (
+                                                (
+                                                    content_diag_state.clone(),
+                                                    content_diag_prepared.clone(),
+                                                    content_diag_scroll.clone(),
+                                                ),
+                                                &diag_state_text,
+                                            ),
+                                        ),
+                                        &language,
+                                    ),
+                                };
+                                with_update_advisory(page, update_advisory.as_deref())
+                            },
+                        )
+                        .grow()
+                        .flex_basis(0.)
+                        .overflow_hidden(),
+                    ),
             );
 
             if smoke {
@@ -3754,7 +3771,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut labels = Vec::new();
                         let mut stack = vec![scene.root()];
                         while let Some(id) = stack.pop() {
-                            if let Some(node) = semantics.get(id).filter(|node| !node.label.is_empty()) {
+                            if let Some(node) =
+                                semantics.get(id).filter(|node| !node.label.is_empty())
+                            {
                                 labels.push(node.label.clone());
                             }
                             stack.extend(scene.children(id).iter().copied());
