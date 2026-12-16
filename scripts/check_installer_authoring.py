@@ -114,7 +114,32 @@ def validate_wxs(path):
     require(package.get("Name") == "WCleaner", "WiX package name changed")
     require(package.get("Version") == "0.1.0", "WiX placeholder Version must remain stampable as 0.1.0")
     require(package.get("Scope") == "perMachine", "WiX package must remain per-machine")
-    require(package.find("wix:MajorUpgrade", NS) is not None, "MajorUpgrade element missing")
+    require(
+        package.get("UpgradeCode") == "A7E3C9F1-4B2D-4E5A-9C6F-1D8B3A5E7F20",
+        "UpgradeCode changed; an upgrade could leave two installed products",
+    )
+    upgrade = package.find("wix:MajorUpgrade", NS)
+    require(upgrade is not None, "MajorUpgrade element missing")
+    require(
+        upgrade.get("AllowDowngrades", "no") == "no"
+        and upgrade.get("AllowSameVersionUpgrades", "no") == "no"
+        and upgrade.get("DowngradeErrorMessage"),
+        "MajorUpgrade must reject downgrades and same-version replacement",
+    )
+    require(
+        package.find("wix:StandardDirectory[@Id='ProgramFiles64Folder']/wix:Directory[@Id='INSTALLFOLDER'][@Name='WCleaner']", NS) is not None,
+        "binary install directory must be under 64-bit Program Files",
+    )
+    require(
+        package.find("wix:StandardDirectory[@Id='ProgramMenuFolder']/wix:Directory[@Id='ApplicationProgramsFolder'][@Name='WCleaner']", NS) is not None,
+        "shortcut directory must be the WCleaner Start Menu folder",
+    )
+    groups = [node.get("Id") for node in package.findall("wix:Feature[@Id='Main']/wix:ComponentGroupRef", NS)]
+    require(sorted(groups, key=str) == ["Binaries", "Shortcuts"], "main feature must include binaries and shortcuts exactly once")
+    require(
+        len(root.findall(".//wix:CustomAction", NS)) == 1,
+        "unexpected additional custom action",
+    )
 
     completion = root.find(".//wix:CustomAction[@Id='CompleteUpdateJournal']", NS)
     require(completion is not None, "update completion custom action missing")
@@ -129,17 +154,53 @@ def validate_wxs(path):
     require(sequence.get("Before") == "InstallFinalize", "completion action must run before InstallFinalize")
     require(sequence.get("Condition") == "NOT REMOVE", "completion action must not run during uninstall")
 
-    sources = {
-        node.get("Source")
-        for node in root.findall(".//wix:ComponentGroup[@Id='Binaries']/wix:Component/wix:File", NS)
+    # Check identity and ownership, not just an unordered source set: the
+    # completion action references CliFile and repair relies on fixed key paths.
+    binaries = root.find(".//wix:ComponentGroup[@Id='Binaries']", NS)
+    require(binaries is not None and binaries.get("Directory") == "INSTALLFOLDER", "binary group is misplaced")
+    payloads = {
+        "CliExe": ("CliFile", r"bin\wcleaner-cli.exe"),
+        "DesktopExe": ("DesktopFile", r"bin\wcleaner-desktop.exe"),
+        "WorkerExe": ("WorkerFile", r"bin\wcleaner-elevated-worker.exe"),
     }
+    require(len(root.findall(".//wix:File", NS)) == len(payloads), "unexpected installer payload count")
+    for component_id, (file_id, source) in payloads.items():
+        component = binaries.find(f"wix:Component[@Id='{component_id}']", NS)
+        require(
+            component is not None and component.get("Directory", "INSTALLFOLDER") == "INSTALLFOLDER"
+            and component.get("Permanent", "no") == "no",
+            f"{component_id} must be removable under INSTALLFOLDER",
+        )
+        file = component.find(f"wix:File[@Id='{file_id}']", NS)
+        require(
+            file is not None and file.get("Source") == source and file.get("KeyPath") == "yes",
+            f"{file_id} must remain the component key path for {source}",
+        )
+
+    menu = root.find(".//wix:ComponentGroup[@Id='Shortcuts'][@Directory='ApplicationProgramsFolder']/wix:Component[@Id='StartMenuShortcut']", NS)
     require(
-        sources == {r"bin\wcleaner-cli.exe", r"bin\wcleaner-desktop.exe", r"bin\wcleaner-elevated-worker.exe"},
-        f"installer payload file set changed unexpectedly: {sorted(sources)}",
+        menu is not None and menu.get("Permanent", "no") == "no"
+        and menu.get("Directory", "ApplicationProgramsFolder") == "ApplicationProgramsFolder",
+        "Start Menu component must be removable and scoped to WCleaner",
+    )
+    shortcut = menu.find("wix:Shortcut[@Id='WCleanerStartMenu']", NS)
+    require(
+        shortcut is not None and shortcut.get("Target") == r"[INSTALLFOLDER]wcleaner-desktop.exe"
+        and shortcut.get("WorkingDirectory") == "INSTALLFOLDER",
+        "Start Menu shortcut must launch the desktop from INSTALLFOLDER",
+    )
+    # Uninstall owns the installed components and empty menu folder, never
+    # arbitrary profile files. Explicit data removal is a separate operation.
+    removals = root.findall(".//wix:RemoveFolder", NS)
+    require(
+        len(removals) == 1 and menu.find("wix:RemoveFolder", NS) is removals[0]
+        and removals[0].get("Directory") == "ApplicationProgramsFolder"
+        and removals[0].get("On") == "uninstall" and not removals[0].get("Property"),
+        "uninstall may only remove the WCleaner Start Menu folder",
     )
     require(
-        root.find(".//wix:Shortcut[@Id='WCleanerStartMenu']", NS) is not None,
-        "Start Menu shortcut authoring missing",
+        not any(node.tag.split("}")[-1] in {"RemoveFile", "RemoveFolderEx", "RemoveRegistryKey", "RemoveRegistryValue"} for node in root.iter()),
+        "broad file or registry removal is not part of default uninstall",
     )
 
 
