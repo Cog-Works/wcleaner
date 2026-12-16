@@ -338,8 +338,18 @@ const EN: &[(&str, &str)] = &[
     ("picker.search", "search"),
     ("picker.forced-scan", "forced scan"),
     ("picker.autoruns", "startup"),
-    ("picker.status-drag", "Drag the crosshair onto a window"),
-    ("picker.status-dragging", "Release over the target window"),
+    ("picker.kind-window", "window"),
+    ("picker.kind-shortcut", "desktop shortcut"),
+    ("picker.kind-tray", "tray icon"),
+    ("picker.kind-file", "dropped file"),
+    (
+        "picker.status-drag",
+        "Drag the crosshair onto a window, shortcut, or tray icon",
+    ),
+    (
+        "picker.status-dragging",
+        "Release over the target window, shortcut, or tray icon",
+    ),
     (
         "picker.no-match",
         "{}
@@ -356,7 +366,7 @@ Matches: {}",
         "picker.matches-ambiguous",
         "{}
 {}
-Matches: {} (+ more — ambiguous)",
+Matches: {} (ambiguous)",
     ),
     (
         "picker.path-unknown",
@@ -386,7 +396,7 @@ Matches: {} (+ more — ambiguous)",
     ("picker.unresolved", "Unresolved: {}"),
     (
         "picker.idle-hint",
-        "Drag the crosshair onto a window; Escape closes",
+        "Drag the crosshair onto a target or drop a file here; Escape closes",
     ),
 ];
 
@@ -760,8 +770,18 @@ const DE: &[(&str, &str)] = &[
     ("picker.search", "Suchen"),
     ("picker.forced-scan", "Erzwungener Scan"),
     ("picker.autoruns", "Autostart"),
-    ("picker.status-drag", "Fadenkreuz auf ein Fenster ziehen"),
-    ("picker.status-dragging", "Über dem Zielfenster loslassen"),
+    ("picker.kind-window", "Fenster"),
+    ("picker.kind-shortcut", "Desktop-Verknüpfung"),
+    ("picker.kind-tray", "Infosymbol"),
+    ("picker.kind-file", "abgelegte Datei"),
+    (
+        "picker.status-drag",
+        "Fadenkreuz auf ein Fenster, eine Verknüpfung oder ein Infosymbol ziehen",
+    ),
+    (
+        "picker.status-dragging",
+        "Über dem Zielfenster, der Verknüpfung oder dem Infosymbol loslassen",
+    ),
     (
         "picker.no-match",
         "{}
@@ -778,7 +798,7 @@ Treffer: {}",
         "picker.matches-ambiguous",
         "{}
 {}
-Treffer: {} (+ weitere — mehrdeutig)",
+Treffer: {} (mehrdeutig)",
     ),
     (
         "picker.path-unknown",
@@ -811,7 +831,7 @@ Treffer: {} (+ weitere — mehrdeutig)",
     ("picker.unresolved", "Unaufgelöst: {}"),
     (
         "picker.idle-hint",
-        "Fadenkreuz auf ein Fenster ziehen; Escape schließt",
+        "Fadenkreuz auf ein Ziel ziehen oder eine Datei ablegen; Escape schließt",
     ),
 ];
 

@@ -1,4 +1,4 @@
-"""Floating picker validation: real mouse drag onto a target window resolves identity.
+r"""Floating picker validation: real mouse drag onto a target window resolves identity.
 
 Target: a pythonw tkinter window — a real visible window whose process executable
 lives in C:\Program Files\Python313. The synthetic install entry claims that
@@ -9,6 +9,19 @@ import subprocess, ctypes, time, os, winreg
 EXE = r'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe'
 UN = r'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 u = ctypes.windll.user32
+
+# Hunter coordinates are physical virtual-screen coordinates. Make input-injection
+# harnesses per-monitor-aware-v2 as well so mixed-DPI validation clicks the
+# same points the picker resolves (fall back for older shell hosts).
+try:
+    u.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
 
 key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, UN + r'\WCPickerApp')
 winreg.SetValueEx(key, 'DisplayName', 0, winreg.REG_SZ, 'WCPickerApp Synthetic')
@@ -112,10 +125,20 @@ if pwin:
           'python' in out.stdout.lower() or len(out.stdout) > 0)
     print('picker still alive after drop:', picker.poll() is None)
 
+# Close the picker through its window lifecycle first so tray-return cleanup
+# removes its notification-area icon; terminate remains only a fallback.
+if picker.poll() is None:
+    if pwin:
+        u.PostMessageW(pwin[0], 0x0010, 0, 0)  # WM_CLOSE
+    try:
+        picker.wait(timeout=4)
+    except Exception:
+        pass
 for proc in (picker, target):
     try:
-        proc.terminate()
-        proc.wait(timeout=4)
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=4)
     except Exception:
         try:
             proc.kill()
@@ -128,13 +151,19 @@ logpath = r'C:\WC20Lab\pickerlog.jsonl'
 if os.path.exists(logpath):
     import json
     lines = [json.loads(l) for l in open(logpath, encoding='utf-8') if l.strip()]
-    print('resolution log entries:', len(lines))
-    for e in lines:
-        print('  drop:', e['drop'], 'title:', e['title'][:40], 'matched:', e['matched'], 'ambiguous:', e['ambiguous'])
-    hit = any(e.get('matched') == 'WCPickerApp Synthetic' for e in lines)
+    outcomes = [e for e in lines if e.get('resolution') in ('process', 'path', 'unresolved')]
+    print('resolution log entries:', len(lines), 'drop outcomes:', len(outcomes))
+    for e in outcomes:
+        print('  drop:', e.get('drop'), 'resolution:', e.get('resolution'), 'kind:', e.get('target_kind'),
+              'title:', (e.get('title') or '')[:40], 'matched:', e.get('matched'), 'ambiguous:', e.get('ambiguous'))
+    hit = any(e.get('matched') == 'WCPickerApp Synthetic' for e in outcomes)
+    correct = any('pythonw.exe' in (e.get('process_path') or '').lower() for e in outcomes)
     print('RESULT: matched-by-path resolution evidenced in live drag:', hit)
-    correct = any('pythonw.exe' in (e.get('process_path') or '').lower() for e in lines)
     print('process executable resolved to pythonw (not a title match):', correct)
+    if not outcomes:
+        raise SystemExit('FAIL: drag produced no hunter-resolution outcome')
+    if not hit or not correct:
+        raise SystemExit('FAIL: live drag did not resolve the synthetic install through pythonw.exe')
 else:
     print('RESULT: NO RESOLUTION LOG — drag did not produce a resolution')
     raise SystemExit(1)

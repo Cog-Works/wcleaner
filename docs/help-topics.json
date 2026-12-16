@@ -250,17 +250,20 @@
       "topic_id": "hunter-mode",
       "module": "hunter",
       "title": "Hunter mode",
-      "summary": "Identify a window or application target before choosing an action; ambiguous targets fail closed.",
+      "summary": "Identify a window, desktop shortcut, tray icon, or dropped file before choosing an action; ambiguous targets fail closed.",
       "document": "docs/help/hunter-mode.md",
       "keywords": [
         "hunter",
         "picker",
         "window target",
+        "desktop shortcut",
+        "tray icon",
+        "file drop",
         "ambiguous target"
       ],
       "destructive": true,
       "requires_elevation": false,
-      "cli_command": "wcleaner-cli hunter windows"
+      "cli_command": "wcleaner-cli picker"
     },
     {
       "topic_id": "windows-apps",

@@ -20,6 +20,19 @@ if not os.path.exists(DROP):
 UN = r'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 u = ctypes.windll.user32
 
+# Hunter coordinates are physical virtual-screen coordinates. Make input-injection
+# harnesses per-monitor-aware-v2 as well so mixed-DPI validation clicks the
+# same points the picker resolves (fall back for older shell hosts).
+try:
+    u.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
+
 key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, UN + r'\WCPickerApp')
 winreg.SetValueEx(key, 'DisplayName', 0, winreg.REG_SZ, 'WCPickerApp Synthetic')
 winreg.SetValueEx(key, 'UninstallString', 0, winreg.REG_SZ, r'C:\WC20Lab\exit0.exe')
@@ -120,7 +133,20 @@ if pwin:
                                   capture_output=True, text=True).stdout.strip()
     print('picker alive after drop onto elevated window:', picker_alive)
 
-# cleanup: kill the picker (medium IL) and target
+# cleanup: close the picker through its window lifecycle first so its
+# tray-return icon is removed, then force-kill only if the medium-integrity
+# process does not exit. The picker is a child of droptoken rather than a
+# direct Popen object here.
+if pwin:
+    u.PostMessageW(pwin[0], 0x0010, 0, 0)  # WM_CLOSE
+    deadline = time.time() + 4
+    while time.time() < deadline:
+        count = subprocess.run(['powershell', '-NoProfile', '-Command',
+                                f"Get-Process -Id {picker_pid.value} -ErrorAction SilentlyContinue | Measure-Object | Select-Object -ExpandProperty Count"],
+                               capture_output=True, text=True).stdout.strip()
+        if count == '0':
+            break
+        time.sleep(0.25)
 subprocess.run(['powershell', '-NoProfile', '-Command',
                 'Get-Process wcleaner-desktop -ErrorAction SilentlyContinue | Stop-Process -Force'],
                capture_output=True)
@@ -134,11 +160,14 @@ logpath = r'C:\WC20Lab\pickerlog_elev.jsonl'
 failures = []
 if os.path.exists(logpath):
     lines = [json.loads(l) for l in open(logpath, encoding='utf-8') if l.strip()]
-    print('resolution log entries:', len(lines))
-    for e in lines:
+    outcomes = [e for e in lines if e.get('resolution') in ('process', 'path', 'unresolved')]
+    print('resolution log entries:', len(lines), 'drop outcomes:', len(outcomes))
+    for e in outcomes:
         print('  drop:', e.get('drop'), 'matched:', e.get('matched'), 'ambiguous:', e.get('ambiguous'),
               'path:', (e.get('process_path') or 'NONE')[:50])
-    wrong = [e for e in lines if e.get('matched') == 'WCPickerApp Synthetic']
+    if not outcomes:
+        failures.append('no drop outcome recorded')
+    wrong = [e for e in outcomes if e.get('matched') == 'WCPickerApp Synthetic']
     if wrong:
         # a medium-integrity picker must NOT resolve the elevated process by
         # path — if it did, either the identity query succeeded (unexpected on
