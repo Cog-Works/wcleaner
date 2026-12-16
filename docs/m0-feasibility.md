@@ -366,11 +366,16 @@ was not changed.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
-  copies only files touched by the patches into a temporary directory, and
-  applies all eight zgx patches in order. It passed locally (8 patches, 12 files)
-  and is wired into CI after Cargo has fetched the dependency. This is an
-  applicability gate only; compile and runtime evidence remain the separate
-  measurements above.
+  copies only files touched by the patches into a temporary directory,
+  applies all eight zgx patches in order, and compares the resulting file
+  set byte-for-byte through SHA-256 entries in
+  `docs/zgx-legacy-patch-hashes.json`. `git apply` is run with
+  `core.autocrlf=false` so hashes cannot depend on host line-ending policy.
+  Positive validation passed locally (8 patches, 12 hashed paths), and a
+  deliberately corrupted manifest digest failed with the exact differing
+  path. The checker is wired into CI after Cargo has fetched the dependency.
+  This is a reproducibility gate only; compile and runtime evidence remain
+  the separate measurements above.
 - Applying the four startup-import patches and rebuilding the Win7-target
   desktop with the same linker flags passed in 1m40s, plus a 10.03-second
   incremental rebuild after the final pointer patch. The 79,563,264-byte

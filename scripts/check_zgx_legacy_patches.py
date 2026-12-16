@@ -2,12 +2,15 @@
 """Validate the experimental zgx legacy-compatibility patch series.
 
 The checker verifies that the ordered patch artifacts apply cleanly to the
-exact pinned zgx checkout Cargo uses. It copies only files touched by the
-patches into a temporary directory, so it is a fast applicability gate rather
-than a compile or runtime validation.
+exact pinned zgx checkout Cargo uses and that the patched file contents match
+a committed hash manifest. It copies only files touched by the patches into a
+temporary directory, so it is a fast reproducibility gate rather than a compile
+or runtime validation.
 """
 
 import argparse
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -26,6 +29,8 @@ PATCHES = [
     "docs/zgx-legacy-dxgi-interfaces.patch",
     "docs/zgx-legacy-dxgi-chain1-fallback.patch",
 ]
+MANIFEST = "docs/zgx-legacy-patch-hashes.json"
+SCHEMA = 1
 
 
 def fail(message):
@@ -51,7 +56,7 @@ def patched_files(patch_path):
         raise ValueError(f"{patch_path} must use LF line endings")
     files = set()
     for line in data.decode("utf-8").splitlines():
-        if line.startswith("--- "):
+        if line.startswith("--- ") or line.startswith("+++ "):
             marker, path = line.split(" ", 1)
             relative = safe_patch_path(path)
             if relative is not None:
@@ -107,9 +112,67 @@ def find_checkout(explicit):
     )
 
 
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_manifest(root):
+    path = root / MANIFEST
+    if not path.is_file():
+        raise ValueError(f"missing patch hash manifest: {MANIFEST}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid patch hash manifest JSON: {error}") from error
+    if data.get("schema") != SCHEMA:
+        raise ValueError("patch hash manifest has an unsupported schema")
+    if data.get("zgx_revision") != ZGX_PIN:
+        raise ValueError("patch hash manifest names the wrong zgx revision")
+    if data.get("patches") != PATCHES:
+        raise ValueError("patch hash manifest does not match the ordered patch list")
+    files = data.get("files")
+    if not isinstance(files, dict) or not files:
+        raise ValueError("patch hash manifest has no file map")
+    for relative, digest in files.items():
+        posix = PurePosixPath(relative)
+        if posix.is_absolute() or any(part in ("", ".", "..") for part in posix.parts):
+            raise ValueError(f"patch hash manifest has unsafe path {relative!r}")
+        if digest is not None and not (
+            isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+        ):
+            raise ValueError(f"patch hash manifest has invalid digest for {relative}")
+    return data
+
+
+def write_manifest(root, files):
+    data = {
+        "schema": SCHEMA,
+        "zgx_revision": ZGX_PIN,
+        "patches": PATCHES,
+        "files": {relative: files[relative] for relative in sorted(files)},
+    }
+    path = root / MANIFEST
+    path.write_text(json.dumps(data, indent=2, sort_keys=False) + "\n", encoding="utf-8", newline="\n")
+
+
+def compare_manifest(expected, actual):
+    problems = []
+    for relative in sorted(set(expected["files"]) | set(actual)):
+        before = expected["files"].get(relative, "<missing from manifest>")
+        after = actual.get(relative, "<missing from patched output>")
+        if before != after:
+            problems.append(f"{relative}: manifest={before} actual={after}")
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zgx-checkout", help="path to the pinned zgx checkout")
+    parser.add_argument(
+        "--write-manifest",
+        action="store_true",
+        help="replace the committed hash manifest with the current patched output",
+    )
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -123,6 +186,7 @@ def main():
             files.update(patched_files(patch))
             patches.append(patch)
         checkout = find_checkout(args.zgx_checkout)
+        manifest = None if args.write_manifest else load_manifest(root)
     except ValueError as error:
         return fail(str(error))
 
@@ -138,14 +202,28 @@ def main():
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
         for patch in patches:
-            code, stdout, stderr = git_output(["apply", str(patch)], cwd=temp_root)
+            code, stdout, stderr = git_output(["-c", "core.autocrlf=false", "apply", str(patch)], cwd=temp_root)
             if code != 0:
                 return fail(f"git apply failed for {patch.relative_to(root)}: {stderr or stdout}")
+        actual = {}
+        for relative in sorted(files):
+            path = temp_root / relative
+            actual[relative] = sha256(path) if path.is_file() else None
+
+    if args.write_manifest:
+        write_manifest(root, actual)
+        print(f"wrote {MANIFEST} for {len(actual)} patched paths")
+        return 0
+
+    problems = compare_manifest(manifest, actual)
+    if problems:
+        detail = "\n".join(problems[:8])
+        return fail(f"patched zgx output differs from {MANIFEST}:\n{detail}")
 
     print(
         "zgx legacy patch series ok: "
         f"{len(patches)} patches apply to pinned {ZGX_PIN[:7]} "
-        f"across {len(files)} files"
+        f"and reproduce {len(actual)} hashed paths"
     )
     return 0
 
