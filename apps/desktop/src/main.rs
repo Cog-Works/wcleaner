@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod fixture;
 mod fixture_tree;
 mod help_content;
 mod leftovers;
@@ -68,7 +69,7 @@ struct RefreshInventoryAction;
 
 struct ToggleHelpAction;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 
 struct JunkInventory {
     rows: Vec<wcleaner_scanner::FileCandidate>,
@@ -194,6 +195,7 @@ impl DesktopData {
     }
 }
 
+#[derive(Default)]
 struct DesktopDataLoad {
     entries: Vec<InstallEntry>,
 
@@ -340,6 +342,17 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         return DesktopLoadOutcome::Cancelled;
     }
 
+    // Fixture programs must not trigger secondary discovery (browser profiles,
+    // startup items, junk, Store apps, window titles or operation history).
+    fixture::inventory(
+        fixture::current(),
+        || load_live_desktop_data(cancel),
+        |rows| DesktopLoadOutcome::Loaded(Box::new(fixture_inventory(rows))),
+    )
+    .unwrap_or(DesktopLoadOutcome::Cancelled)
+}
+
+fn load_live_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     let (entries, inventory_error) = inventory_entries();
     let Some(entries_metadata) = inventory_entries_metadata(&entries, &cancel) else {
         return DesktopLoadOutcome::Cancelled;
@@ -583,7 +596,7 @@ fn start_desktop_inventory_load_with_operation_status(
 
     scan_running.set(true);
 
-    let language = wcleaner_core::settings::load_settings().language;
+    let language = fixture::live(wcleaner_core::settings::load_settings).language;
 
     inventory_status.set(combine_operation_refresh_status(
         operation_status.as_deref(),
@@ -630,7 +643,7 @@ fn start_desktop_inventory_load_with_operation_status(
                 running_result.set(false);
 
                 if completion_cancel.load(Ordering::Acquire) {
-                    let language = wcleaner_core::settings::load_settings().language;
+                    let language = fixture::live(wcleaner_core::settings::load_settings).language;
                     status_result.set(combine_status(wcleaner_core::resources::tr(
                         &language,
                         "status.inventory-cancelled",
@@ -650,7 +663,7 @@ fn start_desktop_inventory_load_with_operation_status(
                             let changed = view_state_result.update(|state| {
                                 state.observe_inventory(&loaded.entries, now);
                             });
-                            if changed {
+                            if changed && fixture::current().is_none() {
                                 view_save_error = view_state_result
                                     .with_untracked(|state| {
                                         wcleaner_core::inventory_view::save_inventory_view_state(
@@ -698,7 +711,7 @@ fn start_desktop_inventory_load_with_operation_status(
                     }
 
                     Ok(DesktopLoadOutcome::Cancelled) => {
-                        let language = wcleaner_core::settings::load_settings().language;
+                        let language = fixture::live(wcleaner_core::settings::load_settings).language;
                         status_result.set(combine_status(wcleaner_core::resources::tr(
                             &language,
                             "status.inventory-cancelled",
@@ -706,7 +719,7 @@ fn start_desktop_inventory_load_with_operation_status(
                     }
 
                     Err(error) => {
-                        let language = wcleaner_core::settings::load_settings().language;
+                        let language = fixture::live(wcleaner_core::settings::load_settings).language;
                         status_result.set(combine_status(wcleaner_core::resources::trf(
                             &language,
                             "status.inventory-failed",
@@ -2946,6 +2959,7 @@ fn desktop_module_from_id(id: &str) -> DesktopModule {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    fixture::initialize()?;
     // Renderer policy: zgx's auto selection falls back to the software
     // raster presenter whenever no hardware adapter exists, and the raster
     // presenter does not composite at all on the software-adapter display
@@ -2960,7 +2974,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    if std::env::args().any(|arg| arg == "--picker") {
+    if fixture::current().is_none() && std::env::args().any(|arg| arg == "--picker") {
         let compact = wcleaner_core::settings::load_settings().picker_compact;
         Application::new()
             .window(WindowOptions {
@@ -3025,12 +3039,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         })
         .run(move |cx| {
+            // Render the tree before creating any inventory worker or reading
+            // preferences. Its painted-pixel contract uses the light theme.
+            if fixture::current() == Some(fixture::Fixture::Tree) {
+                let _ = cx.ui.theme().set(zgx::theme::LIGHT);
+                cx.render(fixture_tree::fixture_tree_component());
+                return;
+            }
+            let synthetic = fixture::current().is_some();
             let smoke = std::env::args().any(|arg| arg == "--smoke-test");
 
             let offset = cx.ui.signal(0.);
             let tools_offset = cx.ui.signal(0.);
 
-            let ui_settings = wcleaner_core::settings::load_settings();
+            let ui_settings = fixture::live(wcleaner_core::settings::load_settings);
             let hidden_modules: Rc<Vec<String>> = Rc::new(ui_settings.hidden_modules.clone());
             set_font_scale(ui_settings.font_scale);
             let palette = palette_for(ui_settings.theme);
@@ -3038,8 +3060,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Live OS light/dark tracking: a background thread watches the
             // personalization key; a UI poller applies changes to the signal
             // so reactive palette closures re-resolve while following system.
-            let system_dark_signal = cx.ui.signal(system_prefers_dark());
-            {
+            let system_dark_signal = cx.ui.signal(!synthetic && system_prefers_dark());
+            if !synthetic {
                 let dark_atomic = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                     system_prefers_dark(),
                 ));
@@ -3091,7 +3113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = cx
                 .ui
                 .theme()
-                .set(zgx_theme_name(resolve_app_theme(ui_settings.theme, system_prefers_dark())));
+                .set(zgx_theme_name(resolve_app_theme(ui_settings.theme, !synthetic && system_prefers_dark())));
             {
                 let theme_watch = theme_signal.clone();
                 let dark_watch = system_dark_signal.clone();
@@ -3125,7 +3147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(id) => desktop_module_from_id(id),
                 None => desktop_module_from_id(&ui_settings.start_module),
             };
-            let initial_module = if search_seed.is_some() {
+            let initial_module = if synthetic || search_seed.is_some() {
                 DesktopModule::Programs
             } else if autoruns_seed.is_some() {
                 DesktopModule::Autoruns
@@ -3148,13 +3170,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let desktop_data = cx.ui.signal(DesktopData::empty());
 
-            let update_notice = wcleaner_core::update::update_recovery_notice(
-                &wcleaner_core::update::update_journal_path_for(&std::path::PathBuf::from(
-                    std::env::var_os("LOCALAPPDATA")
-                        .map(|v| v.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                )),
-            );
+            let update_notice = fixture::live(|| {
+                wcleaner_core::update::update_recovery_notice(
+                    &wcleaner_core::update::update_journal_path_for(&std::path::PathBuf::from(
+                        std::env::var_os("LOCALAPPDATA")
+                            .map(|v| v.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    )),
+                )
+            });
             let startup_text = match &update_notice {
                 Some(wcleaner_core::update::UpdateRecoveryNotice::InterruptedUpgrade { version }) => {
                     format!(
@@ -3167,15 +3191,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         "status.update-rollback-manual"
                     };
-                    wcleaner_core::resources::tr(
-                        &wcleaner_core::settings::load_settings().language,
-                        key,
-                    )
+                    wcleaner_core::resources::tr(&language, key)
                 }
-                None => wcleaner_core::resources::tr(
-                    &wcleaner_core::settings::load_settings().language,
-                    "status.inventory-loading",
-                ),
+                None => wcleaner_core::resources::tr(&language, "status.inventory-loading"),
             };
             let inventory_status = cx
                 .ui
@@ -3184,9 +3202,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let scan_running = cx.ui.signal(false);
 
-            let inventory_view_state = cx
-                .ui
-                .signal(wcleaner_core::inventory_view::load_inventory_view_state());
+            let inventory_view_state = cx.ui.signal(fixture::live(
+                wcleaner_core::inventory_view::load_inventory_view_state,
+            ));
             let inventory_group_input = cx.ui.signal(String::new());
             let inventory_comment_input = cx.ui.signal(String::new());
 
@@ -3196,7 +3214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let pool_result = BackgroundPool::new(2, 4);
             let review_revision = cx.ui.signal(0_u64);
-            let exec_context = pool_result.as_ref().ok().map(|pool| {
+            let exec_context = fixture::live(|| pool_result.as_ref().ok()).map(|pool| {
                 Rc::new(DesktopExec {
                     review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.)),
                     pool: pool.clone(),
@@ -3303,7 +3321,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cancel_running.set(false);
 
                             cancel_status.set(wcleaner_core::resources::tr(
-        &wcleaner_core::settings::load_settings().language,
+        &fixture::live(wcleaner_core::settings::load_settings).language,
         "status.cancellation-requested",
     ));
                         });
@@ -3317,7 +3335,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 Err(error) => {
                     inventory_status.set(wcleaner_core::resources::trf(
-        &wcleaner_core::settings::load_settings().language,
+        &fixture::live(wcleaner_core::settings::load_settings).language,
         "status.inventory-worker-error",
         &[&error.to_string()],
     ));
@@ -3443,10 +3461,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inventory_view_for_key = content_inventory_view.clone();
             let theme_key = theme_signal.clone();
             let system_dark_key = system_dark_signal.clone();
-            if std::env::args().any(|arg| arg == "--fixture-tree") {
-                cx.render(fixture_tree::fixture_tree_component());
-                return;
-            }
             let view = cx.render(
                 row()
                     .w_full()
@@ -3516,7 +3530,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         move || {
                             (
                                 (
-                                    content_module.get(),
+                                    // Validate the Programs view only. Neither an environment
+                                    // override nor navigation may open a live module here.
+                                    if synthetic { DesktopModule::Programs } else { content_module.get() },
                                     content_query.get().to_lowercase(),
                                     content_data.get(),
                                     content_status.get(),
@@ -3949,51 +3965,64 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
     }
 }
 
-fn inventory_entries() -> (Vec<InstallEntry>, Option<String>) {
-    if let Some(rows) = std::env::args().find_map(|arg| {
-        arg.strip_prefix("--fixture-rows=")
-            .and_then(|value| value.parse::<usize>().ok())
-    }) {
-        return (
-            (0..rows)
-                .map(|index| InstallEntry {
-                    stable_id: format!("fixture-{index}"),
+fn fixture_inventory(rows: usize) -> DesktopDataLoad {
+    DesktopDataLoad {
+        entries: (0..rows)
+            .map(|index| InstallEntry {
+                stable_id: format!("fixture-{index}"),
 
-                    display_name: format!("Fixture Program {index:05}"),
+                display_name: format!("Fixture Program {index:05}"),
 
-                    version: Some("1.0".into()),
+                version: Some("1.0".into()),
 
-                    publisher: Some("Fixture Publisher".into()),
+                publisher: Some("Fixture Publisher".into()),
 
-                    install_location: Some(r"C:\Program Files\Fixture".into()),
+                install_location: Some(r"C:\Program Files\Fixture".into()),
 
-                    uninstall_command: None,
+                uninstall_command: None,
 
-                    quiet_uninstall_command: None,
+                quiet_uninstall_command: None,
 
-                    registry_key: None,
+                registry_key: None,
 
-                    product_id: Some(format!("{{FIXTURE-{index:05}}}")),
+                product_id: Some(format!("{{FIXTURE-{index:05}}}")),
 
-                    owner_sid: None,
+                owner_sid: None,
 
-                    registry_view: Some(RegistryView::X64),
+                registry_view: Some(RegistryView::X64),
 
-                    account_scope: AccountScope::Machine,
+                account_scope: AccountScope::Machine,
 
-                    kind: InstallKind::Exe,
+                kind: InstallKind::Exe,
 
-                    size_bytes: Some(1024),
+                size_bytes: Some(1024),
 
-                    system_component: false,
+                system_component: false,
 
-                    hidden: false,
-                })
-                .collect(),
-            None,
-        );
+                hidden: false,
+            })
+            .collect(),
+        ..DesktopDataLoad::default()
     }
+}
 
+#[test]
+fn fixture_rows_have_no_live_module_data_or_uninstall_targets() {
+    let data = fixture_inventory(10_000);
+    assert_eq!(data.entries.len(), 10_000);
+    assert!(data.entries.iter().all(|entry| entry.registry_key.is_none()
+        && entry.uninstall_command.is_none()
+        && entry.quiet_uninstall_command.is_none()));
+    assert!(data.entries_metadata.is_empty());
+    assert!(data.hunter_windows.is_empty());
+    assert!(data.autoruns.is_empty());
+    assert!(data.windows_apps.is_empty());
+    assert!(data.privacy_rows.is_empty());
+    assert!(data.junk_inventory.rows.is_empty());
+    assert!(data.operation_history.is_empty());
+}
+
+fn inventory_entries() -> (Vec<InstallEntry>, Option<String>) {
     match wcleaner_windows::discover_desktop_installs() {
         Ok(entries) => (entries, None),
         Err(error) => (Vec::new(), Some(error.to_string())),

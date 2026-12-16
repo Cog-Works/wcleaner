@@ -37,7 +37,8 @@ fn mutate_view_state(
     let current = view_state.with_untracked(Clone::clone);
     let mut next = current.clone();
     mutate(&mut next);
-    let save_result = (persist && next != current).then(|| save_inventory_view_state(&next));
+    let save_result = (persist && next != current && crate::fixture::current().is_none())
+        .then(|| save_inventory_view_state(&next));
     view_state.set(next);
     if let Some(Err(error)) = save_result {
         status.set(format!("Inventory view preference was not saved: {error}"));
@@ -55,7 +56,8 @@ fn try_mutate_view_state(
         status.set(error);
         return false;
     }
-    let save_result = (next != current).then(|| save_inventory_view_state(&next));
+    let save_result = (next != current && crate::fixture::current().is_none())
+        .then(|| save_inventory_view_state(&next));
     view_state.set(next);
     if let Some(Err(error)) = save_result {
         status.set(format!("Inventory view preference was not saved: {error}"));
@@ -440,9 +442,12 @@ fn details_panel(
         button()
             .px(10.)
             .py(5.)
+            .disabled(crate::fixture::current().is_some())
             .child(text(tr(language, "programs.catalog")).text_size(scaled_font(13.)))
             .on_click(move || {
-                catalog_status.set(match_catalog_entry(&entry_for_catalog));
+                crate::fixture::live(|| {
+                    catalog_status.set(match_catalog_entry(&entry_for_catalog))
+                });
             }),
     );
     if let Some(exec) = exec {
@@ -638,8 +643,12 @@ pub(super) fn inventory_list_filtered(
         button()
             .px(10.)
             .py(5.)
+            .disabled(crate::fixture::current().is_some())
             .child(text(tr(language, "programs.export-html")).text_size(scaled_font(13.)))
             .on_click(move || {
+                if crate::fixture::current().is_some() {
+                    return;
+                }
                 let rows = wcleaner_exporters::inventory_rows(&export_entries_for_click);
                 let contents = wcleaner_exporters::export_inventory(
                     &rows,
