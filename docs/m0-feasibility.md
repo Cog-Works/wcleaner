@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.27`
+Evidence version: `2026-12-16.28`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -684,14 +684,24 @@ was not changed.
   `Auto` with forced GPU unavailability falling back to raster. This is the
   strongest current-host evidence yet for the 32-bit legacy rendering/accessibility
   architecture, while remaining unintegrated and not real legacy OS validation.
+- `validation/accessibility/wc03_legacy_window_lifecycle_test.ps1` now
+  provides repeatable basic lifecycle evidence for the three experimental
+  legacy modes. Against the x64 Win7-target binary on the current host,
+  explicit raster, forced Auto GPU-failure-to-raster, and Direct3D 11
+  direct-HWND bitblt each survived a full opaque-window occlusion followed
+  by minimize/restore. Initial, post-occlusion, and post-restore captures
+  all measured 1120x720 geometry, 99.004% fixture background, and 0.274%
+  dark ink in each mode. This is basic lifecycle evidence only; it does not
+  exercise live resize while occluded, display unplugging, fullscreen, or
+  overlapping translucent/composition windows.
 - These prototypes narrow but do not eliminate the remaining graphics work:
   actual Windows 7 Platform Update/driver behavior is unvalidated;
   unupdated Windows 7 still lacks DXGI 1.2; transparent and mixed/high-DPI
-  windows still need another answer; occlusion, fullscreen,
-  popups/native views, readbacks, power/performance, and real application
-  rendering remain unvalidated; and WCleaner still forces `gpu` when
-  `ZGX_RENDERER` is unset. The ordered zgx artifact series is now 13 patches
-  reproducing 17 hashed paths.
+  windows still need another answer; fullscreen, popups/native views,
+  readbacks, power/performance, live occlusion transitions, and real
+  application rendering remain unvalidated; and WCleaner still forces `gpu`
+  when `ZGX_RENDERER` is unset. The ordered zgx artifact series is now 13
+  patches reproducing 17 hashed paths.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
