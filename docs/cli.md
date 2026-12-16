@@ -596,8 +596,12 @@ packages must never be published as update artifacts. `-SignCertThumbprint`
 pins the exact certificate instead of selecting the first available test cert,
 and `-TimestampUrl` adds RFC3161 timestamping for production signing. Cargo,
 signing, and WiX exit codes are hard failures; a WiX zero exit without a
-non-empty MSI is also a failure rather than a successful build claim. The MSI
-version is derived from the numeric three-part workspace crate version.
+non-empty MSI is also a failure rather than a successful build claim. Payload
+executables are validated as x64 PE images before packaging, and signer
+selection refuses certificates without private keys, certificates outside
+their validity period, or ambiguous multiple usable certificates instead of
+guessing. The MSI version is derived from the numeric three-part workspace
+crate version.
 `python scripts/check_installer_authoring.py` validates these authoring and
 failure-propagation invariants in CI; it is static validation, not a WiX build
 or resettable-VM install/upgrade/remove qualification.

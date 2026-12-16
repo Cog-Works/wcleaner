@@ -30,6 +30,25 @@ function Require-Command {
     }
 }
 
+function Assert-X64PortableExecutable {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $name = Split-Path -Leaf $Path
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        throw "$name is not a valid x64 PE binary"
+    }
+    $peOffset = [int][BitConverter]::ToUInt32($bytes, 0x3C)
+    if ($peOffset -lt 0x40 -or ($peOffset + 6) -ge $bytes.Length -or
+        $bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or
+        $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+        throw "$name is not a valid x64 PE binary"
+    }
+    $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+    if ($machine -ne 0x8664) {
+        throw "$name is not an x64 PE binary (machine type 0x$([Convert]::ToString($machine, 16)))"
+    }
+}
+
 if ($SignCertThumbprint -and ($SignCertThumbprint -notmatch '^[0-9A-Fa-f]{40}$')) {
     throw '-SignCertThumbprint must be a 40-character SHA-1 certificate thumbprint'
 }
@@ -48,24 +67,45 @@ try {
 
     New-Item -ItemType Directory -Force -Path "$PSScriptRoot\bin" | Out-Null
     Copy-Item target\release\wcleaner-cli.exe, target\release\wcleaner-desktop.exe, target\release\wcleaner-elevated-worker.exe "$PSScriptRoot\bin\" -ErrorAction Stop
+    foreach ($payload in Get-ChildItem "$PSScriptRoot\bin\*.exe") {
+        Assert-X64PortableExecutable -Path $payload.FullName
+    }
 
     # Sign the binaries before packaging. Production updates verify signer
     # identity, and Authenticode on the payload binaries (not only the MSI
     # wrapper) is required for the signed-update contract. An explicit
-    # thumbprint is preferred for reproducible release builds; falling back to
-    # the first code-signing certificate is retained only for local test signs.
-    if ($SignCertThumbprint) {
-        $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
-            Where-Object { $_.Thumbprint -ieq $SignCertThumbprint } |
-            Select-Object -First 1
-        if (-not $cert) {
-            throw "no CurrentUser code-signing certificate matches thumbprint $SignCertThumbprint"
-        }
-    } else {
-        $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Select-Object -First 1
-    }
+    # thumbprint is preferred for reproducible release builds. Without one,
+    # a single currently valid certificate with a private key may be used for
+    # local test signs; ambiguity is a build failure rather than a guess.
     $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
         Select-Object -Last 1 -ExpandProperty FullName
+
+    if ($signtool) {
+        $now = Get-Date
+        if ($SignCertThumbprint) {
+            $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+                Where-Object { $_.Thumbprint -ieq $SignCertThumbprint } |
+                Select-Object -First 1
+            if (-not $cert) {
+                throw "no CurrentUser code-signing certificate matches thumbprint $SignCertThumbprint"
+            }
+            if (-not $cert.HasPrivateKey) {
+                throw "code-signing certificate $($cert.Thumbprint) has no usable private key"
+            }
+            if ($cert.NotBefore -gt $now -or $cert.NotAfter -lt $now) {
+                throw "code-signing certificate $($cert.Thumbprint) is outside its validity period"
+            }
+        } else {
+            $usableCerts = @(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+                Where-Object { $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -ge $now })
+            if ($usableCerts.Count -gt 1) {
+                throw 'multiple usable code-signing certificates are present; pass -SignCertThumbprint for a reproducible signer'
+            }
+            $cert = $usableCerts | Select-Object -First 1
+        }
+    } else {
+        $cert = $null
+    }
 
     function Invoke-SignTool {
         param(
