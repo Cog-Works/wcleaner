@@ -1546,12 +1546,6 @@ fn execute_backup_operation_rollback(row: BackupRow) -> Result<String, String> {
 }
 
 fn execute_backup_rollback(row: BackupRow, operation_remainder: bool) -> Result<String, String> {
-    if row.verification != "verified" {
-        return Err(format!(
-            "backup {} is not verified ({}); restore refused",
-            row.backup_id, row.verification
-        ));
-    }
     if row.operation_id == "unknown" {
         return Err(format!(
             "backup {} has no verified operation binding; rollback refused",
@@ -1566,6 +1560,25 @@ fn execute_backup_rollback(row: BackupRow, operation_remainder: bool) -> Result<
                 .join("BackupVault")
         });
     wcleaner_backup::validate_backup_vault_path(&vault).map_err(|error| error.to_string())?;
+    // Verify the backup payload on demand, immediately before the mutation.
+    // Startup-time verification was dropped from the inventory load because it
+    // hashed every backup in the vault synchronously; verification here is
+    // fresher evidence and keeps large vaults from blocking startup.
+    let verification = if row.kind == "registry" {
+        wcleaner_backup::registry::verify_registry_backup(&vault, &row.backup_id)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    } else {
+        wcleaner_backup::verify_backup(&vault, &row.backup_id)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    if let Err(error) = verification {
+        return Err(format!(
+            "backup {} is not verified ({}); restore refused",
+            row.backup_id, error
+        ));
+    }
     let database = desktop_history_database();
     if !database.is_file() {
         return Err(format!(
@@ -4068,13 +4081,13 @@ fn load_backup_rows() -> Vec<BackupRow> {
 
     let mut rows = Vec::new();
 
-    if let Ok(catalog) = wcleaner_backup::list_file_backups(&vault) {
+    if let Ok(catalog) = wcleaner_backup::list_file_backups_unverified(&vault) {
         rows.extend(catalog.backups.into_iter().map(|backup| {
-            let verification = match wcleaner_backup::verify_backup(&vault, &backup.backup_id) {
-                Ok(_) => "verified".to_string(),
-
-                Err(error) => format!("verification failed: {error}"),
-            };
+            // Verification hashes the full backup payload, so it cannot run
+            // inside the startup inventory load: a large vault would block the
+            // entire desktop inventory for minutes. Restore paths re-verify
+            // on demand before any mutation, which is also fresher evidence.
+            let verification = "deferred".to_string();
 
             BackupRow {
                 kind: "file",
@@ -4115,16 +4128,9 @@ fn load_backup_rows() -> Vec<BackupRow> {
         );
     }
 
-    if let Ok(catalog) = wcleaner_backup::registry::list_registry_backups(&vault) {
+    if let Ok(catalog) = wcleaner_backup::registry::list_registry_backups_unverified(&vault) {
         rows.extend(catalog.backups.into_iter().map(|backup| {
-            let verification = match wcleaner_backup::registry::verify_registry_backup(
-                &vault,
-                &backup.backup_id,
-            ) {
-                Ok(_) => "verified".to_string(),
-
-                Err(error) => format!("verification failed: {error}"),
-            };
+            let verification = "deferred".to_string();
 
             BackupRow {
                 kind: "registry",

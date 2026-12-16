@@ -1,4 +1,4 @@
-# WC-02 visible rendering evidence: 10k-row virtual inventory.
+﻿# WC-02 visible rendering evidence: 10k-row virtual inventory.
 # Launches the smoke-test inventory fixture through the normal desktop binary,
 # captures the painted window while rows are visible, and records frame,
 # memory, bounds, and accessibility-set evidence. Read-only: it launches only
@@ -15,6 +15,17 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient
 
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class WcWin32 {
+    public struct POINT { public int X; public int Y; }
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+}
+'@
+
 function Capture-Window {
     param(
         [Parameter(Mandatory=$true)][System.IntPtr]$Hwnd,
@@ -27,6 +38,24 @@ function Capture-Window {
     $height = [int]$rect.Height
     if ($width -lt 100 -or $height -lt 100) {
         throw "window rectangle is unusable: ${width}x${height}"
+    }
+
+    # Occlusion control: CopyFromScreen reads whatever is topmost at the
+    # rectangle, so a passing capture requires the test window itself to be
+    # the topmost owner of its own client center. Raise it and verify before
+    # capturing; otherwise this attempt is not evidence at all.
+    $SWP_NOMOVE = 0x0002; $SWP_NOSIZE = 0x0001; $SWP_SHOWWINDOW = 0x0040
+    $HWND_TOPMOST = [System.IntPtr]::new(-1)
+    [void][WcWin32]::SetWindowPos($Hwnd, $HWND_TOPMOST, 0, 0, 0, 0, $SWP_NOMOVE -bor $SWP_NOSIZE -bor $SWP_SHOWWINDOW)
+    Start-Sleep -Milliseconds 120
+    $center = New-Object WcWin32+POINT
+    $center.X = [int]($rect.Left + $width / 2)
+    $center.Y = [int]($rect.Top + $height / 2)
+    $hit = [WcWin32]::WindowFromPoint($center)
+    $GA_ROOT = 2
+    $hitRoot = [WcWin32]::GetAncestor($hit, $GA_ROOT)
+    if ($hitRoot -ne $Hwnd -and $hit -ne $Hwnd) {
+        throw 'window client center is occluded by another topmost window; capture would not be evidence'
     }
 
     $bitmap = New-Object System.Drawing.Bitmap($width, $height)
@@ -153,11 +182,16 @@ try {
     $bestTempCapture = Join-Path $env:TEMP 'wcleaner-wc02-10k-best.png'
     Remove-Item $bestTempCapture -Force -ErrorAction SilentlyContinue
     $attemptCapture = Join-Path $env:TEMP 'wcleaner-wc02-10k-attempt.png'
+    $persistCapture = Join-Path $env:TEMP 'wcleaner-wc02-10k-persist.png'
     $visibleRows = $false
+    $persistentRows = $false
 
-    # The fixture loads asynchronously. Capture repeatedly during the smoke
-    # measurement and keep the attempt with the strongest lower-content ink;
-    # the first frame can legitimately still show the loading state.
+    # The fixture loads asynchronously. Capture repeatedly until an attempt
+    # shows visible rows, then prove persistence with a second capture after
+    # a settle delay. The saved artifact is always the exact capture the
+    # verdict evaluated — never a max-ink composite, because a dark or blank
+    # window maximizes the raw ink metric spuriously and previously produced
+    # passing verdicts with visually wrong artifacts.
     for ($attempt = 0; $attempt -lt 14; $attempt++) {
         if ($proc.HasExited) { break }
         Start-Sleep -Milliseconds 420
@@ -168,13 +202,33 @@ try {
         } catch {
             continue
         }
-        if (-not $bestMetrics -or $metrics.InkPct -gt $bestMetrics.InkPct) {
-            Copy-Item $attemptCapture $bestTempCapture -Force
-            $bestMetrics = $metrics
-        }
         if ($metrics.InkPct -ge 0.20 -and $metrics.ContentPct -gt 20.0 -and $metrics.NavPct -gt 2.0) {
             $visibleRows = $true
+            # Persistence probe: rows must still be visible after a settle
+            # delay, not just in one transient frame.
+            Start-Sleep -Milliseconds 800
+            if (-not $proc.HasExited) {
+                Remove-Item $persistCapture -Force -ErrorAction SilentlyContinue
+                try {
+                    $persistMetrics = Capture-Window -Hwnd $hwnd -Path $persistCapture
+                    if ($persistMetrics.InkPct -ge 0.20 -and $persistMetrics.ContentPct -gt 20.0 -and $persistMetrics.NavPct -gt 2.0) {
+                        $persistentRows = $true
+                        Copy-Item $persistCapture $bestTempCapture -Force
+                        $bestMetrics = $persistMetrics
+                    }
+                } catch {
+                    # capture failure leaves persistentRows false
+                }
+            }
+            if (-not $bestMetrics) {
+                Copy-Item $attemptCapture $bestTempCapture -Force
+                $bestMetrics = $metrics
+            }
             break
+        }
+        if (-not $bestMetrics) {
+            Copy-Item $attemptCapture $bestTempCapture -Force
+            $bestMetrics = $metrics
         }
     }
 
@@ -214,6 +268,9 @@ try {
     if (-not $boundsMatch.Success) { $failures += 'inventory bounds missing from smoke output' }
     if (-not $visibleRows) {
         $failures += "painted lower-content row ink was absent or too weak (best $($bestMetrics.InkPct.ToString('0.000'))%)"
+    }
+    if ($visibleRows -and -not $persistentRows) {
+        $failures += 'rows were visible in a transient frame but not in the settle-delay capture: rendering does not persist'
     }
 
     $frames = 0

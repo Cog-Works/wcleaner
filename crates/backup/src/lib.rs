@@ -1067,6 +1067,18 @@ pub fn list_file_copy_backups(
 }
 
 pub fn list_file_backups(vault: &Path) -> Result<BackupCatalog, BackupError> {
+    list_file_backups_impl(vault, true)
+}
+
+/// List backup manifests without hashing payloads. Verification is
+/// potentially unbounded work for large vaults, so callers that only need a
+/// catalog view (for example the desktop inventory load) use this and let
+/// mutation paths re-verify on demand before they rely on a backup.
+pub fn list_file_backups_unverified(vault: &Path) -> Result<BackupCatalog, BackupError> {
+    list_file_backups_impl(vault, false)
+}
+
+fn list_file_backups_impl(vault: &Path, verify: bool) -> Result<BackupCatalog, BackupError> {
     let root = vault.join("backups");
     if !root.exists() {
         return Ok(BackupCatalog {
@@ -1082,9 +1094,13 @@ pub fn list_file_backups(vault: &Path) -> Result<BackupCatalog, BackupError> {
             continue;
         }
         let backup_id = entry.file_name().to_string_lossy().into_owned();
-        match BackupManifest::load(vault, &backup_id)
-            .and_then(|manifest| verify_backup(vault, &backup_id).map(|_| manifest))
-        {
+        let loaded = if verify {
+            BackupManifest::load(vault, &backup_id)
+                .and_then(|manifest| verify_backup(vault, &backup_id).map(|_| manifest))
+        } else {
+            BackupManifest::load(vault, &backup_id)
+        };
+        match loaded {
             Ok(manifest) => backups.push(manifest),
             Err(_) => corrupt_backup_ids.push(backup_id),
         }

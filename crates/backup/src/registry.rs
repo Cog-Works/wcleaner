@@ -347,6 +347,25 @@ pub fn restore_registry_backup_selected_values(
     Ok(filtered)
 }
 
+/// Load only the registry backup manifest, without reading or hashing the
+/// snapshot payload. Used by catalog views; mutation paths still verify.
+pub fn load_registry_backup_manifest(
+    vault: &Path,
+    backup_id: &str,
+) -> Result<RegistryBackupManifest, RegistryBackupError> {
+    validate_backup_id(backup_id).map_err(|_| RegistryBackupError::InvalidBackupId)?;
+    let root = registry_backup_root(vault, backup_id);
+    let manifest: RegistryBackupManifest =
+        serde_json::from_str(&fs::read_to_string(root.join("manifest.json"))?)?;
+    if !(1..=REGISTRY_BACKUP_FORMAT_VERSION).contains(&manifest.format_version) {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    if manifest.backup_id != backup_id {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    Ok(manifest)
+}
+
 pub fn verify_registry_backup(
     vault: &Path,
     backup_id: &str,
@@ -378,6 +397,21 @@ pub struct RegistryBackupCatalog {
 }
 
 pub fn list_registry_backups(vault: &Path) -> Result<RegistryBackupCatalog, RegistryBackupError> {
+    list_registry_backups_impl(vault, true)
+}
+
+/// List registry backup manifests without hashing snapshots; see
+/// `list_file_backups_unverified` for the rationale.
+pub fn list_registry_backups_unverified(
+    vault: &Path,
+) -> Result<RegistryBackupCatalog, RegistryBackupError> {
+    list_registry_backups_impl(vault, false)
+}
+
+fn list_registry_backups_impl(
+    vault: &Path,
+    verify: bool,
+) -> Result<RegistryBackupCatalog, RegistryBackupError> {
     let root = vault.join("registry-backups");
     if !root.exists() {
         return Ok(RegistryBackupCatalog {
@@ -393,7 +427,12 @@ pub fn list_registry_backups(vault: &Path) -> Result<RegistryBackupCatalog, Regi
             continue;
         }
         let backup_id = entry.file_name().to_string_lossy().into_owned();
-        match verify_registry_backup(vault, &backup_id) {
+        let loaded = if verify {
+            verify_registry_backup(vault, &backup_id)
+        } else {
+            load_registry_backup_manifest(vault, &backup_id)
+        };
+        match loaded {
             Ok(manifest) => backups.push(manifest),
             Err(_) => corrupt_backup_ids.push(backup_id),
         }
