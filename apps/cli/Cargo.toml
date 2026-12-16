@@ -37,6 +37,7 @@ tracing-subscriber.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+wcleaner-capture = { workspace = true, features = ["test-capture-etw-override"] }
 wcleaner-windows = { workspace = true, features = [
     "test-elevated-launch-override",
     "test-process-enumeration-override",

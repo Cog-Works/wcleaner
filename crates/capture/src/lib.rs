@@ -30,6 +30,8 @@ pub use records::{
     captured_change_records, captured_change_records_with_exclusions,
     captured_change_records_with_options,
 };
+#[cfg(feature = "test-capture-etw-override")]
+pub use session::TEST_CAPTURE_ETW_STATE_ENV;
 pub use session::{
     CaptureSession, cancel_capture_session_state, capture_session_state_path,
     inspect_capture_session_state, reconcile_interrupted_capture_session,
