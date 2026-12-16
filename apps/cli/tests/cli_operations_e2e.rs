@@ -10,6 +10,7 @@ struct IsolatedEnv {
     user_profile: PathBuf,
     local_app_data: PathBuf,
     roaming_app_data: PathBuf,
+    backup_vault: PathBuf,
 }
 
 fn non_verbatim_path(path: PathBuf) -> PathBuf {
@@ -58,6 +59,7 @@ fn isolated_env(temp: &tempfile::TempDir) -> IsolatedEnv {
         user_profile,
         local_app_data,
         roaming_app_data,
+        backup_vault: vault,
     }
 }
 
@@ -102,6 +104,26 @@ fn cli_json(args: &[String], envs: &[(&str, String)]) -> serde_json::Value {
             String::from_utf8_lossy(&output.stdout)
         )
     })
+}
+
+fn cli_error_json(args: &[String], envs: &[(&str, String)]) -> (i32, serde_json::Value, String) {
+    let output = cli_output(args, envs);
+    assert!(
+        !output.status.success(),
+        "CLI unexpectedly succeeded: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    (
+        output.status.code().unwrap_or(-1),
+        serde_json::from_slice(&output.stderr).unwrap_or_else(|error| {
+            panic!(
+                "CLI stderr was not JSON: {error}; stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        }),
+        stdout,
+    )
 }
 
 fn completed_item_payloads(database: &Path, operation_id: &str) -> Vec<serde_json::Value> {
@@ -209,6 +231,14 @@ fn trace_log_with_records(
         .iter()
         .filter(|record| record.disposition == wcleaner_tracing::ReplayDisposition::Automatic)
         .count();
+    let requires_review = records
+        .iter()
+        .filter(|record| record.disposition == wcleaner_tracing::ReplayDisposition::RequiresReview)
+        .count();
+    let blocked = records
+        .iter()
+        .filter(|record| record.disposition == wcleaner_tracing::ReplayDisposition::Blocked)
+        .count();
     wcleaner_trace_library::TraceLog {
         schema_version: wcleaner_trace_library::TRACE_LOG_SCHEMA_VERSION,
         log_id: log_id.into(),
@@ -229,12 +259,224 @@ fn trace_log_with_records(
             records,
             replay: wcleaner_tracing::ReplaySummary {
                 automatic,
-                requires_review: 0,
-                blocked: 0,
-                can_auto_apply: true,
+                requires_review,
+                blocked,
+                can_auto_apply: requires_review == 0 && blocked == 0,
             },
         },
     }
+}
+
+fn review_file_record(
+    sequence: u64,
+    relative_path: &str,
+    post_capture_sha256: &str,
+    confidence: wcleaner_core::Confidence,
+    shared_resource: bool,
+    review_reason: wcleaner_tracing::ReviewReason,
+) -> wcleaner_tracing::NormalizedTraceRecord {
+    let mut record = trace_file_record(sequence, relative_path, post_capture_sha256);
+    record.ownership_confidence = confidence;
+    record.shared_resource = shared_resource;
+    record.disposition = wcleaner_tracing::ReplayDisposition::RequiresReview;
+    record.review_reasons = vec![review_reason];
+    record
+}
+
+fn trace_registry_key_record(
+    sequence: u64,
+    key_path: &str,
+) -> wcleaner_tracing::NormalizedTraceRecord {
+    wcleaner_tracing::NormalizedTraceRecord {
+        sequence,
+        operation: wcleaner_tracing::NormalizedOperation::Create,
+        target: wcleaner_tracing::NormalizedTarget::RegistryKey {
+            key_path: key_path.into(),
+            view: RegistryView::X64,
+        },
+        before_state: Some(wcleaner_tracing::TraceBeforeState::Absent),
+        ownership_confidence: wcleaner_core::Confidence::High,
+        shared_resource: false,
+        metadata: Default::default(),
+        disposition: wcleaner_tracing::ReplayDisposition::Automatic,
+        review_reasons: Vec::new(),
+    }
+}
+
+fn trace_registry_value_record(
+    sequence: u64,
+    key_path: &str,
+    value_name: &str,
+) -> wcleaner_tracing::NormalizedTraceRecord {
+    wcleaner_tracing::NormalizedTraceRecord {
+        sequence,
+        operation: wcleaner_tracing::NormalizedOperation::Create,
+        target: wcleaner_tracing::NormalizedTarget::RegistryValue {
+            key_path: key_path.into(),
+            value_name: value_name.into(),
+            view: RegistryView::X64,
+        },
+        before_state: Some(wcleaner_tracing::TraceBeforeState::Absent),
+        ownership_confidence: wcleaner_core::Confidence::High,
+        shared_resource: false,
+        metadata: Default::default(),
+        disposition: wcleaner_tracing::ReplayDisposition::Automatic,
+        review_reasons: Vec::new(),
+    }
+}
+
+struct TraceRegistryFixture {
+    root: String,
+}
+
+impl TraceRegistryFixture {
+    fn new(test_name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Self {
+            root: format!(
+                r"HKCU\Software\WCleaner\Fixtures\wc53-{test_name}-{}-{nanos}",
+                std::process::id()
+            ),
+        }
+    }
+}
+
+impl Drop for TraceRegistryFixture {
+    fn drop(&mut self) {
+        let _ =
+            wcleaner_windows::delete_registry_key(&wcleaner_core::RegistryView::X64, &self.root);
+    }
+}
+
+fn fixture_hkcu_relative(key_path: &str) -> String {
+    let normalized = key_path.replace('/', "\\");
+    if !normalized
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hkcu\\"))
+    {
+        panic!("fixture registry keys must stay under HKCU");
+    }
+    normalized[5..].to_string()
+}
+
+fn create_fixture_hkcu_key(key_path: &str) {
+    let relative = fixture_hkcu_relative(key_path);
+    let mut current = String::new();
+    for component in relative.split('\\') {
+        if !current.is_empty() {
+            current.push('\\');
+        }
+        current.push_str(component);
+        let mut options = windows_registry::CURRENT_USER.options();
+        options.read().write().create().wow64_64();
+        options
+            .open(&current)
+            .unwrap_or_else(|error| panic!("failed to create fixture key {current}: {error}"));
+    }
+}
+
+fn registry_string_bytes(value: &str) -> Vec<u8> {
+    value
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
+}
+
+fn write_fixture_registry_string(key_path: &str, value_name: &str, data: &str) {
+    create_fixture_hkcu_key(key_path);
+    let relative = fixture_hkcu_relative(key_path);
+    let mut options = windows_registry::CURRENT_USER.options();
+    options.read().write().wow64_64();
+    let key = options
+        .open(&relative)
+        .unwrap_or_else(|error| panic!("failed to open fixture key {key_path}: {error}"));
+    key.set_bytes(
+        value_name,
+        windows_registry::Type::String,
+        &registry_string_bytes(data),
+    )
+    .unwrap_or_else(|error| {
+        panic!("failed to write fixture value {key_path}::{value_name}: {error}")
+    });
+}
+
+fn fixture_registry_value_exists(key_path: &str, value_name: &str) -> bool {
+    wcleaner_windows::registry_value_exists(&RegistryView::X64, key_path, value_name).unwrap()
+}
+
+fn read_fixture_registry_string(key_path: &str, value_name: &str) -> String {
+    let relative = fixture_hkcu_relative(key_path);
+    let mut options = windows_registry::CURRENT_USER.options();
+    options.read().wow64_64();
+    let key = options
+        .open(&relative)
+        .unwrap_or_else(|error| panic!("failed to open fixture key {key_path}: {error}"));
+    let value = key.get_value(value_name).unwrap_or_else(|error| {
+        panic!("failed to read fixture value {key_path}::{value_name}: {error}")
+    });
+    String::try_from(value).unwrap_or_else(|error| {
+        panic!("fixture value {key_path}::{value_name} was not a string: {error}")
+    })
+}
+
+fn fixture_registry_key_exists(key_path: &str) -> bool {
+    wcleaner_windows::registry_key_exists(&RegistryView::X64, key_path).unwrap()
+}
+
+struct LockedFixtureFile {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl Drop for LockedFixtureFile {
+    fn drop(&mut self) {
+        // SAFETY: `handle` was successfully returned by CreateFileW in
+        // lock_fixture_file and is closed exactly once here.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+fn lock_fixture_file(path: &Path) -> LockedFixtureFile {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        OPEN_EXISTING,
+    };
+    let wide = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: `wide` is a null-terminated UTF-16 buffer that outlives the
+    // call. Optional pointer parameters are null and no template handle is
+    // used. The returned handle is checked before being owned by LockedFixtureFile.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+    LockedFixtureFile { handle }
+}
+
+fn sequences(value: &serde_json::Value, key: &str) -> Vec<u64> {
+    value[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing array {key}: {value}"))
+        .iter()
+        .filter_map(|entry| entry["sequence"].as_u64())
+        .collect()
 }
 
 fn write_firefox_profile(roaming_app_data: &Path, profile_id: &str, extensions: &[(&str, &str)]) {
@@ -546,6 +788,648 @@ fn trace_replay_executes_unchanged_files_and_preserves_user_modified_files() {
             .as_str()
             .is_some(),
         "trace history lacks verified file-backup evidence: {payloads:?}"
+    );
+}
+
+#[test]
+fn trace_modes_compare_on_same_fixture_and_preserve_user_edits_and_shared_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = isolated_env(&temp);
+    let trace_root = env.local_app_data.join("WCleaner Trace Mode Fixture");
+    let automatic = trace_root.join("automatic.txt");
+    let review = trace_root.join("review.txt");
+    let shared = trace_root.join("shared.txt");
+    let user_edited = trace_root.join("user-edited.txt");
+    let unrelated = trace_root.join("unrelated-control.txt");
+    let automatic_hash = sha256_hex(b"automatic traced bytes");
+    let review_hash = sha256_hex(b"review traced bytes");
+    let shared_hash = sha256_hex(b"shared traced bytes");
+    let user_original_hash = sha256_hex(b"capture-time user file bytes");
+
+    let log = trace_log_with_records(
+        "WCleaner Trace Mode Fixture",
+        "wcleaner-trace-mode-fixture",
+        "trace-wcleaner-trace-mode-fixture",
+        vec![
+            trace_file_record(
+                1,
+                "WCleaner Trace Mode Fixture/automatic.txt",
+                &automatic_hash,
+            ),
+            review_file_record(
+                2,
+                "WCleaner Trace Mode Fixture/review.txt",
+                &review_hash,
+                wcleaner_core::Confidence::Low,
+                false,
+                wcleaner_tracing::ReviewReason::LowOwnershipConfidence,
+            ),
+            review_file_record(
+                3,
+                "WCleaner Trace Mode Fixture/shared.txt",
+                &shared_hash,
+                wcleaner_core::Confidence::High,
+                true,
+                wcleaner_tracing::ReviewReason::SharedModification,
+            ),
+            trace_file_record(
+                4,
+                "WCleaner Trace Mode Fixture/user-edited.txt",
+                &user_original_hash,
+            ),
+        ],
+    );
+    let library_root = temp.path().join("trace-library");
+    let library = wcleaner_trace_library::TraceLibrary::new(&library_root);
+    library.install_log(&log).unwrap();
+    let library_arg = library_root.display().to_string();
+
+    let plan_args = |mode: &str, select: Option<u64>| -> Vec<String> {
+        let mut args = vec![
+            "trace".into(),
+            "plan-uninstall".into(),
+            "--log-name".into(),
+            "WCleaner Trace Mode Fixture".into(),
+            "--library".into(),
+            library_arg.clone(),
+            "--mode".into(),
+            mode.into(),
+        ];
+        if let Some(sequence) = select {
+            args.push("--select".into());
+            args.push(sequence.to_string());
+        }
+        args
+    };
+    let complete_plan = cli_json(&plan_args("complete", None), &env.vars);
+    assert_eq!(complete_plan["mode"].as_str(), Some("complete"));
+    assert_eq!(
+        sequences(&complete_plan, "automatic_records"),
+        vec![1, 4],
+        "complete mode must plan only automatic creates: {complete_plan}"
+    );
+    let complete_review = sequences(&complete_plan, "review_records");
+    assert!(complete_review.contains(&2), "{complete_plan}");
+    assert!(complete_review.contains(&3), "{complete_plan}");
+    let shared_entry = complete_plan["review_records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["sequence"].as_u64() == Some(3))
+        .expect("shared record must be visible in the read-only review plan");
+    assert_eq!(
+        shared_entry["target"]["relative_path"].as_str(),
+        Some("WCleaner Trace Mode Fixture/shared.txt")
+    );
+    assert_eq!(shared_entry["target"]["kind"].as_str(), Some("file"));
+    assert_eq!(shared_entry["custom_selectable"].as_bool(), Some(true));
+
+    let custom_preview = cli_json(&plan_args("custom", None), &env.vars);
+    assert_eq!(
+        custom_preview["automatic_deletion_target_count"].as_u64(),
+        Some(0),
+        "custom mode without exact sequences must not imply broad deletion consent: {custom_preview}"
+    );
+    assert_eq!(
+        sequences(&custom_preview, "review_records"),
+        vec![1, 2, 3, 4],
+        "custom review must expose every selectable record identity: {custom_preview}"
+    );
+    let custom_shared_plan = cli_json(&plan_args("custom", Some(3)), &env.vars);
+    assert_eq!(
+        sequences(&custom_shared_plan, "automatic_records"),
+        vec![3],
+        "exact custom selection did not select only the shared record: {custom_shared_plan}"
+    );
+
+    let seed_fixture = || {
+        std::fs::create_dir_all(&trace_root).unwrap();
+        std::fs::write(&automatic, b"automatic traced bytes").unwrap();
+        std::fs::write(&review, b"review traced bytes").unwrap();
+        std::fs::write(&shared, b"shared traced bytes").unwrap();
+        std::fs::write(&user_edited, b"user edited after capture").unwrap();
+        std::fs::write(&unrelated, b"unrelated user file must survive").unwrap();
+    };
+
+    seed_fixture();
+    let missing_selection_args = vec![
+        "trace".into(),
+        "execute-uninstall".into(),
+        "--log-name".into(),
+        "WCleaner Trace Mode Fixture".into(),
+        "--library".into(),
+        library_arg.clone(),
+        "--database".into(),
+        temp.path()
+            .join("trace-mode-custom-missing.db")
+            .display()
+            .to_string(),
+        "--approve".into(),
+        "--mode".into(),
+        "custom".into(),
+    ];
+    let (code, error, stdout) = cli_error_json(&missing_selection_args, &env.vars);
+    assert_eq!(code, 4, "{error}");
+    assert_eq!(error["error"]["class"].as_str(), Some("target_invalid"));
+    assert!(
+        stdout.trim().is_empty(),
+        "missing custom selection emitted partial execution output: {stdout}"
+    );
+    assert!(
+        automatic.exists() && review.exists() && shared.exists() && user_edited.exists(),
+        "missing custom selection mutated fixture files"
+    );
+
+    for (mode, select, automatic_survives, review_survives, shared_survives, expected_completed) in [
+        ("complete", None, false, true, true, 1u64),
+        ("advanced", None, false, false, true, 2u64),
+        ("custom", Some(3u64), true, true, false, 1u64),
+    ] {
+        seed_fixture();
+        let database = temp.path().join(format!("trace-mode-{mode}.db"));
+        let mut args = vec![
+            "trace".into(),
+            "execute-uninstall".into(),
+            "--log-name".into(),
+            "WCleaner Trace Mode Fixture".into(),
+            "--library".into(),
+            library_arg.clone(),
+            "--database".into(),
+            database.display().to_string(),
+            "--approve".into(),
+            "--mode".into(),
+            mode.into(),
+        ];
+        if let Some(sequence) = select {
+            args.push("--select".into());
+            args.push(sequence.to_string());
+        }
+        let execution = cli_json(&args, &env.vars);
+        assert_eq!(
+            execution["execution"]["completed_items"].as_u64(),
+            Some(expected_completed),
+            "{mode} completed the wrong traced item count: {execution}"
+        );
+        assert_eq!(execution["execution"]["failed_items"].as_u64(), Some(0));
+        let items = execution["items"]
+            .as_array()
+            .expect("traced execution must expose item outcomes");
+        assert_eq!(items.len(), expected_completed as usize, "{execution}");
+        assert!(
+            items
+                .iter()
+                .all(|item| item["state"].as_str() == Some("completed")),
+            "{mode} item outcomes were not distinct completed rows: {execution}"
+        );
+        assert_eq!(
+            automatic.exists(),
+            automatic_survives,
+            "{mode} automatic file"
+        );
+        assert_eq!(review.exists(), review_survives, "{mode} review file");
+        assert_eq!(shared.exists(), shared_survives, "{mode} shared file");
+        assert_eq!(
+            std::fs::read(&user_edited).unwrap(),
+            b"user edited after capture",
+            "{mode} deleted a post-install user edit"
+        );
+        assert_eq!(
+            std::fs::read(&unrelated).unwrap(),
+            b"unrelated user file must survive"
+        );
+        let content_changed = execution["reconciled_into_review"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["reason"].as_str() == Some("content_changed_since_capture"))
+            .count();
+        if mode == "custom" {
+            assert_eq!(
+                content_changed, 0,
+                "unselected custom records are plan review, not reconciliation candidates: {execution}"
+            );
+        } else {
+            assert_eq!(
+                content_changed, 1,
+                "{mode} did not reconcile the post-install user edit before mutation: {execution}"
+            );
+        }
+    }
+}
+
+#[test]
+fn trace_custom_selection_supports_file_and_registry_choices_and_protects_unselected_registry_content()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let env = isolated_env(&temp);
+    let registry = TraceRegistryFixture::new("custom-select");
+    let traced_value = "TracedValue";
+    let user_value = "UserAddedAfterCapture";
+    write_fixture_registry_string(&registry.root, traced_value, "installer data");
+    write_fixture_registry_string(&registry.root, user_value, "user data");
+    let positive_key = format!(r"{}\Positive", registry.root);
+    let trace_root = env.local_app_data.join("WCleaner Trace Custom Fixture");
+    std::fs::create_dir_all(&trace_root).unwrap();
+    let file = trace_root.join("custom-file.txt");
+    std::fs::write(&file, b"custom file bytes").unwrap();
+    let file_hash = sha256_hex(b"custom file bytes");
+    let log = trace_log_with_records(
+        "WCleaner Trace Custom Fixture",
+        "wcleaner-trace-custom-fixture",
+        "trace-wcleaner-trace-custom-fixture",
+        vec![
+            trace_file_record(
+                1,
+                "WCleaner Trace Custom Fixture/custom-file.txt",
+                &file_hash,
+            ),
+            trace_registry_value_record(2, &registry.root, traced_value),
+            trace_registry_key_record(3, &registry.root),
+            trace_registry_value_record(4, &positive_key, traced_value),
+            trace_registry_key_record(5, &positive_key),
+        ],
+    );
+    let library_root = temp.path().join("trace-library");
+    let library = wcleaner_trace_library::TraceLibrary::new(&library_root);
+    library.install_log(&log).unwrap();
+    let library_arg = library_root.display().to_string();
+
+    let execute_args = |database_name: &str, mode: &str, select: &str| -> Vec<String> {
+        vec![
+            "trace".into(),
+            "execute-uninstall".into(),
+            "--log-name".into(),
+            "WCleaner Trace Custom Fixture".into(),
+            "--library".into(),
+            library_arg.clone(),
+            "--database".into(),
+            temp.path().join(database_name).display().to_string(),
+            "--approve".into(),
+            "--mode".into(),
+            mode.into(),
+            "--select".into(),
+            select.into(),
+        ]
+    };
+
+    let (code, error, _) = cli_error_json(
+        &execute_args("unknown-selection.db", "custom", "1,999"),
+        &env.vars,
+    );
+    assert_eq!(code, 4, "{error}");
+    assert_eq!(error["error"]["class"].as_str(), Some("target_invalid"));
+    assert!(file.exists());
+    assert!(fixture_registry_value_exists(&registry.root, traced_value));
+
+    let (code, error, _) = cli_error_json(
+        &execute_args("wrong-mode-selection.db", "complete", "1"),
+        &env.vars,
+    );
+    assert_eq!(code, 4, "{error}");
+    assert_eq!(error["error"]["class"].as_str(), Some("target_invalid"));
+    assert!(file.exists());
+    assert!(fixture_registry_value_exists(&registry.root, traced_value));
+
+    let valid = cli_json(&execute_args("custom-valid.db", "custom", "1,2"), &env.vars);
+    assert_eq!(
+        valid["selected_sequences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sequence| sequence.as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+        "execution output did not echo the exact reviewed custom selection: {valid}"
+    );
+    assert_eq!(valid["execution"]["completed_items"].as_u64(), Some(2));
+    assert_eq!(valid["execution"]["failed_items"].as_u64(), Some(0));
+    assert!(
+        valid["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["state"].as_str() == Some("completed")),
+        "file and registry choices did not complete distinctly: {valid}"
+    );
+    assert!(!file.exists(), "selected file choice survived");
+    assert!(
+        !fixture_registry_value_exists(&registry.root, traced_value),
+        "selected registry value choice survived"
+    );
+    assert!(
+        fixture_registry_key_exists(&registry.root),
+        "unselected registry key was implicitly removed"
+    );
+    assert!(
+        fixture_registry_value_exists(&registry.root, user_value),
+        "post-install user registry data was removed"
+    );
+
+    std::fs::write(&file, b"custom file bytes").unwrap();
+    write_fixture_registry_string(&registry.root, traced_value, "installer data");
+    let (code, error, stdout) = cli_error_json(
+        &execute_args("custom-key-only.db", "custom", "3"),
+        &env.vars,
+    );
+    assert_eq!(code, 5, "{error}");
+    assert_eq!(error["error"]["class"].as_str(), Some("blocked_by_state"));
+    assert!(
+        stdout.trim().is_empty(),
+        "blocked registry reconciliation emitted partial success output: {stdout}"
+    );
+    assert!(file.exists(), "unselected file was removed");
+    assert!(
+        fixture_registry_value_exists(&registry.root, traced_value),
+        "unselected traced value was recursively removed with its parent key"
+    );
+    assert!(
+        fixture_registry_value_exists(&registry.root, user_value),
+        "post-install user registry data was recursively removed with its parent key"
+    );
+
+    let mixed = cli_json(&execute_args("custom-mixed.db", "custom", "2,3"), &env.vars);
+    assert_eq!(mixed["execution"]["completed_items"].as_u64(), Some(1));
+    assert_eq!(mixed["execution"]["failed_items"].as_u64(), Some(0));
+    let reconciled = mixed["reconciled_into_review"]
+        .as_array()
+        .expect("registry parent must reconcile into review");
+    assert_eq!(reconciled.len(), 1, "{mixed}");
+    assert_eq!(
+        reconciled[0]["reason"].as_str(),
+        Some("registry_key_contains_unselected_items")
+    );
+    assert!(
+        reconciled[0]["untraced_examples"]
+            .to_string()
+            .contains(user_value),
+        "review evidence did not identify the post-install registry value: {mixed}"
+    );
+    assert!(file.exists(), "unselected file was removed");
+    assert!(
+        !fixture_registry_value_exists(&registry.root, traced_value),
+        "selected registry value did not execute"
+    );
+    assert!(
+        fixture_registry_key_exists(&registry.root),
+        "reviewed registry parent was recursively removed"
+    );
+    assert!(
+        fixture_registry_value_exists(&registry.root, user_value),
+        "post-install user registry data was removed"
+    );
+
+    write_fixture_registry_string(&positive_key, traced_value, "installer data");
+    let positive = cli_json(
+        &execute_args("custom-positive.db", "custom", "4,5"),
+        &env.vars,
+    );
+    assert_eq!(positive["execution"]["completed_items"].as_u64(), Some(2));
+    assert_eq!(positive["execution"]["failed_items"].as_u64(), Some(0));
+    assert!(
+        positive["reconciled_into_review"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "fully selected registry key contents must not reconcile into review: {positive}"
+    );
+    assert!(
+        !fixture_registry_key_exists(&positive_key),
+        "fully selected registry key did not execute"
+    );
+    assert!(
+        fixture_registry_key_exists(&registry.root),
+        "positive child-key execution removed its unselected parent"
+    );
+    assert!(
+        fixture_registry_value_exists(&registry.root, user_value),
+        "positive child-key execution removed post-install parent data"
+    );
+}
+
+#[test]
+fn trace_partial_failure_reports_item_outcomes_and_rollback_restores_completed_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = isolated_env(&temp);
+    let registry = TraceRegistryFixture::new("partial-rollback");
+    let registry_value = "TracedRollbackValue";
+    // Depth-first execution must complete this intentionally deep registry
+    // target before the shallower locked file can fail the batch, even though
+    // the locked file has the earlier trace sequence.
+    let registry_key_path = (0..12).fold(registry.root.clone(), |path, index| {
+        format!(r"{path}\level{index:02}")
+    });
+    write_fixture_registry_string(
+        &registry_key_path,
+        registry_value,
+        "registry original bytes",
+    );
+    let trace_root = env.local_app_data.join("WCleaner Trace Rollback Fixture");
+    std::fs::create_dir_all(&trace_root).unwrap();
+    let complete = trace_root.join("complete.txt");
+    let locked = trace_root.join("locked.txt");
+    let review = trace_root.join("review.txt");
+    std::fs::write(&complete, b"completed file original bytes").unwrap();
+    std::fs::write(&locked, b"locked file original bytes").unwrap();
+    std::fs::write(&review, b"review file bytes").unwrap();
+    let complete_hash = sha256_hex(b"completed file original bytes");
+    let locked_hash = sha256_hex(b"locked file original bytes");
+    let review_hash = sha256_hex(b"review file bytes");
+    let log = trace_log_with_records(
+        "WCleaner Trace Rollback Fixture",
+        "wcleaner-trace-rollback-fixture",
+        "trace-wcleaner-trace-rollback-fixture",
+        vec![
+            trace_file_record(
+                1,
+                "WCleaner Trace Rollback Fixture/complete.txt",
+                &complete_hash,
+            ),
+            trace_file_record(
+                2,
+                "WCleaner Trace Rollback Fixture/locked.txt",
+                &locked_hash,
+            ),
+            trace_registry_value_record(3, &registry_key_path, registry_value),
+            review_file_record(
+                4,
+                "WCleaner Trace Rollback Fixture/review.txt",
+                &review_hash,
+                wcleaner_core::Confidence::Low,
+                false,
+                wcleaner_tracing::ReviewReason::LowOwnershipConfidence,
+            ),
+        ],
+    );
+    let library_root = temp.path().join("trace-library");
+    let library = wcleaner_trace_library::TraceLibrary::new(&library_root);
+    library.install_log(&log).unwrap();
+    let database = temp.path().join("trace-rollback-history.db");
+    let execute_args = vec![
+        "trace".into(),
+        "execute-uninstall".into(),
+        "--log-name".into(),
+        "WCleaner Trace Rollback Fixture".into(),
+        "--library".into(),
+        library_root.display().to_string(),
+        "--database".into(),
+        database.display().to_string(),
+        "--approve".into(),
+        "--mode".into(),
+        "complete".into(),
+    ];
+    let lock = lock_fixture_file(&locked);
+    let (code, error, stdout) = cli_error_json(&execute_args, &env.vars);
+    assert_eq!(code, 1, "{error}");
+    assert_eq!(
+        error["error"]["class"].as_str(),
+        Some("operational_failure")
+    );
+    let execution: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|parse_error| {
+            panic!("partial traced-uninstall stdout was not JSON: {parse_error}; stdout={stdout}")
+        });
+    assert_eq!(execution["execution"]["completed_items"].as_u64(), Some(2));
+    assert_eq!(execution["execution"]["failed_items"].as_u64(), Some(1));
+    assert_eq!(
+        execution["review_records_not_executed"].as_u64(),
+        Some(1),
+        "review-only record was not distinguished from executed partial outcomes: {execution}"
+    );
+    let items = execution["items"]
+        .as_array()
+        .expect("partial outcome must expose item rows");
+    assert_eq!(items.len(), 3, "{execution}");
+    let complete_item = items
+        .iter()
+        .find(|item| item["target"].to_string().contains("complete.txt"))
+        .expect("completed item row missing");
+    let locked_item = items
+        .iter()
+        .find(|item| item["target"].to_string().contains("locked.txt"))
+        .expect("failed item row missing");
+    let registry_item = items
+        .iter()
+        .find(|item| item["target"].to_string().contains(registry_value))
+        .expect("registry item row missing");
+    assert_eq!(complete_item["state"].as_str(), Some("completed"));
+    assert_eq!(registry_item["state"].as_str(), Some("completed"));
+    assert!(
+        registry_item["backup_id"].as_str().is_some(),
+        "completed registry item lacks rollback backup identity: {execution}"
+    );
+    assert!(
+        complete_item["backup_id"].as_str().is_some(),
+        "completed traced item lacks rollback backup identity: {execution}"
+    );
+    assert_eq!(locked_item["state"].as_str(), Some("failed"));
+    assert!(
+        !locked_item["error"].is_null(),
+        "failed traced item lacks error evidence: {execution}"
+    );
+    assert_eq!(
+        execution["post_execution_residues"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "locked residue was not reported distinctly: {execution}"
+    );
+    assert!(
+        execution["post_execution_residues"]
+            .to_string()
+            .contains("locked.txt"),
+        "{execution}"
+    );
+    assert!(!complete.exists(), "completed traced file survived");
+    assert!(
+        !fixture_registry_value_exists(&registry_key_path, registry_value),
+        "completed traced registry value survived"
+    );
+    assert!(locked.exists(), "locked file disappeared despite failure");
+    assert_eq!(
+        std::fs::read(&review).unwrap(),
+        b"review file bytes",
+        "review-only record was executed during a partial outcome"
+    );
+
+    let operation_id = execution["execution"]["operation_id"]
+        .as_str()
+        .expect("trace output must expose its operation id")
+        .to_string();
+    let rollback_plan_args = vec![
+        "backup".into(),
+        "rollback-plan".into(),
+        "--database".into(),
+        database.display().to_string(),
+        "--vault".into(),
+        env.backup_vault.display().to_string(),
+        "--operation-id".into(),
+        operation_id.clone(),
+    ];
+    let rollback_plan = cli_json(&rollback_plan_args, &env.vars);
+    assert_eq!(rollback_plan["read_only"].as_bool(), Some(true));
+    assert_eq!(
+        rollback_plan["backups"].as_array().unwrap().len(),
+        3,
+        "rollback plan lost one traced file/registry backup: {rollback_plan}"
+    );
+    assert_eq!(
+        rollback_plan["pending_backup_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "completed traced file/registry backups were not pending rollback: {rollback_plan}"
+    );
+    assert_eq!(
+        rollback_plan["already_restored_backup_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "failed locked item was not recognized as already in its exact pre-mutation state: {rollback_plan}"
+    );
+    let rollback_args = vec![
+        "backup".into(),
+        "rollback".into(),
+        "--database".into(),
+        database.display().to_string(),
+        "--vault".into(),
+        env.backup_vault.display().to_string(),
+        "--operation-id".into(),
+        operation_id,
+        "--confirm".into(),
+    ];
+    let rollback = cli_json(&rollback_args, &env.vars);
+    assert_eq!(
+        rollback["restored_backup_ids"].as_array().unwrap().len(),
+        2,
+        "rollback did not restore exactly the completed traced file and registry items: {rollback}"
+    );
+    assert_eq!(
+        rollback["already_restored_backup_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "the failed locked item's exact pre-mutation state was not recognized without rewriting it: {rollback}"
+    );
+    assert_eq!(rollback["rollback_complete"].as_bool(), Some(true));
+    assert_eq!(
+        std::fs::read(&complete).unwrap(),
+        b"completed file original bytes",
+        "rollback did not round-trip the completed traced file bytes"
+    );
+    assert_eq!(
+        read_fixture_registry_string(&registry_key_path, registry_value),
+        "registry original bytes",
+        "rollback did not round-trip the completed traced registry value"
+    );
+    drop(lock);
+    assert_eq!(
+        std::fs::read(&locked).unwrap(),
+        b"locked file original bytes",
+        "locked file was mutated despite failed traced execution"
     );
 }
 

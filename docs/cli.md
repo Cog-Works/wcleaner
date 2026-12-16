@@ -140,13 +140,20 @@ Still unverified: actual Explorer shell UX (right-click rendering, icon resoluti
 --output <path>` writes the list through the shared escaping exporters
 (verified live in all three formats; `--export` without `--output` exits 4). `trace plan-uninstall
 --log-id <id>` is read-only: it decodes and revalidates the versioned log,
-shows exactly which records would become deletion targets, and emits bounded `catalog_match` review evidence using the log's product/display/version and trace architecture. `trace
-execute-uninstall --log-id <id> --approve` executes only the
-automatic deletion targets through the shared journaled engine (backup before
-mutation, quarantined recovery data). Both plan and execution also accept
-`--log-name <exact display name>`; exact-name resolution is case-insensitive
-but must identify exactly one log. `--database` uses the standard history
-default unless explicitly overridden.
+shows exactly which records would become deletion targets for the selected
+`--mode complete|advanced|custom`, and emits bounded `catalog_match` review
+evidence using the log's product/display/version and trace architecture.
+Review records carry machine-readable operation and file/registry target
+identity so individual custom choices can be reviewed before approval.
+`--select <sequence>` may be repeated or comma-separated with `--mode custom`;
+without `--select`, custom planning remains read-only review output and implies
+no deletion consent. `trace execute-uninstall --log-id <id> --approve`
+executes only the deletion targets selected by the mode/sequence rules through
+the shared journaled engine (backup before mutation, quarantined recovery
+data). Both plan and
+execution also accept `--log-name <exact display name>`; exact-name resolution
+is case-insensitive but must identify exactly one log. `--database` uses the
+standard history default unless explicitly overridden.
 
 Safety semantics:
 
@@ -162,14 +169,19 @@ Safety semantics:
   are executable only in `advanced`/explicit `custom` review flows. A
   `RecordIncomplete` record is itself unreliable and remains `Blocked`.
 - `Blocked` and unresolvable-scope records refuse the whole execution (exit 5)
-  rather than guessing.
+  rather than guessing. `--select` outside custom mode, unknown sequences, and
+  custom-selected records that are not executable `Create` records fail closed
+  with exit 4 before mutation.
 - Trace records are treated as data, never instructions: scoped paths are
   re-resolved against this machine's own scope roots, relative-path components
   are revalidated (no empty/`.`/`..` segments), and deletion goes through the
   same approval, backup, and journaling pipeline as every other mutation.
 - Execution requires `--approve` (exit 3 otherwise). Cross-machine logs keep
   working because placeholders, not absolute capture-machine paths, are
-  resolved at execution time.
+  resolved at execution time. Selected targets execute deepest-first, with
+  values/files before containing registry keys/directories at the same depth,
+  so child items are backed up before any container mutation can make them
+  meaningless.
 
 Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
 
@@ -184,8 +196,10 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
 - Unresolvable-scope log (`<CUSTOM>` scope): execution refused wholesale with
   exit 5 (`blocked_by_state`) rather than guessing.
 - Mode selection: `--mode custom --select 1` removed only the selected record
-  (unselected file, directory, and registry targets survived); custom without
-  `--select` exits 4. `--mode advanced` completed the remaining automatic and
+  (unselected file, directory, and registry targets survived); custom execution
+  without `--select` exits 4, while read-only custom planning without
+  `--select` is allowed solely to review selectable record identities.
+  `--mode advanced` completed the remaining automatic and
   review-flagged `Create` records — except shared-resource records: broad
   mode consent is not item-specific ownership evidence, so `shared_resource`
   or `SharedModification` records stay review-only in every mode and execute
@@ -209,8 +223,14 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
   evidence instead of silently treating unseen content as absent. Regression
   coverage proves a user file nested 12 levels deep still protects its traced
   parent directory while an exact traced child does not count as untraced.
-  Records without hash evidence use existence/identity revalidation only — a
-  documented conservative limitation. Verified live: an exact-content file was
+  Recursive registry keys use the same ownership boundary: before deletion,
+  live descendant keys and values are enumerated up to a 5,000-key cap; any
+  unselected/post-install item, enumeration error, or truncation moves the
+  registry key to `registry_key_contains_unselected_items` or
+  `registry_enumeration_uncertain` review rather than recursively deleting
+  unknown or unselected state. Records without hash evidence use
+  existence/identity revalidation only — a documented conservative limitation.
+  Verified live: an exact-content file was
   deleted, a byte-modified file survived with `content_changed_since_capture`,
   and a directory containing an untraced user file survived with
   `directory_contains_untraced_files` while the traced registry key was
@@ -226,6 +246,14 @@ Live evidence (Windows Server 2022 x64, elevated, synthetic fixture logs):
   still exist (for example locked files deferred for restart), with registry
   verification errors conservatively reported as residues rather than assumed
   gone. Verified live: clean run reported `residue_count: 0`.
+- Partial outcomes are machine-readable per item: execution output includes
+  `items` with the exact target, journaled state, error payload when failed,
+  and recovery `backup_id` when mutation completed. Those backup IDs connect
+  directly to the generic read-only `backup rollback-plan` and confirmed
+  `backup rollback` workflow. Windows-gated hermetic end-to-end regression
+  coverage exercises a locked-file partial traced uninstall, distinct
+  completed/failed/review outcomes, and exact file+registry rollback through
+  the real CLI/history/vault path.
 
 Real captured installer traces now have live end-to-end evidence in the
 capture-run section below. The desktop Tracing logs module now includes validated
@@ -245,11 +273,16 @@ longer matches the capture-time SHA-256 are treated as user-modified and never
 automatically deleted, traced targets that are live directories holding files
 the trace never recorded are moved to review (never executed), and a notice is
 printed whenever reconciliation withdraws targets. Deletion order is
-deepest-first so children are quarantined before parent directories. The
-heuristic scan still runs for reporting, but its candidates are not executed
-when `--traced-log` is given. `--traced-mode complete|advanced` (default
-complete) selects the evidence mode; custom per-sequence selection is only
-expressible through `trace execute-uninstall`. Verified live on Windows Server
+deepest-first so child files/values are quarantined before parent directories
+or registry keys. The heuristic scan still runs for reporting, but its
+candidates are deliberately not merged into mutation in this slice: they are
+only known after the vendor uninstaller has already run, and heuristic
+ownership evidence is weaker than trace evidence. `--traced-mode` therefore
+controls trace-record execution only; it is not implicit consent to delete
+scan-derived guesses.
+`--traced-mode complete|advanced` (default complete) selects the evidence
+mode; custom per-sequence selection is only expressible through
+`trace execute-uninstall`. Verified live on Windows Server
 2022 x64 with a real ETW capture of a synthetic installer: vendor uninstall
 completed, all four traced install artifacts were removed, and a user-created
 file inside the install directory survived (negative control). With the

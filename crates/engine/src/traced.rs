@@ -123,6 +123,202 @@ fn untraced_directory_review(path: &str, scan: UntracedDirectoryScan) -> serde_j
     })
 }
 
+#[derive(Clone, Default)]
+struct RegistryDirectEnumeration {
+    values: Vec<String>,
+    subkeys: Vec<String>,
+    errors: Vec<String>,
+}
+
+struct UntracedRegistryScan {
+    untraced: Vec<String>,
+    errors: Vec<String>,
+    truncated: bool,
+}
+
+fn normalize_registry_key_identity(key_path: &str) -> String {
+    key_path
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+fn registry_view_identity(view: &wcleaner_core::RegistryView) -> &'static str {
+    match view {
+        wcleaner_core::RegistryView::X64 => "x64",
+        wcleaner_core::RegistryView::X86 => "x86",
+    }
+}
+
+fn registry_key_identity(view: &wcleaner_core::RegistryView, key_path: &str) -> String {
+    format!(
+        "{}:{}",
+        registry_view_identity(view),
+        normalize_registry_key_identity(key_path)
+    )
+}
+
+fn registry_value_identity(
+    view: &wcleaner_core::RegistryView,
+    key_path: &str,
+    value_name: &str,
+) -> String {
+    format!(
+        "{}::{}",
+        registry_key_identity(view, key_path),
+        value_name.to_lowercase()
+    )
+}
+
+fn enumerate_registry_key_direct(
+    view: &wcleaner_core::RegistryView,
+    key_path: &str,
+) -> RegistryDirectEnumeration {
+    let mut errors = Vec::new();
+    let values = match wcleaner_windows::registry_value_names_if_present(view, key_path) {
+        Ok(Some(values)) => values,
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            errors.push(format!("{key_path}: values unavailable: {error}"));
+            Vec::new()
+        }
+    };
+    let subkeys = match wcleaner_windows::registry_subkey_names_if_present(view, key_path) {
+        Ok(Some(subkeys)) => subkeys,
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            errors.push(format!("{key_path}: subkeys unavailable: {error}"));
+            Vec::new()
+        }
+    };
+    RegistryDirectEnumeration {
+        values,
+        subkeys,
+        errors,
+    }
+}
+
+fn direct_registry_enumeration_cached(
+    cache: &mut std::collections::HashMap<String, RegistryDirectEnumeration>,
+    view: &wcleaner_core::RegistryView,
+    key_path: &str,
+) -> RegistryDirectEnumeration {
+    let identity = registry_key_identity(view, key_path);
+    if let Some(cached) = cache.get(&identity) {
+        return cached.clone();
+    }
+    let direct = enumerate_registry_key_direct(view, key_path);
+    cache.insert(identity, direct.clone());
+    direct
+}
+
+/// Inspect a candidate registry key before recursive deletion. Every live
+/// descendant key/value must itself be one of the approved trace targets:
+/// otherwise deleting the parent would silently remove unselected or
+/// post-install user state. Enumeration is fail-closed because inaccessible or
+/// truncated registry content is unknown data, not proof of ownership.
+fn scan_registry_key_for_unselected_items(
+    root: &str,
+    view: &wcleaner_core::RegistryView,
+    selected_keys: &std::collections::HashSet<String>,
+    selected_values: &std::collections::HashSet<String>,
+    enumeration_cache: &mut std::collections::HashMap<String, RegistryDirectEnumeration>,
+) -> UntracedRegistryScan {
+    const MAX_SCAN_KEYS: usize = 5000;
+    let mut untraced = Vec::new();
+    let mut errors = Vec::new();
+    let mut truncated = false;
+    let mut scanned_keys = 0usize;
+    let mut visited = std::collections::HashSet::new();
+    let mut pending = vec![normalize_registry_key_identity(root)];
+    while let Some(key_path) = pending.pop() {
+        if scanned_keys >= MAX_SCAN_KEYS {
+            errors.push(format!(
+                "registry enumeration exceeded the {MAX_SCAN_KEYS}-key safety cap"
+            ));
+            truncated = true;
+            break;
+        }
+        let identity = registry_key_identity(view, &key_path);
+        if !visited.insert(identity) {
+            continue;
+        }
+        scanned_keys += 1;
+        let direct = direct_registry_enumeration_cached(enumeration_cache, view, &key_path);
+        errors.extend(direct.errors);
+        for value_name in direct.values {
+            if !selected_values.contains(&registry_value_identity(view, &key_path, &value_name))
+                && untraced.len() < 8
+            {
+                untraced.push(format!("{key_path}::{value_name}"));
+            }
+        }
+        for subkey in direct.subkeys {
+            let child = format!("{}\\{}", key_path.trim_end_matches('\\'), subkey);
+            if !selected_keys.contains(&registry_key_identity(view, &child)) && untraced.len() < 8 {
+                untraced.push(child.clone());
+            }
+            pending.push(child);
+        }
+        if untraced.len() >= 8 {
+            break;
+        }
+    }
+    UntracedRegistryScan {
+        untraced,
+        errors,
+        truncated,
+    }
+}
+
+fn untraced_registry_review(path: &str, scan: UntracedRegistryScan) -> serde_json::Value {
+    let certain_untraced = !scan.untraced.is_empty();
+    serde_json::json!({
+        "target": path,
+        "reason": if certain_untraced {
+            "registry_key_contains_unselected_items"
+        } else {
+            "registry_enumeration_uncertain"
+        },
+        "detail": if certain_untraced {
+            "registry key holds values or subkeys that are not selected trace deletion targets; manual review required rather than recursively deleting unselected data"
+        } else {
+            "registry key contents could not be enumerated completely; manual review required rather than recursively deleting unknown data"
+        },
+        "untraced_examples": scan.untraced,
+        "enumeration_errors": scan.errors,
+        "enumeration_truncated": scan.truncated,
+    })
+}
+
+fn traced_target_path_text(target: &wcleaner_core::CleanupTarget) -> String {
+    match target {
+        wcleaner_core::CleanupTarget::File { path }
+        | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
+        wcleaner_core::CleanupTarget::RegistryKey { path, .. } => path.clone(),
+        wcleaner_core::CleanupTarget::RegistryValue { key_path, .. } => key_path.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Order traced mutations so children and values are backed up/deleted before
+/// any containing directory or registry key. The sort is stable within equal
+/// depth/rank buckets; registry values rank before keys at the same path depth
+/// because deleting the key would otherwise make the value item meaningless.
+pub fn sort_traced_targets_deepest_first(targets: &mut [wcleaner_core::CleanupTarget]) {
+    targets.sort_by_key(|target| {
+        let depth = traced_target_path_text(target).matches(['\\', '/']).count();
+        let container_rank = match target {
+            wcleaner_core::CleanupTarget::File { .. }
+            | wcleaner_core::CleanupTarget::RegistryValue { .. } => 0,
+            wcleaner_core::CleanupTarget::Directory { .. }
+            | wcleaner_core::CleanupTarget::RegistryKey { .. } => 1,
+            _ => 2,
+        };
+        (std::cmp::Reverse(depth), container_rank)
+    });
+}
+
 /// Revalidate traced deletion candidates against live machine state. Records
 /// are data, never instructions: a file whose capture-time SHA-256 no longer
 /// matches was modified after the install (by the user or an updater) and is
@@ -142,6 +338,27 @@ pub fn reconcile_traced_targets(
             _ => None,
         })
         .collect();
+    let selected_registry_keys: HashSet<String> = targets
+        .iter()
+        .filter_map(|target| match target {
+            wcleaner_core::CleanupTarget::RegistryKey { path, view } => {
+                Some(registry_key_identity(view, path))
+            }
+            _ => None,
+        })
+        .collect();
+    let selected_registry_values: HashSet<String> = targets
+        .iter()
+        .filter_map(|target| match target {
+            wcleaner_core::CleanupTarget::RegistryValue {
+                key_path,
+                value_name,
+                view,
+            } => Some(registry_value_identity(view, key_path, value_name)),
+            _ => None,
+        })
+        .collect();
+    let mut registry_enumeration_cache = std::collections::HashMap::new();
     // Pre-pass: files whose content no longer matches the capture-time hash
     // (or cannot be read) reconcile into review and must never be deleted -
     // including silently through recursive deletion of a parent directory
@@ -240,6 +457,20 @@ pub fn reconcile_traced_targets(
                     reviews.push(untraced_directory_review(path, scan));
                 }
             }
+            wcleaner_core::CleanupTarget::RegistryKey { path, view } => {
+                let scan = scan_registry_key_for_unselected_items(
+                    path,
+                    view,
+                    &selected_registry_keys,
+                    &selected_registry_values,
+                    &mut registry_enumeration_cache,
+                );
+                if scan.untraced.is_empty() && scan.errors.is_empty() {
+                    kept.push(target.clone());
+                } else {
+                    reviews.push(untraced_registry_review(path, scan));
+                }
+            }
             _ => kept.push(target.clone()),
         }
     }
@@ -252,6 +483,42 @@ pub struct TracedUninstallPlan {
     pub review_records: Vec<serde_json::Value>,
     pub blocked_records: Vec<serde_json::Value>,
     pub unresolvable_records: Vec<serde_json::Value>,
+}
+
+fn normalized_operation_name(operation: &wcleaner_tracing::NormalizedOperation) -> &'static str {
+    match operation {
+        wcleaner_tracing::NormalizedOperation::Create => "create",
+        wcleaner_tracing::NormalizedOperation::Modify => "modify",
+        wcleaner_tracing::NormalizedOperation::Delete => "delete",
+        wcleaner_tracing::NormalizedOperation::Rename { .. } => "rename",
+    }
+}
+
+fn normalized_target_identity(target: &wcleaner_tracing::NormalizedTarget) -> serde_json::Value {
+    match target {
+        wcleaner_tracing::NormalizedTarget::File { path, is_dir } => serde_json::json!({
+            "kind": if *is_dir { "directory" } else { "file" },
+            "scope": format!("{:?}", path.scope),
+            "placeholder": path.placeholder,
+            "relative_path": path.relative_path,
+            "is_dir": is_dir,
+        }),
+        wcleaner_tracing::NormalizedTarget::RegistryKey { key_path, view } => serde_json::json!({
+            "kind": "registry_key",
+            "key_path": key_path,
+            "view": format!("{view:?}"),
+        }),
+        wcleaner_tracing::NormalizedTarget::RegistryValue {
+            key_path,
+            value_name,
+            view,
+        } => serde_json::json!({
+            "kind": "registry_value",
+            "key_path": key_path,
+            "value_name": value_name,
+            "view": format!("{view:?}"),
+        }),
+    }
 }
 
 /// Redacted trace logs store the capturing user's SID as `<UserSid>` so the
@@ -299,9 +566,13 @@ pub fn plan_traced_uninstall(
     for record in &log.normalized_trace.records {
         let base = serde_json::json!({
             "sequence": record.sequence,
+            "operation": normalized_operation_name(&record.operation),
+            "target": normalized_target_identity(&record.target),
             "ownership_confidence": format!("{:?}", record.ownership_confidence),
             "shared_resource": record.shared_resource,
             "review_reasons": record.review_reasons.iter().map(|reason| format!("{reason:?}")).collect::<Vec<_>>(),
+            "custom_selectable": record.operation == wcleaner_tracing::NormalizedOperation::Create
+                && record.disposition != wcleaner_tracing::ReplayDisposition::Blocked,
         });
         if record.disposition == ReplayDisposition::Blocked {
             plan.blocked_records.push(base);
@@ -318,7 +589,11 @@ pub fn plan_traced_uninstall(
             plan.review_records.push(entry);
             continue;
         }
-        let selected = select.is_empty() || select.contains(&record.sequence);
+        let selected = if mode == "custom" {
+            select.contains(&record.sequence)
+        } else {
+            true
+        };
         let include_review_creates = mode == "advanced" || mode == "custom";
         // Shared-resource records are never executed on broad mode consent:
         // AGENTS.md requires shared items to be skipped rather than guessed,
