@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.16`
+Evidence version: `2026-12-16.17`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -479,18 +479,30 @@ was not changed.
   or batch checkboxes and observed 0/9 keyboard transitions, while repeated
   runs hit intermittent `AutomationElement.FromHandle` `Unrecognized error`
   failures during geometry observation. Manual probes sometimes obtained an
-  initial automation element and then hit the same error. Thus the i686
-  Win7-target binary has strong loader and basic paint evidence, but a
-  current-host UIA/geometry instability boundary remains before even
-  considering actual legacy OS validation.
-- Target isolation now shows that this instability is specific to the custom
-  Win7 target/link/runtime combination rather than generic 32-bit zgx
-  compilation: the same corrected patch series built for ordinary
-  `i686-pc-windows-msvc` in 1m21s and passed the checked-tree harness under
-  WOW64 with 9/9 transitions, exact 1120x720 geometry, 96.96% fixture
-  background, and 0.540% dark ink. That makes the Win7-target UIA/geometry
-  failure a real target-runtime incompatibility to investigate rather than a
-  regression caused merely by the x86 patch artifacts.
+  initial automation element and then hit the same error. A manual
+  Win32-coordinate keyboard probe that corrected the harness's click position
+  did reach application state: the tree selected/opened nodes and checked the
+  first batch box. Thus core painting and keyboard input work, while the UIA
+  provider/geometry boundary remains before even considering actual legacy OS
+  validation.
+- A target/runtime matrix then isolated the UIA failure more precisely:
+  - ordinary `i686-pc-windows-msvc` using Rust 1.100.1's prebuilt standard
+    library built in 1m21s and passed the checked-tree harness under WOW64
+    three consecutive times, each with 9/9 transitions, exact 1120x720
+    geometry, 96.96% fixture background, and 0.540% dark ink;
+  - an i686 Win7-target build without static CRT or WinRT delay-load flags
+    had ordinary UCRT/`combase.dll` imports and still failed with the same
+    `AutomationElement.FromHandle` error, ruling out the linker adaptation as
+    the cause;
+  - even ordinary `i686-pc-windows-msvc` rebuilt with nightly `-Zbuild-std`
+    failed the same way, ruling out the win7 vendor adaptations as the sole
+    cause.
+  The isolated variable is therefore the i686 nightly `-Zbuild-std` standard
+  library/runtime build (rustc 1.102.0-nightly, 2026-12-14), not generic
+  32-bit zgx compilation, the x86 patch artifacts, static CRT, or WinRT
+  delay-loading. Binary hashes for the matrix are recorded in the issue
+  evidence. This is still a current-host compatibility boundary; it is not
+  proof of behavior on a real legacy OS.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
