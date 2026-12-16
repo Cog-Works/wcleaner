@@ -15,7 +15,7 @@ The structured row-by-row companion is [the parity and release audit](parity-rel
 - Parity evidence state: `79` rows manual-derived-unverified, `1` row manual-conflict-recorded, `0` rows reference-verified.
 - Qualification baseline: `0/304` required cells pass and `14/304` required cells are explicit; acceptance ready: `false`.
 - Licensing decision: free MIT distribution is decided and implemented as policy; commercial activation/entitlement behavior is an intentional difference, not a defect in the chosen model.
-- Installer build hardening: genuine unsigned x64 WiX compile validation now exists locally and in CI with an exact WiX 6.0.2 pin, explicit x64 target, payload PE checks, pinned-signer contract, and read-only MSI database-shape validation. Production signing and resettable install evidence remain absent.
+- Installer build hardening: genuine unsigned x64 WiX compile validation now exists locally and in CI with an exact WiX 6.0.2 pin, explicit x64 target, payload PE checks, pinned-signer contract, read-only MSI database-shape validation, and a guarded disposable-VM lifecycle harness. Production signing and resettable install evidence remain absent.
 
 ## Release-blocking dimensions
 
@@ -28,7 +28,7 @@ The structured row-by-row companion is [the parity and release audit](parity-rel
 | Legacy and architecture support | x86/legacy evidence is static-import, WOW64, or current-host experimental patch evidence. No real Windows 7/8/8.1, 32-bit OS, or legacy Server runtime matrix exists. | Blocks all legacy-support claims; unsupported cells need explicit waiver before any release decision. |
 | Accessibility and rendering | Visible 10k-row and checked-tree evidence exists at 96 DPI on one Server VM, but Narrator, controlled 100–200%/mixed-DPI evidence, broader keyboard-only workflows, and second-display-stack validation are missing. | Blocks accessibility acceptance. |
 | Catalog breadth and freshness | A 56-target comparison corpus, matcher benchmark, signing/cache/update infrastructure, refresh scheduler, and withdrawal automation exist. There is still no licensed clean-room measured capture/replay/cleanup corpus. | Blocks catalog-equivalence or broad-coverage claims. |
-| Installer, update, rollback, and signing | Test-signed/timestamped MSI build-path evidence, genuine unsigned x64 WiX compile validation, read-only MSI database-shape validation, and extensive rollback hardening exist. Production signing with controlled release certificate material, per-architecture packages, repair/migration/backup-retention evidence, shell-registration depth, and resettable supported-VM install/upgrade/remove evidence are missing. | Blocks production distribution approval. |
+| Installer, update, rollback, and signing | Test-signed/timestamped MSI build-path evidence, genuine unsigned x64 WiX compile validation, read-only MSI database-shape validation, and extensive rollback hardening exist. Production signing with controlled release certificate material, per-architecture packages, repair/migration/backup-retention evidence, shell-registration depth, and resettable supported-VM execution of the committed lifecycle harness are missing. | Blocks production distribution approval. |
 | Support diagnostics and privacy | Reviewed local diagnostic export exists and does not implement automatic upload. Redaction is conservative pattern matching, desktop integration is incomplete, human usability evidence is missing, and network traffic has not been independently measured. | Blocks support-readiness approval and any privacy guarantee beyond the documented local-only design. |
 
 ## Intentional known differences and exclusions
@@ -49,7 +49,7 @@ The following are real local evidence, but only within their stated boundaries:
 - visible zgx rendering and UIA/keyboard evidence at 96 DPI on one Server VM;
 - x86/x64 compile/link, WOW64, static-import, and current-host experimental legacy-renderer measurements;
 - signed-test-artifact installer/update negative validation and rollback fixture evidence;
-- genuine unsigned x64 WiX compile validation locally and in CI, disposable-test-certificate signing/timestamp-path validation, read-only MSI database-shape validation, and installer failure-propagation validation using static plus isolated fake-command harnesses.
+- genuine unsigned x64 WiX compile validation locally and in CI, disposable-test-certificate signing/timestamp-path validation, read-only MSI database-shape validation, installer failure-propagation validation using static plus isolated fake-command harnesses, and a guarded disposable-VM install/upgrade/repair/remove harness that has not yet executed in a resettable lab.
 
 None of those bullets is a substitute for resettable multi-OS, licensed-reference, production-signing, real-installer, real-accessibility, or measured catalog-corpus evidence.
 
