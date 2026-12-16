@@ -143,6 +143,7 @@ def validate_lifecycle_harness(text):
         "function Assert-StartMenuShortcut",
         "Start Menu shortcut target is",
         "Start Menu shortcut working directory is",
+        "TrimEnd('\\')",
         "create real registry-hive backup",
         "backup create-hives --operation-id installer-lifecycle-retention --hive HKCU",
         "registry-hive backup payload hash mismatch",
@@ -159,6 +160,44 @@ def validate_lifecycle_harness(text):
     ]
     for fragment in required_fragments:
         require(fragment in text, f"MSI lifecycle harness missing invariant: {fragment}")
+
+    report_check = text.find("report path must not be inside product install or data directories")
+    report_create = text.find("New-Item -ItemType Directory -Force -Path $reportDir")
+    require(report_check != -1 and report_create != -1, "MSI lifecycle report-path guard or creation is missing")
+    require(report_check < report_create, "MSI lifecycle report paths must be rejected before report directories are created")
+
+    step_order = [
+        "Invoke-Step 'validate inputs and MSI database authoring'",
+        "Invoke-Step 'preflight clean disposable state'",
+        "Invoke-Step 'create synthetic backup-retention sentinel'",
+        "Invoke-Step 'create valid synthetic settings'",
+        "Invoke-Step 'install older MSI'",
+        "Invoke-Step 'verify older installation'",
+        "Invoke-Step 'create real registry-hive backup'",
+        "Invoke-Step 'upgrade to newer MSI'",
+        "Invoke-Step 'verify upgraded installation and retention'",
+        "Invoke-Step 'repair newer installation'",
+        "Invoke-Step 'verify repaired installation'",
+        "Invoke-Step 'uninstall newer MSI'",
+        "Invoke-Step 'verify removal, retention, and no orphan process'",
+    ]
+    positions = []
+    for step in step_order:
+        position = text.find(step)
+        require(position != -1, f"MSI lifecycle harness missing ordered step: {step}")
+        positions.append(position)
+    require(positions == sorted(positions), "MSI lifecycle harness steps are out of order")
+
+    preflight = text[positions[1]:positions[2]]
+    require("if (Test-Path $sentinelPath)" in preflight, "MSI lifecycle preflight must reject any pre-existing sentinel regardless of ownership")
+    require("$sentinelCreated" not in preflight, "MSI lifecycle preflight must not use creation ownership to ignore pre-existing state")
+    require("if (Test-Path $settingsDir)" in preflight, "MSI lifecycle preflight must reject pre-existing settings state")
+    require("$settingsCreated" not in preflight, "MSI lifecycle preflight must not use creation ownership to ignore settings state")
+
+    cleanup = text[text.rindex("} finally {"):]
+    require("if ($sentinelCreated -and (Test-Path $sentinelPath))" in cleanup, "MSI lifecycle sentinel cleanup must be ownership-gated")
+    require("if ($settingsCreated -and (Test-Path $settingsPath))" in cleanup, "MSI lifecycle settings cleanup must be ownership-gated")
+    require("if ($hiveBackupCreated -and $hiveBackupId -match" in cleanup, "MSI lifecycle hive cleanup must be ownership-gated")
 
 
 def validate_wxs(path):
