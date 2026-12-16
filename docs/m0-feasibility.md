@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.22`
+Evidence version: `2026-12-16.23`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -570,8 +570,8 @@ was not changed.
   the Windows 8.1 chain-2 interface is absent, so dirty-rect optimization is
   optional rather than a correctness requirement. Unupdated Windows 7 lacks
   even this DXGI 1.2 path, so either the Platform Update becomes a required
-  adapter or a separate DXGI 1.1 fallback is required. This is a concrete
-  design boundary, not yet prototype evidence.
+  adapter or a separate DXGI 1.1 fallback is required. This was the concrete
+  design boundary before the prototype evidence below.
 - An eleventh experimental zgx patch,
   `docs/zgx-auto-raster-fallback.patch`, makes `Auto` renderer selection use
   the software raster when GPU renderer construction itself fails, but only
@@ -581,23 +581,67 @@ was not changed.
   24.71 seconds, explicit `ZGX_RENDERER=gpu` plus the probe exited with
   `GPU availability forced off`, while explicit `ZGX_RENDERER=auto` plus the
   same probe stayed alive and created a visible HWND. Normal `Auto` without
-  the probe also stayed alive. This proves fallback selection, not painted
-  raster pixels: raster presentation remains unpainted/transparent on this
-  VM's display stack. It is architecturally important for Windows 7 because
-  softbuffer's Win32 backend uses legacy GDI raster presentation, but
-  WCleaner currently forces `gpu` when `ZGX_RENDERER` is unset, so product
-  integration remains a separate decision. High-DPI/transparent windows
-  still require a non-raster answer.
+  the probe also stayed alive. At that point this proved fallback selection
+  only; painted raster pixels were still absent. The window-surface root
+  cause and corrected end-to-end evidence are in the next bullets. WCleaner
+  currently forces `gpu` when `ZGX_RENDERER` is unset, so product integration
+  remains a separate decision. High-DPI/transparent windows still require a
+  non-raster answer.
+- The raster presentation failure is now root-caused, and it was not a
+  display-stack impossibility. zgx unconditionally creates Windows windows
+  with `WS_EX_NOREDIRECTIONBITMAP` so DirectComposition visuals do not have
+  an opaque redirection surface underneath. That style also prevents
+  softbuffer's legacy GDI raster presentation and direct-HWND swap chains
+  from appearing. The measured extended style was `0x00240110` with the
+  style and `0x00040110` without it (`0x00200000` is
+  `WS_EX_NOREDIRECTIONBITMAP`). `docs/zgx-legacy-window-surface.patch` makes
+  the style conditional: transparent windows and explicit GPU windows retain
+  the composition optimization, while opaque Auto/raster windows and the
+  experimental Direct3D 11 path retain a redirection bitmap for legacy
+  presentation. With that correction, explicit raster passed checked-tree on
+  the x64 Win7-target binary: 9/9 transitions, exact 1120x720 geometry,
+  96.96% fixture background, and 0.540% dark ink. This directly refutes the
+  earlier claim that raster cannot paint on this VM.
+- The same corrected binary completed the end-to-end `Auto` fallback proof:
+  explicit `ZGX_RENDERER=auto` plus `ZGX_GPU_UNAVAILABLE=1` passed
+  checked-tree with the same 9/9, 1120x720, 96.96%, and 0.540% evidence.
+  Normal `Auto` without the forced failure also passed with the same
+  thresholds, so retaining a redirection surface did not regress ordinary
+  composition in this fixture. Explicit `gpu` without the experimental
+  Direct3D 11 override still retains `WS_EX_NOREDIRECTIONBITMAP` and remains
+  fail-closed under the forced GPU failure probe.
+- `docs/zgx-legacy-bitblt-hwnd.patch` then prototypes the Windows 7
+  direct-HWND Direct3D 11 presentation design. When DirectComposition is
+  unavailable and the opaque window is using the experimental Direct3D 11
+  owner, it creates a `CreateSwapChainForHwnd` swap chain with
+  `DXGI_SWAP_EFFECT_SEQUENTIAL`, one persistent writable buffer, and current
+  index 0; composition windows retain the existing two-buffer flip path.
+  Chain-2/frame-latency is disabled on the legacy path because
+  `SetMaximumFrameLatency` is invalid there, so presentation uses plain
+  `Present` and full-window bitblt semantics. With `ZGX_D3D11=1` and forced
+  `ZGX_DCOMP_MISSING=1`, the x64 Win7-target binary passed checked-tree on
+  the current host: 9/9 transitions, exact 1120x720 geometry, 96.96%
+  fixture background, and 0.540% dark ink. This is real painted-pixel
+  evidence for the architecture on the current host, not actual Windows 7
+  runtime evidence.
+- These prototypes narrow but do not eliminate the remaining graphics work:
+  actual Windows 7 Platform Update/driver behavior is unvalidated;
+  unupdated Windows 7 still lacks DXGI 1.2; transparent and mixed/high-DPI
+  windows still need another answer; resize, occlusion, fullscreen,
+  popups/native views, readbacks, power/performance, and real application
+  rendering remain unvalidated; and WCleaner still forces `gpu` when
+  `ZGX_RENDERER` is unset. The ordered zgx artifact series is now 13 patches
+  reproducing 17 hashed paths.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
   reads pristine files from the checkout's `HEAD` objects rather than mutable
   working-tree files, copies only files touched by the patches into a
-  temporary directory, applies all eleven zgx patches in order, and compares the resulting file
+  temporary directory, applies all thirteen zgx patches in order, and compares the resulting file
   set byte-for-byte through SHA-256 entries in
   `docs/zgx-legacy-patch-hashes.json`. `git apply` is run with
   `core.autocrlf=false` so hashes cannot depend on host line-ending policy.
-  Positive validation passed locally (11 patches, 15 hashed paths), and a
+  Positive validation passed locally (13 patches, 17 hashed paths), and a
   deliberately corrupted manifest digest failed with the exact differing
   path. The checker is wired into CI after Cargo has fetched the dependency.
   This is a reproducibility gate only; compile and runtime evidence remain

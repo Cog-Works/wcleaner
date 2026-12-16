@@ -1,0 +1,27 @@
+--- a/crates/zgx-desktop/src/window_info.rs
++++ b/crates/zgx-desktop/src/window_info.rs
+@@ -452,12 +452,22 @@
+         } else if !options.decorations {
+             attrs = attrs.with_undecorated_shadow(options.shadow);
+         }
+         // Frames show through a DirectComposition visual (`zgx_gpu`), not
+         // a surface Windows keeps for the window, which would sit under the
+-        // visual, opaque, where zgx paints nothing.
+-        attrs = attrs.with_no_redirection_bitmap(true);
++        // visual, opaque, where zgx paints nothing. That optimization is
++        // only safe when composition is mandatory. Opaque Auto/raster
++        // windows, and the experimental Direct3D 11 path that may present
++        // directly to the HWND where DirectComposition is absent, need a
++        // redirection bitmap for their legacy presentation paths.
++        let renderer = options
++            .renderer
++            .unwrap_or_else(crate::raster_window::RendererChoice::from_env);
++        let d3d11 = zgx::env::var_os("ZGX_D3D11").is_some();
++        let no_redirection = options.is_transparent()
++            || (renderer == crate::raster_window::RendererChoice::Gpu && !d3d11);
++        attrs = attrs.with_no_redirection_bitmap(no_redirection);
+     }
+     if let Some((w, h)) = options.min_size {
+         if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+             return Err("minimum window dimensions must be finite and positive".into());
+         }
