@@ -2,7 +2,7 @@
   "schema_version": 1,
   "evidence_set_id": "committed-baseline-2026-12-16",
   "title": "Committed baseline qualification fragments; not a resettable cross-version qualification run",
-  "generated_epoch_seconds": 1797397656,
+  "generated_epoch_seconds": 1797400359,
   "records": [
     {
       "evidence_id": "wc03-server-2008-r2-static-imports",
@@ -89,7 +89,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797397656,
+      "observed_at_epoch_seconds": 1797400161,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -146,7 +146,7 @@
         {
           "name": "experimental-win7-i686-desktop-bytes",
           "kind": "compatibility",
-          "value": 41131008,
+          "value": 41132032,
           "unit": "bytes"
         },
         {
@@ -176,19 +176,19 @@
         {
           "name": "experimental-win7-i686-direct-memory-before-mib",
           "kind": "resource",
-          "value": 74.09,
+          "value": 71.72,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-after-mib",
           "kind": "resource",
-          "value": 78.36,
+          "value": 76.86,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 89.48,
+          "value": 87.96,
           "unit": "MiB"
         }
       ],
@@ -208,7 +208,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass. With the optimization control, direct-HWND 10k-row validation passes at 59.6-60.0 fps with 16.67-33.33 ms maximum frame gaps and reaches size_of_set=10001, so the earlier unoptimized frame-pacing penalty is not evidence of an inherent WOW64/x86 rendering deficit. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; a topmost-pinned capture showed the populated fixture shell. The measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-server-2012-static-imports",
@@ -295,7 +295,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797397656,
+      "observed_at_epoch_seconds": 1797400359,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -354,6 +354,12 @@
           "unit": "bytes"
         },
         {
+          "name": "experimental-win7-x64-release-desktop-bytes",
+          "kind": "compatibility",
+          "value": 39128576,
+          "unit": "bytes"
+        },
+        {
           "name": "experimental-win7-x64-direct-ten-thousand-row-frames",
           "kind": "scale",
           "value": 151,
@@ -390,6 +396,42 @@
           "unit": "MiB"
         },
         {
+          "name": "experimental-win7-x64-release-direct-ten-thousand-row-frames",
+          "kind": "scale",
+          "value": 149,
+          "unit": "count"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-ten-thousand-row-fps",
+          "kind": "performance",
+          "value": 59.6,
+          "unit": "fps"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-max-frame-gap-ms",
+          "kind": "performance",
+          "value": 33.33,
+          "unit": "ms"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-memory-before-mib",
+          "kind": "resource",
+          "value": 84.68,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-memory-after-mib",
+          "kind": "resource",
+          "value": 90.36,
+          "unit": "MiB"
+        },
+        {
+          "name": "experimental-win7-x64-release-direct-memory-peak-mib",
+          "kind": "resource",
+          "value": 109.47,
+          "unit": "MiB"
+        },
+        {
           "name": "experimental-win7-x64-lifecycle-modes-passed",
           "kind": "compatibility",
           "value": 1,
@@ -412,7 +454,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental x64 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker. On the current host, default-GPU and Direct3D 11 direct-HWND bitblt checked-tree pass; direct bitblt also passes repeated 10k-row validation at 60 fps with 16.67 ms maximum frame gaps and reaches size_of_set=10001. Direct-HWND lifecycle evidence survives full occlusion plus minimize/restore. This is not execution on Windows 7; real Platform Update/driver behavior, unupdated-Windows-7 scope, transparent/high-DPI windows, signing, installer behavior, and resettable VM evidence remain absent."
+      "notes": "An experimental x64 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker. The direct-HWND prototype required a persistent-buffer renderer correction because Windows 7 bitblt presentation has one writable zero-index buffer rather than two flip-chain views; the corrected artifact allocates the scroll spare, scrolls in place, skips second-buffer catch-up, and uses the persistent view for readbacks/popup backdrops. Earlier transparent-looking release captures were z-order/occlusion measurement artifacts, not valid transparency evidence. Rebuilt against the corrected occlusion-proof harness/startup-inventory baseline as 0253a3fbf763cebf269ae8436c7ecd848e68f1fe573977f9569268f7fb42d90a, the release-shaped binary passed the committed direct-HWND 10k-row visible-rendering harness twice without manual window control: 148 frames at 59.2 fps and 149 frames at 59.6 fps, both with 33.33 ms maximum frame gaps and size_of_set=10001; the second persistence capture had 65.90% content background, 9.20% navigation background, and 0.467% lower-content dark ink. Direct-HWND lifecycle evidence survives full occlusion plus minimize/restore. This is not execution on Windows 7; real Platform Update/driver behavior, unupdated-Windows-7 scope, transparent/high-DPI windows, signing, installer behavior, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-x86-static-imports",
@@ -421,7 +463,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797397656,
+      "observed_at_epoch_seconds": 1797400161,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -478,7 +520,7 @@
         {
           "name": "experimental-win7-i686-desktop-bytes",
           "kind": "compatibility",
-          "value": 41131008,
+          "value": 41132032,
           "unit": "bytes"
         },
         {
@@ -508,19 +550,19 @@
         {
           "name": "experimental-win7-i686-direct-memory-before-mib",
           "kind": "resource",
-          "value": 74.09,
+          "value": 71.72,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-after-mib",
           "kind": "resource",
-          "value": 78.36,
+          "value": 76.86,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 89.48,
+          "value": 87.96,
           "unit": "MiB"
         }
       ],
@@ -540,7 +582,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass. With the optimization control, direct-HWND 10k-row validation passes at 59.6-60.0 fps with 16.67-33.33 ms maximum frame gaps and reaches size_of_set=10001, so the earlier unoptimized frame-pacing penalty is not evidence of an inherent WOW64/x86 rendering deficit. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; a topmost-pinned capture showed the populated fixture shell. The measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-x64-static-imports",
@@ -627,7 +669,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797397656,
+      "observed_at_epoch_seconds": 1797400161,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -684,7 +726,7 @@
         {
           "name": "experimental-win7-i686-desktop-bytes",
           "kind": "compatibility",
-          "value": 41131008,
+          "value": 41132032,
           "unit": "bytes"
         },
         {
@@ -714,19 +756,19 @@
         {
           "name": "experimental-win7-i686-direct-memory-before-mib",
           "kind": "resource",
-          "value": 74.09,
+          "value": 71.72,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-after-mib",
           "kind": "resource",
-          "value": 78.36,
+          "value": 76.86,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 89.48,
+          "value": 87.96,
           "unit": "MiB"
         }
       ],
@@ -746,7 +788,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass. With the optimization control, direct-HWND 10k-row validation passes at 59.6-60.0 fps with 16.67-33.33 ms maximum frame gaps and reaches size_of_set=10001, so the earlier unoptimized frame-pacing penalty is not evidence of an inherent WOW64/x86 rendering deficit. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. The corrected persistent-buffer direct-HWND artifact is included. Under WOW64 on the current Server 2022 x64 host, with overlapping windows controlled, direct-HWND 10k-row validation passes at 150 frames, 60.0 fps, a 16.67 ms maximum frame gap, and size_of_set=10001; a topmost-pinned capture showed the populated fixture shell. The measured binary hash is 6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-1-x64-static-imports",
