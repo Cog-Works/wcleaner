@@ -28,6 +28,7 @@ PATCHES = [
     "docs/zgx-legacy-pointer-fallback.patch",
     "docs/zgx-legacy-dxgi-interfaces.patch",
     "docs/zgx-legacy-dxgi-chain1-fallback.patch",
+    "docs/zgx-legacy-winrt-notify-gate.patch",
 ]
 MANIFEST = "docs/zgx-legacy-patch-hashes.json"
 SCHEMA = 1

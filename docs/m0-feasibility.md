@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.9`
+Evidence version: `2026-12-16.10`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -363,15 +363,27 @@ was not changed.
   The ordered DXGI-factory/interface/chain-1 patch series applies cleanly to
   the pinned checkout, and the resulting `dxgi_present.rs` matched the
   experiment exactly after ignoring line-ending differences.
+- A seventh legacy follow-on patch,
+  `docs/zgx-legacy-winrt-notify-gate.patch` (59 lines including context),
+  addresses the runtime half of the delay-loaded WinRT notification imports.
+  Toast notification setup now probes `combase.dll` for `RoInitialize`,
+  `RoGetActivationFactory`, `RoOriginateErrorW`, and `CoIncrementMTAUsage`
+  before touching any Windows Runtime type. A host without them receives a
+  recoverable `NotifyError::Unsupported` instead of a delay-load failure.
+  The resulting `zgx-desktop` crate passed `cargo check` in 50.92 seconds,
+  and the patch output matched the experiment exactly after ignoring
+  line-ending differences. This does not provide notifications on Windows 7
+  and does not prove toast behavior on Windows 8/8.1; it only converts an
+  otherwise fatal missing-runtime path into explicit feature unavailability.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
   copies only files touched by the patches into a temporary directory,
-  applies all eight zgx patches in order, and compares the resulting file
+  applies all nine zgx patches in order, and compares the resulting file
   set byte-for-byte through SHA-256 entries in
   `docs/zgx-legacy-patch-hashes.json`. `git apply` is run with
   `core.autocrlf=false` so hashes cannot depend on host line-ending policy.
-  Positive validation passed locally (8 patches, 12 hashed paths), and a
+  Positive validation passed locally (9 patches, 13 hashed paths), and a
   deliberately corrupted manifest digest failed with the exact differing
   path. The checker is wired into CI after Cargo has fetched the dependency.
   This is a reproducibility gate only; compile and runtime evidence remain

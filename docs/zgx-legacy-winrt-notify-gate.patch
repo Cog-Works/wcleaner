@@ -1,0 +1,59 @@
+--- a/crates/zgx-desktop/src/notify.rs
++++ b/crates/zgx-desktop/src/notify.rs
+@@ -477,6 +477,7 @@
+             },
+             System::{
+                 Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
++                LibraryLoader::{GetProcAddress, LoadLibraryW},
+                 Registry::{
+                     HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+                     RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+@@ -488,7 +489,7 @@
+                 WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO},
+             },
+         },
+-        core::{HSTRING, IInspectable, PCWSTR},
++        core::{HSTRING, IInspectable, PCWSTR, s, w},
+     };
+ 
+     /// Settled later with what `work`, run on a thread of its own, returns.
+@@ -502,6 +503,27 @@
+                 .recv()
+                 .await
+                 .unwrap_or_else(|| Err(NotifyError::Failed("the notification went nowhere".into())))
++        })
++    }
++
++    /// Whether this image has the Windows Runtime entry points toast
++    /// activation needs. They are delay-loaded so Windows 7 can start, but
++    /// calling them there would raise a delay-load failure rather than
++    /// returning a recoverable notification error.
++    fn winrt_notifications_available() -> bool {
++        static AVAILABLE: OnceLock<bool> = OnceLock::new();
++        *AVAILABLE.get_or_init(|| {
++            // SAFETY: loads a system library by name and reads export
++            // addresses only; the reference stays loaded for the process.
++            unsafe {
++                let Ok(combase) = LoadLibraryW(w!("combase.dll")) else {
++                    return false;
++                };
++                GetProcAddress(combase, s!("RoInitialize")).is_some()
++                    && GetProcAddress(combase, s!("RoGetActivationFactory")).is_some()
++                    && GetProcAddress(combase, s!("RoOriginateErrorW")).is_some()
++                    && GetProcAddress(combase, s!("CoIncrementMTAUsage")).is_some()
++            }
+         })
+     }
+ 
+@@ -574,6 +596,11 @@
+             identity.name.clone()
+         };
+         off_thread(move || {
++            if !winrt_notifications_available() {
++                return Err(NotifyError::Unsupported(
++                    "Windows Runtime toast notifications require Windows 8 or later".into(),
++                ));
++            }
+             // SAFETY: initializes this thread's own apartment, once.
+             let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+             static REGISTERED: OnceLock<()> = OnceLock::new();

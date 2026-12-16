@@ -9,12 +9,14 @@
     "docs/zgx-legacy-dcomp-factory.patch",
     "docs/zgx-legacy-pointer-fallback.patch",
     "docs/zgx-legacy-dxgi-interfaces.patch",
-    "docs/zgx-legacy-dxgi-chain1-fallback.patch"
+    "docs/zgx-legacy-dxgi-chain1-fallback.patch",
+    "docs/zgx-legacy-winrt-notify-gate.patch"
   ],
   "files": {
     "crates/zgx-desktop/src/dpi_compat.rs": "7b5e4799add4a7549414abc8a1f2c46870dcb215c9f705195298fd29cbd5d3fa",
     "crates/zgx-desktop/src/lib.rs": "56026bfcda16b3d90ac304295cdcffe34019d47039b393ee99839a02f31878f9",
     "crates/zgx-desktop/src/native_host/dcomp.rs": "6a99d0e1bd3c8003128f2e5aef5491a265956030d5b90d79339bc11785499241",
+    "crates/zgx-desktop/src/notify.rs": "91d012215edffd9a7e201c7326a59848cc41825761c397d35e5c56cc02f7b592",
     "crates/zgx-desktop/src/popup_window/win32.rs": "3c6ebe64f6facdbd6269fe70ac41278e1ff1ff8855a80b0a09ccae38071c6772",
     "crates/zgx-desktop/src/system_colors.rs": "4ad9d721b8f98ea2ca0675befc322c3b92ecc9dc4462212f2a15c23f5cf5f5da",
     "crates/zgx-desktop/src/touch.rs": "3c56720742fdd88a9469b841e553f913c560b8987ce378d228ceb89cd6a6e3f6",

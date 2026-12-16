@@ -78,7 +78,7 @@ These gaps must remain explicit in every release decision:
 - No high-DPI layout/mixed-monitor evidence.
 - No integrated x86 desktop build because pinned upstream zgx/wgpu are not pointer-width clean; the measured two-patch repair and D3D12 WOW64 runtime prototype are not part of the committed dependency graph, and actual 32-bit OS evidence is still absent.
 - No actual 32-bit OS launch/API evidence even though x86 CLI/worker binaries compile/link and pass WOW64 loader/entrypoint smoke on the x64 host.
-- No Win7 runtime/API/graphics evidence even though compile/link is now proven with a nightly custom-std prototype and a linker-only CLI/worker startup-compatibility prototype exists; prebuilt tier-3 std artifacts remain unavailable for pinned stable Rust 1.100.1, and desktop legacy API adaptation is still unintegrated and unproven on real legacy images despite the experimental Windows 8/8.1 import, D3D11 COM-interface, and chain-1 fallback patches.
+- No Win7 runtime/API/graphics evidence even though compile/link is now proven with a nightly custom-std prototype and a linker-only CLI/worker startup-compatibility prototype exists; prebuilt tier-3 std artifacts remain unavailable for pinned stable Rust 1.100.1, and desktop legacy API adaptation is still unintegrated and unproven on real legacy images despite the experimental Windows 8/8.1 import, D3D11 COM-interface, chain-1 fallback, and WinRT-notification-gate patches.
 - No Windows 8/8.1 or Server SKU launch/API/graphics/signing matrix.
 - No decision yet on whether unsupported legacy cells are excluded, waived, or carried by a compatibility adapter.
 
