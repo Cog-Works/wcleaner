@@ -1,9 +1,8 @@
-﻿# WC-72 validation: settings round-trip driven through the desktop UI.
-# Invokes the Settings nav button, then the Deutsch/English language
-# buttons via UIA InvokePattern, requiring settings.json on disk to reflect
-# each change — proving the end-to-end path from accessible control through
-# validated persistence without harness-written config. Restores the
-# original language afterwards. Exit 0 = pass.
+# WC-72 validation: broad settings round-trip driven through the desktop UI.
+# The application runs with an isolated LOCALAPPDATA directory and starts with
+# no settings file. Every write is produced by invoking real accessible
+# controls; the harness never seeds or edits the operator's settings. Exit 0 =
+# pass.
 
 param(
     [string]$Exe = 'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe'
@@ -12,20 +11,12 @@ param(
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$settingsPath = Join-Path $env:LOCALAPPDATA 'WCleaner\settings.json'
-
-# start from a known-valid baseline so persistence is never blocked by a
-# legacy invalid field (fail-closed parse reverts everything silently)
-$baseline = [ordered]@{
-    schema_version = 1; theme = 'light'; font_scale = 1.0; language = 'en'
-    start_module = 'settings'; picker_compact = $false; minimize_to_tray = $false
-    update_checks_enabled = $false; update_manifest_url = ''; update_signer_thumbprint = ''
-    update_verifying_key = ''; update_key_id = ''; hidden_modules = @()
-}
-# note: 'settings' is NOT a valid start_module id; use programs for the baseline
-$baseline.start_module = 'programs'
-$original = Get-Content $settingsPath -Raw -ErrorAction SilentlyContinue
-[System.IO.File]::WriteAllText($settingsPath, ($baseline | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+$isolated = Join-Path $env:TEMP ('wcleaner-settings-uia-' + [guid]::NewGuid().ToString('N'))
+$settingsDir = Join-Path $isolated 'WCleaner'
+New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+$settingsPath = Join-Path $settingsDir 'settings.json'
+$script:failures = @()
+$proc = $null
 
 function Get-Root($procId) {
     $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
@@ -33,67 +24,153 @@ function Get-Root($procId) {
     return [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
 }
 
-function Invoke-Named($rootEl, [string]$name) {
+function Find-NamedButton($rootEl, [string]$name) {
+    if (-not $rootEl) { return $null }
     $cond = New-Object System.Windows.Automation.AndCondition(
         (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
         (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $name))
     )
-    $el = $rootEl.FindFirst([System.Windows.Automation.TreeScope]::Subtree, $cond)
+    return $rootEl.FindFirst([System.Windows.Automation.TreeScope]::Subtree, $cond)
+}
+
+function Wait-NamedButton($rootEl, [string]$name, [int]$timeoutMs = 5000) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($deadline.ElapsedMilliseconds -lt $timeoutMs) {
+        $el = Find-NamedButton $rootEl $name
+        if ($el) { return $el }
+        Start-Sleep -Milliseconds 200
+    }
+    return $null
+}
+
+function Invoke-Named($rootEl, [string]$name) {
+    $el = Wait-NamedButton $rootEl $name
     if (-not $el) { return $false }
     try {
         $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         return $true
-    } catch { return $false }
+    } catch {
+        return $false
+    }
+}
+
+function Read-Settings {
+    if (-not (Test-Path $settingsPath)) { return $null }
+    try {
+        return Get-Content $settingsPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $null
+    }
+}
+
+function Wait-SettingPredicate([scriptblock]$predicate, [int]$timeoutMs = 5000) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($deadline.ElapsedMilliseconds -lt $timeoutMs) {
+        $settings = Read-Settings
+        if ($settings -and (& $predicate $settings)) { return $true }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
+function Add-Failure([string]$message) {
+    $script:failures += $message
+}
+
+function Invoke-And-Require($rootEl, [string]$buttonName, [scriptblock]$predicate, [string]$evidence) {
+    if (-not (Invoke-Named $rootEl $buttonName)) {
+        Add-Failure "$buttonName button not present/invokable"
+        return
+    }
+    if (Wait-SettingPredicate $predicate) {
+        Write-Output "$evidence: yes"
+    } else {
+        Add-Failure "$evidence did not persist in the isolated settings.json"
+    }
 }
 
 try {
-    Get-Process wcleaner-desktop -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep 1
-    $proc = Start-Process $Exe -PassThru
-    Start-Sleep 10
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables['LOCALAPPDATA'] = $isolated
+    $proc = [System.Diagnostics.Process]::Start($psi)
 
-    $failures = @()
-
-    # navigate to the settings module through the accessibility tree
-    if (-not (Invoke-Named (Get-Root $proc.Id) 'Settings')) {
-        $failures += 'Settings nav button not invokable'
+    $root = $null
+    for ($attempt = 0; $attempt -lt 40 -and -not $root; $attempt++) {
+        Start-Sleep -Milliseconds 250
+        $root = Get-Root $proc.Id
     }
-    Start-Sleep 2
-
-    $root = Get-Root $proc.Id
-    # Deutsch language button must be present in the settings module
-    if (-not (Invoke-Named $root 'Deutsch')) {
-        $failures += 'Deutsch language button not present/invokable in settings module'
+    if (-not $root) {
+        Write-Output 'FAIL: no main window'
+        exit 1
     }
-    Start-Sleep 2
-    $afterDe = Get-Content $settingsPath -Raw -ErrorAction SilentlyContinue
-    if ($afterDe -notmatch '"language"\s*:\s*"de"') {
-        $failures += 'settings.json does not contain language=de after invoking Deutsch'
+
+    if (-not (Invoke-Named $root 'Settings')) {
+        Add-Failure 'Settings nav button not invokable'
+    } elseif (-not (Wait-NamedButton $root 'Theme: Dark')) {
+        Add-Failure 'settings module did not expose contextual theme controls'
+    }
+
+    Invoke-And-Require $root 'Theme: Dark' { param($s) $s.theme -eq 'dark' } 'theme persisted as dark through UI invoke'
+    Invoke-And-Require $root 'Theme: Light' { param($s) $s.theme -eq 'light' } 'theme round-tripped to light through UI invoke'
+
+    Invoke-And-Require $root 'Font scale: 125%' { param($s) [double]$s.font_scale -eq 1.25 } 'font scale persisted as 1.25 through UI invoke'
+    Invoke-And-Require $root 'Font scale: 100%' { param($s) [double]$s.font_scale -eq 1.0 } 'font scale round-tripped to 1.0 through UI invoke'
+
+    Invoke-And-Require $root 'Font family: Consolas' { param($s) $s.font_family -eq 'consolas' } 'font family persisted as consolas through UI invoke'
+    Invoke-And-Require $root 'Font family: System default' { param($s) $s.font_family -eq 'system' } 'font family round-tripped to system through UI invoke'
+
+    Invoke-And-Require $root 'Language: Deutsch' { param($s) $s.language -eq 'de' } 'language persisted as de through UI invoke'
+    Invoke-And-Require $root 'Language: English' { param($s) $s.language -eq 'en' } 'language round-tripped to en through UI invoke'
+
+    Invoke-And-Require $root 'Start module: Windows tools' { param($s) $s.start_module -eq 'windows-tools' } 'start module persisted as windows-tools through UI invoke'
+    Invoke-And-Require $root 'Start module: Programs' { param($s) $s.start_module -eq 'programs' } 'start module round-tripped to programs through UI invoke'
+
+    Invoke-And-Require $root 'Picker density: Picker: normal' { param($s) $s.picker_compact -eq $true } 'picker density persisted as compact through UI invoke'
+    Invoke-And-Require $root 'Picker density: Picker: compact' { param($s) $s.picker_compact -eq $false } 'picker density round-tripped to normal through UI invoke'
+
+    Invoke-And-Require $root 'Picker tray icon preference: Picker tray icon: disabled' { param($s) $s.minimize_to_tray -eq $true } 'picker tray preference persisted as enabled through UI invoke'
+    Invoke-And-Require $root 'Picker tray icon preference: Picker tray icon: enabled' { param($s) $s.minimize_to_tray -eq $false } 'picker tray preference round-tripped to disabled through UI invoke'
+
+    if (Invoke-Named $root 'Hide module: Programs') {
+        Start-Sleep -Milliseconds 700
+        $settings = Read-Settings
+        if ($settings -and -not ($settings.hidden_modules -contains 'programs')) {
+            Write-Output 'hiding the configured start module refused without mutation: yes'
+        } else {
+            Add-Failure 'hiding the configured start module mutated hidden_modules'
+        }
     } else {
-        Write-Output 'language persisted as de after UI invoke: yes'
+        Add-Failure 'Hide module: Programs control not present/invokable for validation probe'
     }
 
-    # round-trip back to English through the UI
-    if (-not (Invoke-Named (Get-Root $proc.Id) 'English')) {
-        $failures += 'English language button not invokable for round-trip'
+    Invoke-And-Require $root 'Hide module: Junk files' { param($s) $s.hidden_modules -contains 'junk-files' } 'module visibility persisted junk-files as hidden through UI invoke'
+    if (-not (Wait-NamedButton $root 'Show module: Junk files')) {
+        Add-Failure 'visibility control did not rebuild to Show module after hiding junk-files'
     }
-    Start-Sleep 2
-    $afterEn = Get-Content $settingsPath -Raw -ErrorAction SilentlyContinue
-    if ($afterEn -notmatch '"language"\s*:\s*"en"') {
-        $failures += 'settings.json does not round-trip back to language=en'
-    } else {
-        Write-Output 'language round-tripped to en through the UI: yes'
+    Invoke-And-Require $root 'Show module: Junk files' { param($s) -not ($s.hidden_modules -contains 'junk-files') } 'module visibility round-tripped junk-files to visible through UI invoke'
+    if (-not (Wait-NamedButton $root 'Hide module: Junk files')) {
+        Add-Failure 'visibility control did not rebuild to Hide module after the round-trip'
     }
 
-    Get-Process wcleaner-desktop -ErrorAction SilentlyContinue | Stop-Process -Force
-
-    if ($failures.Count -eq 0) {
-        Write-Output 'RESULT settings round-trip validation passed'
+    if ($script:failures.Count -eq 0) {
+        Write-Output 'RESULT broad settings round-trip validation passed'
         exit 0
     }
-    foreach ($f in $failures) { Write-Output "FAIL: $f" }
+    foreach ($failure in $script:failures) { Write-Output "FAIL: $failure" }
     exit 1
 } finally {
-    if ($original) { [System.IO.File]::WriteAllText($settingsPath, $original, (New-Object System.Text.UTF8Encoding($false))) }
-    Get-Process wcleaner-desktop -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    if ($proc -and -not $proc.HasExited) {
+        try {
+            [void]$proc.CloseMainWindow()
+            if (-not $proc.WaitForExit(3000)) {
+                $proc.Kill()
+                [void]$proc.WaitForExit(2000)
+            }
+        } catch {
+            try { $proc.Kill() } catch { }
+        }
+    }
+    Remove-Item -Recurse -Force $isolated -ErrorAction SilentlyContinue
 }
