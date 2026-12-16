@@ -1,10 +1,12 @@
 # Picker action fixture matrix
 
-Consolidated validation evidence for WC-34 picker actions. Every row was
+Consolidated validation evidence for WC-34 picker actions. Except where a row
+is explicitly marked as pending current-commit validation, every row was
 validated live on this repository's Windows Server 2022 x64 validation
 machine against synthetic fixtures; the picker writes a JSON-lines action
 log when `WCPICKER_LOG` names a file, so each outcome is machine-checkable
-evidence rather than a screenshot claim.
+evidence rather than a screenshot claim. These are historical validation
+results at the referenced commits, not automatic evidence for later commits.
 
 Build and provenance: validations ran debug-profile builds of
 `wcleaner-desktop` (x86_64-pc-windows-msvc) compiled on the validation
@@ -39,7 +41,7 @@ accelerators exercise the same shared action handlers as the buttons.
 | --- | --- | --- | --- |
 | Drag-resolve | Hold crosshair, drag onto target window, release | Resolves by executable path identity, never window title | Resolved with correct stable identity; ambiguous overlapping installs surface `ambiguous=true` with all candidates; self-resolution refused |
 | Open location (L) | Press L on resolved entry | Opens Explorer only if the path still exists | Existing path opens; deleted path is refused as stale |
-| Confirmed close (C, two-step) | First C arms, second C confirms | Arm alone never kills; termination uses the typed journaled contract with exact creation-filetime identity | Target process terminates only after confirm; recycled-pid same-image identity refused |
+| Confirmed close (C, two-step) | First C arms, second C confirms | Arm alone never kills; termination uses the typed journaled contract with exact creation-filetime identity; an already-exited process is a stale refusal, never a successful close | Historical: target process terminated only after confirm and recycled-pid same-image identity was refused. Current-commit revalidation is pending because close completion now runs off the picker UI thread and the worker explicitly rejects already-exited targets; `actiontest.py` now fails unless the stale leg logs identity-specific refusal detail without a new false `close_confirm`. |
 | Vendor uninstall (U, two-step) | First U arms, second U confirms | Runs the journaled approval-stamped engine path off the UI thread; stale entries refused | Execution state shown while worker runs; journaled operation recorded; stale identity refused before any launch |
 | Forced removal scan (F, first step) | Press F on resolved entry | Scan runs on a background thread, UI stays responsive, no mutation before confirm | Fixture byte-identical after arm-only; arm text carries exact count, target-set fingerprint, and concrete bounded target identities (first targets enumerated) |
 | Scan cancellation (F during scan) | Press F again mid-scan | Scan cancelled cooperatively; outcome discarded; nothing mutates | On a 26,656-file scan surface: cancel evidence logged, scan never armed, all files intact |
@@ -50,6 +52,7 @@ accelerators exercise the same shared action handlers as the buttons.
 | Process details (D) | Press D on resolved entry | Read-only process information; staleness reported | pid/path/user/working-set/command line displayed; exited process reported stale |
 | In-app search (S) | Press S on resolved entry | Opens main shell programs module pre-filtered; never network use | Jump validated with the install display name as the query |
 | Startup controls (A) | Press A on resolved entry | Opens journaled autoruns module pre-filtered to the install location; read-only in the picker | Jump validated; mutation happens only in that reviewed surface |
+| Explorer integration register/unregister | `shell-integration register --approve`, invoke the registered forced-scan command shape against a synthetic exact-path fixture, then `unregister --approve` | Registration is opt-in and approval-gated; removal deletes only WCleaner's exact verb shape, restores the prior shell-menu state, and never changes adjacent or nested foreign handlers | Pending current-commit validation on a resettable Windows VM. Reproducible harness: `validation/picker/shellintegrationtest.py`; opt-in Rust end-to-end test: `shell_integration_round_trip_preserves_foreign_handlers`. Historical pre-hardening evidence is documented in `docs/cli.md`, but exact-shape foreign-content protection still needs a current-commit run. |
 
 ## Related WC-33 resolution harnesses
 

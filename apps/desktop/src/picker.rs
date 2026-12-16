@@ -20,6 +20,13 @@ use std::time::Duration;
 
 use zgx::compose::prelude::*;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PickerExecutionKind {
+    Close,
+    ForcedRemoval,
+    VendorUninstall,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum PickerState {
     Idle,
@@ -77,6 +84,7 @@ enum PickerState {
     /// The confirmed journaled execution is running off the UI thread.
     Executing {
         label: String,
+        kind: PickerExecutionKind,
     },
     /// Cancellation was requested mid-execution: the engine stops at the
     /// next item boundary — never mid-mutation — and the journal records
@@ -256,7 +264,7 @@ fn picker_view(cx: &mut zgx::compose::Context, window: zgx_desktop::WindowHandle
                 PickerState::Scanning { label } => {
                     wcleaner_core::resources::trf(&language, "picker.scanning", &[&label])
                 }
-                PickerState::Executing { label } => {
+                PickerState::Executing { label, .. } => {
                     wcleaner_core::resources::trf(&language, "picker.executing", &[&label])
                 }
                 PickerState::Cancelling { label } => {
@@ -684,7 +692,7 @@ fn perform_action(
                 process_id,
                 process_path,
                 creation_filetime,
-                ..
+                label,
             },
         ) => {
             // The journaled, approval-stamped contract: the termination is
@@ -693,28 +701,74 @@ fn perform_action(
             // termination share one handle inside the worker, the creation
             // filetime must match exactly — a pid recycled even by the same
             // image can never pass — and critical Windows processes are
-            // protected inside the contract.
-            match crate::execute_journaled_process_termination(
-                process_id,
-                &process_path,
-                creation_filetime,
-            ) {
-                Ok(detail) => {
-                    log_action(
-                        "close_confirm",
-                        &format!("pid {process_id} terminated ({detail})"),
-                    );
-                    state.set(PickerState::ActionOutcome {
-                        text: format!("Process {process_id} terminated"),
-                    });
+            // protected inside the contract. Worker startup/UAC can block, so
+            // even this single-item operation runs off the picker UI thread.
+            let outcome: SharedOutcome<String> = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let outcome_worker = outcome.clone();
+            std::thread::spawn(move || {
+                let result = crate::execute_journaled_process_termination(
+                    process_id,
+                    &process_path,
+                    creation_filetime,
+                );
+                *outcome_worker.lock().unwrap() = Some(result);
+            });
+            let state_poll = state.clone();
+            let outcome_poll = outcome.clone();
+            tasks.spawn(async move {
+                loop {
+                    zgx::timer::sleep(Duration::from_millis(150)).await;
+                    if !matches!(
+                        state_poll.with_untracked(Clone::clone),
+                        PickerState::Executing {
+                            kind: PickerExecutionKind::Close,
+                            ..
+                        }
+                    ) {
+                        return;
+                    }
+                    let result = outcome_poll.lock().unwrap().clone();
+                    if let Some(result) = result {
+                        match result {
+                            Ok(detail) => {
+                                log_action(
+                                    "close_confirm",
+                                    &format!("pid {process_id} terminated ({detail})"),
+                                );
+                                state_poll.set(PickerState::ActionOutcome {
+                                    text: format!("Process {process_id} terminated"),
+                                });
+                            }
+                            Err(error) => {
+                                let stale = error.contains("stale process identity")
+                                    || error.contains("already exited")
+                                    || error.contains("identity changed since approval");
+                                log_action(
+                                    if stale {
+                                        "close_stale_refused"
+                                    } else {
+                                        "close_error"
+                                    },
+                                    &format!("pid {process_id}: {error}"),
+                                );
+                                state_poll.set(PickerState::ActionOutcome {
+                                    text: if stale {
+                                        format!("Refused: {error}")
+                                    } else {
+                                        format!("Close failed: {error}")
+                                    },
+                                });
+                            }
+                        }
+                        return;
+                    }
                 }
-                Err(error) => {
-                    log_action("close_stale_refused", &format!("pid {process_id}: {error}"));
-                    state.set(PickerState::ActionOutcome {
-                        text: format!("Refused: {error}"),
-                    });
-                }
-            }
+            });
+            log_action("close_execution_started", &format!("pid {process_id}"));
+            state.set(PickerState::Executing {
+                label: format!("confirmed close of {label}"),
+                kind: PickerExecutionKind::Close,
+            });
         }
         (
             "forced",
@@ -809,7 +863,13 @@ fn perform_action(
             state.set(PickerState::Scanning { label: loc.clone() });
         }
         ("forced", PickerState::Cancelling { .. }) => {}
-        ("forced", PickerState::Executing { label }) => {
+        (
+            "forced",
+            PickerState::Executing {
+                label,
+                kind: PickerExecutionKind::ForcedRemoval,
+            },
+        ) => {
             // Controlled interruption: cancellation is cooperative between
             // journaled items — the engine stops before the next mutation
             // and the journal honestly records completed versus remaining.
@@ -882,7 +942,10 @@ fn perform_action(
                     zgx::timer::sleep(Duration::from_millis(150)).await;
                     if !matches!(
                         state_poll.with_untracked(Clone::clone),
-                        PickerState::Executing { .. } | PickerState::Cancelling { .. }
+                        PickerState::Executing {
+                            kind: PickerExecutionKind::ForcedRemoval,
+                            ..
+                        } | PickerState::Cancelling { .. }
                     ) {
                         return;
                     }
@@ -910,6 +973,7 @@ fn perform_action(
                                 } else {
                                     PickerState::Executing {
                                         label: progress_label,
+                                        kind: PickerExecutionKind::ForcedRemoval,
                                     }
                                 },
                             );
@@ -934,7 +998,10 @@ fn perform_action(
                 }
             });
             log_action("forced_execution_started", &label);
-            state.set(PickerState::Executing { label });
+            state.set(PickerState::Executing {
+                label,
+                kind: PickerExecutionKind::ForcedRemoval,
+            });
         }
         (
             "autoruns",
@@ -1131,7 +1198,10 @@ fn perform_action(
                             zgx::timer::sleep(Duration::from_millis(150)).await;
                             if !matches!(
                                 state_poll.with_untracked(Clone::clone),
-                                PickerState::Executing { .. }
+                                PickerState::Executing {
+                                    kind: PickerExecutionKind::VendorUninstall,
+                                    ..
+                                }
                             ) {
                                 return;
                             }
@@ -1156,6 +1226,7 @@ fn perform_action(
                     });
                     state.set(PickerState::Executing {
                         label: format!("vendor uninstall of {display_name}"),
+                        kind: PickerExecutionKind::VendorUninstall,
                     });
                 }
             }
