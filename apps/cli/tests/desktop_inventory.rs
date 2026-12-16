@@ -350,17 +350,36 @@ fn user_msi_fixture_records(
     ]
 }
 
+fn cli_test_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"));
+    command.env_remove(wcleaner_windows::TEST_DESKTOP_INSTALL_FIXTURE_ENV);
+    command
+}
+
 fn cli_output(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+    cli_test_command().args(args).output().unwrap()
+}
+
+fn cli_output_with_localappdata(args: &[&str], localappdata: &Path) -> std::process::Output {
+    cli_test_command()
         .args(args)
+        .env("LOCALAPPDATA", localappdata)
         .output()
         .unwrap()
 }
 
-fn cli_output_with_localappdata(args: &[&str], localappdata: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+fn cli_output_with_isolated_inventory(
+    args: &[&str],
+    localappdata: &Path,
+    inventory_fixture: &Path,
+) -> std::process::Output {
+    cli_test_command()
         .args(args)
         .env("LOCALAPPDATA", localappdata)
+        .env(
+            wcleaner_windows::TEST_DESKTOP_INSTALL_FIXTURE_ENV,
+            inventory_fixture,
+        )
         .output()
         .unwrap()
 }
@@ -447,7 +466,7 @@ impl ForcedScanIsolatedEnv {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"));
+        let mut command = cli_test_command();
         command
             .env("APPDATA", &self.app_data)
             .env("LOCALAPPDATA", &self.local_app_data)
@@ -2728,7 +2747,7 @@ fn cli_installed_and_traced_workbooks_need_no_spreadsheet_executable_on_path() {
         ),
     ] {
         let path = temp.path().join(format!("{name}.xls"));
-        let output = Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+        let output = cli_test_command()
             .args(args)
             .arg("--output")
             .arg(&path)
@@ -2890,7 +2909,7 @@ fn cli_inventory_list_revo_pager_waits_for_input_between_pages() {
     let fixture = write_fixture(&temp, &setup.document);
     let fixture_arg = fixture.display().to_string();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+    let mut child = cli_test_command()
         .args([
             "inventory",
             "list",
@@ -2947,6 +2966,8 @@ fn cli_inventory_list_revo_pager_waits_for_input_between_pages() {
 #[test]
 fn cli_revo_export_compatibility_translates_installed_and_traced_exports() {
     let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
 
     for (list_flag, format_flag, extension, required_header) in [
         ("/all", "/txt", "txt", "Stable ID"),
@@ -2957,18 +2978,31 @@ fn cli_revo_export_compatibility_translates_installed_and_traced_exports() {
             list_flag.trim_start_matches('/')
         ));
         let output_arg = output_path.display().to_string();
-        let output = cli_output(&["/export", &output_arg, list_flag, format_flag]);
+        let output = cli_output_with_isolated_inventory(
+            &["/export", &output_arg, list_flag, format_flag],
+            temp.path(),
+            &fixture,
+        );
         assert!(
             output.status.success(),
             "/export {list_flag} {format_flag} failed: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if list_flag == "/all" {
+            assert_eq!(report["entries"].as_u64(), Some(7));
+        } else {
+            assert_eq!(report["row_count"].as_u64(), Some(0));
+        }
         let exported = std::fs::read_to_string(&output_path).unwrap();
         assert!(
             exported.contains(required_header),
             "export missing {required_header}: {exported}"
         );
+        if list_flag == "/all" {
+            assert!(exported.contains(&setup.machine_name));
+        }
     }
 
     for invalid in [
@@ -2976,7 +3010,7 @@ fn cli_revo_export_compatibility_translates_installed_and_traced_exports() {
         vec!["/export", "out.txt", "/all", "/traced", "/txt"],
         vec!["/export", "out.txt", "/all", "/txt", "/html"],
     ] {
-        let output = cli_output(&invalid);
+        let output = cli_output_with_isolated_inventory(&invalid, temp.path(), &fixture);
         assert!(
             !output.status.success(),
             "invalid compatibility shape unexpectedly succeeded: {invalid:?}"

@@ -40,7 +40,9 @@ walkdir.workspace = true
 wcleaner-capture = { workspace = true, features = ["test-capture-etw-override"] }
 wcleaner-windows = { workspace = true, features = [
     "test-elevated-launch-override",
+    "test-msi-inventory-override",
     "test-process-enumeration-override",
 ] }
+roxmltree.workspace = true
 windows-registry = "0.101.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

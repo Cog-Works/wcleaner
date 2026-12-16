@@ -4418,6 +4418,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
