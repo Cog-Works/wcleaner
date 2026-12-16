@@ -1,0 +1,174 @@
+--- a/crates/zgx-gpu/src/dxgi_present.rs
++++ b/crates/zgx-gpu/src/dxgi_present.rs
+@@ -58,6 +58,10 @@
+ /// makes every present do so (`scripts/windows_present_probe.py`).
+ static WHOLE: std::sync::LazyLock<bool> =
+     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_PRESENT_WHOLE").is_some());
++/// `ZGX_DXGI_CHAIN1`: test the Windows 8 chain-1 path on hosts that also
++/// have Windows 8.1's chain interface.
++static CHAIN1: std::sync::LazyLock<bool> =
++    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_CHAIN1").is_some());
+ 
+ /// A buffer of the swap chain, as wgpu draws into and reads it.
+ pub(crate) struct Buffer {
+@@ -93,13 +97,17 @@
+     device: wgpu::Device,
+     owner: Owner,
+     hwnd: HWND,
+-    swap_chain: IDXGISwapChain2,
++    swap_chain: IDXGISwapChain1,
++    /// Windows 8.1 dirty-rectangle/frame-latency interface. Its absence is
++    /// the Windows 8 fallback: plain `Present`, no dirty rectangles, and no
++    /// waitable throttle.
++    chain2: Option<IDXGISwapChain2>,
+     /// Direct3D 12's buffer-index interface; absent for Direct3D 11, whose
+     /// owner counts presents instead.
+     back_buffer_chain: Option<IDXGISwapChain3>,
+     /// Signalled when a frame may start without queueing more than
+     /// `LATENCY` frames ahead of the compositor.
+-    waitable: HANDLE,
++    waitable: Option<HANDLE>,
+     /// No buffer presented since it was made or resized: a present must
+     /// cover all of it.
+     whole: bool,
+@@ -200,11 +208,39 @@
+         unsafe {
+             let factory: IDXGIFactory2 = CreateDXGIFactory1()
+                 .map_err(|e| fail("CreateDXGIFactory1", e))?;
+-            let swap_chain: IDXGISwapChain1 = factory
++            let mut fallback_desc = desc;
++            fallback_desc.Flags = 0;
++            let mut waitable_flag = true;
++            let mut swap_chain: IDXGISwapChain1 = match factory
+                 .CreateSwapChainForComposition(creator, &desc, None)
+-                .map_err(|e| fail("CreateSwapChainForComposition", e))?;
+-            let chain2: IDXGISwapChain2 =
+-                swap_chain.cast().map_err(|e| fail("IDXGISwapChain2", e))?;
++            {
++                Ok(chain) => chain,
++                Err(_) => {
++                    waitable_flag = false;
++                    factory
++                        .CreateSwapChainForComposition(creator, &fallback_desc, None)
++                        .map_err(|e| fail("CreateSwapChainForComposition", e))?
++                }
++            };
++            let mut chain2: Option<IDXGISwapChain2> = if *CHAIN1 {
++                None
++            } else {
++                swap_chain.cast().ok()
++            };
++            if chain2.is_none() && matches!(owner, Owner::D3d12 { .. }) {
++                return Err(GpuError(
++                    "IDXGISwapChain2 is required by the Direct3D 12 owner".into(),
++                ));
++            }
++            if chain2.is_none() && waitable_flag {
++                // The waitable-object flag is meaningless without the
++                // Windows 8.1 interface that exposes the object. Recreate the
++                // chain without it for the plain Windows 8 path.
++                swap_chain = factory
++                    .CreateSwapChainForComposition(creator, &fallback_desc, None)
++                    .map_err(|e| fail("CreateSwapChainForComposition", e))?;
++                chain2 = if *CHAIN1 { None } else { swap_chain.cast().ok() };
++            }
+             let back_buffer_chain = if matches!(owner, Owner::D3d12 { .. }) {
+                 Some(
+                     swap_chain
+@@ -214,10 +250,14 @@
+             } else {
+                 None
+             };
+-            chain2
+-                .SetMaximumFrameLatency(LATENCY)
+-                .map_err(|e| fail("SetMaximumFrameLatency", e))?;
+-            let waitable = chain2.GetFrameLatencyWaitableObject();
++            let waitable = if let Some(chain2) = &chain2 {
++                chain2
++                    .SetMaximumFrameLatency(LATENCY)
++                    .map_err(|e| fail("SetMaximumFrameLatency", e))?;
++                Some(chain2.GetFrameLatencyWaitableObject())
++            } else {
++                None
++            };
+             let dcomp: IDCompositionDevice =
+                 DCompositionCreateDevice(None).map_err(|e| fail("DCompositionCreateDevice", e))?;
+             let target = dcomp
+@@ -233,7 +273,8 @@
+                 device: device.clone(),
+                 owner,
+                 hwnd,
+-                swap_chain: chain2,
++                swap_chain,
++                chain2,
+                 back_buffer_chain,
+                 waitable,
+                 whole: true,
+@@ -381,7 +422,11 @@
+                 width,
+                 height,
+                 DXGI_FORMAT_B8G8R8A8_UNORM,
+-                DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0),
++                DXGI_SWAP_CHAIN_FLAG(if self.chain2.is_some() {
++                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0
++                } else {
++                    0
++                }),
+             )
+         }
+         .map_err(|e| GpuError(format!("ResizeBuffers: {e}")))?;
+@@ -409,8 +454,13 @@
+     /// Wait, up to `timeout_ms`, until a frame may start without queueing
+     /// too far ahead of the compositor. False on a timeout.
+     pub fn wait(&self, timeout_ms: u32) -> bool {
++        let Some(waitable) = self.waitable else {
++            // Windows 8 has no frame-latency waitable here; `Present` itself
++            // applies the swap chain's default queueing behavior.
++            return true;
++        };
+         // SAFETY: The swap chain's own waitable handle, alive with it.
+-        unsafe { WaitForSingleObjectEx(self.waitable, timeout_ms, true) == WAIT_OBJECT_0 }
++        unsafe { WaitForSingleObjectEx(waitable, timeout_ms, true) == WAIT_OBJECT_0 }
+     }
+     /// Present the current buffer, `dirty` (physical pixels) the regions this
+     /// frame changed (all of it before a buffer was first shown). False when
+@@ -444,10 +494,16 @@
+         };
+         // SAFETY: `params` points at `rects`, alive across the call; sync
+         // interval 0: a present replaces one the compositor has not taken.
+-        let result = unsafe { self.swap_chain.Present1(0, DXGI_PRESENT(0), &params) };
++        let result = unsafe {
++            if let Some(chain2) = &self.chain2 {
++                chain2.Present1(0, DXGI_PRESENT(0), &params)
++            } else {
++                self.swap_chain.Present(0, DXGI_PRESENT(0))
++            }
++        };
+         result
+             .ok()
+-            .map_err(|e| GpuError(format!("Present1: {e}")))?;
++            .map_err(|e| GpuError(format!("Present: {e}")))?;
+         self.whole = false;
+         #[cfg(d3d11)]
+         if let Owner::D3d11 { presents, .. } = &self.owner {
+@@ -495,7 +551,7 @@
+         }
+     }
+     /// For `ZGX_PRESENT_LOG`'s frame statistics.
+-    pub fn swap_chain(&self) -> &IDXGISwapChain2 {
++    pub fn swap_chain(&self) -> &IDXGISwapChain1 {
+         &self.swap_chain
+     }
+ }
+@@ -503,7 +559,9 @@
+ impl Drop for Chain {
+     fn drop(&mut self) {
+         self.wait_idle();
+-        // SAFETY: The swap chain's waitable, closed once.
+-        let _ = unsafe { CloseHandle(self.waitable) };
++        if let Some(waitable) = self.waitable {
++            // SAFETY: The swap chain's waitable, closed once.
++            let _ = unsafe { CloseHandle(waitable) };
++        }
+     }
+ }

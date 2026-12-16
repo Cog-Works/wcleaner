@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.7`
+Evidence version: `2026-12-16.8`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -18,8 +18,8 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build and x64-host smoke | Pass (compile/link plus WOW64 runtime smoke) | Rust 1.100.1 on Windows Server 2022 x64: x86 `cargo check` and `cargo build` pass for CLI/worker. `scripts/check_x86_wow64_smoke.ps1` verifies both outputs are I386 PE binaries, launches `wcleaner-cli.exe --help` successfully with exit 0, runs a read-only fixture-backed inventory-list workflow that emits the expected JSON entry, and confirms `wcleaner-elevated-worker.exe` reaches its argument validator with the expected usage error. `cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc` also passes under WOW64: 129 tests passed and one opt-in synthetic-process termination test remained ignored. Together these prove loader/entrypoint execution, core/domain behavior, Windows-adapter behavior, and basic CLI fixture processing under WOW64 on an x64 host; it is still not launch evidence on an actual 32-bit Windows OS. |
 | x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with two small upstream zgx patches; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
-| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop even passed the checked-tree harness when run on the current Server 2022 host. Import analysis then showed that CLI/worker loader compatibility is much easier than desktop compatibility: static CRT plus delay-loading the measured WinRT/COM imports removed those startup imports for CLI/worker in the prototype, while desktop still statically imports Win8/Win10 DPI, WinRT, DirectComposition, and DXGI 1.3 APIs. The ordinary/delay-load import distinction is now reproducible through `scripts/check_win7_imports.py`; the same desktop linker prototype left six measured Win7 function blockers, four on Windows 8, and two on Windows 8.1 before UI adapter work; experimental zgx DPI, DXGI-factory, DirectComposition-factory, and pointer patches now remove every measured Windows 8/8.1 startup-import blocker in the desktop prototype and leave only base `DCompositionCreateDevice` for Win7. That is not runtime evidence: actual legacy launch/API/graphics evidence is absent, zgx's default D3D12-centric path cannot be assumed there, and desktop COM use means delay-loading `combase.dll` is not a functional Windows 7 adapter by itself. A fifth experimental COM-interface patch removes the D3D11 path's hard `IDXGIFactory6`/`IDXGISwapChain3` requirements and passes current-host harnesses, but its `IDXGISwapChain2` presentation path still makes Windows 8.1 the plausible floor; Windows 8 needs a further swap-chain-1 fallback. |
-| Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT prototype gives exact known-import residuals: desktop has only 1 measured function blocker for Win7 after experimental DPI/DXGI/DirectComposition/pointer patches, while both Windows 8 and Windows 8.1 pass the known-import checker; CLI/worker pass the conservative startup-import checker for all three profiles. This is not launch evidence. The follow-on D3D11 COM-interface prototype passes current-host rendering/UIA harnesses without requiring `IDXGISwapChain3`, but it has not run on a legacy OS and still uses Windows-8.1 `IDXGISwapChain2`; Windows 8 remains a separate unsupported/fallback-needed cell. Resettable VM lab evidence for launch, runtime API behavior, graphics, signing, and OS SKUs is still absent. |
+| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop even passed the checked-tree harness when run on the current Server 2022 host. Import analysis then showed that CLI/worker loader compatibility is much easier than desktop compatibility: static CRT plus delay-loading the measured WinRT/COM imports removed those startup imports for CLI/worker in the prototype, while desktop still statically imports Win8/Win10 DPI, WinRT, DirectComposition, and DXGI 1.3 APIs. The ordinary/delay-load import distinction is now reproducible through `scripts/check_win7_imports.py`; the same desktop linker prototype left six measured Win7 function blockers, four on Windows 8, and two on Windows 8.1 before UI adapter work; experimental zgx DPI, DXGI-factory, DirectComposition-factory, and pointer patches now remove every measured Windows 8/8.1 startup-import blocker in the desktop prototype and leave only base `DCompositionCreateDevice` for Win7. That is not runtime evidence: actual legacy launch/API/graphics evidence is absent, zgx's default D3D12-centric path cannot be assumed there, and desktop COM use means delay-loading `combase.dll` is not a functional Windows 7 adapter by itself. A fifth experimental COM-interface patch removes the D3D11 path's hard `IDXGIFactory6`/`IDXGISwapChain3` requirements and passes current-host harnesses, and a sixth chain-1 fallback prototype passes forced current-host harnesses through plain `IDXGISwapChain1`/`Present`; neither has run on a real legacy OS. |
+| Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT prototype gives exact known-import residuals: desktop has only 1 measured function blocker for Win7 after experimental DPI/DXGI/DirectComposition/pointer patches, while both Windows 8 and Windows 8.1 pass the known-import checker; CLI/worker pass the conservative startup-import checker for all three profiles. This is not launch evidence. The follow-on D3D11 COM-interface prototype passes current-host rendering/UIA harnesses without requiring `IDXGISwapChain3`, and its chain-1 fallback passes forced current-host harnesses through plain `IDXGISwapChain1`/`Present`. Neither has run on a legacy OS, so Windows 8/8.1 remain unvalidated cells. Resettable VM lab evidence for launch, runtime API behavior, graphics, signing, and OS SKUs is still absent. |
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
@@ -346,6 +346,21 @@ was not changed.
   applies cleanly to the pinned zgx checkout, and the resulting
   product-library files matched the experiment exactly after ignoring
   line-ending differences.
+- A sixth follow-on patch,
+  `docs/zgx-legacy-dxgi-chain1-fallback.patch` (174 lines including
+  context), applies after the interface patch and prototypes the Windows 8
+  presentation fallback. The chain is stored as base `IDXGISwapChain1`;
+  `IDXGISwapChain2` is optional. When it exists, presentation keeps the
+  Windows-8.1 `Present1` dirty-rectangle path and frame-latency waitable
+  object. When it does not, the chain is recreated without the waitable
+  object flag and presents through plain `Present`; frame-start throttling
+  then relies on the swap chain's default queueing behavior rather than the
+  waitable. The D3D12 owner still requires `IDXGISwapChain2` and
+  `IDXGISwapChain3`. `ZGX_DXGI_CHAIN1=1` is an explicit test hook that hides
+  the chain-2 interface so current hosts can exercise the fallback branch.
+  The ordered DXGI-factory/interface/chain-1 patch series applies cleanly to
+  the pinned checkout, and the resulting `dxgi_present.rs` matched the
+  experiment exactly after ignoring line-ending differences.
 - Applying the four startup-import patches and rebuilding the Win7-target
   desktop with the same linker flags passed in 1m40s, plus a 10.03-second
   incremental rebuild after the final pointer patch. The 79,563,264-byte
@@ -367,29 +382,40 @@ was not changed.
 - A follow-on interface-adaptation experiment then compiled `zgx-gpu` with
   its `d3d11` feature (`cargo check` passed) and built the current x64
   desktop with that feature enabled in 2m08s, plus a 10.02-second incremental
-  rebuild of the final patch, using `CARGO_PROFILE_DEV_DEBUG=0`. The default
+  rebuild of the final interface patch and a 9.31-second incremental rebuild
+  of the final chain-1 patch, using `CARGO_PROFILE_DEV_DEBUG=0`. The default
   D3D12 path still passed the checked-tree harness: 9/9 transitions,
-  1120x720, 96.96% fixture background, and 0.540% dark ink. With `ZGX_D3D11=1`, the first invocation
-  hit the observed startup geometry/UIA flake once (993x519, missing tree
-  nodes, 2.18% background); the immediate rerun passed the checked-tree
-  harness with the same 9/9, 1120x720, 96.96%, and 0.540% results. The
-  D3D11 10k-row harness also passed: 149 frames, 59.6 fps, 33.33 ms maximum
-  frame gap, 97.38/99.38/120.07 MiB before/after/peak, and
-  `size_of_set=10001`. These runs exercised the patched no-`IDXGISwapChain3`
+  1120x720, 96.96% fixture background, and 0.540% dark ink. With
+  `ZGX_D3D11=1`, the first invocation hit the observed startup geometry/UIA
+  flake once (993x519, missing tree nodes, 2.18% background); the immediate
+  rerun passed the checked-tree harness with the same 9/9, 1120x720, 96.96%,
+  and 0.540% results. The D3D11 10k-row harness also passed: 149 frames,
+  59.6 fps, 33.33 ms maximum frame gap, 97.38/99.38/120.07 MiB
+  before/after/peak, and `size_of_set=10001`. These runs exercised the patched no-`IDXGISwapChain3`
   D3D11 composition path on the current host. They did not exercise the
   legacy `EnumAdapters` fallback because this host has `IDXGIFactory6`.
+- The forced chain-1 fallback also passed on the current host with
+  `ZGX_D3D11=1 ZGX_DXGI_CHAIN1=1`: checked-tree 9/9 transitions, 1120x720,
+  96.96% fixture background, and 0.540% dark ink; 10k-row 151 frames,
+  60.0 fps, 16.67 ms maximum frame gap, 97.04/99.41/119.74 MiB
+  before/after/peak, and `size_of_set=10001`. This exercised plain
+  `IDXGISwapChain1`/`Present`, no dirty-rectangle present optimization, and
+  the no-waitable frame-start branch. It did not prove actual Windows 8 COM
+  behavior because the host still provides the newer interfaces; the
+  environment variable only hides them from this experimental build.
 - This still does not make Windows 8/8.1 graphics compatible. The measured
   import table cannot encode COM interface availability or dynamically
   resolved API availability. The interface patch removes the D3D11 path's
-  hard `IDXGIFactory6`/`IDXGISwapChain3` requirements in the experiment, but
-  `IDXGISwapChain2`, `Present1`, and the frame-latency waitable object are
-  documented Windows 8.1 interfaces. Windows 8 therefore still needs a
-  lower-level `IDXGISwapChain1`/`Present` fallback with different throttling
-  and no dirty-rectangle present optimization. Windows 7 still lacks the
-  DirectComposition architecture used here, and the default zgx renderer
-  remains D3D12-centric. The experimental D3D11 feature is off by default,
-  has no automatic legacy renderer selection, and requires real legacy OS
-  validation before it can be treated as a Windows 8.1 renderer.
+  hard `IDXGIFactory6`/`IDXGISwapChain3` requirements in the experiment, and
+  the chain-1 patch removes the hard `IDXGISwapChain2`/`Present1` requirement
+  for the experimental D3D11 owner. Real Windows 8/8.1 validation is still
+  absent, including actual interface availability, swap-chain creation flag
+  behavior, throttling, resize/occlusion behavior, and rendering correctness.
+  Windows 7 still lacks the DirectComposition architecture used here, and
+  the default zgx renderer remains D3D12-centric. The experimental D3D11
+  feature is off by default, has no automatic legacy renderer selection, and
+  requires real legacy OS validation before it can be treated as a Windows
+  8/8.1 renderer.
 - Desktop is materially harder than CLI/worker. Before linker adaptation, the
   Win7-target desktop ordinary import table still contained `GetDpiForWindow` and
   `GetSystemMetricsForDpi` (minimum Windows 10 version 1607),
