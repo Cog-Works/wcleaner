@@ -80,7 +80,18 @@ try {
     Assert-NativeSuccess 'cargo build'
 
     if (Test-Path "$PSScriptRoot\bin") {
-        Remove-Item "$PSScriptRoot\bin" -Recurse -Force -ErrorAction Stop
+        $binItem = Get-Item "$PSScriptRoot\bin" -Force -ErrorAction Stop
+        if ($binItem.PSIsContainer -and
+            (($binItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq [System.IO.FileAttributes]::ReparsePoint)) {
+            # Reparse points are generated-output links, not payload trees.
+            # Delete only the link; recursive removal must never cross into a
+            # junction/symlink target outside the installer staging directory.
+            [System.IO.Directory]::Delete("$PSScriptRoot\bin", $false)
+        } elseif ($binItem.PSIsContainer) {
+            Remove-Item "$PSScriptRoot\bin" -Recurse -Force -ErrorAction Stop
+        } else {
+            Remove-Item "$PSScriptRoot\bin" -Force -ErrorAction Stop
+        }
     }
     New-Item -ItemType Directory -Force -Path "$PSScriptRoot\bin" | Out-Null
     Copy-Item target\x86_64-pc-windows-msvc\release\wcleaner-cli.exe, target\x86_64-pc-windows-msvc\release\wcleaner-desktop.exe, target\x86_64-pc-windows-msvc\release\wcleaner-elevated-worker.exe "$PSScriptRoot\bin\" -ErrorAction Stop

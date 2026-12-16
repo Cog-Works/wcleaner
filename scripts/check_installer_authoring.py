@@ -59,6 +59,8 @@ def validate_build_script(text):
         "if ($LASTEXITCODE -ne 0)",
         "cargo build --locked --release --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker",
         "Assert-NativeSuccess 'cargo build'",
+        "Reparse points are generated-output links",
+        r'[System.IO.Directory]::Delete("$PSScriptRoot\bin", $false)',
         r'Remove-Item "$PSScriptRoot\bin" -Recurse -Force -ErrorAction Stop',
         r"Copy-Item target\x86_64-pc-windows-msvc\release\wcleaner-cli.exe",
         r'Remove-Item "$PSScriptRoot\wcleaner.stamped.wxs" -ErrorAction SilentlyContinue',
