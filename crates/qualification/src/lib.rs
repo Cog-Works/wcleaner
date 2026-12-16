@@ -123,7 +123,7 @@ pub struct QualificationPlatform {
     pub legacy: bool,
     pub required_for_acceptance: bool,
     pub host_architecture: Architecture,
-    pub product_name_prefix: String,
+    pub product_name_contains: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_build_number: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,9 +214,9 @@ pub fn validate_matrix(matrix: &QualificationMatrix) -> Result<()> {
                 platform.id
             )));
         }
-        if blank(&platform.product_name_prefix) {
+        if blank(&platform.product_name_contains) {
             return Err(matrix_error(format!(
-                "platform `{}` must declare the expected observed product-name prefix",
+                "platform `{}` must declare the expected observed product-name substring",
                 platform.id
             )));
         }
@@ -560,14 +560,14 @@ fn validate_observed_platform(
             if !observed
                 .product_name
                 .to_ascii_lowercase()
-                .contains(&platform.product_name_prefix.to_ascii_lowercase())
+                .contains(&platform.product_name_contains.to_ascii_lowercase())
             {
                 return Err(evidence_error(
                     set_id,
                     Some(&record.evidence_id),
                     format!(
                         "exact evidence product `{}` does not match platform expectation `{}`",
-                        observed.product_name, platform.product_name_prefix
+                        observed.product_name, platform.product_name_contains
                     ),
                 ));
             }

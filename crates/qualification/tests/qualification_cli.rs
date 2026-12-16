@@ -54,7 +54,7 @@ fn matrix(platform_ids: &[&str]) -> Value {
                 "legacy": true,
                 "required_for_acceptance": true,
                 "host_architecture": architecture,
-                "product_name_prefix": "Windows 7",
+                "product_name_contains": "Windows 7",
                 "min_build_number": 7600,
                 "max_build_number": 7601,
                 "notes": "Synthetic qualification-matrix fixture; not real platform evidence.",

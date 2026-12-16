@@ -19,7 +19,7 @@ The server side is deliberately broader than the single Windows Server 2012 R2 c
 
 Windows 7, 8, 8.1, Server 2008 R2, Server 2012, and Server 2012 R2 are explicit legacy cells. Changing the supported matrix, accepting WOW64 as a substitute for a native x86 cell, or waiving a cell requires an explicit matrix update plus a documented rationale in the evidence record and release notes. A waiver remains a documented gap; it is not parity evidence.
 
-Each platform also declares an expected observed-product prefix and accepted operating-system build range. Exact evidence must match the native architecture, product family, and build range; otherwise a Windows 10 VM cannot be mislabeled as a Windows 7 cell merely because both are x64.
+Each platform also declares an expected observed-product substring and accepted operating-system build range. Exact evidence must match the native architecture, product family, and build range; otherwise a Windows 10 VM cannot be mislabeled as a Windows 7 cell merely because both are x64.
 
 The feature suites are the direct WC-77 prerequisite tracks: platform runtime feasibility, standard/forced/quick/traced uninstall, picker and Explorer integration, Windows apps, browser extensions, Autorun Manager, junk cleanup, Windows Tools, browser/Office/Windows history cleanup, free-space privacy cleanup, permanent deletion, CLI operations, desktop accessibility/personalization, installer/self-removal, and signed updates/rollback.
 
