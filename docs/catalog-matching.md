@@ -22,7 +22,7 @@ WC-56 adds `wcleaner-catalog-matching`, a local-only matcher over the validated 
 
 `wcleaner-cli catalog search` performs the same offline match against the validated signed cache. It accepts exact display `--name` plus optional `--version`, `--locale`, `--architecture`, and `--product-id` filters/evidence. Output is machine-readable and bounded: record IDs, product/display identity, version, locale, architecture, score, exact-identity state, mismatch dimensions with both installed and catalog values, missing dimensions, freshness, cache issues, explanations, candidates, nearest no-match candidate, and the signed index version. Normalized trace payloads are never embedded, `execution_authorized` is always false, and a missing/invalid trust store or cache fails closed rather than fabricating matches.
 
-Regression evidence uses a locally signed synthetic cache fixture and proves exact candidate reporting plus a version mismatch explaining both installed `2.0` and catalog `1.0`; no trace payload crosses the CLI boundary.
+Regression evidence uses locally signed synthetic cache fixtures and proves exact candidate reporting, a version mismatch explaining both installed `2.0` and catalog `1.0`, two-record ambiguous version review, no-match fallback, stale offline-cache downgrade to review even when dimensions are exact, and exact revoked-record refusal; no trace payload crosses the CLI boundary.
 
 ## Safety rules
 

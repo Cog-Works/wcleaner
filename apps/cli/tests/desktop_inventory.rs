@@ -2845,7 +2845,31 @@ fn cli_revo_export_compatibility_translates_installed_and_traced_exports() {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CatalogMatchFixtureOptions {
+    revoked: bool,
+    multiple_versions: bool,
+    expires_epoch_seconds: u64,
+}
+
+impl Default for CatalogMatchFixtureOptions {
+    fn default() -> Self {
+        Self {
+            revoked: false,
+            multiple_versions: false,
+            expires_epoch_seconds: 4_000_000_000,
+        }
+    }
+}
+
 fn install_catalog_match_fixture(localappdata: &Path) {
+    install_catalog_match_fixture_with_options(localappdata, CatalogMatchFixtureOptions::default());
+}
+
+fn install_catalog_match_fixture_with_options(
+    localappdata: &Path,
+    options: CatalogMatchFixtureOptions,
+) {
     use std::collections::{BTreeMap, BTreeSet};
     use wcleaner_catalog::{
         CATALOG_SCHEMA_VERSION, CatalogBundle, CatalogCache, CatalogIndexPayload, CatalogRecord,
@@ -2894,19 +2918,33 @@ fn install_catalog_match_fixture(localappdata: &Path) {
             can_auto_apply: true,
         },
     };
+    let mut records = vec![CatalogRecord {
+        record_id: "contoso-widget-1-0-0-en-us-x64".into(),
+        product_id: "contoso-widget".into(),
+        display_name: "Contoso Widget".into(),
+        version: "1.0".into(),
+        locale: "en-US".into(),
+        architecture: TraceArchitecture::X64,
+        normalized_trace: normalized_trace.clone(),
+    }];
+    if options.multiple_versions {
+        let mut second_trace = normalized_trace;
+        second_trace.trace_id = "trace-contoso-widget-2-0".into();
+        records.push(CatalogRecord {
+            record_id: "contoso-widget-2-0-0-en-us-x64".into(),
+            product_id: "contoso-widget".into(),
+            display_name: "Contoso Widget".into(),
+            version: "2.0".into(),
+            locale: "en-US".into(),
+            architecture: TraceArchitecture::X64,
+            normalized_trace: second_trace,
+        });
+    }
     let bundle = CatalogBundle {
         schema_version: CATALOG_SCHEMA_VERSION,
         bundle_id: "planner-match-fixture-v1".into(),
         created_epoch_seconds: 100,
-        records: vec![CatalogRecord {
-            record_id: "contoso-widget-1-0-0-en-us-x64".into(),
-            product_id: "contoso-widget".into(),
-            display_name: "Contoso Widget".into(),
-            version: "1.0".into(),
-            locale: "en-US".into(),
-            architecture: TraceArchitecture::X64,
-            normalized_trace,
-        }],
+        records,
     };
     let cache = CatalogCache::new(&cache_dir);
     let descriptor = cache.install_bundle(&bundle).unwrap();
@@ -2929,10 +2967,14 @@ fn install_catalog_match_fixture(localappdata: &Path) {
             schema_version: CATALOG_SCHEMA_VERSION,
             index_version: 1,
             generated_epoch_seconds: 100,
-            expires_epoch_seconds: 4_000_000_000,
+            expires_epoch_seconds: options.expires_epoch_seconds,
             minimum_reader_schema_version: CATALOG_SCHEMA_VERSION,
             bundles: vec![descriptor],
-            revoked_record_ids: BTreeSet::new(),
+            revoked_record_ids: if options.revoked {
+                BTreeSet::from(["contoso-widget-1-0-0-en-us-x64".to_string()])
+            } else {
+                BTreeSet::new()
+            },
         },
         "planner-match-fixture",
         &signing_key,
@@ -3099,5 +3141,183 @@ fn cli_catalog_search_reports_bounded_candidates_and_dimension_explanations() {
                     && mismatch["Version"]["catalog"].as_str() == Some("1.0")
             })),
         "version mismatch was not explained with both values: {mismatched}"
+    );
+}
+
+#[test]
+fn cli_catalog_search_reports_ambiguous_version_choices() {
+    let temp = tempfile::tempdir().unwrap();
+    let localappdata = temp.path().join("catalog-ambiguous-localappdata");
+    std::fs::create_dir_all(&localappdata).unwrap();
+    install_catalog_match_fixture_with_options(
+        &localappdata,
+        CatalogMatchFixtureOptions {
+            multiple_versions: true,
+            ..CatalogMatchFixtureOptions::default()
+        },
+    );
+
+    let ambiguous = cli_json_with_localappdata(
+        &["catalog", "search", "--name", "Contoso Widget"],
+        &localappdata,
+    );
+    assert_eq!(ambiguous["outcome"].as_str(), Some("ambiguous"));
+    assert_eq!(
+        ambiguous["recommendation"].as_str(),
+        Some("ReviewCatalogCandidates")
+    );
+    assert_eq!(
+        ambiguous["execution_authorized"].as_bool(),
+        Some(false),
+        "ambiguous catalog evidence must not become replay authority: {ambiguous}"
+    );
+    let candidates = ambiguous["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2, "{ambiguous}");
+    let record_ids = candidates
+        .iter()
+        .filter_map(|candidate| candidate["record_id"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        record_ids,
+        std::collections::BTreeSet::from([
+            "contoso-widget-1-0-0-en-us-x64",
+            "contoso-widget-2-0-0-en-us-x64",
+        ])
+    );
+    assert!(
+        candidates.iter().all(
+            |candidate| candidate["missing_dimensions"]
+                .as_array()
+                .is_some_and(|dimensions| dimensions
+                    .iter()
+                    .any(|dimension| dimension.as_str() == Some("Version")))
+        ),
+        "each ambiguous candidate must keep the missing version dimension explicit: {ambiguous}"
+    );
+}
+
+#[test]
+fn cli_catalog_search_reports_no_match_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let localappdata = temp.path().join("catalog-nomatch-localappdata");
+    std::fs::create_dir_all(&localappdata).unwrap();
+    install_catalog_match_fixture(&localappdata);
+
+    let missing = cli_json_with_localappdata(
+        &[
+            "catalog",
+            "search",
+            "--name",
+            "Definitely Missing Product",
+            "--version",
+            "9.9",
+        ],
+        &localappdata,
+    );
+    assert_eq!(missing["outcome"].as_str(), Some("no-match"));
+    assert_eq!(
+        missing["recommendation"].as_str(),
+        Some("FallbackToLocalTraceOrForcedReview")
+    );
+    assert_eq!(missing["execution_authorized"].as_bool(), Some(false));
+    assert!(
+        missing["explanations"]
+            .to_string()
+            .contains("local tracing or forced-removal review"),
+        "no-match fallback was not explained: {missing}"
+    );
+}
+
+#[test]
+fn cli_catalog_search_marks_stale_offline_cache_for_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let localappdata = temp.path().join("catalog-stale-localappdata");
+    std::fs::create_dir_all(&localappdata).unwrap();
+    install_catalog_match_fixture_with_options(
+        &localappdata,
+        CatalogMatchFixtureOptions {
+            expires_epoch_seconds: 200,
+            ..CatalogMatchFixtureOptions::default()
+        },
+    );
+
+    let stale = cli_json_with_localappdata(
+        &[
+            "catalog",
+            "search",
+            "--name",
+            "Contoso Widget",
+            "--version",
+            "1.0",
+            "--locale",
+            "en-US",
+            "--architecture",
+            "x64",
+            "--product-id",
+            "contoso-widget",
+        ],
+        &localappdata,
+    );
+    assert_eq!(stale["outcome"].as_str(), Some("exact"));
+    assert_eq!(stale["freshness"].as_str(), Some("Stale"));
+    assert_eq!(
+        stale["recommendation"].as_str(),
+        Some("ReviewCatalogCandidates"),
+        "a stale offline cache must downgrade even exact use to review: {stale}"
+    );
+    assert_eq!(stale["execution_authorized"].as_bool(), Some(false));
+    assert!(
+        stale["explanations"]
+            .to_string()
+            .contains("catalog cache is stale"),
+        "stale offline cache was not explained: {stale}"
+    );
+}
+
+#[test]
+fn cli_catalog_search_refuses_revoked_record_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let localappdata = temp.path().join("catalog-revoked-localappdata");
+    std::fs::create_dir_all(&localappdata).unwrap();
+    install_catalog_match_fixture_with_options(
+        &localappdata,
+        CatalogMatchFixtureOptions {
+            revoked: true,
+            ..CatalogMatchFixtureOptions::default()
+        },
+    );
+
+    let revoked = cli_json_with_localappdata(
+        &[
+            "catalog",
+            "search",
+            "--name",
+            "Contoso Widget",
+            "--version",
+            "1.0",
+            "--locale",
+            "en-US",
+            "--architecture",
+            "x64",
+            "--product-id",
+            "contoso-widget",
+        ],
+        &localappdata,
+    );
+    assert_eq!(revoked["outcome"].as_str(), Some("revoked"));
+    assert_eq!(
+        revoked["recommendation"].as_str(),
+        Some("DoNotReplayRevokedRecord")
+    );
+    assert_eq!(revoked["execution_authorized"].as_bool(), Some(false));
+    let candidates = revoked["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{revoked}");
+    assert_eq!(
+        candidates[0]["record_id"].as_str(),
+        Some("contoso-widget-1-0-0-en-us-x64")
+    );
+    assert!(
+        revoked["explanations"].to_string().contains("revoked"),
+        "revoked record behavior was not explained: {revoked}"
     );
 }
