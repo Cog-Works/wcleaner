@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use wcleaner_catalog::{CachedCatalog, CatalogFreshness, CatalogRecord};
+use wcleaner_trace_library::{TraceLibrary, TraceLibraryError, TraceLogSummary};
 use wcleaner_tracing::TraceArchitecture;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -250,6 +251,238 @@ impl CatalogMatcher {
             explanations,
         }
     }
+}
+
+pub const MAX_LOCAL_LOG_CANDIDATES: usize = 20;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LocalLogMismatch {
+    ProductId {
+        installed: String,
+        log: String,
+    },
+    DisplayName {
+        installed: String,
+        log: String,
+    },
+    Version {
+        installed: String,
+        log: String,
+    },
+    Architecture {
+        installed: TraceArchitecture,
+        log: TraceArchitecture,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalLogCandidate {
+    pub summary: TraceLogSummary,
+    pub score: u32,
+    pub identity_exact: bool,
+    pub mismatches: Vec<LocalLogMismatch>,
+    pub missing_dimensions: Vec<MatchDimension>,
+    pub review_notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalLogMatchReport {
+    pub match_count: usize,
+    pub exact_identity_count: usize,
+    pub mismatch_count: usize,
+    pub truncated: bool,
+    pub candidates: Vec<LocalLogCandidate>,
+    pub explanations: Vec<String>,
+}
+
+/// Match an installed program against locally captured/imported trace logs.
+/// The result is review evidence only: local logs are data, and fuzzy identity
+/// never authorizes replay or cleanup by itself.
+pub fn match_local_trace_library(
+    library: &TraceLibrary,
+    query: &InstalledProgramQuery,
+) -> Result<LocalLogMatchReport, TraceLibraryError> {
+    let summaries = library.list()?;
+    let mut candidates = summaries
+        .iter()
+        .filter_map(|summary| score_local_log_candidate(query, summary))
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| left.summary.display_name.cmp(&right.summary.display_name))
+            .then_with(|| left.summary.log_id.cmp(&right.summary.log_id))
+    });
+    let match_count = candidates.len();
+    let exact_identity_count = candidates
+        .iter()
+        .filter(|candidate| candidate.identity_exact)
+        .count();
+    let mismatch_count = candidates
+        .iter()
+        .filter(|candidate| !candidate.mismatches.is_empty())
+        .count();
+    let truncated = match_count > MAX_LOCAL_LOG_CANDIDATES;
+    candidates.truncate(MAX_LOCAL_LOG_CANDIDATES);
+
+    let mut explanations = Vec::new();
+    if match_count == 0 {
+        explanations.push(
+            "no local trace log matches the target identity; catalog review or forced-removal scanning remains necessary"
+                .into(),
+        );
+    } else {
+        explanations.push(
+            "local trace log suggestions are advisory data; review exact identity, version, architecture, locale, ownership, and capture completeness before cleanup"
+                .into(),
+        );
+    }
+    explanations.push(
+        "the local trace-log format does not record product locale, so locale remains unverified for local candidates"
+            .into(),
+    );
+    if truncated {
+        explanations.push(format!(
+            "local trace log suggestions were bounded to {MAX_LOCAL_LOG_CANDIDATES} of {match_count} matches"
+        ));
+    }
+    Ok(LocalLogMatchReport {
+        match_count,
+        exact_identity_count,
+        mismatch_count,
+        truncated,
+        candidates,
+        explanations,
+    })
+}
+
+fn score_local_log_candidate(
+    query: &InstalledProgramQuery,
+    summary: &TraceLogSummary,
+) -> Option<LocalLogCandidate> {
+    let query_name = normalize_text(&query.display_name);
+    let log_name = normalize_text(&summary.display_name);
+    let display_exact = !query_name.is_empty() && query_name == log_name;
+    let query_product_id = query
+        .product_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let log_product_id = summary
+        .product_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let product_exact = match (query_product_id, log_product_id) {
+        (Some(query_id), Some(log_id)) => query_id.eq_ignore_ascii_case(log_id),
+        _ => false,
+    };
+
+    let mut score = 0u32;
+    if display_exact {
+        score += 100;
+    } else {
+        let containment = query_name.len() >= 4
+            && log_name.len() >= 4
+            && (query_name.contains(&log_name) || log_name.contains(&query_name));
+        if containment {
+            score += 60;
+        } else {
+            score += token_overlap_score(&query_name, &log_name);
+        }
+    }
+    if product_exact {
+        score += 60;
+    }
+    if score < 40 {
+        return None;
+    }
+
+    let identity_exact = display_exact;
+    let mut mismatches = Vec::new();
+    let mut missing_dimensions = Vec::new();
+    let mut review_notes = Vec::new();
+    if !identity_exact {
+        review_notes.push(
+            "display identity is fuzzy or partial; this log is a review candidate only".into(),
+        );
+    }
+    if let Some(query_id) = query_product_id {
+        match log_product_id {
+            Some(log_id) if !query_id.eq_ignore_ascii_case(log_id) => {
+                mismatches.push(LocalLogMismatch::ProductId {
+                    installed: query_id.into(),
+                    log: log_id.into(),
+                });
+            }
+            None => review_notes.push(
+                "the target product ID cannot be verified because this local log does not record one"
+                    .into(),
+            ),
+            _ => {}
+        }
+    }
+    if product_exact && !display_exact {
+        mismatches.push(LocalLogMismatch::DisplayName {
+            installed: query.display_name.clone(),
+            log: summary.display_name.clone(),
+        });
+    }
+
+    match (
+        query
+            .version
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
+        summary
+            .version
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
+    ) {
+        (Some(installed), Some(log)) if installed.eq_ignore_ascii_case(log) => {}
+        (Some(installed), Some(log)) => mismatches.push(LocalLogMismatch::Version {
+            installed: installed.into(),
+            log: log.into(),
+        }),
+        (Some(_), None) => {
+            missing_dimensions.push(MatchDimension::Version);
+            review_notes.push(
+                "the local log does not record a version, so version compatibility is unverified"
+                    .into(),
+            );
+        }
+        (None, _) => {
+            missing_dimensions.push(MatchDimension::Version);
+            review_notes.push(
+                "the target version is unavailable, so local-log version compatibility is unverified"
+                    .into(),
+            );
+        }
+    }
+
+    match &query.architecture {
+        Some(architecture) if architecture == &summary.architecture => {}
+        Some(architecture) => mismatches.push(LocalLogMismatch::Architecture {
+            installed: architecture.clone(),
+            log: summary.architecture.clone(),
+        }),
+        None => {
+            missing_dimensions.push(MatchDimension::Architecture);
+            review_notes.push(
+                "the target architecture is unavailable, so local-log architecture compatibility is unverified"
+                    .into(),
+            );
+        }
+    }
+    missing_dimensions.push(MatchDimension::Locale);
+
+    Some(LocalLogCandidate {
+        summary: summary.clone(),
+        score,
+        identity_exact,
+        mismatches,
+        missing_dimensions,
+        review_notes,
+    })
 }
 
 fn ranked_candidates(
