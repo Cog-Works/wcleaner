@@ -1,46 +1,131 @@
 # Build the WCleaner MSI installer. Requires: .NET SDK at C:\dotnet (or on
 # PATH), WiX 6.x as a dotnet global tool (wix 7+ carries a commercial OSMF
 # EULA; v6 is plain open source). Produces installer\wcleaner.msi (x64).
+#
+# Signed output is the default contract. Use -AllowUnsigned only for local
+# authoring smoke tests; unsigned packages must never be published as update
+# artifacts. -TimestampUrl may be supplied for production signing so signatures
+# remain verifiable after certificate expiry.
+param(
+    [string]$SignCertThumbprint = '',
+    [string]$TimestampUrl = '',
+    [switch]$AllowUnsigned
+)
+
 $ErrorActionPreference = 'Stop'
 $env:PATH = "C:\dotnet;$env:USERPROFILE\.dotnet/tools;$env:USERPROFILE\.cargo\bin;$env:PATH"
 $env:DOTNET_ROOT = 'C:\dotnet'
+
+function Assert-NativeSuccess {
+    param([Parameter(Mandatory=$true)][string]$Description)
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Description failed with exit code $LASTEXITCODE"
+    }
+}
+
+function Require-Command {
+    param([Parameter(Mandatory=$true)][string]$Name)
+    if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
+        throw "required build command '$Name' is unavailable"
+    }
+}
+
+if ($SignCertThumbprint -and ($SignCertThumbprint -notmatch '^[0-9A-Fa-f]{40}$')) {
+    throw '-SignCertThumbprint must be a 40-character SHA-1 certificate thumbprint'
+}
+if ($TimestampUrl -and ($TimestampUrl -notmatch '^https?://')) {
+    throw '-TimestampUrl must be an absolute http(s) timestamp authority URL'
+}
+
+Require-Command cargo
+Require-Command wix
+
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
-cargo build --release -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker
-New-Item -ItemType Directory -Force -Path "$PSScriptRoot\bin" | Out-Null
-Copy-Item target\release\wcleaner-cli.exe, target\release\wcleaner-desktop.exe, target\release\wcleaner-elevated-worker.exe "$PSScriptRoot\bin\"
-# Sign the binaries before packaging when a signing certificate is available:
-# production updates verify signer identity, and Authenticode on the payload
-# binaries (not only the MSI wrapper) is required for the signed-update contract.
-$cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Select-Object -First 1
-$signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
-if ($cert -and $signtool) {
-    foreach ($f in Get-ChildItem "$PSScriptRoot\bin\*.exe") {
-        & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint $f.FullName | Out-Null
-    }
-    Write-Output "binaries signed with $($cert.Subject)"
-} else {
-    Write-Output "WARNING: no code-signing certificate or signtool; package will be unsigned"
-}
-# Reproducible versioning: the MSI package version always derives from the
-# workspace crate version, never a hand-edited constant, so the installed
-# payload and the update-completion contract can never silently drift apart.
-$crateVersion = (Select-String -Path "$repo\Cargo.toml" -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-$stamped = Get-Content "$PSScriptRoot\wcleaner.wxs" -Raw
-$stamped = $stamped -replace 'Version="0\.1\.0"', "Version=`"$crateVersion`""
-Set-Content "$PSScriptRoot\wcleaner.stamped.wxs" $stamped -NoNewline
-# wix resolves the wxs-relative binary paths against the process working
-# directory, not the wxs location — build from the installer directory.
-Push-Location $PSScriptRoot
 try {
-    wix build -arch x64 "$PSScriptRoot\wcleaner.stamped.wxs" -o "$PSScriptRoot\wcleaner.msi"
-    if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
+    cargo build --release -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker
+    Assert-NativeSuccess 'cargo build'
+
+    New-Item -ItemType Directory -Force -Path "$PSScriptRoot\bin" | Out-Null
+    Copy-Item target\release\wcleaner-cli.exe, target\release\wcleaner-desktop.exe, target\release\wcleaner-elevated-worker.exe "$PSScriptRoot\bin\" -ErrorAction Stop
+
+    # Sign the binaries before packaging. Production updates verify signer
+    # identity, and Authenticode on the payload binaries (not only the MSI
+    # wrapper) is required for the signed-update contract. An explicit
+    # thumbprint is preferred for reproducible release builds; falling back to
+    # the first code-signing certificate is retained only for local test signs.
+    if ($SignCertThumbprint) {
+        $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+            Where-Object { $_.Thumbprint -ieq $SignCertThumbprint } |
+            Select-Object -First 1
+        if (-not $cert) {
+            throw "no CurrentUser code-signing certificate matches thumbprint $SignCertThumbprint"
+        }
+    } else {
+        $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Select-Object -First 1
+    }
+    $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
+        Select-Object -Last 1 -ExpandProperty FullName
+
+    function Invoke-SignTool {
+        param(
+            [Parameter(Mandatory=$true)][string]$Path,
+            [Parameter(Mandatory=$true)][string]$Description
+        )
+        $signArgs = @('sign', '/fd', 'SHA256', '/sha1', $cert.Thumbprint)
+        if ($TimestampUrl) {
+            $signArgs += @('/tr', $TimestampUrl, '/td', 'SHA256')
+        }
+        $signArgs += $Path
+        & $signtool @signArgs | Out-Null
+        Assert-NativeSuccess "signtool sign for $Description"
+    }
+
+    $signingAvailable = [bool]($cert -and $signtool)
+    if ($signingAvailable) {
+        foreach ($f in Get-ChildItem "$PSScriptRoot\bin\*.exe") {
+            Invoke-SignTool -Path $f.FullName -Description $f.Name
+        }
+        Write-Output "binaries signed with $($cert.Subject) ($($cert.Thumbprint))"
+    } elseif (-not $AllowUnsigned) {
+        throw 'no usable code-signing certificate or signtool; rerun with -AllowUnsigned only for a local unsigned smoke-test package'
+    } else {
+        Write-Output 'WARNING: -AllowUnsigned selected; package will be unsigned and must not be published'
+    }
+
+    # Reproducible versioning: the MSI package version always derives from the
+    # workspace crate version, never a hand-edited constant, so the installed
+    # payload and the update-completion contract can never silently drift apart.
+    $crateVersion = (Select-String -Path "$repo\Cargo.toml" -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+    if (-not $crateVersion) {
+        throw 'workspace crate version could not be read from Cargo.toml'
+    }
+    if ($crateVersion -notmatch '^\d+\.\d+\.\d+$') {
+        throw "workspace crate version $crateVersion is not a numeric three-part MSI version"
+    }
+    $stamped = Get-Content "$PSScriptRoot\wcleaner.wxs" -Raw
+    $stamped = $stamped -replace 'Version="0\.1\.0"', "Version=`"$crateVersion`""
+    Set-Content "$PSScriptRoot\wcleaner.stamped.wxs" $stamped -NoNewline
+
+    # wix resolves the wxs-relative binary paths against the process working
+    # directory, not the wxs location — build from the installer directory.
+    Push-Location $PSScriptRoot
+    try {
+        wix build -arch x64 "$PSScriptRoot\wcleaner.stamped.wxs" -o "$PSScriptRoot\wcleaner.msi"
+        Assert-NativeSuccess 'wix build'
+        $msi = Get-Item "$PSScriptRoot\wcleaner.msi" -ErrorAction SilentlyContinue
+        if (-not $msi -or $msi.Length -eq 0) {
+            throw 'wix reported success but did not produce a non-empty wcleaner.msi'
+        }
+    } finally {
+        Pop-Location
+    }
+    Remove-Item "$PSScriptRoot\wcleaner.stamped.wxs" -ErrorAction SilentlyContinue
+
+    if ($signingAvailable) {
+        Invoke-SignTool -Path "$PSScriptRoot\wcleaner.msi" -Description 'wcleaner.msi'
+    }
+    Write-Output "built $PSScriptRoot\wcleaner.msi"
 } finally {
     Pop-Location
 }
-Remove-Item "$PSScriptRoot\wcleaner.stamped.wxs" -ErrorAction SilentlyContinue
-if ($cert -and $signtool) {
-    & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint "$PSScriptRoot\wcleaner.msi" | Out-Null
-}
-Write-Output "built $PSScriptRoot\wcleaner.msi"
-Pop-Location

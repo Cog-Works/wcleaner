@@ -586,6 +586,22 @@ UAC/service privilege boundary. Real vendor/MSI installer qualification,
 privilege-changing installer brokers, reboot/power-loss boundaries, broader
 resource tuning, and mounted/removable media qualification remain open.
 
+## Installer package build
+
+`installer/build.ps1` builds the x64 MSI from the current workspace release
+artifacts. Signed output is the default contract: if no usable CurrentUser
+code-signing certificate and `signtool` are available, the script fails unless
+`-AllowUnsigned` is explicitly supplied for a local smoke-test package. Unsigned
+packages must never be published as update artifacts. `-SignCertThumbprint`
+pins the exact certificate instead of selecting the first available test cert,
+and `-TimestampUrl` adds RFC3161 timestamping for production signing. Cargo,
+signing, and WiX exit codes are hard failures; a WiX zero exit without a
+non-empty MSI is also a failure rather than a successful build claim. The MSI
+version is derived from the numeric three-part workspace crate version.
+`python scripts/check_installer_authoring.py` validates these authoring and
+failure-propagation invariants in CI; it is static validation, not a WiX build
+or resettable-VM install/upgrade/remove qualification.
+
 ## Update trust chain
 
 `update check`, `update download`, `update apply`, `update recover`, and
