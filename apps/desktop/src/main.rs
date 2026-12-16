@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backups;
 mod fixture_tree;
 mod help_content;
 mod leftovers;
@@ -3533,7 +3534,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             (
                                 (
                                     content_module.get(),
-                                    if content_module.get() == DesktopModule::Programs && !detailed_key.get() {
+                                    if content_module.get() == DesktopModule::Backups || (content_module.get() == DesktopModule::Programs && !detailed_key.get()) {
                                         String::new()
                                     } else {
                                         content_query.get().to_lowercase()
@@ -3554,7 +3555,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     content_trace_ui_key.detail_revision.get(),
                                     content_trace_ui_key.monitor_revision.get(),
                                     content_trace_ui_key.armed_delete.get(),
-                                    content_armed_key.get(),
+                                    if content_module.get() == DesktopModule::Backups { None } else { content_armed_key.get() },
                                 ),
                             )
                         },
@@ -3698,19 +3699,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &language
 ),
 
-                                DesktopModule::Backups => module_shell(
-                                    tr(&language, "nav.backups"),
-                                    query.clone(),
-                                    &status,
-                                    backup_list(
-                                        data.backup_rows.clone(),
-                                        &search,
-                                        content_exec.clone(),
-                                        content_armed.clone(),
-                                        &language,
-                                    ),
-                                &language
-),
+                                DesktopModule::Backups => backups::page(backups::Page {
+                                    rows: data.backup_rows.clone(),
+                                    query: query.clone(),
+                                    search: program_search.clone(),
+                                    exec: content_exec.clone(),
+                                    armed: content_armed.clone(),
+                                    language: language.clone(),
+                                    status,
+                                    ink: workbench::Ink::from(palette),
+                                    busy,
+                                }),
 
                                 DesktopModule::JunkFiles => module_shell(
                                     tr(&language, "nav.junk-files"),
@@ -5531,182 +5530,6 @@ fn junk_files_list(
                 .text_size(scaled_font(12.))
             }
         })
-        .children_vec(rows)
-}
-
-fn backup_list(
-    backups: Rc<Vec<BackupRow>>,
-    search: &str,
-    exec: Option<Rc<DesktopExec>>,
-    armed_restore: Signal<Option<String>>,
-
-    language: &str,
-) -> View {
-    let filtered = backups
-        .iter()
-        .filter(|backup| {
-            search.is_empty()
-                || backup.backup_id.to_lowercase().contains(search)
-                || backup.operation_id.to_lowercase().contains(search)
-                || backup.source.to_lowercase().contains(search)
-        })
-        .take(200)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = filtered
-        .into_iter()
-        .map(|backup| {
-            row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .gap(12.)
-                .items_center()
-                .child(
-                    column()
-                        .grow()
-                        .flex_basis(0.)
-                        .overflow_hidden()
-                        .gap(2.)
-                        .child(text(backup.source.clone()).text_size(scaled_font(15.)))
-                        .child(
-                            text(wcleaner_core::resources::trf(
-                                language,
-                                "backup.item-line",
-                                &[
-                                    backup.kind,
-                                    &backup.detail,
-                                    &backup.verification,
-                                    &backup.operation_id,
-                                ],
-                            ))
-                            .text_size(scaled_font(12.)),
-                        ),
-                )
-                .child(
-                    text(backup.backup_id.clone())
-                        .w(220.)
-                        .text_size(scaled_font(12.)),
-                )
-                .child({
-                    // Two-click destructive consent. Restore is conflict-safe
-                    // but still reintroduces removed leftover payload, so the
-                    // first click arms the exact row and only the second runs.
-                    if let Some(exec) = exec.clone() {
-                        let backup_id = backup.backup_id.clone();
-                        let armed_now = armed_restore
-                            .with_untracked(|armed| armed.as_deref() == Some(backup_id.as_str()));
-                        let armed_state = armed_restore.clone();
-                        let row_for_click = backup.clone();
-                        let restoring_text = wcleaner_core::resources::trf(
-                            language,
-                            "history.restoring",
-                            &[&backup.backup_id],
-                        );
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(row_for_click.verification != "verified")
-                            .child(
-                                text(if armed_now {
-                                    tr(language, "action.confirm-item-restore")
-                                } else {
-                                    tr(language, "action.restore-item")
-                                })
-                                .text_size(scaled_font(13.)),
-                            )
-                            .on_click(move || {
-                                let row_id = row_for_click.backup_id.clone();
-                                let is_armed = armed_state.with_untracked(|armed| {
-                                    armed.as_deref() == Some(row_id.as_str())
-                                });
-                                if !is_armed {
-                                    armed_state.set(Some(row_id));
-                                    return;
-                                }
-                                armed_state.set(None);
-                                let operation_row = row_for_click.clone();
-                                spawn_autoruns_operation(
-                                    &exec,
-                                    restoring_text.clone(),
-                                    move || execute_backup_restore(operation_row),
-                                );
-                            })
-                    } else {
-                        button().px(10.).py(5.).disabled(true).child(
-                            text(tr(language, "action.restore-item")).text_size(scaled_font(13.)),
-                        )
-                    }
-                })
-                .child({
-                    // Operation restore uses the same journal and conflict
-                    // policy as the CLI remainder rollback. Its arming key is
-                    // the exact operation ID rather than a row backup ID.
-                    if let Some(exec) = exec.clone() {
-                        let operation_key = format!("operation:{}", backup.operation_id);
-                        let armed_now = armed_restore.with_untracked(|armed| {
-                            armed.as_deref() == Some(operation_key.as_str())
-                        });
-                        let armed_state = armed_restore.clone();
-                        let row_for_click = backup.clone();
-                        let restoring_text = wcleaner_core::resources::trf(
-                            language,
-                            "backup.restoring-operation",
-                            &[&backup.operation_id],
-                        );
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(
-                                row_for_click.verification != "verified"
-                                    || row_for_click.operation_id == "unknown",
-                            )
-                            .child(
-                                text(if armed_now {
-                                    tr(language, "action.confirm-operation-restore")
-                                } else {
-                                    tr(language, "action.restore-operation")
-                                })
-                                .text_size(scaled_font(13.)),
-                            )
-                            .on_click(move || {
-                                let row_id = operation_key.clone();
-                                let is_armed = armed_state.with_untracked(|armed| {
-                                    armed.as_deref() == Some(row_id.as_str())
-                                });
-                                if !is_armed {
-                                    armed_state.set(Some(row_id));
-                                    return;
-                                }
-                                armed_state.set(None);
-                                let operation_row = row_for_click.clone();
-                                spawn_autoruns_operation(
-                                    &exec,
-                                    restoring_text.clone(),
-                                    move || execute_backup_operation_rollback(operation_row),
-                                );
-                            })
-                    } else {
-                        button().px(10.).py(5.).disabled(true).child(
-                            text(tr(language, "action.restore-operation"))
-                                .text_size(scaled_font(13.)),
-                        )
-                    }
-                })
-        })
-        .collect::<Vec<_>>();
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(wcleaner_core::resources::trf(
-            language,
-            "backups.counts-note",
-            &[&rows.len().to_string()],
-        )))
-        .child(text(tr(language, "backups.rollback-note")).text_size(scaled_font(12.)))
         .children_vec(rows)
 }
 
