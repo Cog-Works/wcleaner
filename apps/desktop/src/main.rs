@@ -3148,38 +3148,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let desktop_data = cx.ui.signal(DesktopData::empty());
 
-            let update_notice = wcleaner_core::update::update_recovery_notice(
-                &wcleaner_core::update::update_journal_path_for(&std::path::PathBuf::from(
-                    std::env::var_os("LOCALAPPDATA")
-                        .map(|v| v.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                )),
-            );
-            let startup_text = match &update_notice {
-                Some(wcleaner_core::update::UpdateRecoveryNotice::InterruptedUpgrade { version }) => {
-                    format!(
-                        "An interrupted upgrade to {version} was detected. Run `wcleaner-cli update recover --restore --confirm` to restore the previous installation."
-                    )
-                }
-                Some(wcleaner_core::update::UpdateRecoveryNotice::RestartPending { boot_scheduled, .. }) => {
-                    let key = if *boot_scheduled {
-                        "status.update-rollback-boot"
-                    } else {
-                        "status.update-rollback-manual"
-                    };
-                    wcleaner_core::resources::tr(
-                        &wcleaner_core::settings::load_settings().language,
-                        key,
-                    )
-                }
-                None => wcleaner_core::resources::tr(
-                    &wcleaner_core::settings::load_settings().language,
-                    "status.inventory-loading",
-                ),
+            let update_advisory = if std::env::args().any(|arg| arg == "--fixture-tree") {
+                None
+            } else {
+                wcleaner_windows::read_update_recovery_notice()
+                    .map(|notice| tr(&language, notice.message_key()))
             };
-            let inventory_status = cx
-                .ui
-                .signal(startup_text);
+            let inventory_status = cx.ui.signal(tr(&language, "status.inventory-loading"));
             let settings_status = cx.ui.signal(String::new());
 
             let scan_running = cx.ui.signal(false);
@@ -3556,7 +3531,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &language,
                                 );
                             }
-                            match selected {
+                            let page = match selected {
                                 DesktopModule::Programs => module_shell(
                                     tr(&language, "nav.programs"),
                                     query.clone(),
@@ -3744,7 +3719,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ),
                                 &language
 ),
-                            }
+                            };
+                            with_update_advisory(page, update_advisory.as_deref())
                         },
                     )
                     .grow()
@@ -5094,6 +5070,23 @@ fn module_help_ids(module: &DesktopModule) -> &'static [&'static str] {
         DesktopModule::TraceLogs => &["traced-programs"],
         DesktopModule::Settings => &["support"],
     }
+}
+
+fn with_update_advisory(page: View, advisory: Option<&str>) -> View {
+    let Some(advisory) = advisory else {
+        return page;
+    };
+    column()
+        .w_full()
+        .h_full()
+        .child(
+            row()
+                .w_full()
+                .px(16.)
+                .py(8.)
+                .child(text(advisory.to_owned()).text_size(scaled_font(13.))),
+        )
+        .child(column().grow().flex_basis(0.).overflow_hidden().child(page))
 }
 
 fn module_shell(

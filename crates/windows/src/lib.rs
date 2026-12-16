@@ -8597,6 +8597,26 @@ pub fn read_machine_wcleaner_marker(value_name: &str) -> Result<Option<String>, 
     }
 }
 
+/// Best-effort advisory write for an already recorded update event. The
+/// generation check reduces races with a newer apply; it is not a transaction.
+/// Never use a status value as recovery authority.
+pub fn write_update_recovery_notice(
+    generation: &str,
+    notice: Option<wcleaner_core::update::UpdateRecoveryNotice>,
+) -> Result<(), String> {
+    wcleaner_core::update::publish_update_recovery_notice(
+        generation,
+        notice,
+        read_machine_wcleaner_marker,
+        write_machine_wcleaner_marker,
+    )
+}
+
+/// Read only the public, bounded hint and provenance fingerprint from HKLM.
+pub fn read_update_recovery_notice() -> Option<wcleaner_core::update::UpdateRecoveryNotice> {
+    wcleaner_core::update::read_update_recovery_notice(read_machine_wcleaner_marker)
+}
+
 pub fn read_registry_string_value(
     view: &RegistryView,
     key_path: &str,

@@ -3,6 +3,7 @@ mod catalog_evidence;
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+use wcleaner_core::update::{UPDATE_JOURNAL_FINGERPRINT_MARKER, UpdateRecoveryNotice};
 use wcleaner_engine::traced::{
     plan_traced_uninstall, reconcile_traced_targets, sort_traced_targets_deepest_first,
 };
@@ -5614,12 +5615,24 @@ fn update_journal_key_fingerprint(key: &[u8]) -> String {
 fn validated_update_journal_key() -> Result<Vec<u8>, String> {
     let key = load_journal_key()?;
     let expected = update_journal_key_fingerprint(&key);
-    let actual = wcleaner_windows::read_machine_wcleaner_marker("UpdateJournalKeyFingerprint")?;
+    let actual = wcleaner_windows::read_machine_wcleaner_marker(UPDATE_JOURNAL_FINGERPRINT_MARKER)?;
     if actual.as_deref() == Some(expected.as_str()) {
         Ok(key)
     } else {
         Err("update journal key has no matching machine provenance marker; refusing preplanted or stale state".into())
     }
+}
+
+/// Report advisory write failures without changing the update outcome or
+/// representing the notice as a substitute for the protected journal.
+fn with_desktop_notice_warning(
+    mut outcome: serde_json::Value,
+    notice: Result<(), String>,
+) -> serde_json::Value {
+    if let Err(error) = notice {
+        outcome["desktop_notice_warning"] = serde_json::json!(error);
+    }
+    outcome
 }
 
 fn apply_staged_update(
@@ -6060,15 +6073,17 @@ fn apply_staged_update(
     // Without this marker, recovery/completion must reject first-use file
     // state as potentially preplanted even if the attacker knows the key they
     // planted there themselves.
-    wcleaner_windows::write_machine_wcleaner_marker(
-        "UpdateJournalKeyFingerprint",
-        &update_journal_key_fingerprint(&apply_key),
-    )
-    .map_err(|error| {
+    let generation = update_journal_key_fingerprint(&apply_key);
+    wcleaner_windows::write_machine_wcleaner_marker(UPDATE_JOURNAL_FINGERPRINT_MARKER, &generation)
+        .map_err(|error| {
         operational_trace_error(format!(
             "update journal machine provenance marker write failed: {error}"
         ))
     })?;
+    let notice = wcleaner_windows::write_update_recovery_notice(
+        &generation,
+        Some(UpdateRecoveryNotice::ApplyStarted),
+    );
     // Launch detached so the installer can replace this running binary; the
     // process must not be a child that dies with us.
     let lower = staged_package.to_ascii_lowercase();
@@ -6105,13 +6120,13 @@ fn apply_staged_update(
     command.spawn().map_err(|error| {
         operational_trace_error(format!("update installer launch failed: {error}"))
     })?;
-    Ok(serde_json::json!({
+    Ok(with_desktop_notice_warning(serde_json::json!({
         "outcome": "apply_launched",
         "version": expected_version,
         "silent": silent,
         "journal": journal_path.display().to_string(),
         "note": "installer launched detached; restart may be required; run `update recover` after restart to confirm completion",
-    }))
+    }), notice))
 }
 
 fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
@@ -6308,11 +6323,18 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     journal_path.display()
                 ))
             })?;
-            return Ok(serde_json::json!({
-                "outcome": "upgrade_completed",
-                "version": target_version,
-                "note": "installer-recorded completion marker present; journal cleared",
-            }));
+            let notice = wcleaner_windows::write_update_recovery_notice(
+                &update_journal_key_fingerprint(&journal_key),
+                None,
+            );
+            return Ok(with_desktop_notice_warning(
+                serde_json::json!({
+                    "outcome": "upgrade_completed",
+                    "version": target_version,
+                    "note": "installer-recorded completion marker present; journal cleared",
+                }),
+                notice,
+            ));
         }
         // Fall through: version match without a completion marker is an
         // interrupted upgrade and must be restorable.
@@ -7321,7 +7343,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 })?;
             }
         }
-        if deferred.is_empty() {
+        let recovery_notice = if deferred.is_empty() {
             // Deterministic staging cleanup: once nothing remains deferred,
             // the staged boot copies have either been consumed by the boot or
             // are no longer needed; both cases are terminal.
@@ -7334,6 +7356,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     journal_path.display()
                 ))
             })?;
+            None
         } else {
             let mut updated = journal.clone();
             updated["state"] = serde_json::json!("restore_deferred");
@@ -7353,11 +7376,19 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     ))
                 },
             )?;
-        }
+            Some(UpdateRecoveryNotice::after_deferred_restore(
+                !boot_scheduled.is_empty(),
+                !boot_deletions_scheduled.is_empty(),
+            ))
+        };
+        let notice = wcleaner_windows::write_update_recovery_notice(
+            &update_journal_key_fingerprint(&journal_key),
+            recovery_notice,
+        );
         // ACL fidelity degradation must be visible: an uncaptured-descriptor
         // count above zero means the restore is byte-and-attribute exact but
         // not ACL exact, and reporting plain restored would overstate it.
-        return Ok(serde_json::json!({
+        return Ok(with_desktop_notice_warning(serde_json::json!({
             "outcome": typed_outcome,
             "acl_uncaptured": acl_uncaptured,
             "acl_malformed": acl_malformed,
@@ -7372,7 +7403,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             "reparse_points_restored": reparse_restored,
             "boot_replacement_failures": boot_schedule_failures,
             "note": "locked running files are replaced at next boot via MoveFileEx; journal clears only when no deferred files remain",
-        }));
+        }), notice));
     }
     Ok(serde_json::json!({
         "outcome": "interrupted_upgrade_detected",
@@ -7935,16 +7966,21 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             let program_data = std::env::var_os("PROGRAMDATA")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
+            let notice = wcleaner_windows::write_update_recovery_notice(
+                &update_journal_key_fingerprint(&journal_key),
+                None,
+            );
             let snapshot_cleaned = cleanup_completed_rollback_snapshot(&journal, &program_data);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+            let outcome = with_desktop_notice_warning(
+                serde_json::json!({
                     "outcome": "upgrade_completed",
                     "version": target_version,
                     "rollback_snapshot_cleaned": snapshot_cleaned,
                     "note": "installer-invoked completion; journal cleared",
-                }))?
+                }),
+                notice,
             );
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         UpdateCommand::Schedule {
             action,

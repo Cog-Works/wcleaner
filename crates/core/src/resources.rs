@@ -211,12 +211,16 @@ const EN: &[(&str, &str)] = &[
         "Could not queue Windows tool launch: {}",
     ),
     (
+        "status.update-recovery-recorded",
+        "An update was started; its completion was not recorded here.",
+    ),
+    (
         "status.update-rollback-boot",
-        "Update rollback is partially complete; the locked running image is scheduled for replacement at next boot.",
+        "The last recorded update recovery status was waiting for a restart.",
     ),
     (
         "status.update-rollback-manual",
-        "Update rollback is partially complete; run `wcleaner-cli update recover --restore --confirm` after closing other instances.",
+        "The last recorded update recovery status was incomplete.",
     ),
     (
         "status.catalog-no-keys",
@@ -660,12 +664,16 @@ const DE: &[(&str, &str)] = &[
         "Windows-Werkzeugstart konnte nicht eingereiht werden: {}",
     ),
     (
+        "status.update-recovery-recorded",
+        "Ein Update wurde gestartet; sein Abschluss wurde hier nicht erfasst.",
+    ),
+    (
         "status.update-rollback-boot",
-        "Die Update-Rücksetzung ist teilweise abgeschlossen; das gesperrte laufende Abbild wird beim nächsten Start ersetzt.",
+        "Die Update-Wiederherstellung wartete laut letztem Eintrag auf einen Neustart.",
     ),
     (
         "status.update-rollback-manual",
-        "Die Update-Rücksetzung ist teilweise abgeschlossen; führen Sie `wcleaner-cli update recover --restore --confirm` aus, nachdem andere Instanzen geschlossen wurden.",
+        "Die Update-Wiederherstellung war laut letztem Eintrag nicht abgeschlossen.",
     ),
     (
         "status.catalog-no-keys",

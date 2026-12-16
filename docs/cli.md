@@ -731,6 +731,16 @@ can be considered complete:
   are internally consistent. Rollback cleanup accepts only the exact real
   generated snapshot directory and refuses reparse-shaped roots instead of
   following them.
+- Desktop startup can display a last-recorded hint from a separate HKLM
+  notice containing only the journal key's public fingerprint and a fixed
+  status. It never reads the protected journal or key, follows no paths
+  from the hint, and offers no restore command. Unreadable, malformed,
+  obsolete-generation or absent notices are not shown. Notice maintenance
+  follows authenticated journal writes or successful journal removal and is
+  best effort: a crash or failed write can leave the hint missing or
+  historical. A write failure appears as an optional
+  desktop_notice_warning field in otherwise successful CLI JSON and does
+  not change recover/complete authority or the outcome.
 - Update recovery serializes machine-wide through a global kernel mutex, so
   concurrent recovery attempts across sessions cannot interleave snapshot
   copies/journal deletion; crash death releases the mutex without stale pid
