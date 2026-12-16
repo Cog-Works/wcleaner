@@ -3,6 +3,7 @@
 mod fixture_tree;
 mod help_content;
 mod leftovers;
+mod list_export;
 mod picker;
 mod programs;
 
@@ -739,6 +740,8 @@ fn start_desktop_inventory_load_with_operation_status(
 /// clone into button handlers.
 #[derive(Clone)]
 struct DesktopExec {
+    dialogs: zgx_desktop::FileDialogs,
+    export_visible_columns: Signal<bool>,
     review: leftovers::ReviewUi,
     pool: BackgroundPool,
     tasks: TaskSpawner,
@@ -3198,6 +3201,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let review_revision = cx.ui.signal(0_u64);
             let exec_context = pool_result.as_ref().ok().map(|pool| {
                 Rc::new(DesktopExec {
+                    dialogs: cx.dialogs.clone(),
+                    export_visible_columns: cx.ui.signal(false),
                     review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.)),
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
@@ -4043,12 +4048,13 @@ fn trace_logs_list(
                     .to_lowercase()
                     .contains(search)
         })
-        .take(200)
         .cloned()
         .collect::<Vec<_>>();
 
     let rows = filtered
-        .into_iter()
+        .iter()
+        .take(200)
+        .cloned()
         .map(|entry| {
             let log_id = entry.log_id.clone();
             let mut action_row = row().gap(6.).flex_wrap().items_center();
@@ -4274,6 +4280,13 @@ fn trace_logs_list(
         None => column().w_full().children_vec(rows),
     };
 
+    let matching_count = filtered.len();
+    let exports = if let Some(exec) = exec.clone().filter(|_| load_error.is_none()) {
+        list_export::controls(exec, list_export::Snapshot::Traces(filtered), language)
+    } else {
+        row()
+    };
+
     column()
         .w_full()
         .h_full()
@@ -4303,8 +4316,9 @@ fn trace_logs_list(
         .child(text(wcleaner_core::resources::trf(
             language,
             "traces.counts-note",
-            &[&row_count.to_string()],
+            &[&row_count.to_string(), &matching_count.to_string()],
         )))
+        .child(exports)
         .child(rows_view)
 }
 

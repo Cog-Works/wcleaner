@@ -1,4 +1,5 @@
 mod catalog_evidence;
+mod inventory_aliases;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -11,7 +12,8 @@ use wcleaner_engine::traced::{
 #[command(
     name = "wcleaner-cli",
     version,
-    about = "WCleaner command line interface"
+    about = "WCleaner command line interface",
+    after_help = "Inventory: /m <pattern> [/i] [/u] [/p]  (see inventory list --help)\nExport: /export <path> /all|/traced /txt|/html|/xls"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -2425,6 +2427,7 @@ enum TraceCommand {
         query: Option<String>,
         #[arg(long, value_parser = ["txt", "html", "xls"])]
         export: Option<String>,
+        /// New file for the exported list. Existing files are never replaced.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -2945,8 +2948,13 @@ enum InventoryCommand {
     Export {
         #[arg(long)]
         include_hidden: bool,
+        /// Add registry view, quiet command line and account SID to tabular
+        /// formats. JSON already contains the complete entry.
+        #[arg(long)]
+        include_private_details: bool,
         #[arg(long, value_enum, default_value_t = InventoryOutputFormat::Json)]
         format: InventoryOutputFormat,
+        /// New file for the exported list. Existing files are never replaced.
         #[arg(long)]
         output: PathBuf,
         #[arg(long = "match")]
@@ -2975,6 +2983,29 @@ enum InventoryOutputFormat {
     Html,
     Xls,
     Csv,
+}
+
+fn render_inventory(
+    entries: &[wcleaner_core::InstallEntry],
+    format: &InventoryOutputFormat,
+    include_private_details: bool,
+) -> anyhow::Result<String> {
+    use wcleaner_exporters::InventoryExportFormat as Table;
+    let table = match format {
+        InventoryOutputFormat::Json => return Ok(serde_json::to_string_pretty(entries)?),
+        InventoryOutputFormat::Txt => Table::Txt,
+        InventoryOutputFormat::Html => Table::Html,
+        InventoryOutputFormat::Xls => Table::Xls,
+        InventoryOutputFormat::Csv => Table::Csv,
+    };
+    if include_private_details {
+        Ok(wcleaner_exporters::export_inventory_details(entries, table))
+    } else {
+        Ok(wcleaner_exporters::export_inventory(
+            &wcleaner_exporters::inventory_rows(entries),
+            table,
+        ))
+    }
 }
 
 fn cleanup_targets_for_path(
@@ -10823,26 +10854,8 @@ fn compatibility_args() -> Vec<std::ffi::OsString> {
     }) {
         args[1] = "--help".into();
     }
-    translate_subcommand_slash_help_args(&mut args);
-    let inventory_list = args.get(1).is_some_and(|arg| arg == "inventory")
-        && args.get(2).is_some_and(|arg| arg == "list");
-    if inventory_list {
-        for arg in args.iter_mut().skip(3) {
-            let replacement = if arg.to_string_lossy().eq_ignore_ascii_case("/m") {
-                Some("--match-name")
-            } else if arg.to_string_lossy().eq_ignore_ascii_case("/i") {
-                Some("--install-location")
-            } else if arg.to_string_lossy().eq_ignore_ascii_case("/u") {
-                Some("--uninstall-command")
-            } else if arg.to_string_lossy().eq_ignore_ascii_case("/p") {
-                Some("--interactive-page")
-            } else {
-                None
-            };
-            if let Some(replacement) = replacement {
-                *arg = replacement.into();
-            }
-        }
+    if !inventory_aliases::translate(&mut args) {
+        translate_subcommand_slash_help_args(&mut args);
     }
     args
 }
@@ -12655,26 +12668,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 }
                 Some(other) => {
                     let owned: Vec<_> = selected.iter().map(|entry| (*entry).clone()).collect();
-                    let rows = wcleaner_exporters::inventory_rows(&owned);
-                    let contents = match other {
-                        InventoryOutputFormat::Txt => wcleaner_exporters::export_inventory(
-                            &rows,
-                            wcleaner_exporters::InventoryExportFormat::Txt,
-                        ),
-                        InventoryOutputFormat::Html => wcleaner_exporters::export_inventory(
-                            &rows,
-                            wcleaner_exporters::InventoryExportFormat::Html,
-                        ),
-                        InventoryOutputFormat::Xls => wcleaner_exporters::export_inventory(
-                            &rows,
-                            wcleaner_exporters::InventoryExportFormat::Xls,
-                        ),
-                        InventoryOutputFormat::Csv => wcleaner_exporters::export_inventory(
-                            &rows,
-                            wcleaner_exporters::InventoryExportFormat::Csv,
-                        ),
-                        InventoryOutputFormat::Json => unreachable!(),
-                    };
+                    let contents = render_inventory(&owned, &other, false)?;
                     println!("{contents}");
                 }
                 None => {
@@ -12693,7 +12687,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                             if uninstall_command {
                                 fields.push(entry.uninstall_command.as_deref().unwrap_or(""));
                             }
-                            fields.join("\t")
+                            fields
+                                .into_iter()
+                                .map(wcleaner_exporters::sanitize_text_cell)
+                                .collect::<Vec<_>>()
+                                .join("\t")
                         })
                         .collect::<Vec<_>>();
                     if interactive_page {
@@ -12705,7 +12703,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                             if (page_index + 1) * page_size < lines.len() {
                                 println!("-- Press Enter for next page --");
                                 let mut input = String::new();
-                                let _ = std::io::stdin().read_line(&mut input);
+                                std::io::stdin().read_line(&mut input)?;
                             }
                         }
                     } else {
@@ -12720,6 +12718,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command:
                 InventoryCommand::Export {
                     include_hidden,
+                    include_private_details,
                     format,
                     output,
                     match_patterns,
@@ -12735,28 +12734,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 .skip(offset)
                 .take(limit.unwrap_or(usize::MAX))
                 .collect::<Vec<_>>();
-            let rows = wcleaner_exporters::inventory_rows(&entries);
-            let contents = match format {
-                InventoryOutputFormat::Json => serde_json::to_string_pretty(&entries)?,
-                InventoryOutputFormat::Txt => wcleaner_exporters::export_inventory(
-                    &rows,
-                    wcleaner_exporters::InventoryExportFormat::Txt,
-                ),
-                InventoryOutputFormat::Html => wcleaner_exporters::export_inventory(
-                    &rows,
-                    wcleaner_exporters::InventoryExportFormat::Html,
-                ),
-                InventoryOutputFormat::Xls => wcleaner_exporters::export_inventory(
-                    &rows,
-                    wcleaner_exporters::InventoryExportFormat::Xls,
-                ),
-                InventoryOutputFormat::Csv => wcleaner_exporters::export_inventory(
-                    &rows,
-                    wcleaner_exporters::InventoryExportFormat::Csv,
-                ),
-            };
-            std::fs::write(&output, contents)
-                .with_context(|| format!("failed to write {}", output.display()))?;
+            let contents = render_inventory(&entries, &format, include_private_details)?;
+            wcleaner_exporters::write_new_report(&output, &contents).with_context(|| {
+                format!("failed to create new inventory report {}", output.display())
+            })?;
             print_operation_output(&serde_json::json!({
                 "status": "exported",
                 "format": match format {
@@ -15494,48 +15475,21 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             };
             match (export.as_deref(), output) {
                 (Some(format), Some(output)) => {
-                    let headers = [
-                        "Log ID",
-                        "Display Name",
-                        "Product ID",
-                        "Version",
-                        "Created Epoch Seconds",
-                        "Record Count",
-                        "Automatic Records",
-                        "Review Records",
-                        "Blocked Records",
-                    ];
-                    let rows = logs
-                        .iter()
-                        .map(|log| {
-                            vec![
-                                log.log_id.clone(),
-                                log.display_name.clone(),
-                                log.product_id.clone().unwrap_or_default(),
-                                log.version.clone().unwrap_or_default(),
-                                log.created_epoch_seconds.to_string(),
-                                log.record_count.to_string(),
-                                log.automatic_records.to_string(),
-                                log.review_records.to_string(),
-                                log.blocked_records.to_string(),
-                            ]
-                        })
-                        .collect::<Vec<_>>();
                     let export_format = match format {
                         "txt" => wcleaner_exporters::InventoryExportFormat::Txt,
                         "html" => wcleaner_exporters::InventoryExportFormat::Html,
                         _ => wcleaner_exporters::InventoryExportFormat::Xls,
                     };
-                    std::fs::write(
-                        &output,
-                        wcleaner_exporters::export_table(&headers, &rows, export_format),
+                    let contents = wcleaner_exporters::export_trace_list(&logs, export_format);
+                    wcleaner_exporters::write_new_report(&output, &contents).with_context(
+                        || format!("failed to create new trace report {}", output.display()),
                     )?;
                     let format_label = format;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "exported": output.display().to_string(),
-                            "row_count": rows.len(),
+                            "row_count": logs.len(),
                             "format": format_label,
                         }))?
                     );

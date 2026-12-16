@@ -59,6 +59,13 @@ const EN: &[(&str, &str)] = &[
     ("programs.catalog", "Catalog"),
     ("programs.leftovers", "Leftovers"),
     ("programs.export-html", "Export HTML"),
+    ("export.standard", "Export: standard fields"),
+    ("export.visible", "Export: visible columns ✓"),
+    ("export.programs", "Export programs"),
+    ("export.traces", "Export matching traces"),
+    ("export.failed", "Export failed: {}"),
+    ("export.extension", "Choose a new .{} file"),
+    ("export.saved", "Exported {} rows to {}"),
     ("programs.select-visible", "Select visible"),
     ("programs.clear-selection", "Clear selection"),
     ("programs.assign-selected", "Assign selected"),
@@ -267,7 +274,7 @@ const EN: &[(&str, &str)] = &[
     ("action.confirm-restore", "Confirm restore"),
     (
         "traces.counts-note",
-        "{} trace logs shown; local library; results are capped at 200",
+        "Showing {} of {} matching trace logs. List exports include every match.",
     ),
     (
         "traces.load-error",
@@ -490,6 +497,13 @@ const DE: &[(&str, &str)] = &[
     ("programs.catalog", "Katalog"),
     ("programs.leftovers", "Reste"),
     ("programs.export-html", "HTML exportieren"),
+    ("export.standard", "Export: Standardfelder"),
+    ("export.visible", "Export: sichtbare Spalten ✓"),
+    ("export.programs", "Programme exportieren"),
+    ("export.traces", "Passende Protokolle exportieren"),
+    ("export.failed", "Export fehlgeschlagen: {}"),
+    ("export.extension", "Neue .{}-Datei auswählen"),
+    ("export.saved", "{} Zeilen exportiert nach {}"),
     ("programs.select-visible", "Sichtbare auswählen"),
     ("programs.clear-selection", "Auswahl aufheben"),
     ("programs.assign-selected", "Ausgewählte zuweisen"),
@@ -728,7 +742,7 @@ const DE: &[(&str, &str)] = &[
     ("action.confirm-restore", "Wiederherstellung bestätigen"),
     (
         "traces.counts-note",
-        "{} Ablaufverfolgungsprotokolle angezeigt; lokale Bibliothek; Ergebnisse sind auf 200 begrenzt",
+        "{} von {} passenden Protokollen angezeigt. Der Listenexport enthält alle Treffer.",
     ),
     (
         "traces.load-error",
@@ -932,6 +946,15 @@ mod tests {
     fn overlay_applies_when_present() {
         assert_eq!(tr("de", "nav.programs"), "Programme");
         assert_eq!(tr("de-AT", "nav.settings"), "Einstellungen");
+    }
+
+    #[test]
+    fn trace_preview_distinguishes_displayed_and_exported_counts() {
+        for language in ["en", "de"] {
+            let note = trf(language, "traces.counts-note", &["200", "237"]);
+            assert!(note.contains("200") && note.contains("237"));
+            assert!(!note.contains("{}"));
+        }
     }
 
     #[test]

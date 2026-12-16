@@ -4,6 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use wcleaner_core::resources::tr;
+use wcleaner_exporters::list::{column_value, format_size};
 
 use wcleaner_core::{
     InstallEntry,
@@ -130,38 +131,6 @@ fn column_width(column: InventoryColumn) -> f32 {
         InventoryColumn::Website => 140.,
         InventoryColumn::AccountScope => 82.,
         InventoryColumn::ProductId => 105.,
-    }
-}
-
-fn format_size(size_bytes: Option<u64>) -> String {
-    let Some(bytes) = size_bytes else {
-        return String::new();
-    };
-    if bytes >= 1024 * 1024 * 1024 {
-        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-    } else if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.0} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn column_value(column: InventoryColumn, row: &InventoryRow) -> String {
-    match column {
-        InventoryColumn::Name => row.entry.display_name.clone(),
-        InventoryColumn::Size => format_size(row.entry.size_bytes),
-        InventoryColumn::Version => row.entry.version.clone().unwrap_or_default(),
-        InventoryColumn::Type => format!("{:?}", row.entry.kind),
-        InventoryColumn::InstallationDate => row.install_date.clone().unwrap_or_default(),
-        InventoryColumn::Company => row.entry.publisher.clone().unwrap_or_default(),
-        InventoryColumn::Comment => row.comment.clone(),
-        InventoryColumn::UninstallString => row.entry.uninstall_command.clone().unwrap_or_default(),
-        InventoryColumn::RegistryKey => row.entry.registry_key.clone().unwrap_or_default(),
-        InventoryColumn::Website => row.website.clone().unwrap_or_default(),
-        InventoryColumn::AccountScope => format!("{:?}", row.entry.account_scope),
-        InventoryColumn::ProductId => row.entry.product_id.clone().unwrap_or_default(),
     }
 }
 
@@ -539,16 +508,6 @@ pub(super) fn inventory_list_filtered(
             })
             .collect::<Vec<_>>(),
     );
-    let export_entries = Rc::new(
-        projection
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                InventoryListRow::Entry(row) => Some(row.entry.clone()),
-                InventoryListRow::GroupHeader { .. } => None,
-            })
-            .collect::<Vec<_>>(),
-    );
     let detail_row = detail_candidate(&projection);
     let empty_message = inventory_empty_state_message(
         inventory_error.as_deref(),
@@ -632,48 +591,25 @@ pub(super) fn inventory_list_filtered(
         },
     ));
 
-    let export_entries_for_click = export_entries.clone();
-    let export_status_for_click = export_status.clone();
-    mode_row = mode_row.child(
-        button()
-            .px(10.)
-            .py(5.)
-            .child(text(tr(language, "programs.export-html")).text_size(scaled_font(13.)))
-            .on_click(move || {
-                let rows = wcleaner_exporters::inventory_rows(&export_entries_for_click);
-                let contents = wcleaner_exporters::export_inventory(
-                    &rows,
-                    wcleaner_exporters::InventoryExportFormat::Html,
-                );
-                let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-                    export_status_for_click.set("Export failed: LOCALAPPDATA unavailable".into());
-                    return;
-                };
-                let directory = std::path::PathBuf::from(base)
-                    .join("WCleaner")
-                    .join("Exports");
-                let result = std::fs::create_dir_all(&directory).and_then(|_| {
-                    let stamp = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|duration| duration.as_secs())
-                        .unwrap_or(0);
-                    let path = directory.join(format!("inventory-{stamp}.html"));
-                    std::fs::write(&path, contents).map(|_| path)
-                });
-                match result {
-                    Ok(path) => {
-                        export_status_for_click.set(format!(
-                            "Exported {} inventory rows to {}",
-                            rows.len(),
-                            path.display()
-                        ));
-                    }
-                    Err(error) => {
-                        export_status_for_click.set(format!("Inventory export failed: {error}"));
-                    }
-                }
-            }),
-    );
+    if let Some(exec) = exec.clone().filter(|_| inventory_error.is_none()) {
+        let columns = exec
+            .export_visible_columns
+            .get()
+            .then(|| state.visible_columns.clone());
+        let programs = projection
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                InventoryListRow::Entry(row) => Some((**row).clone()),
+                InventoryListRow::GroupHeader { .. } => None,
+            })
+            .collect();
+        mode_row = mode_row.child(super::list_export::controls(
+            exec,
+            super::list_export::Snapshot::Programs(programs, columns),
+            language,
+        ));
+    }
 
     let mut filter_row = row().gap(6.).flex_wrap();
     filter_row = filter_row.child(state_button(
