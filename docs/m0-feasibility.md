@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.28`
+Evidence version: `2026-12-16.29`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -41,13 +41,37 @@ the target should appear in release support notes.
 | Windows 7/8/8.1 x86 OS | All x64 work plus upstream-quality zgx pointer-width patches and the windows-rs `UiaRect` unaligned COM repair. WOW64 evidence passes, but no real 32-bit OS runtime evidence exists. | High-effort experimental candidate, not supported. Upstream integration and real 32-bit OS validation are mandatory before consideration. |
 | Windows Server legacy SKUs | API support depends on the corresponding client generation and installed graphics/display stack; Server Core/headless shapes differ materially. | Unsupported until a resettable per-SKU VM matrix exists. Do not infer Server support from Server 2022 host evidence. |
 
+Upstream audit `2026-12-16.29` changes the integration ordering. Upstream
+zgx HEAD was `c968d019a086c375b345ebcec71b0d2d85b5cc93` when audited.
+Upstream commit `3a53bcc4b` (`A window the raster draws shows on Windows`)
+independently fixes the same `WS_EX_NOREDIRECTIONBITMAP` raster defect by
+keeping a redirection surface for windows that are raster-first. Therefore
+WCleaner should prefer an upstream zgx upgrade or cherry-pick for that
+specific repair rather than carrying the local window-surface patch forever.
+The upstream design is not identical to the local fallback experiment: it
+avoids switching to raster when software-only status is discovered after
+window creation, while the local patch keeps a surface for opaque Auto so
+the GPU-construction failure fallback can actually paint. That behavioral
+tradeoff must be decided explicitly. Upstream HEAD also has substantial
+Direct3D 11 renderer work, but its inspected presentation path still uses
+`CreateSwapChainForComposition`/`IDXGISwapChain3`/DirectComposition rather
+than the Windows 7 direct-HWND bitblt design. Inspected upstream files still
+reference `DCompositionCreateDevice2`, `GetDpiForWindow`, and
+`GetPointerType`; the hard-coded 8-byte D3D12 pipeline-stream alignment is
+still present, so the x86 stream patch remains relevant. The old x86
+`SetWindowLongPtrW` call sites were not found in the inspected upstream
+window-placement file, suggesting an indirect refactor, but that is not a
+compile-pass claim.
+
 Effort consequence: the next legacy investment is not more speculative API
-analysis. It is (1) deciding whether to fork/upstream/vendor the zgx and
-windows-rs repairs, (2) deciding whether a nightly custom-std toolchain is
-acceptable for production legacy builds, and (3) provisioning resettable
-Windows 7/8/8.1 x64/x86 client VMs with real vendor-driver and raster cases.
-Without those decisions and VMs, every legacy row remains experimental and
-unsupported regardless of how much current-host prototype evidence accumulates.
+analysis. It is (1) measuring/choosing an upstream zgx upgrade versus a
+fork/vendor patch series, (2) upstreaming or otherwise resolving the
+windows-rs `UiaRect` repair, (3) deciding whether a nightly custom-std
+toolchain is acceptable for production legacy builds, and (4) provisioning
+resettable Windows 7/8/8.1 x64/x86 client VMs with real vendor-driver and
+raster cases. Without those decisions and VMs, every legacy row remains
+experimental and unsupported regardless of how much current-host prototype
+evidence accumulates.
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
