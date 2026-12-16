@@ -14,7 +14,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $env:PATH = "C:\dotnet;$env:USERPROFILE\.dotnet/tools;$env:USERPROFILE\.cargo\bin;$env:PATH"
-$env:DOTNET_ROOT = 'C:\dotnet'
+if (Test-Path 'C:\dotnet\dotnet.exe') {
+    $env:DOTNET_ROOT = 'C:\dotnet'
+}
 
 function Assert-NativeSuccess {
     param([Parameter(Mandatory=$true)][string]$Description)
@@ -68,11 +70,11 @@ if ($wixVersion -notmatch '^6\.0\.2(\+|$)') {
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
 try {
-    cargo build --release -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker
+    cargo build --release --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker
     Assert-NativeSuccess 'cargo build'
 
     New-Item -ItemType Directory -Force -Path "$PSScriptRoot\bin" | Out-Null
-    Copy-Item target\release\wcleaner-cli.exe, target\release\wcleaner-desktop.exe, target\release\wcleaner-elevated-worker.exe "$PSScriptRoot\bin\" -ErrorAction Stop
+    Copy-Item target\x86_64-pc-windows-msvc\release\wcleaner-cli.exe, target\x86_64-pc-windows-msvc\release\wcleaner-desktop.exe, target\x86_64-pc-windows-msvc\release\wcleaner-elevated-worker.exe "$PSScriptRoot\bin\" -ErrorAction Stop
     foreach ($payload in Get-ChildItem "$PSScriptRoot\bin\*.exe") {
         Assert-X64PortableExecutable -Path $payload.FullName
     }
@@ -80,34 +82,25 @@ try {
     # Sign the binaries before packaging. Production updates verify signer
     # identity, and Authenticode on the payload binaries (not only the MSI
     # wrapper) is required for the signed-update contract. An explicit
-    # thumbprint is preferred for reproducible release builds. Without one,
-    # a single currently valid certificate with a private key may be used for
-    # local test signs; ambiguity is a build failure rather than a guess.
+    # thumbprint is required for reproducible signed release builds. Without
+    # one the build never guesses a certificate; unsigned output requires
+    # explicit -AllowUnsigned consent.
     $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
         Select-Object -Last 1 -ExpandProperty FullName
 
-    if ($signtool) {
+    if ($signtool -and $SignCertThumbprint) {
         $now = Get-Date
-        if ($SignCertThumbprint) {
-            $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
-                Where-Object { $_.Thumbprint -ieq $SignCertThumbprint } |
-                Select-Object -First 1
-            if (-not $cert) {
-                throw "no CurrentUser code-signing certificate matches thumbprint $SignCertThumbprint"
-            }
-            if (-not $cert.HasPrivateKey) {
-                throw "code-signing certificate $($cert.Thumbprint) has no usable private key"
-            }
-            if ($cert.NotBefore -gt $now -or $cert.NotAfter -lt $now) {
-                throw "code-signing certificate $($cert.Thumbprint) is outside its validity period"
-            }
-        } else {
-            $usableCerts = @(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
-                Where-Object { $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -ge $now })
-            if ($usableCerts.Count -gt 1) {
-                throw 'multiple usable code-signing certificates are present; pass -SignCertThumbprint for a reproducible signer'
-            }
-            $cert = $usableCerts | Select-Object -First 1
+        $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+            Where-Object { $_.Thumbprint -ieq $SignCertThumbprint } |
+            Select-Object -First 1
+        if (-not $cert) {
+            throw "no CurrentUser code-signing certificate matches thumbprint $SignCertThumbprint"
+        }
+        if (-not $cert.HasPrivateKey) {
+            throw "code-signing certificate $($cert.Thumbprint) has no usable private key"
+        }
+        if ($cert.NotBefore -gt $now -or $cert.NotAfter -lt $now) {
+            throw "code-signing certificate $($cert.Thumbprint) is outside its validity period"
         }
     } else {
         $cert = $null
@@ -134,7 +127,7 @@ try {
         }
         Write-Output "binaries signed with $($cert.Subject) ($($cert.Thumbprint))"
     } elseif (-not $AllowUnsigned) {
-        throw 'no usable code-signing certificate or signtool; rerun with -AllowUnsigned only for a local unsigned smoke-test package'
+        throw 'no usable pinned code-signing certificate or signtool; pass -SignCertThumbprint or rerun with -AllowUnsigned only for a local unsigned smoke-test package'
     } else {
         Write-Output 'WARNING: -AllowUnsigned selected; package will be unsigned and must not be published'
     }

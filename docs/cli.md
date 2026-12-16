@@ -588,26 +588,26 @@ resource tuning, and mounted/removable media qualification remain open.
 
 ## Installer package build
 
-`installer/build.ps1` builds the x64 MSI from the current workspace release
-artifacts and requires exactly WiX 6.0.2 so the open-source-licensed tool
-version is reproducible and a WiX 7+ commercial-EULA tool is not used
-silently. Install that tool version with `dotnet tool install -g wix --version 6.0.2`
-using the normal NuGet source configuration. Signed output is the default contract: if no usable CurrentUser
-code-signing certificate and `signtool` are available, the script fails unless
-`-AllowUnsigned` is explicitly supplied for a local smoke-test package. Unsigned
-packages must never be published as update artifacts. `-SignCertThumbprint`
-pins the exact certificate instead of selecting the first available test cert,
-and `-TimestampUrl` adds RFC3161 timestamping for production signing. Cargo,
-signing, and WiX exit codes are hard failures; a WiX zero exit without a
-non-empty MSI is also a failure rather than a successful build claim. Payload
-executables are validated as x64 PE images before packaging, and signer
-selection refuses certificates without private keys, certificates outside
-their validity period, or ambiguous multiple usable certificates instead of
-guessing. The MSI version is derived from the numeric three-part workspace
-crate version.
+`installer/build.ps1` builds the x64 MSI from the explicit
+`x86_64-pc-windows-msvc` release target and requires exactly WiX 6.0.2 so
+the open-source-licensed tool version is reproducible and a WiX 7+
+commercial-EULA tool is not used silently. Install that tool version with
+`dotnet tool install -g wix --version 6.0.2` using the normal NuGet source
+configuration. Signed output is the default contract: signing requires an
+explicit `-SignCertThumbprint` naming one usable CurrentUser code-signing
+certificate. The build never guesses a certificate; unsigned output requires
+explicit `-AllowUnsigned` consent and must never be published as an update
+artifact. `-TimestampUrl` adds RFC3161 timestamping for production signing.
+Cargo, signing, and WiX exit codes are hard failures; a WiX zero exit without
+a non-empty MSI is also a failure rather than a successful build claim.
+Payload executables are validated as x64 PE images before packaging, and the
+pinned certificate is rejected when it lacks a private key or is outside its
+validity period. The MSI version is derived from the numeric three-part
+workspace crate version.
 `python scripts/check_installer_authoring.py` validates these authoring and
-failure-propagation invariants in CI; it is static validation, not a WiX build
-or resettable-VM install/upgrade/remove qualification.
+failure-propagation invariants in CI. CI also installs the pinned WiX tool and
+builds an unsigned smoke MSI without installing or publishing it; that is
+compile evidence only, not resettable-VM install/upgrade/remove qualification.
 
 ## Update trust chain
 
