@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.13`
+Evidence version: `2026-12-16.14`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -18,8 +18,8 @@ zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
 | Narrator at 100–200% DPI | Not yet measured | NVDA evidence exists at 96 DPI as a partial substitute, but Narrator itself, controlled 100/125/150/200% OS DPI, and mixed-monitor DPI still require interactive Windows client VMs. |
 | x86 (`i686-pc-windows-msvc`) CLI/worker build and x64-host smoke | Pass (compile/link plus WOW64 runtime smoke) | Rust 1.100.1 on Windows Server 2022 x64: x86 `cargo check` and `cargo build` pass for CLI/worker. `scripts/check_x86_wow64_smoke.ps1` verifies both outputs are I386 PE binaries, launches `wcleaner-cli.exe --help` successfully with exit 0, runs a read-only fixture-backed inventory-list workflow that emits the expected JSON entry, and confirms `wcleaner-elevated-worker.exe` reaches its argument validator with the expected usage error. `cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc` also passes under WOW64: 129 tests passed and one opt-in synthetic-process termination test remained ignored. Together these prove loader/entrypoint execution, core/domain behavior, Windows-adapter behavior, and basic CLI fixture processing under WOW64 on an x64 host; it is still not launch evidence on an actual 32-bit Windows OS. |
 | x86 (`i686-pc-windows-msvc`) desktop build and x64-host runtime prototype | Feasible with two small upstream zgx patches; **not integrated** | Unmodified pinned zgx still fails x86 compilation at exactly two `SetWindowLongPtrW` type errors. In an isolated experiment, applying `docs/zgx-x86-window-long.patch` and `docs/zgx-x86-d3d12-stream-alignment.patch` to a pinned zgx checkout made the x86 desktop build pass and fixed the default D3D12 pipeline-state-stream failure. The resulting I386 binary passed the checked-tree and 10k-row rendering/UIA harnesses under WOW64 without forcing the experimental D3D11 path. Actual 32-bit Windows remains untested, and the committed dependency pin is unchanged. |
-| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop even passed the checked-tree harness when run on the current Server 2022 host. Import analysis then showed that CLI/worker loader compatibility is much easier than desktop compatibility: static CRT plus delay-loading the measured WinRT/COM imports removed those startup imports for CLI/worker in the prototype, while desktop still statically imports Win8/Win10 DPI, WinRT, DirectComposition, and DXGI 1.3 APIs. The ordinary/delay-load import distinction is now reproducible through `scripts/check_win7_imports.py`; the same desktop linker prototype left six measured Win7 function blockers, four on Windows 8, and two on Windows 8.1 before UI adapter work; experimental zgx DPI, DXGI-factory, DirectComposition-factory, and pointer patches now remove every measured Windows 8/8.1 startup-import blocker in the desktop prototype and leave only base `DCompositionCreateDevice` for Win7. That is not runtime evidence: actual legacy launch/API/graphics evidence is absent, zgx's default D3D12-centric path cannot be assumed there, and desktop COM use means delay-loading `combase.dll` is not a functional Windows 7 adapter by itself. A fifth experimental COM-interface patch removes the D3D11 path's hard `IDXGIFactory6`/`IDXGISwapChain3` requirements and passes current-host harnesses, and a sixth chain-1 fallback prototype passes forced current-host harnesses through plain `IDXGISwapChain1`/`Present`; neither has run on a real legacy OS. |
-| Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT prototype gives exact known-import residuals: desktop has only 1 measured function blocker for Win7 after experimental DPI/DXGI/DirectComposition/pointer patches, while both Windows 8 and Windows 8.1 pass the known-import checker; CLI/worker pass the conservative startup-import checker for all three profiles. This is not launch evidence. The follow-on D3D11 COM-interface prototype passes current-host rendering/UIA harnesses without requiring `IDXGISwapChain3`, and its chain-1 fallback passes forced current-host harnesses through plain `IDXGISwapChain1`/`Present`. Neither has run on a legacy OS, so Windows 8/8.1 remain unvalidated cells. Resettable VM lab evidence for launch, runtime API behavior, graphics, signing, and OS SKUs is still absent. |
+| Win7 MSVC tier-3 targets | Compile/link feasible only with a nightly custom-std prototype; runtime still unproven | Pinned Rust 1.100.1 has no prebuilt artifacts and stable Cargo rejects `-Zbuild-std`. A pinned nightly custom-std experiment compiled the full workspace and linked CLI/worker/desktop binaries for `x86_64-win7-windows-msvc`; the desktop passes current-host checked-tree evidence. Import analysis showed that CLI/worker loader compatibility is much easier than desktop compatibility. After the experimental zgx DPI, DXGI, pointer, WinRT, and dynamic-DirectComposition patch series plus static CRT/WinRT delay-load linker flags, the exact Win7-target desktop prototype now passes the conservative known-startup-import checker for Windows 7, Windows 8, and Windows 8.1: zero measured blockers, 27 ordinary DLLs/455 imports, and 3 delay-load DLLs/7 imports. This is loader evidence only, not actual legacy launch/runtime evidence; zgx rendering on Windows 7 remains architecturally unproven, and the committed zgx dependency pin is unchanged. |
+| Legacy Windows 7/8/8.1 and Server matrix | Static import feasibility measured; runtime still not measured | The delay-load/static-CRT Win7-target desktop prototype now passes the conservative known-import checker for all three legacy profiles after the experimental zgx patch series; CLI/worker also pass the conservative startup-import checker. This is not launch evidence. Forced current-host evidence exercises the DPI, factory/interface, chain-1, and missing-DirectComposition branches, but none of it proves actual legacy COM behavior, swap-chain creation, throttling, resize/occlusion behavior, graphics correctness, signing, installer behavior, or OS SKU coverage. Resettable VM lab evidence remains absent. |
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
@@ -434,6 +434,27 @@ was not changed.
   because the experimental D3D11 owner has no non-composition presentation
   fallback. Thus Windows 7 startup-import feasibility improves, but Windows
   7 rendering remains architecturally unproven rather than solved.
+- Rebuilding the exact Win7-target desktop with the dynamic patch, static
+  CRT, WinRT delay-load flags, nightly `-Zbuild-std`, and the experimental
+  D3D11 feature passed in 1m39s. The resulting 80,650,240-byte executable
+  passed `scripts/check_win7_imports.py` for all three profiles with zero
+  known startup-import blockers: `win7` exit 0, `win8` exit 0, and `win8.1`
+  exit 0, each reporting 27 ordinary DLLs/455 imports and 3 delay-load
+  DLLs/7 imports. Requiring `combase.dll`,
+  `api-ms-win-core-winrt-l1-1-0.dll`, and
+  `api-ms-win-core-winrt-error-l1-1-0.dll` delay imports also passed. JSON
+  inspection found no `dcomp.dll` ordinary or delay-load entry; the delay
+  table carried only `RoOriginateErrorW`, `RoGetActivationFactory`,
+  `RoInitialize`, and ordinary COM helpers in `combase.dll`. The exact
+  binary passed the checked-tree harness on the current Server 2022 host
+  both normally and with `ZGX_DCOMP_MISSING=1`: 9/9 transitions, 1120x720,
+  96.96% fixture background, and 0.540% dark ink. The forced-missing 10k-row
+  harness also passed: 106 frames, 42.4 fps, 666.67 ms maximum frame gap,
+  96.31/133.09/148.82 MiB before/after/peak, `size_of_set=10001`, 66.02%
+  content background, and 9.20% navigation background. The frame gap shows
+  the fallback is expensive/irregular even when functionally correct. These
+  are still current-host runs of a Win7-target binary, not execution on a
+  legacy OS image.
 - `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
   validation repeatable: it locates the exact pinned zgx checkout, verifies
   `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
