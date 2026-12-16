@@ -13,7 +13,7 @@
     "docs/zgx-legacy-winrt-notify-gate.patch"
   ],
   "files": {
-    "crates/zgx-desktop/src/dpi_compat.rs": "7b5e4799add4a7549414abc8a1f2c46870dcb215c9f705195298fd29cbd5d3fa",
+    "crates/zgx-desktop/src/dpi_compat.rs": "405cd541bb78baa186ad517dbbd9d2a8529570f73fd37a675c73e28dcf93b548",
     "crates/zgx-desktop/src/lib.rs": "56026bfcda16b3d90ac304295cdcffe34019d47039b393ee99839a02f31878f9",
     "crates/zgx-desktop/src/native_host/dcomp.rs": "6a99d0e1bd3c8003128f2e5aef5491a265956030d5b90d79339bc11785499241",
     "crates/zgx-desktop/src/notify.rs": "91d012215edffd9a7e201c7326a59848cc41825761c397d35e5c56cc02f7b592",

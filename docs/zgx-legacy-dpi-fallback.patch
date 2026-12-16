@@ -11,7 +11,7 @@
  #[cfg(all(target_os = "linux", zgx_winit_patched))]
 --- a/crates/zgx-desktop/src/dpi_compat.rs
 +++ b/crates/zgx-desktop/src/dpi_compat.rs
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,155 @@
 +//! Legacy-compatible DPI helpers for Windows.
 +//!
 +//! `GetDpiForWindow` and `GetSystemMetricsForDpi` are available only from
@@ -21,7 +21,7 @@
 +//! the process from starting at all on those releases, even when the caller
 +//! never needed per-monitor-v2 behavior.
 +
-+use std::sync::OnceLock;
++use std::sync::{LazyLock, OnceLock};
 +
 +use windows::{
 +    core::{s, w, HRESULT},
@@ -39,12 +39,24 @@
 +    },
 +};
 +
++/// `ZGX_LEGACY_DPI`: test legacy fallbacks on hosts that also have the
++/// newer interfaces. `win8.1` hides only the Windows 10 APIs; any other
++/// value hides the Windows 8.1 monitor-DPI API too.
++static LEGACY_LEVEL: LazyLock<u8> = LazyLock::new(|| match zgx::env::var("ZGX_LEGACY_DPI") {
++    Ok(value) if value == "win8.1" => 81,
++    Ok(_) => 80,
++    Err(_) => 0,
++});
++
 +type GetDpiForWindowProc = unsafe extern "system" fn(HWND) -> u32;
 +type GetDpiForMonitorProc =
 +    unsafe extern "system" fn(HMONITOR, MONITOR_DPI_TYPE, *mut u32, *mut u32) -> HRESULT;
 +type GetSystemMetricsForDpiProc = unsafe extern "system" fn(SYSTEM_METRICS_INDEX, u32) -> i32;
 +
 +fn get_dpi_for_window_proc() -> Option<GetDpiForWindowProc> {
++    if *LEGACY_LEVEL != 0 {
++        return None;
++    }
 +    static PROC: OnceLock<Option<GetDpiForWindowProc>> = OnceLock::new();
 +    *PROC.get_or_init(|| {
 +        // SAFETY: user32 is already loaded in a process with windows, and the
@@ -61,6 +73,9 @@
 +}
 +
 +fn get_dpi_for_monitor_proc() -> Option<GetDpiForMonitorProc> {
++    if *LEGACY_LEVEL != 0 && *LEGACY_LEVEL != 81 {
++        return None;
++    }
 +    static PROC: OnceLock<Option<GetDpiForMonitorProc>> = OnceLock::new();
 +    *PROC.get_or_init(|| {
 +        // SAFETY: shcore is a system library; the successful load is never
@@ -77,6 +92,9 @@
 +}
 +
 +fn get_system_metrics_for_dpi_proc() -> Option<GetSystemMetricsForDpiProc> {
++    if *LEGACY_LEVEL != 0 {
++        return None;
++    }
 +    static PROC: OnceLock<Option<GetSystemMetricsForDpiProc>> = OnceLock::new();
 +    *PROC.get_or_init(|| {
 +        // SAFETY: user32 is already loaded in a process with windows, and the

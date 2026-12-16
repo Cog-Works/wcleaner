@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.10`
+Evidence version: `2026-12-16.11`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -309,7 +309,7 @@ was not changed.
   needs a DXGI 1.2/1.3 decision and Windows 7 needs deeper COM/UI/graphics
   adaptation.
 - An experimental upstream zgx DPI-compatibility patch is committed as
-  `docs/zgx-legacy-dpi-fallback.patch` (294 lines including context). It adds
+  `docs/zgx-legacy-dpi-fallback.patch` (312 lines including context). It adds
   a small runtime-resolution helper: `GetDpiForWindow` is used when present,
   then `GetDpiForMonitor`, then the legacy device-context/system fallback;
   `GetSystemMetricsForDpi` likewise falls back to `GetSystemMetrics`. This
@@ -317,6 +317,20 @@ was not changed.
   zgx-desktop imports of those two Windows-10-only functions were removed.
   Example/probe binaries still contain their own direct uses and were not the
   product measurement target.
+- The DPI fallback now has forced-branch current-host evidence through
+  `ZGX_LEGACY_DPI`. The value `win8.1` hides only the Windows-10 interfaces,
+  exercising `GetDpiForMonitor`; any other set value hides that Windows-8.1
+  monitor interface too, exercising the device-context/system fallback. With
+  the full experimental zgx tree, `cargo check -p zgx-desktop` passed in
+  1.24 seconds and the x64 wcleaner desktop rebuilt in 1m16s. Forced
+  `win8.1` passed checked-tree 9/9, 1120x720, 96.96%, 0.540% ink and 10k-row
+  149 frames, 59.6 fps, 33.33 ms maximum gap, 129.69/129.01/144.49 MiB,
+  `size_of_set=10001`. Forced `win7` passed checked-tree 9/9, 1120x720,
+  96.96%, 0.540% ink and 10k-row 151 frames, 60.0 fps, 16.67 ms maximum gap,
+  117.61/120.50/140.98 MiB, `size_of_set=10001`. Both 10k captures retained
+  65.87% content background and 9.20% navigation background. The host DPI
+  was 96 throughout, so this validates branch behavior/render stability but
+  not scaled, per-monitor, mixed-DPI, or real legacy OS behavior.
 - Three more small experimental upstream patches complete the measured
   startup-import prototype:
   - `docs/zgx-legacy-dxgi-factory.patch` (59 lines including context)
@@ -403,9 +417,10 @@ was not changed.
   60.0 fps, 16.67 ms maximum frame gap, 135.30/136.41/152.08 MiB
   before/after/peak, and `size_of_set=10001`. These runs exercised the
   substituted DXGI/DirectComposition factory paths on the current host. The
-  DPI and pointer compatibility fallbacks themselves were not exercised
-  because this host has the newer APIs; they remain unproven legacy-runtime
-  behavior.
+  DPI and pointer compatibility fallbacks themselves were not exercised by
+  those runs because this host has the newer APIs. The DPI fallback later
+  gained the forced-branch evidence above; pointer behavior remains unproven
+  legacy-runtime behavior.
 - A follow-on interface-adaptation experiment then compiled `zgx-gpu` with
   its `d3d11` feature (`cargo check` passed) and built the current x64
   desktop with that feature enabled in 2m08s, plus a 10.02-second incremental
