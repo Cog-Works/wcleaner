@@ -353,10 +353,23 @@ occlusion-paused, the direct-HWND smoke run exited 0 in 6.58 seconds with 151
 frames, 60.0 fps, a 16.67 ms maximum frame gap,
 `size_of_set=10001`, and approximately 86.54/91.76/113.28 MiB
 before/after/peak. This is the first valid release-shaped current-host
-rendering/pacing pass for the direct-HWND prototype. It remains experimental
-current-host evidence only: it does not validate actual Windows 7 behavior,
-and the committed product still neither vendors the patch series nor enables
-zgx's optional `d3d11` feature.
+rendering/pacing pass for the direct-HWND prototype.
+
+The same amended patch series was also rebuilt into the i686 Win7-target
+opt-level-controlled prototype with the temporary windows-rs `UiaRect` repair.
+The 41,132,032-byte `0x14c` binary had SHA-256
+`6776747f61a151f6680ca99c4478743e3afec08b29d20d34efb387d53747caf9`.
+With overlapping Chrome minimized before launch, the WOW64 direct-HWND smoke
+run exited 0 in 6.35 seconds with 150 frames, 60.0 fps, a 16.67 ms maximum
+frame gap, `size_of_set=10001`, and approximately 71.72/76.86/87.96 MiB
+before/after/peak. A separately topmost-pinned capture at 4.9 seconds showed
+the populated 10,000-row fixture shell rather than a transparent window. This
+extends the persistent-buffer correction to the x86 prototype under WOW64.
+
+Both results remain experimental current-host evidence only: they do not
+validate actual Windows 7 behavior or a real 32-bit OS, and the committed
+product still neither vendors the patch series nor enables zgx's optional
+`d3d11` feature.
 
 
 Follow-up evidence `2026-12-13.3`: an opaque light root background was added to the desktop shell and retested with `ZGX_RENDERER` fallback behavior available. The accessibility tree exposed the expected synthetic Operation-history row and search/navigation state, but the client still showed the desktop through the window. This rules out the missing root background as the sole cause on this VM; visible zgx presentation remains blocked pending a supported Windows client/display environment.
