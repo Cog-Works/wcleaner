@@ -3,7 +3,9 @@ mod catalog_evidence;
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
-use wcleaner_engine::traced::{plan_traced_uninstall, reconcile_traced_targets};
+use wcleaner_engine::traced::{
+    plan_traced_uninstall, reconcile_traced_targets, sort_traced_targets_deepest_first,
+};
 
 #[derive(Parser)]
 #[command(
@@ -3150,6 +3152,7 @@ fn traced_operation_item_outcomes(
                 "state": item.state,
                 "target": target,
                 "backup_id": json_first_value(&payload, "backup_id")
+                    .or_else(|| json_first_value(&payload, "registry_backup_id"))
                     .and_then(serde_json::Value::as_str),
                 "error": payload.get("error").cloned().unwrap_or(serde_json::Value::Null),
             })
@@ -11101,20 +11104,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 let traced = plan_traced_uninstall(&log, &traced_mode, &[]);
                 let (mut traced_targets, traced_reviews) =
                     reconcile_traced_targets(&traced.deletion_targets, &traced.automatic_records);
-                // Deepest paths first: quarantining a parent directory before
-                // its children would make the child operations meaningless.
-                traced_targets.sort_by_key(|target| {
-                    let text = match target {
-                        wcleaner_core::CleanupTarget::File { path }
-                        | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
-                        wcleaner_core::CleanupTarget::RegistryKey { path, .. } => path.clone(),
-                        wcleaner_core::CleanupTarget::RegistryValue { key_path, .. } => {
-                            key_path.clone()
-                        }
-                        _ => String::new(),
-                    };
-                    std::cmp::Reverse(text.matches('\\').count())
-                });
+                // Deepest paths first: quarantining a parent directory or
+                // registry key before its children would make the child
+                // operations meaningless.
+                sort_traced_targets_deepest_first(&mut traced_targets);
                 if !traced_reviews.is_empty() {
                     println!(
                         "{}",
@@ -15669,7 +15662,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             // Reconcile later modifications before any mutation: every trace
             // record is untrusted input revalidated against live state.
-            let (deletion_targets, reconciled_reviews) =
+            let (mut deletion_targets, reconciled_reviews) =
                 reconcile_traced_targets(&plan.deletion_targets, &plan.automatic_records);
             if deletion_targets.is_empty() {
                 return Err(blocked_by_state(format!(
@@ -15677,9 +15670,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     reconciled_reviews.len()
                 )));
             }
+            sort_traced_targets_deepest_first(&mut deletion_targets);
             let post_check_targets = deletion_targets.clone();
             let report = execute_privileged_file_targets(
-                wcleaner_core::Module::DesktopUninstall,
+                wcleaner_core::Module::TracedPrograms,
                 deletion_targets,
                 &database,
                 "traced-uninstall",
@@ -15694,6 +15688,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "log_id": log.log_id,
                 "display_name": log.display_name,
                 "mode": mode,
+                "selected_sequences": selected_sequences,
                 "review_records_not_executed": plan.review_records.len(),
                 "reconciled_into_review": reconciled_reviews,
                 "execution": report,

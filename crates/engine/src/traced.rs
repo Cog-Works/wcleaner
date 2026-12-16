@@ -291,6 +291,34 @@ fn untraced_registry_review(path: &str, scan: UntracedRegistryScan) -> serde_jso
     })
 }
 
+fn traced_target_path_text(target: &wcleaner_core::CleanupTarget) -> String {
+    match target {
+        wcleaner_core::CleanupTarget::File { path }
+        | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
+        wcleaner_core::CleanupTarget::RegistryKey { path, .. } => path.clone(),
+        wcleaner_core::CleanupTarget::RegistryValue { key_path, .. } => key_path.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Order traced mutations so children and values are backed up/deleted before
+/// any containing directory or registry key. The sort is stable within equal
+/// depth/rank buckets; registry values rank before keys at the same path depth
+/// because deleting the key would otherwise make the value item meaningless.
+pub fn sort_traced_targets_deepest_first(targets: &mut [wcleaner_core::CleanupTarget]) {
+    targets.sort_by_key(|target| {
+        let depth = traced_target_path_text(target).matches(['\\', '/']).count();
+        let container_rank = match target {
+            wcleaner_core::CleanupTarget::File { .. }
+            | wcleaner_core::CleanupTarget::RegistryValue { .. } => 0,
+            wcleaner_core::CleanupTarget::Directory { .. }
+            | wcleaner_core::CleanupTarget::RegistryKey { .. } => 1,
+            _ => 2,
+        };
+        (std::cmp::Reverse(depth), container_rank)
+    });
+}
+
 /// Revalidate traced deletion candidates against live machine state. Records
 /// are data, never instructions: a file whose capture-time SHA-256 no longer
 /// matches was modified after the install (by the user or an updater) and is

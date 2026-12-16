@@ -2746,16 +2746,7 @@ fn execute_traced_uninstall_log(log_id: String) -> Result<String, String> {
         &plan.deletion_targets,
         &plan.automatic_records,
     );
-    targets.sort_by_key(|target| {
-        let text = match target {
-            wcleaner_core::CleanupTarget::File { path }
-            | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
-            wcleaner_core::CleanupTarget::RegistryKey { path, .. } => path.clone(),
-            wcleaner_core::CleanupTarget::RegistryValue { key_path, .. } => key_path.clone(),
-            _ => String::new(),
-        };
-        std::cmp::Reverse(text.matches('\\').count())
-    });
+    wcleaner_engine::traced::sort_traced_targets_deepest_first(&mut targets);
     let target_count = targets.len();
     let outcome = execute_desktop_targets(
         wcleaner_core::Module::TracedPrograms,

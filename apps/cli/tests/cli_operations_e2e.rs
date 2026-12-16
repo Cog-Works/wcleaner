@@ -911,6 +911,35 @@ fn trace_modes_compare_on_same_fixture_and_preserve_user_edits_and_shared_record
         std::fs::write(&unrelated, b"unrelated user file must survive").unwrap();
     };
 
+    seed_fixture();
+    let missing_selection_args = vec![
+        "trace".into(),
+        "execute-uninstall".into(),
+        "--log-name".into(),
+        "WCleaner Trace Mode Fixture".into(),
+        "--library".into(),
+        library_arg.clone(),
+        "--database".into(),
+        temp.path()
+            .join("trace-mode-custom-missing.db")
+            .display()
+            .to_string(),
+        "--approve".into(),
+        "--mode".into(),
+        "custom".into(),
+    ];
+    let (code, error, stdout) = cli_error_json(&missing_selection_args, &env.vars);
+    assert_eq!(code, 4, "{error}");
+    assert_eq!(error["error"]["class"].as_str(), Some("target_invalid"));
+    assert!(
+        stdout.trim().is_empty(),
+        "missing custom selection emitted partial execution output: {stdout}"
+    );
+    assert!(
+        automatic.exists() && review.exists() && shared.exists() && user_edited.exists(),
+        "missing custom selection mutated fixture files"
+    );
+
     for (mode, select, automatic_survives, review_survives, shared_survives, expected_completed) in [
         ("complete", None, false, true, true, 1u64),
         ("advanced", None, false, false, true, 2u64),
@@ -998,6 +1027,7 @@ fn trace_custom_selection_supports_file_and_registry_choices_and_protects_unsele
     let user_value = "UserAddedAfterCapture";
     write_fixture_registry_string(&registry.root, traced_value, "installer data");
     write_fixture_registry_string(&registry.root, user_value, "user data");
+    let positive_key = format!(r"{}\Positive", registry.root);
     let trace_root = env.local_app_data.join("WCleaner Trace Custom Fixture");
     std::fs::create_dir_all(&trace_root).unwrap();
     let file = trace_root.join("custom-file.txt");
@@ -1015,6 +1045,8 @@ fn trace_custom_selection_supports_file_and_registry_choices_and_protects_unsele
             ),
             trace_registry_value_record(2, &registry.root, traced_value),
             trace_registry_key_record(3, &registry.root),
+            trace_registry_value_record(4, &positive_key, traced_value),
+            trace_registry_key_record(5, &positive_key),
         ],
     );
     let library_root = temp.path().join("trace-library");
@@ -1059,6 +1091,16 @@ fn trace_custom_selection_supports_file_and_registry_choices_and_protects_unsele
     assert!(fixture_registry_value_exists(&registry.root, traced_value));
 
     let valid = cli_json(&execute_args("custom-valid.db", "custom", "1,2"), &env.vars);
+    assert_eq!(
+        valid["selected_sequences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sequence| sequence.as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+        "execution output did not echo the exact reviewed custom selection: {valid}"
+    );
     assert_eq!(valid["execution"]["completed_items"].as_u64(), Some(2));
     assert_eq!(valid["execution"]["failed_items"].as_u64(), Some(0));
     assert!(
@@ -1135,6 +1177,33 @@ fn trace_custom_selection_supports_file_and_registry_choices_and_protects_unsele
         fixture_registry_value_exists(&registry.root, user_value),
         "post-install user registry data was removed"
     );
+
+    write_fixture_registry_string(&positive_key, traced_value, "installer data");
+    let positive = cli_json(
+        &execute_args("custom-positive.db", "custom", "4,5"),
+        &env.vars,
+    );
+    assert_eq!(positive["execution"]["completed_items"].as_u64(), Some(2));
+    assert_eq!(positive["execution"]["failed_items"].as_u64(), Some(0));
+    assert!(
+        positive["reconciled_into_review"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "fully selected registry key contents must not reconcile into review: {positive}"
+    );
+    assert!(
+        !fixture_registry_key_exists(&positive_key),
+        "fully selected registry key did not execute"
+    );
+    assert!(
+        fixture_registry_key_exists(&registry.root),
+        "positive child-key execution removed its unselected parent"
+    );
+    assert!(
+        fixture_registry_value_exists(&registry.root, user_value),
+        "positive child-key execution removed post-install parent data"
+    );
 }
 
 #[test]
@@ -1143,7 +1212,17 @@ fn trace_partial_failure_reports_item_outcomes_and_rollback_restores_completed_f
     let env = isolated_env(&temp);
     let registry = TraceRegistryFixture::new("partial-rollback");
     let registry_value = "TracedRollbackValue";
-    write_fixture_registry_string(&registry.root, registry_value, "registry original bytes");
+    // Depth-first execution must complete this intentionally deep registry
+    // target before the shallower locked file can fail the batch, even though
+    // the locked file has the earlier trace sequence.
+    let registry_key_path = (0..12).fold(registry.root.clone(), |path, index| {
+        format!(r"{path}\level{index:02}")
+    });
+    write_fixture_registry_string(
+        &registry_key_path,
+        registry_value,
+        "registry original bytes",
+    );
     let trace_root = env.local_app_data.join("WCleaner Trace Rollback Fixture");
     std::fs::create_dir_all(&trace_root).unwrap();
     let complete = trace_root.join("complete.txt");
@@ -1165,12 +1244,12 @@ fn trace_partial_failure_reports_item_outcomes_and_rollback_restores_completed_f
                 "WCleaner Trace Rollback Fixture/complete.txt",
                 &complete_hash,
             ),
-            trace_registry_value_record(2, &registry.root, registry_value),
             trace_file_record(
-                3,
+                2,
                 "WCleaner Trace Rollback Fixture/locked.txt",
                 &locked_hash,
             ),
+            trace_registry_value_record(3, &registry_key_path, registry_value),
             review_file_record(
                 4,
                 "WCleaner Trace Rollback Fixture/review.txt",
@@ -1209,7 +1288,7 @@ fn trace_partial_failure_reports_item_outcomes_and_rollback_restores_completed_f
         serde_json::from_str(&stdout).unwrap_or_else(|parse_error| {
             panic!("partial traced-uninstall stdout was not JSON: {parse_error}; stdout={stdout}")
         });
-    assert_eq!(execution["execution"]["completed_items"].as_u64(), Some(1));
+    assert_eq!(execution["execution"]["completed_items"].as_u64(), Some(2));
     assert_eq!(execution["execution"]["failed_items"].as_u64(), Some(1));
     assert_eq!(
         execution["review_records_not_executed"].as_u64(),
@@ -1263,7 +1342,7 @@ fn trace_partial_failure_reports_item_outcomes_and_rollback_restores_completed_f
     );
     assert!(!complete.exists(), "completed traced file survived");
     assert!(
-        !fixture_registry_value_exists(&registry.root, registry_value),
+        !fixture_registry_value_exists(&registry_key_path, registry_value),
         "completed traced registry value survived"
     );
     assert!(locked.exists(), "locked file disappeared despite failure");
@@ -1277,6 +1356,39 @@ fn trace_partial_failure_reports_item_outcomes_and_rollback_restores_completed_f
         .as_str()
         .expect("trace output must expose its operation id")
         .to_string();
+    let rollback_plan_args = vec![
+        "backup".into(),
+        "rollback-plan".into(),
+        "--database".into(),
+        database.display().to_string(),
+        "--vault".into(),
+        env.backup_vault.display().to_string(),
+        "--operation-id".into(),
+        operation_id.clone(),
+    ];
+    let rollback_plan = cli_json(&rollback_plan_args, &env.vars);
+    assert_eq!(rollback_plan["read_only"].as_bool(), Some(true));
+    assert_eq!(
+        rollback_plan["backups"].as_array().unwrap().len(),
+        3,
+        "rollback plan lost one traced file/registry backup: {rollback_plan}"
+    );
+    assert_eq!(
+        rollback_plan["pending_backup_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "completed traced file/registry backups were not pending rollback: {rollback_plan}"
+    );
+    assert_eq!(
+        rollback_plan["already_restored_backup_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "failed locked item was not recognized as already in its exact pre-mutation state: {rollback_plan}"
+    );
     let rollback_args = vec![
         "backup".into(),
         "rollback".into(),
@@ -1309,7 +1421,7 @@ fn trace_partial_failure_reports_item_outcomes_and_rollback_restores_completed_f
         "rollback did not round-trip the completed traced file bytes"
     );
     assert_eq!(
-        read_fixture_registry_string(&registry.root, registry_value),
+        read_fixture_registry_string(&registry_key_path, registry_value),
         "registry original bytes",
         "rollback did not round-trip the completed traced registry value"
     );
