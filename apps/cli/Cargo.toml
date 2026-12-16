@@ -37,5 +37,9 @@ tracing-subscriber.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+wcleaner-windows = { workspace = true, features = [
+    "test-elevated-launch-override",
+    "test-process-enumeration-override",
+] }
 windows-registry = "0.101.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }

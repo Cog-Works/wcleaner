@@ -1690,9 +1690,7 @@ pub fn resume_vendor_uninstall_operation(
         .validate(&plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
     let operation_items = store.all_operation_items(operation_id)?;
-    if state == "pending_restart" || operation_items_contain_reboot_required(&operation_items) {
-        validate_pending_restart_booted(&operation_items)?;
-    }
+    validate_restart_resume_ready_items(&state, &operation_items)?;
     if operation_items
         .iter()
         .any(|item| item.state == "in_progress" || item.state == "failed")
@@ -1908,6 +1906,24 @@ fn validate_pending_restart_booted(
     Ok(())
 }
 
+fn validate_restart_resume_ready_items(
+    state: &str,
+    items: &[wcleaner_storage::OperationItemRecord],
+) -> Result<(), EngineError> {
+    if state == "pending_restart" || operation_items_contain_reboot_required(items) {
+        validate_pending_restart_booted(items)?;
+    }
+    Ok(())
+}
+
+pub fn validate_restart_resume_ready(store: &Store, operation_id: &str) -> Result<(), EngineError> {
+    let state = store
+        .operation_state(operation_id)?
+        .ok_or_else(|| EngineError::MissingOperation(operation_id.into()))?;
+    let items = store.all_operation_items(operation_id)?;
+    validate_restart_resume_ready_items(&state, &items)
+}
+
 pub fn resume_interrupted_operation(
     store: &mut Store,
     operation_id: &str,
@@ -1930,9 +1946,7 @@ pub fn resume_interrupted_operation(
         .validate(&plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
     let operation_items = store.all_operation_items(operation_id)?;
-    if state == "pending_restart" || operation_items_contain_reboot_required(&operation_items) {
-        validate_pending_restart_booted(&operation_items)?;
-    }
+    validate_restart_resume_ready_items(&state, &operation_items)?;
     if is_app_removal_batch(&plan) {
         store.update_operation_state(
             operation_id,

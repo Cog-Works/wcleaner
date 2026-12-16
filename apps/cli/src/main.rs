@@ -4669,14 +4669,16 @@ fn backup_manager_cli_error(error: wcleaner_backup::manager::BackupManagerError)
     }
 }
 
-fn restore_point_execution_error(error: wcleaner_engine::EngineError) -> anyhow::Error {
+fn engine_execution_error(error: wcleaner_engine::EngineError) -> anyhow::Error {
     match error {
         wcleaner_engine::EngineError::RestorePointUnavailable(_) => blocked_by_state(format!(
             "{error}; explicit fallback requires --allow-restore-point-unavailable after reviewing the risk"
         )),
-        wcleaner_engine::EngineError::RestorePointBoundary(_) => {
+        wcleaner_engine::EngineError::RestorePointBoundary(_)
+        | wcleaner_engine::EngineError::InvalidResumeState(_) => {
             blocked_by_state(error.to_string())
         }
+        wcleaner_engine::EngineError::MissingOperation(_) => target_invalid(error.to_string()),
         other => anyhow::Error::new(other),
     }
 }
@@ -9039,7 +9041,7 @@ fn execute_vendor_uninstall_batch(
             restore_point_fallback: restore_point_policy,
         },
     )
-    .map_err(restore_point_execution_error)?;
+    .map_err(engine_execution_error)?;
     let restore_point = execution.restore_point;
     let report = execution.vendor;
     let mut fallback_output = serde_json::Value::Null;
@@ -10849,7 +10851,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         restore_point_fallback: restore_point_policy,
                     },
                 )
-                .map_err(restore_point_execution_error)?;
+                .map_err(engine_execution_error)?;
             let restore_point = vendor_execution.restore_point;
             let vendor_report = vendor_execution.vendor;
             if vendor_report.failed_items > 0
@@ -11093,6 +11095,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let plan = store
                 .operation_plan(&operation_id)?
                 .ok_or_else(|| target_invalid(format!("unknown operation id: {operation_id}")))?;
+            wcleaner_engine::validate_restart_resume_ready(&store, &operation_id)
+                .map_err(engine_execution_error)?;
             let approval = wcleaner_core::Approval {
                 operation_id: operation_id.clone(),
                 plan_fingerprint: plan.fingerprint(),
@@ -11173,7 +11177,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                 now,
             )
-            .map_err(restore_point_execution_error)?;
+            .map_err(engine_execution_error)?;
             let item_outcomes = vendor_operation_item_outcomes(&store, &operation_id)?;
             print_operation_output(&serde_json::json!({
                 "operation_id": report.operation_id,
@@ -15971,6 +15975,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let plan = store
                 .operation_plan(&operation_id)?
                 .ok_or_else(|| target_invalid(format!("operation is missing: {operation_id}")))?;
+            wcleaner_engine::validate_restart_resume_ready(&store, &operation_id)
+                .map_err(engine_execution_error)?;
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID is unavailable"))?;
             let approval = wcleaner_core::Approval {
@@ -16009,7 +16015,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     &mut executor,
                     &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                     now,
-                )?
+                )
+                .map_err(engine_execution_error)?
             } else {
                 wcleaner_engine::resume_interrupted_operation(
                     &mut store,
@@ -16018,7 +16025,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     &mut executor,
                     &mut || cancellation.load(std::sync::atomic::Ordering::Relaxed),
                     now,
-                )?
+                )
+                .map_err(engine_execution_error)?
             };
             print_operation_output(&report)?;
         }

@@ -9,6 +9,7 @@ rust-version.workspace = true
 [features]
 test-process-enumeration-override = []
 test-msi-inventory-override = []
+test-elevated-launch-override = []
 
 [dependencies]
 wcleaner-backup.workspace = true
