@@ -739,6 +739,7 @@ fn start_desktop_inventory_load_with_operation_status(
 /// clone into button handlers.
 #[derive(Clone)]
 struct DesktopExec {
+    query: Signal<String>,
     review: leftovers::ReviewUi,
     pool: BackgroundPool,
     tasks: TaskSpawner,
@@ -1369,6 +1370,11 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
         other => other.to_string(),
     })?;
     let report = execution.vendor;
+    if report.pending_restart {
+        return Err(
+            "A restart is required. Review operation history before scanning leftovers.".into(),
+        );
+    }
     if report.cancelled {
         return Err("uninstall was cancelled".into());
     }
@@ -3198,6 +3204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let review_revision = cx.ui.signal(0_u64);
             let exec_context = pool_result.as_ref().ok().map(|pool| {
                 Rc::new(DesktopExec {
+                    query: query.clone(),
                     review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.)),
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
@@ -3300,7 +3307,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 return;
                             }
 
-                            cancel_running.set(false);
+                            // The matching worker completion releases the shared lock.
 
                             cancel_status.set(wcleaner_core::resources::tr(
         &wcleaner_core::settings::load_settings().language,
@@ -3438,7 +3445,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let shortcut_status = inventory_status.clone();
             let review_exec = exec_context.clone();
             let review_module = module.clone();
-            let review_query = query.clone();
             let review_armed = armed_uninstall.clone();
             let inventory_view_for_key = content_inventory_view.clone();
             let theme_key = theme_signal.clone();
@@ -3470,7 +3476,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             && let Some(command) = leftovers::shortcut(&cx.event)
                             && review_module.with_untracked(|m| *m == DesktopModule::Programs)
                             && let Some(exec) = &review_exec
-                            && exec.review_command(command, &review_query, &review_armed)
+                            && exec.review_command(command, &review_armed)
                         {
                             cx.prevent_default();
                             cx.stop_propagation();

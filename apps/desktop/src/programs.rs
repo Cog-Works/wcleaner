@@ -260,20 +260,64 @@ fn entry_badges(row: &InventoryRow) -> String {
     badges.join(" · ")
 }
 
-fn detail_candidate(projection: &InventoryProjection) -> Option<InventoryRow> {
+/// Both F2 and the visible controls must resolve the same unambiguous target.
+/// A hidden selection is not permission to operate on its replacement.
+pub(super) fn detail_candidate(
+    projection: &InventoryProjection,
+    state: &InventoryViewState,
+) -> Option<InventoryRow> {
     let mut entries = projection.rows.iter().filter_map(|row| match row {
         InventoryListRow::Entry(row) => Some(row.as_ref()),
         InventoryListRow::GroupHeader { .. } => None,
     });
-    entries
-        .find(|row| row.selected)
-        .or_else(|| {
-            projection.rows.iter().find_map(|row| match row {
-                InventoryListRow::Entry(row) => Some(row.as_ref()),
-                InventoryListRow::GroupHeader { .. } => None,
-            })
+    match state.selected_ids.len() {
+        0 if projection.visible_entries == 1 => entries.next(),
+        1 => entries.find(|row| row.selected),
+        _ => None,
+    }
+    .cloned()
+}
+
+impl DesktopExec {
+    pub(super) fn current_program(&self) -> Option<InstallEntry> {
+        if self.running.with_untracked(|running| *running) || self.review.is_open() {
+            return None;
+        }
+        self.data.with_untracked(|data| {
+            let state = self.inventory_view.with_untracked(Clone::clone);
+            let query = self.query.with_untracked(Clone::clone);
+            let projection = project_inventory(
+                &state,
+                &data.entries,
+                &data.entries_metadata,
+                &query,
+                now_epoch_seconds(),
+            );
+            detail_candidate(&projection, &state).map(|row| row.entry)
         })
-        .cloned()
+    }
+
+    pub(super) fn review_target(&self, entry: &InstallEntry, armed: &Signal<Option<String>>) {
+        if self.current_program().as_ref() == Some(entry) {
+            self.open_review(entry.clone(), armed);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum VendorStep {
+    Ignore,
+    Arm,
+    Confirm,
+}
+
+fn vendor_step(rendered: bool, live: bool) -> VendorStep {
+    match (rendered, live) {
+        (false, false) => VendorStep::Arm,
+        (true, true) => VendorStep::Confirm,
+        // A queued click on an old label can never be a confirmation.
+        _ => VendorStep::Ignore,
+    }
 }
 
 fn uninstall_action(
@@ -283,7 +327,12 @@ fn uninstall_action(
     language: &str,
 ) -> View {
     let entry = inventory_row.entry.clone();
-    let stable_id = entry.stable_id.clone();
+    // A refreshed registration is not the command the user saw before.
+    let stable_id = format!(
+        "program:{}:{}",
+        exec.data.with_untracked(|data| data.revision),
+        wcleaner_core::install_entry_identity_hash(&entry)
+    );
     let armed_now =
         armed_uninstall.with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
     let armed_state = armed_uninstall.clone();
@@ -302,9 +351,17 @@ fn uninstall_action(
             let row_id_click = stable_id.clone();
             let is_armed =
                 armed_state.with_untracked(|armed| armed.as_deref() == Some(row_id_click.as_str()));
-            if !is_armed {
-                armed_state.set(Some(row_id_click));
+            if exec.current_program().as_ref() != Some(&entry) {
+                armed_state.set(None);
                 return;
+            }
+            match vendor_step(armed_now, is_armed) {
+                VendorStep::Ignore => return,
+                VendorStep::Arm => {
+                    armed_state.set(Some(row_id_click));
+                    return;
+                }
+                VendorStep::Confirm => {}
             }
             armed_state.set(None);
             let entry_operation = entry.clone();
@@ -454,7 +511,7 @@ fn details_panel(
                 .px(8.)
                 .py(5.)
                 .child(text(tr(language, "programs.leftovers")).text_size(scaled_font(13.)))
-                .on_click(move || review_exec.open_review(review_entry.clone(), &review_armed)),
+                .on_click(move || review_exec.review_target(&review_entry, &review_armed)),
         );
         actions = actions.child(uninstall_action(
             &inventory_row,
@@ -549,7 +606,7 @@ pub(super) fn inventory_list_filtered(
             })
             .collect::<Vec<_>>(),
     );
-    let detail_row = detail_candidate(&projection);
+    let detail_row = detail_candidate(&projection, &state);
     let empty_message = inventory_empty_state_message(
         inventory_error.as_deref(),
         projection.total_entries,
@@ -570,7 +627,7 @@ pub(super) fn inventory_list_filtered(
 
     let mut mode_row = row().gap(6.).flex_wrap().items_center().child(
         text(format!(
-            "{} of {} entries · {} selected · refresh +{} ~{} -{} · F2 reviews the first match",
+            "{} of {} entries · {} selected · refresh +{} ~{} -{} · F2 reviews a single program",
             projection.visible_entries,
             projection.total_entries,
             selected_count,
@@ -995,4 +1052,57 @@ pub(super) fn inventory_list_filtered(
         .keyboard_navigation(true)
         .id("inventory-list"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wcleaner_core::{AccountScope, InstallKind};
+
+    fn app(id: &str) -> InstallEntry {
+        InstallEntry {
+            stable_id: id.into(),
+            display_name: id.into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: AccountScope::Machine,
+            kind: InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn target_is_unique_visible_and_shared_by_f2_and_actions() {
+        let entries = [app("Alpha"), app("Beta")];
+        let pick = |state: &InventoryViewState, query: &str| {
+            let projected = project_inventory(state, &entries, &BTreeMap::new(), query, 0);
+            detail_candidate(&projected, state).map(|row| row.entry)
+        };
+        let mut state = InventoryViewState::default();
+        assert_eq!(pick(&state, ""), None);
+        assert_eq!(pick(&state, "Beta"), Some(app("Beta")));
+        state.toggle_selected("Beta");
+        assert_eq!(pick(&state, ""), Some(app("Beta")));
+        assert_eq!(pick(&state, "Alpha"), None);
+        state.toggle_selected("Alpha");
+        assert_eq!(pick(&state, "Beta"), None);
+        assert_eq!(pick(&state, ""), None);
+    }
+
+    #[test]
+    fn stale_uninstall_button_cannot_confirm_or_rearm() {
+        assert_eq!(vendor_step(false, false), VendorStep::Arm);
+        assert_eq!(vendor_step(false, true), VendorStep::Ignore);
+        assert_eq!(vendor_step(true, false), VendorStep::Ignore);
+        assert_eq!(vendor_step(true, true), VendorStep::Confirm);
+    }
 }

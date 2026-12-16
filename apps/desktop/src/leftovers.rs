@@ -235,38 +235,16 @@ impl DesktopExec {
         self.review.redraw();
     }
 
-    pub(super) fn review_command(
-        &self,
-        command: Command,
-        query: &Signal<String>,
-        armed: &Signal<Option<String>>,
-    ) -> bool {
+    pub(super) fn review_command(&self, command: Command, armed: &Signal<Option<String>>) -> bool {
         if self.review.is_open() {
             self.dispatch(command);
             return true;
         }
-        if matches!(command, Command::Open) {
-            let search = query.with_untracked(|s| s.to_lowercase());
-            let entry = self.data.with_untracked(|data| {
-                let view_state = self.inventory_view.with_untracked(Clone::clone);
-                let projection = wcleaner_core::inventory_view::project_inventory(
-                    &view_state,
-                    data.entries.as_slice(),
-                    data.entries_metadata.as_ref(),
-                    &search,
-                    now(),
-                );
-                projection.rows.iter().find_map(|row| match row {
-                    wcleaner_core::inventory_view::InventoryListRow::Entry(row) => {
-                        Some(row.entry.clone())
-                    }
-                    wcleaner_core::inventory_view::InventoryListRow::GroupHeader { .. } => None,
-                })
-            });
-            if let Some(entry) = entry {
-                self.open_review(entry, armed);
-                return true;
-            }
+        if matches!(command, Command::Open)
+            && let Some(entry) = self.current_program()
+        {
+            self.open_review(entry, armed);
+            return true;
         }
         false
     }
