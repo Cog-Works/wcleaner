@@ -1,0 +1,141 @@
+--- a/crates/zgx-gpu/src/d3d11_frame.rs
++++ b/crates/zgx-gpu/src/d3d11_frame.rs
+@@ -45,7 +45,8 @@
+         Foundation::{HMODULE, RECT},
+         Graphics::{
+             Direct3D::{
+-                D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
++                D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
++                D3D_FEATURE_LEVEL_11_0,
+                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+             },
+             Direct3D11::*,
+@@ -56,7 +57,7 @@
+                     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
+                 },
+                 CreateDXGIFactory1, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+-                IDXGIAdapter, IDXGIFactory6,
++                IDXGIAdapter, IDXGIFactory1, IDXGIFactory4, IDXGIFactory6,
+             },
+         },
+     },
+@@ -399,6 +400,7 @@
+         let adapter = first_adapter();
+         let driver = match adapter {
+             Some(_) => D3D_DRIVER_TYPE_UNKNOWN,
++            None if crate::fallback_adapter_forced() => D3D_DRIVER_TYPE_WARP,
+             None => D3D_DRIVER_TYPE_HARDWARE,
+         };
+         let (mut device, mut context) = (None, None);
+@@ -1014,13 +1016,21 @@
+ fn adapter_for(software: bool) -> Option<IDXGIAdapter> {
+     // SAFETY: Plain DXGI calls on a factory made here.
+     unsafe {
+-        let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
++        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+         if software {
+-            return factory.EnumWarpAdapter().ok();
+-        }
+-        factory
+-            .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+-            .ok()
++            return factory
++                .cast::<IDXGIFactory4>()
++                .ok()?
++                .EnumWarpAdapter()
++                .ok();
++        }
++        if let Ok(factory6) = factory.cast::<IDXGIFactory6>()
++            && let Ok(adapter) =
++                factory6.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
++        {
++            return Some(adapter);
++        }
++        factory.EnumAdapters(0).ok()
+     }
+ }
+ 
+
+--- a/crates/zgx-gpu/src/dxgi_present.rs
++++ b/crates/zgx-gpu/src/dxgi_present.rs
+@@ -39,7 +39,7 @@
+                 DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                 DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+-                DXGI_USAGE_SHADER_INPUT, IDXGIFactory2, IDXGISwapChain2, IDXGISwapChain3,
++                DXGI_USAGE_SHADER_INPUT, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
+             },
+         },
+         System::Threading::WaitForSingleObjectEx,
+@@ -93,7 +93,10 @@
+     device: wgpu::Device,
+     owner: Owner,
+     hwnd: HWND,
+-    swap_chain: IDXGISwapChain3,
++    swap_chain: IDXGISwapChain2,
++    /// Direct3D 12's buffer-index interface; absent for Direct3D 11, whose
++    /// owner counts presents instead.
++    back_buffer_chain: Option<IDXGISwapChain3>,
+     /// Signalled when a frame may start without queueing more than
+     /// `LATENCY` frames ahead of the compositor.
+     waitable: HANDLE,
+@@ -197,13 +200,20 @@
+         unsafe {
+             let factory: IDXGIFactory2 = CreateDXGIFactory1()
+                 .map_err(|e| fail("CreateDXGIFactory1", e))?;
+-            let swap_chain: IDXGISwapChain3 = factory
++            let swap_chain: IDXGISwapChain1 = factory
+                 .CreateSwapChainForComposition(creator, &desc, None)
+-                .map_err(|e| fail("CreateSwapChainForComposition", e))?
+-                .cast()
+-                .map_err(|e| fail("IDXGISwapChain3", e))?;
++                .map_err(|e| fail("CreateSwapChainForComposition", e))?;
+             let chain2: IDXGISwapChain2 =
+                 swap_chain.cast().map_err(|e| fail("IDXGISwapChain2", e))?;
++            let back_buffer_chain = if matches!(owner, Owner::D3d12 { .. }) {
++                Some(
++                    swap_chain
++                        .cast()
++                        .map_err(|e| fail("IDXGISwapChain3", e))?,
++                )
++            } else {
++                None
++            };
+             chain2
+                 .SetMaximumFrameLatency(LATENCY)
+                 .map_err(|e| fail("SetMaximumFrameLatency", e))?;
+@@ -223,7 +233,8 @@
+                 device: device.clone(),
+                 owner,
+                 hwnd,
+-                swap_chain,
++                swap_chain: chain2,
++                back_buffer_chain,
+                 waitable,
+                 whole: true,
+                 wrapped: false,
+@@ -387,8 +398,13 @@
+         if let Owner::D3d11 { presents, .. } = &self.owner {
+             return presents.get() % BUFFERS as usize;
+         }
+-        // SAFETY: Reads the swap chain's index.
+-        unsafe { self.swap_chain.GetCurrentBackBufferIndex() as usize }
++        // SAFETY: Reads the swap chain's index. Direct3D 12 requires this
++        // interface at creation; Direct3D 11 counts presents instead.
++        let chain = self
++            .back_buffer_chain
++            .as_ref()
++            .expect("Direct3D 12 swap chain index interface");
++        unsafe { chain.GetCurrentBackBufferIndex() as usize }
+     }
+     /// Wait, up to `timeout_ms`, until a frame may start without queueing
+     /// too far ahead of the compositor. False on a timeout.
+@@ -479,7 +495,7 @@
+         }
+     }
+     /// For `ZGX_PRESENT_LOG`'s frame statistics.
+-    pub fn swap_chain(&self) -> &IDXGISwapChain3 {
++    pub fn swap_chain(&self) -> &IDXGISwapChain2 {
+         &self.swap_chain
+     }
+ }
