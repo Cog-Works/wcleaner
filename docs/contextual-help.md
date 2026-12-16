@@ -1,6 +1,6 @@
 # Contextual help index
 
-`wcleaner-help` validates the contextual-help metadata used by future CLI and desktop integration. The checked-in index is `docs/help-topics.json`.
+`wcleaner-help` validates the contextual-help metadata shared by the CLI and desktop. The checked-in index is `docs/help-topics.json`.
 
 ## Implemented
 
@@ -13,4 +13,4 @@
 
 ## Boundary
 
-This is metadata and documentation only. No zgx contextual-help panel, CLI `help` integration, link rendering, or independent usability test exists yet. Destructive/elevation markers are advisory metadata and do not replace approval or privilege enforcement.
+Desktop **Help** and `wcleaner-cli topics selective-restore --full` use the same offline built-in guides, not files in the current directory. Destructive and elevation markers do not replace safety checks. Independent usability evidence is still required.

@@ -12,6 +12,7 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 wcleaner-storage.workspace = true
 
@@ -19,5 +20,4 @@ wcleaner-storage.workspace = true
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 wcleaner-core.workspace = true

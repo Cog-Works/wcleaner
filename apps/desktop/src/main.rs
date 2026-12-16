@@ -5,6 +5,7 @@ mod help_content;
 mod leftovers;
 mod picker;
 mod programs;
+mod support;
 
 use std::{
     cell::RefCell,
@@ -3337,20 +3338,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_settings_status = settings_status.clone();
             let tuple_settings_status = content_settings_status.clone();
 
-            // Operator-reviewed diagnostic export state: idle when empty,
-            // "busy" while preparing; a REVIEW-prefixed payload once
-            // the redacted export is ready for in-app review, written/error as terminal outcomes.
-            // redacted export is ready for in-app review, "written <path>" or
-            // "error <detail>" as terminal outcomes.
-            let diag_state = cx.ui.signal(String::new());
-            let diag_prepared: std::sync::Arc<
-                std::sync::Mutex<Option<wcleaner_diagnostics::PreparedDiagnosticExport>>,
-            > = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let content_diag_state = diag_state.clone();
-            let tuple_diag_state = diag_state.clone();
-            let content_diag_prepared = diag_prepared.clone();
-            let diag_scroll = cx.ui.signal(0.0f32);
-            let content_diag_scroll = diag_scroll.clone();
+            let diagnostics = support::Review {
+                state: cx.ui.signal(support::State::Idle),
+                scroll: cx.ui.signal(0.0f32),
+            };
+            let tuple_diag_state = diagnostics.state.clone();
 
             let content_offset = offset.clone();
 
@@ -3535,7 +3527,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
                             )
                         },
-                        move |((selected, search, data, status, settings_status_text, _, help_shown, diag_state_text), _, (live_theme, live_system_dark), _), _cx| {
+                        move |((selected, search, data, status, settings_status_text, _, help_shown, diag_state), _, (live_theme, live_system_dark), _), _cx| {
                             // Recomputed inside the reactive closure so a live
                             // theme change rethemes every content surface, not
                             // just the chrome.
@@ -3733,14 +3725,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &settings_status_text,
                                         theme_signal.clone(),
                                         &language,
-                                        (
-                                            (
-                                                content_diag_state.clone(),
-                                                content_diag_prepared.clone(),
-                                                content_diag_scroll.clone(),
-                                            ),
-                                            &diag_state_text,
-                                        ),
+                                        diagnostics.panel(&diag_state, content_exec.as_deref(), &language),
                                     ),
                                 &language
 ),
@@ -4549,20 +4534,13 @@ fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: Str
 /// validated and persisted immediately through the same schema as the CLI;
 /// theme and font scaling are captured at startup, so the view is explicit
 /// that they apply on the next launch rather than pretending a live retheme.
-type DiagnosticsReview = (
-    Signal<String>,
-    std::sync::Arc<std::sync::Mutex<Option<wcleaner_diagnostics::PreparedDiagnosticExport>>>,
-    Signal<f32>,
-);
-
 fn settings_view(
     status: Signal<String>,
     status_text: &str,
     theme_signal: Signal<wcleaner_core::settings::Theme>,
     language: &str,
-    diagnostics: (DiagnosticsReview, &str),
+    diagnostics: View,
 ) -> View {
-    let ((diag_state, diag_prepared, diag_scroll), diag_state_text) = diagnostics;
     let current = wcleaner_core::settings::load_settings();
     let theme_rows = [
         (
@@ -4863,217 +4841,11 @@ fn settings_view(
                 })
         }))
         .child(text(tr(language, "diagnostics.heading")).text_size(scaled_font(15.)))
-        .child({
-            // Operator-reviewed diagnostic export (WC-76): preparing runs off
-            // the UI thread, the redacted export renders in-app for review,
-            // and only an explicit second click writes exactly the reviewed
-            // bytes to a local file. Nothing leaves the machine automatically.
-            let mut section = column().gap(6.);
-            if diag_state_text.is_empty() {
-                let diag_state = diag_state.clone();
-                let diag_prepared = diag_prepared.clone();
-                section = section.child(
-                    row().gap(6.).child(
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .child(
-                                text(tr(language, "diagnostics.prepare"))
-                                    .text_size(scaled_font(12.)),
-                            )
-                            .on_click(move || {
-                                // Preparation is milliseconds of CPU (100-row
-                                // history cap, regex redaction over a few KB), so
-                                // it runs inline like the CLI does.
-                                match build_desktop_diagnostic_export() {
-                                    Ok(prepared) => {
-                                        let review = prepared.review_text.clone();
-                                        *diag_prepared.lock().unwrap() = Some(prepared);
-                                        diag_state.set(format!(
-                                            "REVIEW
-{review}"
-                                        ));
-                                    }
-                                    Err(error) => {
-                                        diag_state.set(format!("error {error}"));
-                                    }
-                                }
-                            }),
-                    ),
-                );
-            } else if diag_state_text == "busy" {
-                section = section
-                    .child(text(tr(language, "diagnostics.preparing")).text_size(scaled_font(12.)));
-            } else if let Some(review) = diag_state_text.strip_prefix("REVIEW\n") {
-                let review_scroll = diag_scroll.clone();
-                section = section
-                    .child(
-                        text(tr(language, "diagnostics.review-note")).text_size(scaled_font(12.)),
-                    )
-                    .child(
-                        scroll(review_scroll)
-                            .w_full()
-                            .h(260.)
-                            .scrollbar(true)
-                            .child(text(review.to_string()).text_size(scaled_font(11.))),
-                    )
-                    .child(
-                        row()
-                            .gap(6.)
-                            .child({
-                                let diag_state = diag_state.clone();
-                                let diag_prepared = diag_prepared.clone();
-                                button()
-                                    .px(10.)
-                                    .py(5.)
-                                    .child(
-                                        text(tr(language, "diagnostics.write-reviewed"))
-                                            .text_size(scaled_font(12.)),
-                                    )
-                                    .on_click(move || {
-                                        let prepared = diag_prepared.lock().unwrap().clone();
-                                        match prepared {
-                                            Some(prepared) => {
-                                                let export_id = prepared.export.export_id.clone();
-                                                let dir = std::env::var_os("LOCALAPPDATA")
-                                                    .map(std::path::PathBuf::from)
-                                                    .unwrap_or_else(std::env::temp_dir)
-                                                    .join("WCleaner")
-                                                    .join("exports");
-                                                let outcome = std::fs::create_dir_all(&dir)
-                                                    .map_err(|e| e.to_string())
-                                                    .and_then(|()| {
-                                                        let path =
-                                                            dir.join(format!("{export_id}.json"));
-                                                        wcleaner_diagnostics::write_approved_export(
-                                                            &path,
-                                                            &prepared,
-                                                            &prepared.approval(),
-                                                        )
-                                                        .map(|()| path.display().to_string())
-                                                        .map_err(|e| e.to_string())
-                                                    });
-                                                match outcome {
-                                                    Ok(path) => {
-                                                        *diag_prepared.lock().unwrap() = None;
-                                                        diag_state.set(format!("written {path}"));
-                                                    }
-                                                    Err(error) => {
-                                                        diag_state.set(format!("error {error}"));
-                                                    }
-                                                }
-                                            }
-                                            None => {
-                                                diag_state.set(String::new());
-                                            }
-                                        }
-                                    })
-                            })
-                            .child({
-                                let diag_state = diag_state.clone();
-                                let diag_prepared = diag_prepared.clone();
-                                button()
-                                    .px(10.)
-                                    .py(5.)
-                                    .child(
-                                        text(tr(language, "diagnostics.discard"))
-                                            .text_size(scaled_font(12.)),
-                                    )
-                                    .on_click(move || {
-                                        *diag_prepared.lock().unwrap() = None;
-                                        diag_state.set(String::new());
-                                    })
-                            }),
-                    );
-            } else {
-                // terminal outcome: "written <path>" or "error <detail>"
-                let label = if let Some(path) = diag_state_text.strip_prefix("written ") {
-                    wcleaner_core::resources::trf(language, "diagnostics.written", &[path])
-                } else {
-                    wcleaner_core::resources::trf(
-                        language,
-                        "diagnostics.failed",
-                        &[diag_state_text
-                            .strip_prefix("error ")
-                            .unwrap_or(diag_state_text)],
-                    )
-                };
-                let diag_state = diag_state.clone();
-                section = section
-                    .child(text(label).text_size(scaled_font(12.)))
-                    .child(
-                        row().gap(6.).child(
-                            button()
-                                .px(10.)
-                                .py(5.)
-                                .child(
-                                    text(tr(language, "diagnostics.dismiss"))
-                                        .text_size(scaled_font(12.)),
-                                )
-                                .on_click(move || {
-                                    diag_state.set(String::new());
-                                }),
-                        ),
-                    );
-            }
-            section
-        })
+        .child(diagnostics)
         .child(text(tr(language, "settings.visibility")).text_size(scaled_font(15.)))
         .child(row().gap(6.).children_vec(visibility_rows))
         .child(text(tr(language, "settings.note")).text_size(scaled_font(12.)))
         .child(text(status_text.to_string()).text_size(scaled_font(12.)))
-}
-
-/// Build the operator-reviewed diagnostic export for the desktop support
-/// surface: same input shape as the CLI export, local review only.
-fn build_desktop_diagnostic_export()
--> Result<wcleaner_diagnostics::PreparedDiagnosticExport, wcleaner_diagnostics::DiagnosticError> {
-    use wcleaner_diagnostics::{
-        DiagnosticApplication, DiagnosticEntry, DiagnosticInput, DiagnosticSection,
-        DiagnosticSystem, prepare_export,
-    };
-    let generated = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut sections = vec![DiagnosticSection {
-        section_id: "export-notice".into(),
-        title: "Export notice".into(),
-        entries: vec![DiagnosticEntry::Text {
-            label: "boundary".into(),
-            value: "local review export only; no automatic upload or telemetry".into(),
-        }],
-    }];
-    let database = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("WCleaner")
-        .join("wcleaner.db");
-    if database.exists()
-        && let Ok(section) =
-            wcleaner_diagnostics::operation_history_section_from_store(&database, 100)
-    {
-        sections.push(section);
-    }
-    let input = DiagnosticInput {
-        export_id: format!("diagnostics-{generated}-{}", std::process::id()),
-        generated_epoch_seconds: generated,
-        application: DiagnosticApplication {
-            name: "wcleaner".into(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            commit: None,
-        },
-        system: DiagnosticSystem {
-            os_product: std::env::var("OS").unwrap_or_else(|_| "Windows".into()),
-            os_version: "desktop".into(),
-            os_build: wcleaner_windows::os_build_number().unwrap_or(0),
-            architecture: std::env::consts::ARCH.to_string(),
-            machine_name: std::env::var("COMPUTERNAME").ok(),
-        },
-        user_names: std::env::var("USERNAME").into_iter().collect(),
-        sections,
-    };
-    prepare_export(input)
 }
 
 /// Index module ids whose topics are relevant to each desktop module. The
@@ -5092,7 +4864,7 @@ fn module_help_ids(module: &DesktopModule) -> &'static [&'static str] {
         DesktopModule::Tools => &["windows-tools"],
         DesktopModule::Autoruns => &["startup"],
         DesktopModule::TraceLogs => &["traced-programs"],
-        DesktopModule::Settings => &["support"],
+        DesktopModule::Settings => &["support", "cli"],
     }
 }
 

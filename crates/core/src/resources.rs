@@ -33,6 +33,7 @@ const EN: &[(&str, &str)] = &[
         "diagnostics.review-note",
         "Review the redacted export below. Nothing is written or sent until you confirm; there is no automatic upload or telemetry.",
     ),
+    ("diagnostics.writing", "Writing reviewed local export..."),
     ("diagnostics.write-reviewed", "Write reviewed export"),
     ("diagnostics.discard", "Discard"),
     ("diagnostics.dismiss", "Dismiss"),
@@ -460,6 +461,10 @@ const DE: &[(&str, &str)] = &[
     (
         "diagnostics.review-note",
         "Prüfen Sie den bereinigten Export unten. Ohne Ihre Bestätigung wird nichts geschrieben oder gesendet; es gibt keinen automatischen Upload und keine Telemetrie.",
+    ),
+    (
+        "diagnostics.writing",
+        "Geprüfter Export wird lokal gespeichert...",
     ),
     ("diagnostics.write-reviewed", "Geprüften Export schreiben"),
     ("diagnostics.discard", "Verwerfen"),

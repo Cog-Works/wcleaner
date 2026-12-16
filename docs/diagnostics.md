@@ -16,10 +16,10 @@
   - configured user names and user-profile paths.
 - A review representation containing the exact redacted JSON and redaction counts.
 - A private `ReviewApproval` token derived from the reviewed bytes. `write_approved_export` rejects an approval for different content, so callers cannot silently mutate the export after preparing the review.
-- Durable local export writing. The writer creates a same-directory temporary file with write-through semantics where Windows exposes them, syncs the payload before replacement, uses a write-through same-directory replacement, removes the temporary on replacement failure, and fail-closed syncs the parent directory after replacement. The crate has no network or upload functionality.
+- Durable local publishing without overwrite: sync a randomly named, exclusively created sibling temporary, publish only to a new path, and sync the destination directory. Windows uses write-through and no-replace publication. Existing exports and databases are preserved. The crate has no upload path.
 - Read-only operation-history adaptation from existing `OperationHistoryRecord` values. The adapter summarizes operation identity/status/module/scope/timestamps and item-state counts, plus bounded item-state failure references using truncated opaque item keys. For failed, interrupted, or pending-restart items it extracts only top-level string `error`, `reason`, and `message` details from item payload JSON, normalizes control whitespace, and caps each detail at 180 characters. It intentionally does not copy target JSON, arbitrary payload JSON, raw paths, or unbounded item payload details into diagnostics.
 - `operation_history_section_from_store(path, limit)` collects those records through `wcleaner_storage::ReadOnlyStore`, adds an unfinished-operation count, propagates fail-closed storage errors, and never creates a missing database.
-- Product CLI integration through `wcleaner-cli diagnostics export`. The command prints the complete redacted review text without writing when `--confirm-reviewed` is absent, writes the exact approved export only when that explicit flag is present, consumes optional read-only history snapshots through `--database`, and does not create, migrate, write, or checkpoint the history database.
+- Product CLI integration through `wcleaner-cli diagnostics export`. The command prints the complete redacted review text without writing when `--confirm-reviewed` is absent, requires a normal interactive terminal and a typed `EXPORT` after displaying the current preview when that flag is present, consumes optional read-only history snapshots through `--database`, and does not create, migrate, write, or checkpoint the history database.
 - A crate-local `wcleaner-diagnostics-export` utility separately demonstrates a typed-confirmation review workflow for library validation. It is not the product command users should rely on.
 
 ## Trust and privacy boundary
@@ -46,13 +46,8 @@ impl ReadOnlyStore {
 
 Error semantics: `open_existing` fails closed when the database is absent, unreadable, corrupt, or has an unsupported schema; it opens SQLite read-only and performs no creation, migrations, writes, checkpointing, or schema repair. Existing structured `StorageError` variants distinguish SQLite/open failures, integrity corruption, and unsupported schema. Snapshot reads return empty vectors when no matching operations exist and do not create or mutate the database as a side effect. Diagnostics propagates these errors rather than substituting an empty or fabricated history.
 
-## Validation evidence
+## Validation gates
 
-On Windows Server 2022 x64, the product CLI regression `wcleaner-cli diagnostics export --output <disposable-path> --confirm-reviewed` exited 0, wrote parseable schema-one JSON byte-for-byte through the reviewed-export path, redacted the machine name/local path, and left no temporary file. The crate regression `approved_export_writes_exact_reviewed_bytes` also verifies exact replacement bytes over an existing export. This validates implementation ordering and normal replacement behavior, not literal power-loss storage semantics.
+The desktop **Settings → Support diagnostics** and the CLI use the same existing history journal as Operation history. A missing default journal has a visible notice; an unreadable or explicitly requested missing journal fails closed. Preparing and writing on desktop use background jobs, and stale review controls cannot write another snapshot. The flag alone cannot save CLI output.
 
-## Remaining WC-76 gaps
-
-- No desktop diagnostic-export command exists yet.
-- Contextual help is exposed through the product CLI `topics` command, but zgx desktop contextual-help surfaces are not integrated.
-- The independent tester acceptance exercise is still being validated. Task-oriented irreversible-action, backup/startup-recovery, and diagnostic-review guides now exist, but complete task-oriented documentation for every module is not independently validated.
-- Explicit CLI confirmation demonstrates the intended explicit-review UX in a terminal, but it is not proof that an independent human reviewed the complete output.
+Previous scripted Windows tests exercised the earlier writer, not this confirmation or no-clobber flow. The [independent acceptance protocol](../validation/support/README.md) still requires unassisted Windows restore and failure discovery and complete observation of the offline workflow. Synthetic fixtures are not proof of usability or power-loss durability.

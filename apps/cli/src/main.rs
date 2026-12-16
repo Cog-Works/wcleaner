@@ -452,13 +452,12 @@ enum DiagnosticsCommand {
     Export {
         #[arg(long)]
         output: PathBuf,
-        /// Write only after the operator passes this flag, having reviewed
-        /// the printed export. Without it the review text prints and nothing
-        /// is written.
+        /// In an interactive terminal, type EXPORT after reviewing the exact preview.
         #[arg(long)]
         confirm_reviewed: bool,
-        #[arg(long, default_value_os_t = default_history_database())]
-        database: PathBuf,
+        /// Read this existing history database instead of the default.
+        #[arg(long)]
+        database: Option<PathBuf>,
     },
 }
 
@@ -7529,8 +7528,7 @@ fn run_catalog_refresh(config_path: &str) -> anyhow::Result<()> {
 fn help_index_embedded() -> anyhow::Result<wcleaner_help::HelpIndex> {
     // The checked-in index ships embedded: help must work offline from any
     // install layout without depending on a documentation directory existing.
-    let bytes = include_bytes!("../../../docs/help-topics.json");
-    wcleaner_help::HelpIndex::from_json(bytes)
+    wcleaner_help::HelpIndex::embedded()
         .map_err(|error| operational_trace_error(format!("help index invalid: {error}")))
 }
 
@@ -7581,23 +7579,9 @@ fn run_help_command(query: Option<&str>, full: bool) -> anyhow::Result<()> {
                 return Ok(());
             }
             if full && matches.len() == 1 {
-                // Documents resolve relative to the repository in development;
-                // embedded fallback prints summary only when the document is
-                // not reachable from the current working directory.
-                let doc_path = std::path::Path::new(&matches[0].document);
-                if let Ok(content) = std::fs::read_to_string(doc_path) {
-                    println!("{content}");
-                } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "outcome": "document_unavailable",
-                            "topic_id": matches[0].topic_id,
-                            "summary": matches[0].summary,
-                            "note": "full document ships with the source repository",
-                        }))?
-                    );
-                }
+                let content = wcleaner_help::document_text(&matches[0].document)
+                    .ok_or_else(|| operational_trace_error("built-in help guide unavailable"))?;
+                println!("{content}");
                 return Ok(());
             }
             let out: Vec<serde_json::Value> = matches
@@ -7630,30 +7614,19 @@ fn run_help_command(query: Option<&str>, full: bool) -> anyhow::Result<()> {
 fn run_diagnostics_export(
     output: &std::path::Path,
     confirm_reviewed: bool,
-    database: &std::path::Path,
+    database: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     use wcleaner_diagnostics::{
-        DiagnosticApplication, DiagnosticEntry, DiagnosticInput, DiagnosticSection,
-        DiagnosticSystem, prepare_export, write_approved_export,
+        DiagnosticApplication, DiagnosticInput, DiagnosticSystem, prepare_export,
+        review_in_terminal, support_sections, write_approved_export,
     };
     let generated = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut sections = vec![DiagnosticSection {
-        section_id: "export-notice".into(),
-        title: "Export notice".into(),
-        entries: vec![DiagnosticEntry::Text {
-            label: "boundary".into(),
-            value: "local review export only; no automatic upload or telemetry".into(),
-        }],
-    }];
-    if database.exists()
-        && let Ok(section) =
-            wcleaner_diagnostics::operation_history_section_from_store(database, 100)
-    {
-        sections.push(section);
-    }
+    let sections = support_sections(&default_history_database(), database).map_err(|_| {
+        operational_trace_error("Cannot read diagnostic history; check the database and permissions. Nothing was written.")
+    })?;
     let input = DiagnosticInput {
         export_id: format!("diagnostics-{generated}-{}", std::process::id()),
         generated_epoch_seconds: generated,
@@ -7698,18 +7671,26 @@ fn run_diagnostics_export(
     let prepared = prepare_export(input).map_err(|error| {
         operational_trace_error(format!("diagnostic export preparation failed: {error}"))
     })?;
-    println!("{}", prepared.review_text);
     if !confirm_reviewed {
+        println!("{}", prepared.review_text);
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "outcome": "review_required",
-                "note": "nothing written; review the redacted export above and rerun with --confirm-reviewed to write it",
+                "note": "nothing written; run with --confirm-reviewed from an interactive terminal to inspect a fresh preview and type EXPORT",
             }))?
         );
         return Ok(());
     }
-    write_approved_export(output, &prepared, &prepared.approval()).map_err(|error| {
+    let approval = review_in_terminal(&prepared, output)
+        .map_err(|error| match error {
+            wcleaner_diagnostics::DiagnosticError::InteractiveReviewRequired => {
+                approval_required(error.to_string())
+            }
+            _ => operational_trace_error(error.to_string()),
+        })?
+        .ok_or_else(|| approval_required("diagnostic export cancelled; nothing was written"))?;
+    write_approved_export(output, &prepared, &approval).map_err(|error| {
         operational_trace_error(format!("diagnostic export write failed: {error}"))
     })?;
     println!(
@@ -14883,7 +14864,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 confirm_reviewed,
                 database,
             } => {
-                run_diagnostics_export(&output, confirm_reviewed, &database)?;
+                run_diagnostics_export(&output, confirm_reviewed, database.as_deref())?;
             }
         },
         Command::Tools { command } => {
