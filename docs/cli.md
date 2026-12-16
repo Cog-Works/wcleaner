@@ -589,7 +589,10 @@ resource tuning, and mounted/removable media qualification remain open.
 ## Installer package build
 
 `installer/build.ps1` builds the x64 MSI from the current workspace release
-artifacts. Signed output is the default contract: if no usable CurrentUser
+artifacts and requires exactly WiX 6.0.2 so the open-source-licensed tool
+version is reproducible and a WiX 7+ commercial-EULA tool is not used
+silently. Install that tool version with `dotnet tool install -g wix --version 6.0.2`
+using the normal NuGet source configuration. Signed output is the default contract: if no usable CurrentUser
 code-signing certificate and `signtool` are available, the script fails unless
 `-AllowUnsigned` is explicitly supplied for a local smoke-test package. Unsigned
 packages must never be published as update artifacts. `-SignCertThumbprint`

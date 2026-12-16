@@ -59,6 +59,12 @@ if ($TimestampUrl -and ($TimestampUrl -notmatch '^https?://')) {
 Require-Command cargo
 Require-Command wix
 
+$wixVersion = ([string](& wix --version | Select-Object -First 1)).Trim()
+Assert-NativeSuccess 'wix --version'
+if ($wixVersion -notmatch '^6\.0\.2(\+|$)') {
+    throw "WiX 6.0.2 is required for a reproducible open-source-licensed build; found '$wixVersion'. WiX 7+ carries a different commercial OSMF EULA."
+}
+
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
 try {
