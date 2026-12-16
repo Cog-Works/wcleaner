@@ -1,17 +1,25 @@
 use std::path::PathBuf;
 
 use crate::error::CaptureError;
+#[cfg(windows)]
 use crate::hashes::attach_post_capture_file_hashes;
+#[cfg(windows)]
 use crate::records::captured_change_records_with_options;
+#[cfg(windows)]
 use crate::session::CaptureSession;
+#[cfg(windows)]
 use crate::types::{
-    CaptureRecordConversionOptions, CaptureRecordExclusions, CaptureRecordProcessScope,
-    CaptureRecordScope, CaptureSessionConfig, MONITORED_INSTALLER_CAPTURE_BUNDLE_SCHEMA_VERSION,
-    MonitoredInstallerCaptureBundle,
+    CaptureRecordConversionOptions, CaptureRecordProcessScope, CaptureRecordScope,
+    CaptureSessionConfig, MONITORED_INSTALLER_CAPTURE_BUNDLE_SCHEMA_VERSION,
+};
+use crate::types::{
+    CaptureRecordExclusions, CaptureRecordProcessOptions, MonitoredInstallerCaptureBundle,
 };
 
+#[cfg(windows)]
 struct PinnedProgramFile(windows_sys::Win32::Foundation::HANDLE);
 
+#[cfg(windows)]
 impl PinnedProgramFile {
     fn open(path: &std::path::Path) -> Result<Self, CaptureError> {
         use std::os::windows::ffi::OsStrExt as _;
@@ -79,6 +87,7 @@ impl PinnedProgramFile {
     }
 }
 
+#[cfg(windows)]
 impl Drop for PinnedProgramFile {
     fn drop(&mut self) {
         // SAFETY: this handle is owned by the pinned file and is closed once.
@@ -99,14 +108,17 @@ pub struct MonitoredInstallerCaptureRequest {
     pub scope_root: Option<PathBuf>,
     pub registry_scope: Option<String>,
     pub exclusions: CaptureRecordExclusions,
+    pub process_options: CaptureRecordProcessOptions,
     pub scope_process_pid: Option<u32>,
     pub scope_to_installer: bool,
     pub include_descendants: bool,
     pub post_install_capture_seconds: u64,
 }
 
+#[cfg(windows)]
 struct PinnedArtifactDirectory(windows_sys::Win32::Foundation::HANDLE);
 
+#[cfg(windows)]
 impl PinnedArtifactDirectory {
     fn open(path: &std::path::Path) -> Result<Self, CaptureError> {
         use std::os::windows::ffi::OsStrExt as _;
@@ -163,6 +175,7 @@ impl PinnedArtifactDirectory {
     }
 }
 
+#[cfg(windows)]
 impl Drop for PinnedArtifactDirectory {
     fn drop(&mut self) {
         // SAFETY: this directory handle is owned by the guard and closed once.
@@ -172,6 +185,7 @@ impl Drop for PinnedArtifactDirectory {
     }
 }
 
+#[cfg(windows)]
 fn write_monitored_capture_bundle(
     artifact_root: &std::path::Path,
     bundle: &MonitoredInstallerCaptureBundle,
@@ -217,12 +231,14 @@ fn write_monitored_capture_bundle(
 pub const CAPTURE_CONTROL_FILE_NAME: &str = "capture-control.request";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(windows)]
 enum CaptureControlOutcome {
     None,
     Applied,
     Cancelled,
 }
 
+#[cfg(windows)]
 fn process_capture_control_request(
     artifact_root: &std::path::Path,
     session: &mut CaptureSession,
@@ -250,6 +266,7 @@ fn process_capture_control_request(
     }
 }
 
+#[cfg(windows)]
 fn terminate_installer_process_tree(installer_pid: u32) -> Result<(), CaptureError> {
     let output = std::process::Command::new("taskkill")
         .args(["/PID", &installer_pid.to_string(), "/T", "/F"])
@@ -275,6 +292,7 @@ fn terminate_installer_process_tree(installer_pid: u32) -> Result<(), CaptureErr
     )))
 }
 
+#[cfg(windows)]
 fn capture_cancelled_error() -> CaptureError {
     CaptureError::Cancelled(
         "operator requested cancellation; kernel capture was stopped, the monitored installer process tree was terminated where still running, partial artifacts were preserved, and no successful trace archive was produced"
@@ -282,6 +300,7 @@ fn capture_cancelled_error() -> CaptureError {
     )
 }
 
+#[cfg(windows)]
 pub fn capture_monitored_installer(
     request: &MonitoredInstallerCaptureRequest,
 ) -> Result<MonitoredInstallerCaptureBundle, CaptureError> {
@@ -389,6 +408,7 @@ pub fn capture_monitored_installer(
             exclusions: request.exclusions.clone(),
             process_scope,
             include_post_install_processes: request.post_install_capture_seconds > 0,
+            process_options: request.process_options.clone(),
             ..recording.record_conversion_options()
         },
     );
@@ -415,7 +435,17 @@ pub fn capture_monitored_installer(
     Ok(bundle)
 }
 
-#[cfg(test)]
+#[cfg(not(windows))]
+pub fn capture_monitored_installer(
+    request: &MonitoredInstallerCaptureRequest,
+) -> Result<MonitoredInstallerCaptureBundle, CaptureError> {
+    let _ = request;
+    Err(CaptureError::InvalidInput(
+        "monitored installer capture requires Windows ETW".into(),
+    ))
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -444,6 +474,7 @@ mod tests {
             scope_root: None,
             registry_scope: None,
             exclusions: CaptureRecordExclusions::default(),
+            process_options: CaptureRecordProcessOptions::default(),
             scope_process_pid: None,
             scope_to_installer: true,
             include_descendants: true,

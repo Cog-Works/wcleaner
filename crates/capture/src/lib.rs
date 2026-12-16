@@ -37,14 +37,16 @@ pub use session::{
 pub use time::normalized_capture_system_time;
 pub use tracerpt::{parse_tracerpt_xml, parse_tracerpt_xml_detailed};
 pub use types::{
-    CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureAttribution, CaptureBuffering,
-    CaptureCompleteness, CaptureCompletenessState, CaptureEvent, CaptureInstanceCorrelation,
-    CaptureOperation, CaptureProcessRootResolution, CaptureProcessScopeReport, CaptureProvider,
+    CAPTURE_PROCESS_INCLUDE_METADATA_KEY, CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureAttribution,
+    CaptureBuffering, CaptureCompleteness, CaptureCompletenessState, CaptureEvent,
+    CaptureInstanceCorrelation, CaptureOperation, CaptureProcessInclusionReport,
+    CaptureProcessRootResolution, CaptureProcessScopeReport, CaptureProvider,
     CaptureRecordConversion, CaptureRecordConversionOptions, CaptureRecordExclusions,
-    CaptureRecordProcessScope, CaptureRecordScope, CaptureRecording, CaptureResourceLimits,
-    CaptureSessionConfig, CaptureSessionLifecycleEvent, CaptureSessionLifecycleKind,
-    CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus, CapturedChangeRecord,
-    CapturedProcessInstance, CapturedTarget, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER,
-    KERNEL_REGISTRY_PROVIDER, MONITORED_INSTALLER_CAPTURE_BUNDLE_SCHEMA_VERSION,
-    MonitoredInstallerCaptureBundle, ParsedCaptureTrace, ProcessInstanceEvidence,
+    CaptureRecordProcessOptions, CaptureRecordProcessScope, CaptureRecordScope, CaptureRecording,
+    CaptureResourceLimits, CaptureSessionConfig, CaptureSessionLifecycleEvent,
+    CaptureSessionLifecycleKind, CaptureSessionRecovery, CaptureSessionState, CaptureSessionStatus,
+    CapturedChangeRecord, CapturedProcessInstance, CapturedTarget, KERNEL_FILE_PROVIDER,
+    KERNEL_PROCESS_PROVIDER, KERNEL_REGISTRY_PROVIDER,
+    MONITORED_INSTALLER_CAPTURE_BUNDLE_SCHEMA_VERSION, MonitoredInstallerCaptureBundle,
+    ParsedCaptureTrace, ProcessInstanceEvidence,
 };

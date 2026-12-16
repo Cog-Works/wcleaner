@@ -8,6 +8,8 @@ pub const KERNEL_PROCESS_PROVIDER: &str = "Microsoft-Windows-Kernel-Process";
 pub const KERNEL_REGISTRY_PROVIDER: &str = "Microsoft-Windows-Kernel-Registry";
 pub const CAPTURE_SESSION_STATE_SCHEMA_VERSION: u32 = 1;
 
+pub const CAPTURE_PROCESS_INCLUDE_METADATA_KEY: &str = "capture_process_include_option";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CaptureOperation {
@@ -410,6 +412,20 @@ pub struct CaptureRecordScope {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRecordProcessOptions {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_image_paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptureProcessInclusionReport {
+    pub configured_image_paths: usize,
+    pub matched_process_instances: usize,
+    pub matching_records: usize,
+    pub additional_scoped_records: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CaptureRecordExclusions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_roots: Vec<PathBuf>,
@@ -460,6 +476,8 @@ pub struct CaptureRecordConversionOptions {
     /// default installer-process-tree boundary.
     #[serde(default)]
     pub include_post_install_processes: bool,
+    #[serde(default)]
+    pub process_options: CaptureRecordProcessOptions,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -485,4 +503,6 @@ pub struct CaptureRecordConversion {
     pub unresolved_file_mutation_events: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_scope: Option<CaptureProcessScopeReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_inclusions: Option<CaptureProcessInclusionReport>,
 }

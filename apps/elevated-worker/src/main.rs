@@ -408,8 +408,19 @@ fn run_monitored_installer_capture(
                 .map(std::path::PathBuf::from)
                 .collect(),
             registry_roots: spec.exclude_registry_root.clone(),
-            process_image_paths: Vec::new(),
+            process_image_paths: spec
+                .exclude_process_path
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
             process_image_names: spec.exclude_process_name.clone(),
+        },
+        process_options: wcleaner_capture::CaptureRecordProcessOptions {
+            include_image_paths: spec
+                .include_process_path
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
         },
         scope_process_pid: spec.scope_process_pid,
         scope_to_installer: spec.scope_to_installer,
@@ -2925,6 +2936,8 @@ mod tests {
             exclude_file_root: vec![],
             exclude_registry_root: vec![],
             exclude_process_name: vec![],
+            exclude_process_path: vec![],
+            include_process_path: vec![],
             scope_process_pid: None,
             scope_to_installer: true,
             include_descendants: true,

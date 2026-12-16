@@ -76,6 +76,7 @@ mod tests {
     use crate::records::captured_change_records;
     use crate::types::{CaptureEvent, CaptureRecordScope, KERNEL_FILE_PROVIDER};
 
+    #[cfg(windows)]
     #[test]
     fn create_file_hash_is_canonical_post_capture_sha256() {
         let temporary = tempfile::tempdir().unwrap();

@@ -285,3 +285,90 @@ fn post_install_capture_window_is_bounded_and_broad_capture_is_accepted() {
         "unexpected unbounded-window error: {unbounded_stderr}"
     );
 }
+
+#[test]
+fn capture_process_path_options_are_validated_before_installer_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let local_app_data = temp.path().join("local-app-data");
+    std::fs::create_dir(&local_app_data).unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "trace",
+            "capture-run",
+            "--log-id",
+            "process-options-fixture",
+            "--display-name",
+            "process-options-fixture",
+            "--scope-root",
+            r"C:\wc-fixture",
+            "--scope-to-installer",
+        ];
+        args.extend_from_slice(extra);
+        args.extend(["--installer", r"C:\wc-fixture\setup.exe"]);
+        Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+            .args(args)
+            .env("LOCALAPPDATA", &local_app_data)
+            .output()
+            .unwrap()
+    };
+
+    let relative = run(&["--include-process-path", r"wc-fixture\msiexec.exe"]);
+    assert!(!relative.status.success());
+    let relative_stderr = String::from_utf8_lossy(&relative.stderr);
+    assert!(
+        relative_stderr.contains("requires exact absolute process image paths"),
+        "unexpected relative-path error: {relative_stderr}"
+    );
+
+    let wildcard = run(&["--include-process-path", r"C:\wc-fixture\*.exe"]);
+    assert!(!wildcard.status.success());
+    let wildcard_stderr = String::from_utf8_lossy(&wildcard.stderr);
+    assert!(
+        wildcard_stderr.contains("requires exact absolute process image paths"),
+        "wildcard process inclusion was not rejected: {wildcard_stderr}"
+    );
+
+    let unscoped_args = vec![
+        "trace",
+        "capture-run",
+        "--log-id",
+        "process-options-fixture",
+        "--display-name",
+        "process-options-fixture",
+        "--scope-root",
+        r"C:\wc-fixture",
+        "--include-process-path",
+        r"C:\wc-fixture\msiexec.exe",
+        "--installer",
+        r"C:\wc-fixture\setup.exe",
+    ];
+    let unscoped = Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+        .args(unscoped_args)
+        .env("LOCALAPPDATA", &local_app_data)
+        .output()
+        .unwrap();
+    assert!(!unscoped.status.success());
+    let unscoped_stderr = String::from_utf8_lossy(&unscoped.stderr);
+    assert!(
+        unscoped_stderr.contains("requires --scope-to-installer or --scope-process-pid"),
+        "unscoped include process option was not rejected: {unscoped_stderr}"
+    );
+
+    let valid_shape = run(&[
+        "--include-process-path",
+        r"C:\wc-fixture\msiexec.exe",
+        "--exclude-process-path",
+        r"C:\wc-fixture\excluded-helper.exe",
+    ]);
+    assert!(!valid_shape.status.success());
+    let valid_stderr = String::from_utf8_lossy(&valid_shape.stderr);
+    assert!(
+        !valid_stderr.contains("requires exact absolute process image paths"),
+        "valid absolute process options were rejected: {valid_stderr}"
+    );
+    assert!(
+        valid_stderr.contains("monitored installer path")
+            && valid_stderr.contains("cannot be resolved"),
+        "capture did not reach installer revalidation after accepting process options: {valid_stderr}"
+    );
+}
