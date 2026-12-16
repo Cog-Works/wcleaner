@@ -334,7 +334,11 @@
       "github_issue": 49,
       "destructive": true,
       "requires_performance_metrics": true,
-      "rollback_expectation": "irreversible-by-design"
+      "rollback_expectation": "irreversible-by-design",
+      "mandatory_scenarios": [
+        "cancellation",
+        "failure-injection"
+      ]
     },
     {
       "id": "wc64-office-windows-history-cleaner",
@@ -343,7 +347,11 @@
       "github_issue": 50,
       "destructive": true,
       "requires_performance_metrics": true,
-      "rollback_expectation": "irreversible-by-design"
+      "rollback_expectation": "irreversible-by-design",
+      "mandatory_scenarios": [
+        "cancellation",
+        "failure-injection"
+      ]
     },
     {
       "id": "wc65-free-space-privacy-cleanup",
@@ -352,7 +360,11 @@
       "github_issue": 51,
       "destructive": true,
       "requires_performance_metrics": true,
-      "rollback_expectation": "irreversible-by-design"
+      "rollback_expectation": "irreversible-by-design",
+      "mandatory_scenarios": [
+        "cancellation",
+        "failure-injection"
+      ]
     },
     {
       "id": "wc66-permanent-deletion",
@@ -361,7 +373,11 @@
       "github_issue": 52,
       "destructive": true,
       "requires_performance_metrics": true,
-      "rollback_expectation": "irreversible-by-design"
+      "rollback_expectation": "irreversible-by-design",
+      "mandatory_scenarios": [
+        "cancellation",
+        "failure-injection"
+      ]
     },
     {
       "id": "wc71-cli-operations",

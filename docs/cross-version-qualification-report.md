@@ -10,11 +10,12 @@ Acceptance ready: **no**.
 | --- | --- | --- |
 | All required cells explicit | fail | 14/304 required cells have evidence records |
 | All required cells passed | fail | 0/304 required cells pass |
+| Single release revision | fail | no target release revision was supplied |
 | Zero protected fixture loss | fail | 0 protected fixture loss(es) recorded; this gate is non-vacuous and also requires every required cell to be explicit |
 | Complete expected rollback | fail | 0/0 expected rollbacks completed; this gate is non-vacuous and also requires every required cell to be explicit |
-| Explicit legacy results | fail | every required legacy cell must have a record, even when blocked or failed |
+| Explicit legacy results | fail | every legacy cell retained in the matrix must have a record, even when optional, blocked, waived, or failed |
 | Per-platform metrics published | fail | every required metrics-bearing cell must publish at least one positive performance, resource, or scale metric |
-| Recovery evidence complete | fail | reboot, cancellation, and failure injection must pass or be explicitly not applicable |
+| Recovery evidence complete | fail | reboot, cancellation, and failure injection must pass or be explicitly not applicable unless mandatory for the suite |
 | No cancellation false success | fail | 0 false success(es) recorded; this gate is non-vacuous and also requires every required cell to be explicit |
 | No negative-control failure | fail | 0 negative-control failure(s) recorded; this gate is non-vacuous and also requires every required cell to be explicit |
 
@@ -214,11 +215,11 @@ Each value is the curated evidence result. A parenthesized relationship such as 
 | Picker actions and Explorer integration | execution-cancelled-completed-items | scale | 70 | count | persistent-validation-host | exact | wc34-server-2022-picker-actions |
 | Picker actions and Explorer integration | execution-cancelled-pending-items | scale | 2452 | count | persistent-validation-host | exact | wc34-server-2022-picker-actions |
 | Picker actions and Explorer integration | execution-surface-items | scale | 2522 | count | persistent-validation-host | exact | wc34-server-2022-picker-actions |
-| Searchable Windows Tools launcher | tool-count | scale | 22 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
-| Searchable Windows Tools launcher | available-tools | scale | 18 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
-| Searchable Windows Tools launcher | unavailable-tools | scale | 4 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
-| Searchable Windows Tools launcher | elevation-expected-tools | scale | 9 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
-| Searchable Windows Tools launcher | state-changing-tools | scale | 6 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
+| Searchable Windows Tools launcher | tool-count | compatibility | 22 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
+| Searchable Windows Tools launcher | available-tools | compatibility | 18 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
+| Searchable Windows Tools launcher | unavailable-tools | compatibility | 4 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
+| Searchable Windows Tools launcher | elevation-expected-tools | compatibility | 9 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
+| Searchable Windows Tools launcher | state-changing-tools | compatibility | 6 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
 | Searchable Windows Tools launcher | launch-probes-attempted | scale | 0 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
 | Searchable Windows Tools launcher | repair-completions | scale | 0 | count | persistent-validation-host | exact | wc62-server-2022-tools-availability |
 | Free-space privacy cleanup | margin-initial-free-bytes | scale | 251891712 | bytes | persistent-validation-host | exact | wc65-server-2022-disposable-volume-recovery |
@@ -518,7 +519,7 @@ The gap list is deliberately repetitive: it is the machine-generated checklist a
 | Windows Server 2022 x64 | Complete, advanced, and custom traced uninstall | missing | missing | no evidence record published |
 | Windows Server 2022 x64 | Reversible Autorun Manager | missing | missing | no evidence record published |
 | Windows Server 2022 x64 | Configurable junk-file cleanup | missing | missing | no evidence record published |
-| Windows Server 2022 x64 | Searchable Windows Tools launcher | partial | wc62-server-2022-tools-availability | cell result is `partial`; acceptance requires `pass`; evidence class is `persistent-validation-host`, not a reset resettable VM; environment is not proven as a snapshot-restored resettable VM using synthetic data only; scenario `standard-user` is `not-run`; scenario `multiple-profiles` is `not-run`; scenario `low-disk` is `not-run`; scenario `offline` is `not-run`; scenario `reboot` is `not-run`; scenario `cancellation` is `not-run`; scenario `failure-injection` is `not-run` |
+| Windows Server 2022 x64 | Searchable Windows Tools launcher | partial | wc62-server-2022-tools-availability | cell result is `partial`; acceptance requires `pass`; evidence class is `persistent-validation-host`, not a reset resettable VM; environment is not proven as a snapshot-restored resettable VM using synthetic data only; scenario `standard-user` is `not-run`; scenario `multiple-profiles` is `not-run`; scenario `low-disk` is `not-run`; scenario `offline` is `not-run`; scenario `reboot` is `not-run`; scenario `cancellation` is `not-run`; scenario `failure-injection` is `not-run`; no performance, resource, or scale metrics published |
 | Windows Server 2022 x64 | Per-profile browser history cleaner | missing | missing | no evidence record published |
 | Windows Server 2022 x64 | Office and Windows history cleaners | missing | missing | no evidence record published |
 | Windows Server 2022 x64 | Free-space privacy cleanup | partial | wc65-server-2022-disposable-volume-recovery | cell result is `partial`; acceptance requires `pass`; evidence class is `persistent-validation-host`, not a reset resettable VM; environment is not proven as a snapshot-restored resettable VM using synthetic data only; scenario `standard-user` is `not-run`; scenario `offline` is `not-run`; scenario `reboot` is `not-run` |

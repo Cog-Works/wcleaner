@@ -15,7 +15,7 @@ The current baseline is **not acceptance evidence**. It aggregates 14 curated ev
 
 The schema-one matrix in `validation/qualification/matrix.json` keeps the client reference columns already committed in the Windows Tools catalog: Windows 7 x86/x64, Windows 8 Pro x86/x64, Windows 8.1 x86/x64, Windows 10 x86/x64, and Windows 11 x64. There is no native Windows 11 x86 client cell.
 
-The server side is deliberately broader than the single Windows Server 2012 R2 column in the Windows Tools availability table. The reference system requirements say "Windows Server Editions" without enumerating them, and PLAN.md requires applicable Server editions rather than silent omission. The provisional qualification matrix therefore includes explicit x64 cells for Windows Server 2008 R2, 2012, 2012 R2, 2016, 2019, 2022, and 2025. These server cells are a conservative qualification superset, not a support claim. If WC-03 or the release owner decides that a server edition is outside scope, that decision must be recorded as an explicit waived, blocked, or failed result rather than removing the cell silently.
+The server side is deliberately broader than the single Windows Server 2012 R2 column in the Windows Tools availability table. The reference system requirements say "Windows Server Editions" without enumerating them, and PLAN.md requires applicable Server editions rather than silent omission. The provisional qualification matrix therefore includes explicit x64 cells for Windows Server 2008 R2, 2012, 2012 R2, 2016, 2019, 2022, and 2025. These server cells are a conservative qualification superset, not a support claim. If WC-03 or the release owner decides that a server edition is outside scope, that decision must be recorded as an explicit waived, blocked, or failed result rather than removing the cell silently. Even optional legacy platforms retained in the matrix remain in the explicit-disposition gate and legacy report table.
 
 Windows 7, 8, 8.1, Server 2008 R2, Server 2012, and Server 2012 R2 are explicit legacy cells. Changing the supported matrix, accepting WOW64 as a substitute for a native x86 cell, or waiving a cell requires an explicit matrix update plus a documented rationale in the evidence record and release notes. A waiver remains a documented gap; it is not parity evidence.
 
@@ -33,7 +33,7 @@ Every suite/platform cell carries explicit scenario dispositions for:
 - cancellation; and
 - failure injection.
 
-`not-applicable` is permitted only with a written rationale in the same evidence record. For example, a machine-wide free-space wipe can explain why it has no per-profile target scope, but it cannot use that rationale to hide standard-user permission or denial testing.
+`not-applicable` is permitted only with a written rationale in the same evidence record, and never for a scenario marked mandatory for that suite. For example, a machine-wide free-space wipe can explain why it has no per-profile target scope, but irreversible cleanup cannot use that rationale to hide cancellation or failure-injection testing.
 
 ## Evidence rules
 
@@ -50,14 +50,14 @@ A record must state:
 - numeric metrics with explicit kind (`performance`, `resource`, `scale`, `compatibility`, `safety`, or `other`) and units;
 - protected-fixture loss, negative-control failure, cancellation false-success, expected rollback, and completed rollback counts;
 - every scenario disposition; and
-- provenance for the tested source revision whenever available. Passing resettable-VM evidence must identify the tested revision, VM instance, and snapshot ID so the run can be reproduced and cannot be confused with a stale or differently configured machine.
+- provenance for the tested source revision whenever available. Passing resettable-VM evidence must identify the tested revision, VM instance, and snapshot ID so the run can be reproduced and cannot be confused with a stale or differently configured machine. Acceptance evaluation also takes one target release revision; every required passing cell must have tested that same revision, so reports from different commits cannot be mixed into one release qualification.
 
 A `pass` result is rejected by the validator unless all of the following are true:
 
 1. The evidence came from a resettable VM restored from a snapshot and used only synthetic data.
 2. The run exactly targeted the matrix platform and native process architecture. Surrogate, static-target, inferred, and WOW64 evidence can be published as partial evidence but cannot pass a required cell. For a destructive suite, the run must explicitly record that destructive operations were exercised inside the resettable VM; read-only evidence cannot pass a destructive suite.
 3. The observed operating-system build number, tested source revision, VM instance ID, and snapshot ID are explicit.
-4. Every scenario passed or was explicitly not applicable with a rationale.
+4. Every scenario passed or was explicitly not applicable with a rationale, except that suite-mandatory scenarios must pass.
 5. Protected fixture loss, negative-control failures, and cancellation false successes are all zero.
 6. Expected rollback equals completed rollback. Suites marked `required` must include positive rollback evidence. Suites marked `irreversible-by-design` must not claim content rollback; their recovery evidence is interruption cleanup, honest cancellation, and negative-control preservation instead.
 7. Metrics-bearing suites publish at least one positive numeric performance, resource, or scale metric. Compatibility counts and other inventory numbers may be published, but they do not satisfy the platform-metrics gate by themselves.
@@ -81,10 +81,11 @@ cargo run -p wcleaner-qualification --bin wcleaner-qualification -- evaluate `
   --matrix validation/qualification/matrix.json `
   --evidence validation/qualification/evidence-baseline.json `
   --output-json validation/qualification/report.json `
-  --output-markdown docs/cross-version-qualification-report.md
+  --output-markdown docs/cross-version-qualification-report.md `
+  --release-revision <git-commit-sha>
 ```
 
-The evaluator writes the complete JSON and Markdown reports before failing the acceptance gate. This preserves explicit failure evidence instead of hiding partial results. `--no-gate` is only for publishing an intermediate baseline; omit it for a qualification run. `--now-epoch-seconds` exists so committed baseline reports are reproducible.
+The evaluator writes the complete JSON and Markdown reports before failing the acceptance gate. This preserves explicit failure evidence instead of hiding partial results. `--no-gate` is only for publishing an intermediate baseline; omit it for a qualification run. A qualification run must supply `--release-revision`; the incomplete baseline deliberately omits it and therefore records the single-release-revision gate as failed rather than pretending to target a commit. `--now-epoch-seconds` exists so committed baseline reports are reproducible.
 
 To refresh the currently incomplete committed baseline byte-for-byte, use the evidence set's generation time and then run the freshness checker:
 

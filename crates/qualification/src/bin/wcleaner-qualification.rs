@@ -38,6 +38,8 @@ enum Command {
         #[arg(long)]
         now_epoch_seconds: Option<u64>,
         #[arg(long)]
+        release_revision: Option<String>,
+        #[arg(long)]
         no_gate: bool,
     },
 }
@@ -86,6 +88,9 @@ fn failed_gates(gates: AcceptanceGates) -> Vec<&'static str> {
     if !gates.all_required_cells_passed {
         failed.push("all-required-cells-passed");
     }
+    if !gates.single_release_revision {
+        failed.push("single-release-revision");
+    }
     if !gates.zero_protected_fixture_loss {
         failed.push("zero-protected-fixture-loss");
     }
@@ -132,6 +137,7 @@ fn main() -> Result<()> {
             output_json,
             output_markdown,
             now_epoch_seconds,
+            release_revision,
             no_gate,
         } => {
             let matrix = load_matrix(&matrix)?;
@@ -140,7 +146,14 @@ fn main() -> Result<()> {
                 Some(value) => value,
                 None => current_epoch_seconds()?,
             };
-            let report = evaluate_qualification(&matrix, &evidence, generated)?;
+            if release_revision
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                bail!("--release-revision cannot be empty");
+            }
+            let report =
+                evaluate_qualification(&matrix, &evidence, generated, release_revision.as_deref())?;
             let mut json = serde_json::to_vec_pretty(&report).context("serialize JSON report")?;
             json.push(b'\n');
             write_output(&output_json, &json, "qualification JSON report")?;

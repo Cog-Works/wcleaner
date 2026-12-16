@@ -3,6 +3,7 @@
   "matrix_id": "wc77-cross-version-qualification",
   "matrix_name": "WC-77 cross-version safety and performance qualification",
   "generated_epoch_seconds": 1797395688,
+  "release_revision": null,
   "evidence_set_ids": [
     "committed-baseline-2026-12-16"
   ],
@@ -29,6 +30,7 @@
   "gates": {
     "all_required_cells_explicit": false,
     "all_required_cells_passed": false,
+    "single_release_revision": false,
     "zero_protected_fixture_loss": false,
     "complete_expected_rollback": false,
     "explicit_legacy_results": false,
@@ -9918,31 +9920,31 @@
       "metrics": [
         {
           "name": "tool-count",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 22.0,
           "unit": "count"
         },
         {
           "name": "available-tools",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 18.0,
           "unit": "count"
         },
         {
           "name": "unavailable-tools",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 4.0,
           "unit": "count"
         },
         {
           "name": "elevation-expected-tools",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 9.0,
           "unit": "count"
         },
         {
           "name": "state-changing-tools",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 6.0,
           "unit": "count"
         },
@@ -9990,7 +9992,8 @@
         "scenario `offline` is `not-run`",
         "scenario `reboot` is `not-run`",
         "scenario `cancellation` is `not-run`",
-        "scenario `failure-injection` is `not-run`"
+        "scenario `failure-injection` is `not-run`",
+        "no performance, resource, or scale metrics published"
       ]
     },
     {

@@ -140,6 +140,8 @@ pub struct FeatureSuite {
     pub destructive: bool,
     pub requires_performance_metrics: bool,
     pub rollback_expectation: RollbackExpectation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mandatory_scenarios: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -285,6 +287,21 @@ pub fn validate_matrix(matrix: &QualificationMatrix) -> Result<()> {
                 "suite `{}` must name its GitHub tracking issue",
                 suite.id
             )));
+        }
+        let mut mandatory_ids = BTreeSet::new();
+        for scenario in &suite.mandatory_scenarios {
+            if !scenario_ids.contains(scenario.as_str()) {
+                return Err(matrix_error(format!(
+                    "suite `{}` names unknown mandatory scenario `{}`",
+                    suite.id, scenario
+                )));
+            }
+            if !mandatory_ids.insert(scenario.as_str()) {
+                return Err(matrix_error(format!(
+                    "suite `{}` duplicates mandatory scenario `{}`",
+                    suite.id, scenario
+                )));
+            }
         }
         if !suite_ids.insert(suite.id.as_str()) {
             return Err(matrix_error(format!("duplicate suite `{}`", suite.id)));
@@ -868,8 +885,14 @@ fn validate_record(
             }
         }
         for dimension in &matrix.scenario_dimensions {
+            let mandatory = suite.mandatory_scenarios.contains(&dimension.id);
             match record.scenario_coverage.get(&dimension.id) {
-                Some(ScenarioState::Pass | ScenarioState::NotApplicable) => {}
+                Some(ScenarioState::Pass) => {}
+                Some(ScenarioState::NotApplicable) if mandatory => failures.push(format!(
+                    "mandatory scenario `{}` cannot be not-applicable",
+                    dimension.id
+                )),
+                Some(ScenarioState::NotApplicable) => {}
                 Some(state) => failures.push(format!(
                     "scenario `{}` is `{}`",
                     dimension.id,
@@ -1092,6 +1115,8 @@ pub struct EvaluatedCell {
     pub scenario_rationales: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_revision: Option<String>,
     pub notes: String,
     pub source_refs: Vec<String>,
     pub gaps: Vec<String>,
@@ -1191,6 +1216,7 @@ pub struct QualificationSummary {
 pub struct AcceptanceGates {
     pub all_required_cells_explicit: bool,
     pub all_required_cells_passed: bool,
+    pub single_release_revision: bool,
     pub zero_protected_fixture_loss: bool,
     pub complete_expected_rollback: bool,
     pub explicit_legacy_results: bool,
@@ -1207,6 +1233,7 @@ pub struct QualificationReport {
     pub matrix_id: String,
     pub matrix_name: String,
     pub generated_epoch_seconds: u64,
+    pub release_revision: Option<String>,
     pub evidence_set_ids: Vec<String>,
     pub summary: QualificationSummary,
     pub gates: AcceptanceGates,
@@ -1218,6 +1245,7 @@ fn evidence_gaps(
     matrix: &QualificationMatrix,
     suite: &FeatureSuite,
     record: &EvidenceRecord,
+    release_revision: Option<&str>,
 ) -> Vec<String> {
     let mut gaps = Vec::new();
     if record.result != CellResult::Pass {
@@ -1248,8 +1276,13 @@ fn evidence_gaps(
         );
     }
     for dimension in &matrix.scenario_dimensions {
+        let mandatory = suite.mandatory_scenarios.contains(&dimension.id);
         match record.scenario_coverage.get(&dimension.id) {
             Some(ScenarioState::Pass) => {}
+            Some(ScenarioState::NotApplicable) if mandatory => gaps.push(format!(
+                "mandatory scenario `{}` cannot be not-applicable",
+                dimension.id
+            )),
             Some(ScenarioState::NotApplicable) => {}
             Some(state) => gaps.push(format!(
                 "scenario `{}` is `{}`",
@@ -1257,6 +1290,18 @@ fn evidence_gaps(
                 state.as_str()
             )),
             None => gaps.push(format!("scenario `{}` is missing", dimension.id)),
+        }
+    }
+    if record.result == CellResult::Pass {
+        match release_revision {
+            Some(expected) if record.tested_revision.as_deref() != Some(expected) => {
+                gaps.push(format!(
+                    "tested revision `{}` does not match target release revision `{expected}`",
+                    record.tested_revision.as_deref().unwrap_or("missing")
+                ));
+            }
+            None => gaps.push("no target release revision supplied".to_string()),
+            _ => {}
         }
     }
     if record.safety.protected_fixture_losses != 0 {
@@ -1308,6 +1353,7 @@ pub fn evaluate_qualification(
     matrix: &QualificationMatrix,
     evidence_sets: &[QualificationEvidenceSet],
     generated_epoch_seconds: u64,
+    release_revision: Option<&str>,
 ) -> Result<QualificationReport> {
     validate_evidence_sets(matrix, evidence_sets)?;
 
@@ -1346,9 +1392,10 @@ pub fn evaluate_qualification(
                     scenario_coverage: record.scenario_coverage.clone(),
                     scenario_rationales: record.scenario_rationales.clone(),
                     result_rationale: record.result_rationale.clone(),
+                    tested_revision: record.tested_revision.clone(),
                     notes: record.notes.clone(),
                     source_refs: record.source_refs.clone(),
-                    gaps: evidence_gaps(matrix, suite, record),
+                    gaps: evidence_gaps(matrix, suite, record, release_revision),
                 }
             } else {
                 EvaluatedCell {
@@ -1373,6 +1420,7 @@ pub fn evaluate_qualification(
                         .collect(),
                     scenario_rationales: BTreeMap::new(),
                     result_rationale: None,
+                    tested_revision: None,
                     notes: "No evidence record has been published for this cell.".to_string(),
                     source_refs: Vec::new(),
                     gaps: vec!["no evidence record published".to_string()],
@@ -1429,7 +1477,7 @@ pub fn evaluate_qualification(
     let all_required_cells_passed = required_cells
         .iter()
         .all(|cell| cell.result == EvaluatedCellResult::Pass);
-    let explicit_legacy_results = required_cells
+    let explicit_legacy_results = cells
         .iter()
         .filter(|cell| cell.legacy)
         .all(|cell| cell.result != EvaluatedCellResult::Missing);
@@ -1447,18 +1495,34 @@ pub fn evaluate_qualification(
     });
     let recovery_dimensions = ["reboot", "cancellation", "failure-injection"];
     let recovery_evidence_complete = required_cells.iter().all(|cell| {
+        let mandatory = matrix
+            .suites
+            .iter()
+            .find(|suite| suite.id == cell.suite_id)
+            .map(|suite| suite.mandatory_scenarios.as_slice())
+            .unwrap_or(&[]);
         recovery_dimensions.iter().all(|dimension| {
             !matrix
                 .scenario_dimensions
                 .iter()
                 .any(|candidate| candidate.id == *dimension)
-                || matches!(
-                    cell.scenario_coverage.get(*dimension),
-                    Some(ScenarioState::Pass | ScenarioState::NotApplicable)
-                )
+                || if mandatory.iter().any(|scenario| scenario == dimension) {
+                    cell.scenario_coverage.get(*dimension) == Some(&ScenarioState::Pass)
+                } else {
+                    matches!(
+                        cell.scenario_coverage.get(*dimension),
+                        Some(ScenarioState::Pass | ScenarioState::NotApplicable)
+                    )
+                }
         })
     });
 
+    let single_release_revision = release_revision.is_some_and(|expected| {
+        required_cells
+            .iter()
+            .filter(|cell| cell.result == EvaluatedCellResult::Pass)
+            .all(|cell| cell.tested_revision.as_deref() == Some(expected))
+    });
     let zero_protected_fixture_loss =
         all_required_cells_explicit && summary.protected_fixture_losses == 0;
     let complete_expected_rollback = all_required_cells_explicit
@@ -1470,6 +1534,7 @@ pub fn evaluate_qualification(
         all_required_cells_explicit && summary.negative_control_failures == 0;
     let acceptance_ready = all_required_cells_explicit
         && all_required_cells_passed
+        && single_release_revision
         && zero_protected_fixture_loss
         && complete_expected_rollback
         && explicit_legacy_results
@@ -1483,6 +1548,7 @@ pub fn evaluate_qualification(
         matrix_id: matrix.matrix_id.clone(),
         matrix_name: matrix.matrix_name.clone(),
         generated_epoch_seconds,
+        release_revision: release_revision.map(str::to_string),
         evidence_set_ids: evidence_sets
             .iter()
             .map(|set| set.evidence_set_id.clone())
@@ -1491,6 +1557,7 @@ pub fn evaluate_qualification(
         gates: AcceptanceGates {
             all_required_cells_explicit,
             all_required_cells_passed,
+            single_release_revision,
             zero_protected_fixture_loss,
             complete_expected_rollback,
             explicit_legacy_results,
@@ -1592,6 +1659,16 @@ pub fn render_markdown_report(report: &QualificationReport) -> String {
             ),
         ),
         (
+            "Single release revision",
+            report.gates.single_release_revision,
+            match report.release_revision.as_deref() {
+                Some(revision) => format!(
+                    "all required passing cells must test target release revision `{revision}`"
+                ),
+                None => "no target release revision was supplied".to_string(),
+            },
+        ),
+        (
             "Zero protected fixture loss",
             report.gates.zero_protected_fixture_loss,
             format!(
@@ -1610,7 +1687,7 @@ pub fn render_markdown_report(report: &QualificationReport) -> String {
         (
             "Explicit legacy results",
             report.gates.explicit_legacy_results,
-            "every required legacy cell must have a record, even when blocked or failed"
+            "every legacy cell retained in the matrix must have a record, even when optional, blocked, waived, or failed"
                 .to_string(),
         ),
         (
@@ -1621,7 +1698,7 @@ pub fn render_markdown_report(report: &QualificationReport) -> String {
         (
             "Recovery evidence complete",
             report.gates.recovery_evidence_complete,
-            "reboot, cancellation, and failure injection must pass or be explicitly not applicable"
+            "reboot, cancellation, and failure injection must pass or be explicitly not applicable unless mandatory for the suite"
                 .to_string(),
         ),
         (
@@ -1688,7 +1765,7 @@ pub fn render_markdown_report(report: &QualificationReport) -> String {
     let legacy_platforms = report
         .platforms
         .iter()
-        .filter(|platform| platform.legacy && platform.required_for_acceptance)
+        .filter(|platform| platform.legacy)
         .collect::<Vec<_>>();
     if !legacy_platforms.is_empty() {
         writeln!(output, "\n## Explicit legacy cell results\n").expect("write markdown");

@@ -1169,31 +1169,31 @@
       "metrics": [
         {
           "name": "tool-count",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 22,
           "unit": "count"
         },
         {
           "name": "available-tools",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 18,
           "unit": "count"
         },
         {
           "name": "unavailable-tools",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 4,
           "unit": "count"
         },
         {
           "name": "elevation-expected-tools",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 9,
           "unit": "count"
         },
         {
           "name": "state-changing-tools",
-          "kind": "scale",
+          "kind": "compatibility",
           "value": 6,
           "unit": "count"
         },
