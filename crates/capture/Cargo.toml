@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+test-capture-etw-override = []
+
 [dependencies]
 clap.workspace = true
 fs2.workspace = true

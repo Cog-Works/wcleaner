@@ -9,6 +9,25 @@ fn cli_output(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn cli_output_with_capture_etw_state(
+    args: &[&str],
+    etw_state_path: &std::path::Path,
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+        .args(args)
+        .env(wcleaner_capture::TEST_CAPTURE_ETW_STATE_ENV, etw_state_path)
+        .output()
+        .unwrap()
+}
+
+fn write_capture_etw_fixture(path: &std::path::Path, running_sessions: &[&str]) {
+    let fixture = serde_json::json!({
+        "schema_version": 1,
+        "running_sessions": running_sessions,
+    });
+    std::fs::write(path, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
+}
+
 fn write_state(root: &std::path::Path, status: &str) {
     let state = serde_json::json!({
         "schema_version": 1,
@@ -162,13 +181,18 @@ fn capture_reconcile_marks_interrupted_wcleaner_session_cancelled() {
     let root = temp.path().join("artifacts");
     std::fs::create_dir(&root).unwrap();
     write_state(&root, "active");
+    let etw_state = temp.path().join("capture-etw-state.json");
+    write_capture_etw_fixture(&etw_state, &["wcleaner-control-fixture"]);
 
-    let output = cli_output(&[
-        "trace",
-        "reconcile-capture",
-        "--artifact-root",
-        &root.display().to_string(),
-    ]);
+    let output = cli_output_with_capture_etw_state(
+        &[
+            "trace",
+            "reconcile-capture",
+            "--artifact-root",
+            &root.display().to_string(),
+        ],
+        &etw_state,
+    );
     assert!(
         output.status.success(),
         "reconcile failed: {}",
@@ -185,6 +209,74 @@ fn capture_reconcile_marks_interrupted_wcleaner_session_cancelled() {
         serde_json::from_slice(&std::fs::read(root.join("capture.session-state.json")).unwrap())
             .unwrap();
     assert_eq!(state["status"].as_str(), Some("cancelled"));
+    let etw_state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&etw_state).unwrap()).unwrap();
+    assert_eq!(etw_state["running_sessions"], serde_json::json!([]));
+}
+
+#[test]
+fn capture_reconcile_accepts_missing_interrupted_kernel_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("artifacts");
+    std::fs::create_dir(&root).unwrap();
+    write_state(&root, "active");
+    let etw_state = temp.path().join("capture-etw-state.json");
+    write_capture_etw_fixture(&etw_state, &[]);
+
+    let output = cli_output_with_capture_etw_state(
+        &[
+            "trace",
+            "reconcile-capture",
+            "--artifact-root",
+            &root.display().to_string(),
+        ],
+        &etw_state,
+    );
+    assert!(
+        output.status.success(),
+        "missing-session reconcile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["recovery"].as_str(), Some("cancelled-discard"));
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("capture.session-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["status"].as_str(), Some("cancelled"));
+}
+
+#[test]
+fn capture_reconcile_etw_fixture_errors_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("artifacts");
+    std::fs::create_dir(&root).unwrap();
+    write_state(&root, "active");
+    let etw_state = temp.path().join("capture-etw-state.json");
+    std::fs::write(&etw_state, b"not-json").unwrap();
+
+    let output = cli_output_with_capture_etw_state(
+        &[
+            "trace",
+            "reconcile-capture",
+            "--artifact-root",
+            &root.display().to_string(),
+        ],
+        &etw_state,
+    );
+    assert!(!output.status.success());
+    let stderr: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stderr["error"]["exit_code"].as_u64(), Some(5));
+    assert!(
+        stderr["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("test capture ETW fixture")),
+        "unexpected fixture error: {stderr}"
+    );
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("capture.session-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["status"].as_str(), Some("active"));
+    assert_eq!(std::fs::read(&etw_state).unwrap(), b"not-json");
 }
 
 #[test]

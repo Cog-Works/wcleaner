@@ -23,6 +23,9 @@ use crate::types::{
     CaptureVolumeIdentityConflict,
 };
 
+#[cfg(feature = "test-capture-etw-override")]
+pub const TEST_CAPTURE_ETW_STATE_ENV: &str = "WCLEANER_TEST_CAPTURE_ETW_STATE";
+
 pub struct CaptureSession {
     config: CaptureSessionConfig,
     state_path: PathBuf,
@@ -447,6 +450,111 @@ pub fn inspect_capture_session_state(path: &Path) -> Result<CaptureSessionRecove
     })
 }
 
+#[cfg(feature = "test-capture-etw-override")]
+const TEST_CAPTURE_ETW_STATE_SCHEMA_VERSION: u32 = 1;
+
+#[cfg(feature = "test-capture-etw-override")]
+#[derive(serde::Deserialize, serde::Serialize)]
+struct TestCaptureEtwState {
+    schema_version: u32,
+    #[serde(default)]
+    running_sessions: BTreeSet<String>,
+}
+
+#[cfg(feature = "test-capture-etw-override")]
+fn test_capture_etw_state_path() -> Option<PathBuf> {
+    let value = std::env::var_os(TEST_CAPTURE_ETW_STATE_ENV)?;
+    if value.as_os_str().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+#[cfg(feature = "test-capture-etw-override")]
+fn read_test_capture_etw_state(path: &Path) -> Result<TestCaptureEtwState, CaptureError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        CaptureError::InvalidInput(format!(
+            "test capture ETW fixture {} cannot be read: {error}",
+            path.display()
+        ))
+    })?;
+    let state: TestCaptureEtwState = serde_json::from_slice(&bytes).map_err(|error| {
+        CaptureError::InvalidInput(format!(
+            "test capture ETW fixture {} is malformed: {error}",
+            path.display()
+        ))
+    })?;
+    if state.schema_version != TEST_CAPTURE_ETW_STATE_SCHEMA_VERSION {
+        return Err(CaptureError::InvalidInput(format!(
+            "test capture ETW fixture {} has an unsupported schema version",
+            path.display()
+        )));
+    }
+    for session_name in &state.running_sessions {
+        validate_session_name(session_name).map_err(|error| {
+            CaptureError::InvalidInput(format!(
+                "test capture ETW fixture {} contains an invalid session name: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(state)
+}
+
+#[cfg(feature = "test-capture-etw-override")]
+fn write_test_capture_etw_state(
+    path: &Path,
+    state: &TestCaptureEtwState,
+) -> Result<(), CaptureError> {
+    write_atomic(path, &serde_json::to_vec_pretty(state)?).map_err(|error| {
+        CaptureError::InvalidInput(format!(
+            "test capture ETW fixture {} cannot be written: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "test-capture-etw-override")]
+fn test_logman_command_error(args: &[&str], stderr: &str) -> CaptureError {
+    CaptureError::Command {
+        command: format!("logman {}", args.join(" ")),
+        stderr: stderr.into(),
+    }
+}
+
+#[cfg(feature = "test-capture-etw-override")]
+fn run_test_logman_command(path: &Path, args: &[&str]) -> Result<(), CaptureError> {
+    match args {
+        ["query", "-ets"] => {
+            read_test_capture_etw_state(path)?;
+            Ok(())
+        }
+        ["stop", session_name, "-ets"] => {
+            let mut state = read_test_capture_etw_state(path)?;
+            if !state.running_sessions.remove(*session_name) {
+                return Err(test_logman_command_error(
+                    args,
+                    "test ETW session is not running",
+                ));
+            }
+            write_test_capture_etw_state(path, &state)
+        }
+        ["delete", _session_name] => {
+            read_test_capture_etw_state(path)?;
+            Err(test_logman_command_error(
+                args,
+                "test ETW collector definition was not found",
+            ))
+        }
+        _ => Err(test_logman_command_error(
+            args,
+            "unsupported test capture ETW fixture command",
+        )),
+    }
+}
+
 /// Reconcile a capture whose owner died before cancellation or finalization.
 ///
 /// A valid interrupted journal names exactly one ETW session. Reconciliation
@@ -499,6 +607,12 @@ pub fn reconcile_interrupted_capture_session(
 }
 
 fn trace_session_running(session_name: &str) -> Result<bool, CaptureError> {
+    #[cfg(feature = "test-capture-etw-override")]
+    if let Some(path) = test_capture_etw_state_path() {
+        return read_test_capture_etw_state(&path)
+            .map(|state| state.running_sessions.contains(session_name));
+    }
+
     let output = Command::new("logman").args(["query", "-ets"]).output()?;
     if !output.status.success() {
         return Err(CaptureError::Command {
@@ -1156,6 +1270,13 @@ fn validate_session_name(session_name: &str) -> Result<(), CaptureError> {
 }
 
 fn run_command(program: &str, args: &[&str]) -> Result<(), CaptureError> {
+    #[cfg(feature = "test-capture-etw-override")]
+    if program == "logman"
+        && let Some(path) = test_capture_etw_state_path()
+    {
+        return run_test_logman_command(&path, args);
+    }
+
     let output = Command::new(program).args(args).output()?;
     if output.status.success() {
         return Ok(());
