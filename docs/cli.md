@@ -673,6 +673,8 @@ explicit `-SignCertThumbprint` naming one usable CurrentUser code-signing
 certificate. The build never guesses a certificate; unsigned output requires
 explicit `-AllowUnsigned` consent and must never be published as an update
 artifact. `-TimestampUrl` adds RFC3161 timestamping for production signing.
+`-SignCertThumbprint` cannot be combined with `-AllowUnsigned`, and a
+timestamp URL without a signing thumbprint is rejected rather than ignored.
 Cargo, signing, and WiX exit codes are hard failures; a WiX zero exit without
 a non-empty MSI is also a failure rather than a successful build claim. The
 built MSI is then inspected read-only for product version, stable UpgradeCode,

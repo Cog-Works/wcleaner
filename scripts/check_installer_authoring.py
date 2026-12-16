@@ -52,6 +52,8 @@ def validate_build_script(text):
         "[switch]$AllowUnsigned",
         "[string]$SignCertThumbprint",
         "[string]$TimestampUrl",
+        "-SignCertThumbprint and -AllowUnsigned are contradictory",
+        "-TimestampUrl is meaningful only with -SignCertThumbprint",
         r"if (Test-Path 'C:\dotnet\dotnet.exe')",
         "function Assert-NativeSuccess",
         "if ($LASTEXITCODE -ne 0)",

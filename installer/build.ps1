@@ -57,6 +57,12 @@ if ($SignCertThumbprint -and ($SignCertThumbprint -notmatch '^[0-9A-Fa-f]{40}$')
 if ($TimestampUrl -and ($TimestampUrl -notmatch '^https?://')) {
     throw '-TimestampUrl must be an absolute http(s) timestamp authority URL'
 }
+if ($SignCertThumbprint -and $AllowUnsigned) {
+    throw '-SignCertThumbprint and -AllowUnsigned are contradictory; choose explicit signing or explicit unsigned smoke-test consent'
+}
+if ($TimestampUrl -and -not $SignCertThumbprint) {
+    throw '-TimestampUrl is meaningful only with -SignCertThumbprint because unsigned packages are never signed or timestamped'
+}
 
 Require-Command cargo
 Require-Command wix
