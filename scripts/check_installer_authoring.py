@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "installer" / "build.ps1"
+CHECK_MSI = ROOT / "installer" / "check_msi.ps1"
 WXS = ROOT / "installer" / "wcleaner.wxs"
 NS = {"wix": "http://wixtoolset.org/schemas/v4/wxs"}
 
@@ -75,6 +76,7 @@ def validate_build_script(text):
         "wix build -arch x64",
         "Assert-NativeSuccess 'wix build'",
         "wix reported success but did not produce a non-empty wcleaner.msi",
+        "check_msi.ps1",
     ]
     for fragment in required_fragments:
         require(fragment in text, f"installer build script missing invariant: {fragment}")
@@ -82,6 +84,26 @@ def validate_build_script(text):
         len(re.findall(r"Assert-NativeSuccess", text)) >= 3,
         "native-command success assertions are incomplete",
     )
+
+
+def validate_check_msi_script(text):
+    required_fragments = [
+        "Read-only structural validation",
+        "WindowsInstaller.Installer",
+        "OpenDatabase",
+        "SELECT `Property`, `Value` FROM `Property`",
+        "UpgradeCode changed unexpectedly",
+        "ProductVersion",
+        "completion custom action type is not deferred/system/non-vital type 3154",
+        "completion custom action must not run during uninstall",
+        "SELECT `File`, `FileName`, `FileSize` FROM `File`",
+        "wcleaner-cli.exe",
+        "wcleaner-desktop.exe",
+        "wcleaner-elevated-worker.exe",
+        "installer MSI database authoring ok",
+    ]
+    for fragment in required_fragments:
+        require(fragment in text, f"MSI database validation script missing invariant: {fragment}")
 
 
 def validate_wxs(path):
@@ -124,7 +146,9 @@ def validate_wxs(path):
 def main():
     try:
         validate_powershell_syntax(BUILD)
+        validate_powershell_syntax(CHECK_MSI)
         validate_build_script(BUILD.read_text(encoding="utf-8"))
+        validate_check_msi_script(CHECK_MSI.read_text(encoding="utf-8"))
         validate_wxs(WXS)
     except (OSError, ValueError, ET.ParseError) as error:
         return fail(str(error))

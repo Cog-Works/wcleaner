@@ -156,6 +156,7 @@ try {
         if (-not $msi -or $msi.Length -eq 0) {
             throw 'wix reported success but did not produce a non-empty wcleaner.msi'
         }
+        & "$PSScriptRoot\check_msi.ps1" -MsiPath $msi.FullName -ExpectedVersion $crateVersion
     } finally {
         Pop-Location
     }

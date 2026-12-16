@@ -599,7 +599,10 @@ certificate. The build never guesses a certificate; unsigned output requires
 explicit `-AllowUnsigned` consent and must never be published as an update
 artifact. `-TimestampUrl` adds RFC3161 timestamping for production signing.
 Cargo, signing, and WiX exit codes are hard failures; a WiX zero exit without
-a non-empty MSI is also a failure rather than a successful build claim.
+a non-empty MSI is also a failure rather than a successful build claim. The
+built MSI is then inspected read-only for product version, stable UpgradeCode,
+the deferred SYSTEM `update complete` custom action, and exactly the three
+expected non-empty payload file rows before the MSI itself is signed.
 Payload executables are validated as x64 PE images before packaging, and the
 pinned certificate is rejected when it lacks a private key or is outside its
 validity period. The MSI version is derived from the numeric three-part
