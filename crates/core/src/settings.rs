@@ -108,7 +108,9 @@ impl Default for UiSettings {
     fn default() -> Self {
         UiSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
-            theme: Theme::Light,
+            // New installations start on the Precision dark canvas. Existing
+            // persisted choices and the legacy serde fallback are unchanged.
+            theme: Theme::Dark,
             font_scale: 1.0,
             language: default_language(),
             start_module: default_start_module(),

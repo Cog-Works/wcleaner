@@ -5,6 +5,7 @@
 //! State snapshots stream to a jsonl file so an external harness can drive
 //! real keystrokes and verify every transition a screen reader would announce.
 
+use super::precision::space;
 use std::time::Duration;
 
 use zgx::compose::prelude::*;
@@ -93,12 +94,12 @@ fn fixture_tree_view(cx: &mut zgx::compose::Context) -> View {
     let tree_view = tree("Fixture programs", fixture_children, open, selected, |_| {});
 
     column()
-        .gap(12.)
-        .p(16.)
+        .gap(space::GROUP)
+        .p(space::PANEL)
         .child(text("Checked-tree keyboard fixture").text_size(18.))
         .child(
             row()
-                .gap(16.)
+                .gap(space::PANEL)
                 .child(
                     column()
                         .w(420.)
@@ -111,7 +112,7 @@ fn fixture_tree_view(cx: &mut zgx::compose::Context) -> View {
                 )
                 .child(
                     column()
-                        .gap(8.)
+                        .gap(space::RELATED)
                         .child(text("Batch selection (Space toggles when focused)").text_size(11.))
                         .child(checkbox("System Tools batch", checked_tools))
                         .child(checkbox("User Applications batch", checked_apps))

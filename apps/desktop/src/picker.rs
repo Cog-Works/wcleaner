@@ -16,6 +16,7 @@
 //! exist only for live process targets (windows and tray icons); shortcut
 //! and dropped-file targets carry no process identity.
 
+use super::precision::space;
 use std::time::Duration;
 
 use zgx::compose::prelude::*;
@@ -284,8 +285,8 @@ fn picker_view(cx: &mut zgx::compose::Context, window: zgx_desktop::WindowHandle
     let generation_for_press = drag_generation.clone();
     let window_for_keys = window.clone();
     column()
-        .gap(10.)
-        .p(14.)
+        .gap(space::GROUP)
+        .p(space::PANEL)
         // Keys with nothing focused must still reach the picker: it is a
         // small tool window whose descendants may hold no focus at all.
         .takes_unfocused_keys()
@@ -405,7 +406,7 @@ fn picker_view(cx: &mut zgx::compose::Context, window: zgx_desktop::WindowHandle
         .child(text_signal(status_text).text_size(11.))
         .child(
             row()
-                .gap(6.)
+                .gap(space::RELATED)
                 .child({
                     let state = state.clone();
                     let tasks = picker_tasks.clone();
