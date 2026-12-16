@@ -17,7 +17,8 @@
   - the matcher recommendation and explanations for every case.
 - `compare_match_reports` reports regressions when a case correct in a baseline report becomes incorrect in a current report, and reports `missing-current-case` coverage regressions when such a case is absent from the current report instead of silently dropping it from the gate.
 - `validate_benchmark_run` rejects empty/corrupt baseline evidence, duplicate cases, inconsistent correctness or false-positive/false-negative flags, aggregate statistics that do not match case rows, malformed regression records, and unsupported run schema versions. `accept-baseline` holds an advisory sibling `<baseline>.lock`, writes through a same-directory temporary file plus replacement, and refuses runs with regressions unless `--allow-regressions` is explicit. The lock serializes cooperating writers but is not a compare-and-swap revision protocol.
-- `evaluate_cleanup` compares observed residual counts with reference limits and reports pass rate, failures, and per-version cleanup statistics.
+- Schema-versioned cleanup observation sets and cleanup benchmark runs. `evaluate-cleanup` compares observed residual counts with reference limits and reports every case, pass rate, failures, per-version statistics, and per-tier statistics so long-tail cleanup gaps remain visible. `compare_cleanup_reports` reports `passed-to-failed` regressions and `missing-current-case` coverage regressions for cases that passed in the baseline; `--fail-on-regression` writes the complete report before exiting nonzero. The optional `--fail-on-cleanup-failure` gate also writes the complete report before exiting nonzero when any case exceeds its reference residual limit.
+- `accept-cleanup-baseline` validates complete schema-versioned cleanup runs, refuses regression-bearing reports unless `--allow-regressions` is explicit, serializes cooperating writers through the same advisory baseline lock, and atomically replaces the managed baseline. `catalog/cleanup-observations.example.json` documents the input format only; it is synthetic and is not measured cleanup coverage.
 - `evaluate_maintenance` deterministically classifies records as current, refresh-due, withdrawal-review, withdraw, or already withdrawn from capture age and consecutive refresh failures.
 - `evaluate_maintenance_plan` derives those states from validated production-manifest capture provenance plus persistent refresh evidence, emits a schema-versioned maintenance plan, and counts each action. A successful refresh moves freshness forward from the original capture to the refresh-success time; refresh evidence that predates the original capture or lies in the future fails closed.
 - `apply_maintenance_withdrawals` produces an updated production-manifest copy with only automatic `withdraw` decisions added to `revoked_record_ids`; withdrawal-review decisions remain manual and are not automatically revoked.
@@ -32,7 +33,7 @@ A false positive is an exact catalog match where the benchmark case did not expe
 
 The checked-in comparison corpus is a target definition. Its `stable-major-pinned-at-capture` constraint is not a pinned installer version and must not be cited as measured application coverage. Real benchmark cases must be derived from licensed, reproducible captures and reviewed cleanup references before parity claims.
 
-The cleanup evaluator consumes externally produced observations. It does not execute installers, vendor uninstallers, catalog replay, or reference cleanup itself.
+The cleanup evaluator consumes externally produced observations. It does not execute installers, vendor uninstallers, catalog replay, or reference cleanup itself. `expected_residual_count` is the reviewed reference residual limit for that exact case, not a prediction made by the benchmark crate. Observation files alone are operational input data: they do not prove licensed-installer acquisition, clean-room capture provenance, replay fidelity, or reviewer approval. Those evidence requirements remain part of the production corpus/release process.
 
 The maintenance policy evaluator is deterministic decision logic. It does not itself execute refresh captures or withdraw records in a live catalog. The refresh scheduler is operator-configured automation over that plan: the executable and arguments come only from the operator command line, never from manifest/catalog data, are passed directly to `CreateProcess`-style process creation without a shell, and the catalog record ID is data substituted into those explicit arguments. Exit status is the completion contract: the refresh command must exit zero only after it has produced valid refreshed evidence and must not call `record-refresh-result` itself because the scheduler owns the locked state update. The scheduler holds the maintenance-state lock for its lifetime so cooperating manual state writers fail closed rather than interleaving updates. A timeout kills only the direct child process, not an entire process tree or external VM, and the scheduler report is operational evidence rather than a capture artifact. The withdrawal publisher is explicit operator-invoked automation over the same deterministic plan: it increments the version, refreshes expiry, signs, and publishes only automatic stale withdrawals; it still does not execute refreshes or infer operator approval for withdrawal-review decisions.
 
@@ -62,6 +63,25 @@ wcleaner-catalog-benchmark accept-baseline `
 ```
 
 `accept-baseline` validates the complete schema-versioned run before replacing the managed baseline. Runs containing regressions are refused by default so a failed gate cannot silently become the new reference; after operator review, `--allow-regressions` makes that exceptional acceptance explicit in the command output. The baseline file is still a full run report, preserving benchmark rows plus regression evidence for audit.
+
+```powershell
+wcleaner-catalog-benchmark evaluate-cleanup `
+  --observations cleanup-observations.json `
+  --output cleanup-report.json `
+  --baseline previous-cleanup-report.json `
+  --fail-on-regression `
+  --fail-on-cleanup-failure
+```
+
+`evaluate-cleanup` validates the schema-versioned observation set, writes a schema-versioned cleanup run report, and can compare it with either a prior run file or a bare `CleanupBenchmarkReport` baseline. The report retains every case result, failure, per-version statistic, and per-tier statistic, including long-tail cleanup outcomes. A regression means a case that passed in the baseline now exceeds its reference residual limit (`passed-to-failed`) or is absent from current coverage (`missing-current-case`); a missing regression never fabricates current residual counts. Both gate flags are optional so the evaluator remains useful as a non-failing operator report, but parity/release automation should use them with real measured inputs rather than the synthetic example.
+
+```powershell
+wcleaner-catalog-benchmark accept-cleanup-baseline `
+  --report cleanup-report.json `
+  --baseline catalog-cleanup-baseline.json
+```
+
+`accept-cleanup-baseline` has the same managed-baseline semantics as `accept-baseline`: complete-run validation, refusal of regressions without explicit `--allow-regressions`, an advisory sibling lock, and same-directory temporary-file replacement. The stored baseline remains a full run report so case rows, residual counts, and regression evidence are retained for audit. Baseline acceptance is regression-reference management, not a cleanup-quality certification: a run with already failing cases but no new regressions can still be accepted as the comparison reference, so release/CI gates must separately enforce `--fail-on-cleanup-failure` or inspect the report.
 
 Passing trusted keys on the command line is an operator/testing convenience. `evaluate-matches` instead accepts exactly one `--trusted-key-store <PATH>` using the schema-one pinning format documented in `docs/catalog-transport.md`; combining or omitting both trust forms fails closed. Production desktop or CLI integration must use deliberately pinned/distributed catalog verification keys and must not let an untrusted caller substitute keys.
 
@@ -131,5 +151,6 @@ Validated on Windows Server 2022 x64 with a synthetic two-record production mani
 
 - No real comparison benchmark report exists yet because licensed reference installers, exact version pins, reproducible VM capture/replay evidence, and reviewed cleanup observations do not exist.
 - No CI gate exists yet for a real measured comparison corpus. A deterministic synthetic matcher regression gate now runs in CI, but it only protects matching semantics; it is not measured installer coverage and cannot satisfy the real-corpus acceptance evidence.
+- No unified release/parity gate exists yet that proves exact target-variant coverage across both matching and cleanup for the agreed corpus. `evaluate-cleanup` reports and gates only the externally supplied observations it is given; it does not prove that those observations cover the corpus or exact licensed reference variants.
 - No production refresh capture runner exists yet. `run-maintenance-refresh` can schedule and execute operator-supplied refresh hooks unattended, but the hook that reproducibly captures licensed installer versions in clean-room VMs does not exist. Signed withdrawal publication also remains explicit operator-invoked automation rather than part of an end-to-end production release workflow.
 - Long-tail coverage cannot be claimed until exact references are acquired lawfully and measured; the current corpus only ensures that long-tail misses are visible when measurement exists.
