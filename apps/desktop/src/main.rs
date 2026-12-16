@@ -72,6 +72,8 @@ struct RefreshInventoryAction;
 
 struct ToggleHelpAction;
 
+struct FindProgramAction;
+
 #[derive(Clone)]
 
 struct JunkInventory {
@@ -3262,7 +3264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Rc::new(DesktopExec {
                     query: query.clone(),
                     armed: armed_uninstall.clone(),
-                    review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.), cx.ui.signal(0.)),
+                    review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.), cx.ui.signal(0.), cx.ui.signal(0.)),
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
                     data: desktop_data.clone(),
@@ -3431,6 +3433,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .expect("single-stroke module binding"),
                 );
             }
+            keymap = keymap
+                .bind(zgx::actions::KeyBinding::new(
+                    [zgx::actions::Keystroke::new(zgx::input::Key::Character(",".into()), control)],
+                    zgx::actions::Action::new(SwitchModuleAction(DesktopModule::Settings)),
+                ).expect("settings shortcut"))
+                .bind(zgx::actions::KeyBinding::new(
+                    [zgx::actions::Keystroke::new(zgx::input::Key::Character("k".into()), control)],
+                    zgx::actions::Action::new(FindProgramAction),
+                ).expect("program search shortcut"));
+            let program_search = Rc::new(RefCell::new(None::<zgx::compose::NodeHandle>));
+            let search_for_key = program_search.clone();
             let shortcut_module = module.clone();
             let detailed = cx.ui.signal(false);
             let detailed_key = detailed.clone();
@@ -3449,6 +3462,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             let view = cx.render(
+                navigation::shell(
                 row()
                     .w_full()
                     .h_full()
@@ -3476,6 +3490,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             cx.prevent_default();
                             cx.stop_propagation();
+                        }
+                    })
+                    .on_action(move |_: &FindProgramAction, action_cx| {
+                        // The weak handle cannot focus a stale/unmounted editor.
+                        if search_for_key.borrow().as_ref().is_some_and(zgx::compose::NodeHandle::focus) {
+                            action_cx.prevent_default();
+                            action_cx.stop_propagation();
                         }
                     })
                     .on_action(move |action: &SwitchModuleAction, action_cx| {
@@ -3541,8 +3562,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // Recomputed inside the reactive closure so a live
                             // theme change rethemes every content surface, not
                             // just the chrome.
-                            let palette =
-                                palette_for(resolve_live_theme(live_theme, live_system_dark));
+                            let palette = palette_for(if prefs.increased_contrast {
+                                wcleaner_core::settings::Theme::HighContrast
+                            } else {
+                                resolve_live_theme(live_theme, live_system_dark)
+                            });
                             if selected != DesktopModule::Programs && let Some(exec) = &content_exec {
                                 exec.review.close();
                             }
@@ -3562,6 +3586,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         data, query: query.clone(), state: content_inventory_view.clone(),
                                         offset: content_offset.clone(), status, exec: content_exec.clone(),
                                         armed: content_armed.clone(), table: detailed.clone(), language: language.clone(), ink, busy,
+                                        module: module.clone(), hidden_modules: hidden_modules.clone(),
+                                        search: program_search.clone(), reduced_transparency: prefs.reduced_transparency,
                                     })
                                 }
                                 DesktopModule::Programs => column().w_full().h_full()
@@ -3773,7 +3799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .grow()
                     .flex_basis(0.)
-                    .overflow_hidden()),
+                    .overflow_hidden())),
             );
 
             if smoke {

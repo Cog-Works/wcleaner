@@ -14,11 +14,12 @@ use wcleaner_core::{
         project_inventory, save_inventory_view_state, visual_inventory_rows,
     },
 };
-use zgx::{compose::prelude::*, reactive::Signal};
+use zgx::{compose::prelude::*, container_query::Query, reactive::Signal};
 
 use super::{
-    DesktopExec, execute_vendor_uninstall_entry, match_catalog_entry, scaled_font,
-    spawn_desktop_operation,
+    DesktopExec, DesktopModule, execute_vendor_uninstall_entry, match_catalog_entry,
+    navigation::{glyph, rail_icon},
+    scaled_font, spawn_desktop_operation,
 };
 
 fn now_epoch_seconds() -> u64 {
@@ -1069,6 +1070,10 @@ pub(super) struct Workbench {
     pub language: Rc<str>,
     pub ink: super::workbench::Ink,
     pub busy: bool,
+    pub module: Signal<DesktopModule>,
+    pub hidden_modules: Rc<Vec<String>>,
+    pub search: Rc<std::cell::RefCell<Option<zgx::compose::NodeHandle>>>,
+    pub reduced_transparency: bool,
 }
 
 /// Keep the edit control mounted while filtering. Both panes consume the same
@@ -1111,53 +1116,122 @@ pub(super) fn workbench(w: Workbench) -> View {
         let advanced = w.clone();
         let refresh = w.clone();
         let reviewing = w.exec.as_ref().is_some_and(|exec| exec.review.is_open());
+        let search = w.search.clone();
+        let find = tr(language, "workbench.find");
+        let refresh_label = if w.busy {
+            tr(language, "action.cancel-scan")
+        } else {
+            format!("{}   F5", tr(language, "action.refresh"))
+        };
         let sidebar = column()
-            .w(scaled_font(258.).min(334.))
+            .w(scaled_font(239.).min(334.))
             .max_w_percent(40.)
             .h_full()
-            .bg(rgb(ink.sidebar))
+            .container()
             .child(
                 column()
-                    .px(14.)
-                    .pt(18.)
-                    .gap(12.)
+                    .px(12.)
+                    .pt(9.)
+                    .gap(10.)
+                    .shrink_0()
                     .child(
                         row()
-                            .gap(6.)
                             .items_center()
+                            .h(scaled_font(34.))
+                            .w_full()
+                            .bg(rgb(ink.tray))
+                            .border(1.)
+                            .rounded(8.)
+                            .border_color(rgb(ink.edge))
+                            .px(8.)
+                            .gap(6.)
+                            .text_color(rgb(ink.muted))
                             .child(
-                                ink.title(tr(language, "nav.programs"))
-                                    .grow()
-                                    .flex_basis(0.)
-                                    .truncate(),
+                                glyph("M15 8a6.5 6.5 0 1 1-13 0a6.5 6.5 0 1 1 13 0 M13 13l5 5")
+                                    .when_container(Query::new().max_w(scaled_font(160.)), |s| {
+                                        s.hidden()
+                                    }),
                             )
                             .child(
-                                text_signal(move || count.with(|p| p.visible_entries.to_string()))
-                                    .text_color(rgb(ink.muted))
-                                    .text_size(scaled_font(12.)),
+                                text_input(find.clone(), w.query.clone())
+                                    .id("workbench-search")
+                                    .placeholder(find)
+                                    .placeholder_color(rgb(ink.muted))
+                                    .text_color(rgb(ink.fg))
+                                    .text_size(scaled_font(12.5))
+                                    .h_full()
+                                    .grow()
+                                    .min_w(0.)
+                                    .flex_basis(0.)
+                                    .p(0.)
+                                    .border(0.)
+                                    .bg(rgba(0))
+                                    .focus(move |style| {
+                                        style.outline(2., rgb(ink.accent)).outline_offset(-1.)
+                                    })
+                                    .select_on_focus(true)
+                                    .disabled(reviewing)
+                                    .disabled_style(|s| s.opacity(1.))
+                                    .on_mount(move |handle| *search.borrow_mut() = Some(handle)),
+                            )
+                            .child(
+                                text(tr(language, "workbench.find-key"))
+                                    .text_size(scaled_font(11.))
+                                    .accessible_hidden()
+                                    .reactive_style({
+                                        let query = w.query.clone();
+                                        move || {
+                                            if reviewing || !query.with(String::is_empty) {
+                                                Styles::new().hidden()
+                                            } else {
+                                                Styles::new()
+                                            }
+                                        }
+                                    })
+                                    .when_container(Query::new().max_w(scaled_font(230.)), |s| {
+                                        s.hidden()
+                                    }),
                             ),
                     )
                     .child(
-                        text_input(tr(language, "workbench.find"), w.query.clone())
-                            .id("workbench-search")
-                            .w_full()
-                            .h(scaled_font(34.))
-                            .bg(rgb(ink.tray))
-                            .border(1.)
-                            .rounded(6.)
-                            .border_color(rgb(ink.edge))
-                            .focus(move |style| style.border_color(rgb(ink.accent)))
-                            .disabled(reviewing),
-                    )
-                    .child(
                         row()
+                            .w_full()
                             .items_center()
-                            .justify_between()
-                            .child(w.sort_button(InventoryColumn::Name))
-                            .child(w.sort_button(InventoryColumn::Size)),
+                            .child(w.sort_button(InventoryColumn::Name, Some(count)))
+                            .child(w.sort_button(InventoryColumn::Size, None))
+                            .child(
+                                w.icon_action(
+                                    tr(language, "workbench.table"),
+                                    "M2 3h16v14H2z M2 7h16M8 7v10M13 7v10",
+                                )
+                                .disabled(reviewing)
+                                .on_click(move || {
+                                    advanced.armed.set(None);
+                                    advanced.table.set(true);
+                                }),
+                            )
+                            .child(
+                                w.icon_action(
+                                    refresh_label,
+                                    if w.busy {
+                                        "M4 4l12 12M4 16L16 4"
+                                    } else {
+                                        "M3 4v5h5M3 9a7 7 0 1 1 1 5"
+                                    },
+                                )
+                                .disabled(w.exec.is_none())
+                                .on_click(move || {
+                                    if let Some(exec) = &refresh.exec {
+                                        if refresh.busy {
+                                            exec.cancel_inventory(&refresh.language);
+                                        } else {
+                                            exec.refresh_inventory();
+                                        }
+                                    }
+                                }),
+                            ),
                     ),
             )
-            .child(ink.line())
             .child(
                 switch(
                     move || index.get(),
@@ -1165,108 +1239,251 @@ pub(super) fn workbench(w: Workbench) -> View {
                 )
                 .w_full()
                 .grow()
+                .min_h(0.)
                 .flex_basis(0.)
                 .overflow_hidden(),
             )
-            .child(ink.line())
-            .child(
-                column()
-                    .p(10.)
-                    .gap(6.)
-                    .child(
-                        ink.action(tr(language, "workbench.table"))
-                            .w_full()
-                            .disabled(reviewing)
-                            .on_click(move || {
-                                advanced.armed.set(None);
-                                advanced.table.set(true);
-                            }),
-                    )
-                    .child(
-                        ink.action(if w.busy {
-                            tr(language, "action.cancel-scan")
-                        } else {
-                            format!("{}   F5", tr(language, "action.refresh"))
-                        })
-                        .w_full()
-                        .disabled(w.exec.is_none())
-                        .on_click(move || {
-                            if let Some(exec) = &refresh.exec {
-                                if refresh.busy {
-                                    exec.cancel_inventory(&refresh.language);
-                                } else {
-                                    exec.refresh_inventory();
-                                }
-                            }
-                        }),
-                    ),
-            );
+            .child(w.shortcuts());
         let right = w.clone();
         let revision = w.exec.as_ref().map(|e| e.review.revision.clone());
-        row()
+        let mut shell = row()
             .w_full()
             .h_full()
-            .bg(rgb(ink.paper))
-            .text_color(rgb(ink.fg))
-            .child(sidebar)
-            .child(div().w(1.).h_full().shrink_0().bg(rgb(ink.edge)))
-            .child(
-                switch(
-                    move || (rows.get(), revision.as_ref().map(Signal::get)),
-                    move |(projection, _), cx| {
-                        if let Some(exec) = &right.exec
-                            && let Some(page) = exec.review_view(ink, &right.language, cx)
-                        {
-                            return page;
-                        }
-                        right.preview(&projection, cx)
+            .pr(7.)
+            .pb(7.)
+            .bg(rgb(ink.sidebar))
+            .text_color(rgb(ink.fg));
+        if !w.reduced_transparency && ink.sidebar == 0x242429 {
+            shell = shell.bg_gradient(
+                std::f32::consts::PI,
+                [
+                    GradientStop {
+                        offset: 0.,
+                        color: rgb(0x28272e),
                     },
-                )
-                .grow()
-                .flex_basis(0.)
-                .min_w(0.)
-                .h_full()
-                .overflow_hidden(),
+                    GradientStop {
+                        offset: 0.58,
+                        color: rgb(ink.sidebar),
+                    },
+                    GradientStop {
+                        offset: 1.,
+                        color: rgb(0x332e39),
+                    },
+                ],
+            );
+        }
+        shell.child(sidebar).child(
+            switch(
+                move || (rows.get(), revision.as_ref().map(Signal::get)),
+                move |(projection, _), cx| {
+                    if let Some(exec) = &right.exec
+                        && let Some(page) = exec.review_view(ink, &right.language, cx)
+                    {
+                        return page;
+                    }
+                    right.preview(&projection, cx)
+                },
             )
+            .grow()
+            .flex_basis(0.)
+            .min_w(0.)
+            .h_full()
+            .bg(rgb(ink.paper))
+            .border(1.)
+            .border_color(rgb(ink.edge))
+            .rounded(12.)
+            .overflow_hidden(),
+        )
     })
 }
 
 impl Workbench {
-    fn sort_button(&self, column: InventoryColumn) -> View {
+    fn shortcuts(&self) -> View {
+        let ink = self.ink;
+        // At reduced heights these destinations remain on the same native
+        // module rail. The inventory keeps the remaining space for scrolling.
+        let mut links = column()
+            .px(10.)
+            .pb(10.)
+            .gap(1.)
+            .shrink_0()
+            .when_container(Query::new().max_h(scaled_font(470.)), |s| s.hidden())
+            .child(column().px(8.).pb(8.).child(ink.line()));
+        for (module, id, key) in [
+            (DesktopModule::Backups, "backups", "nav.backups"),
+            (
+                DesktopModule::OperationHistory,
+                "history",
+                "nav.operation-history",
+            ),
+            (DesktopModule::Settings, "settings", "nav.settings"),
+        ] {
+            if module != DesktopModule::Settings
+                && self.hidden_modules.iter().any(|hidden| hidden == id)
+            {
+                continue;
+            }
+            let target = self.module.clone();
+            let armed = self.armed.clone();
+            let mut link = button()
+                .w_full()
+                .h(scaled_font(36.))
+                .px(10.)
+                .py(0.)
+                .gap(10.)
+                .items_center()
+                .justify_start()
+                .rounded(7.)
+                .bg(rgba(0))
+                .text_color(rgb(ink.fg))
+                .focus(move |s| s.outline(2., rgb(ink.accent)).outline_offset(-2.))
+                .hover(move |s| s.bg(rgb(ink.selected)))
+                .accessible_label(tr(&self.language, key))
+                .child(rail_icon(&module))
+                .child(
+                    text(tr(&self.language, &format!("nav.short-{id}")))
+                        .text_size(scaled_font(13.))
+                        .grow()
+                        .min_w(0.)
+                        .truncate(),
+                );
+            if module == DesktopModule::Settings {
+                link = link.child(
+                    text(tr(&self.language, "workbench.settings-key"))
+                        .text_size(scaled_font(11.))
+                        .text_color(rgb(ink.muted))
+                        .accessible_hidden()
+                        .when_container(Query::new().max_w(scaled_font(195.)), |s| s.hidden()),
+                );
+            }
+            links = links.child(link.on_click(move || {
+                armed.set(None);
+                target.set(module.clone());
+            }));
+        }
+        links
+    }
+
+    fn icon_action(&self, label: String, path: &'static str) -> View {
+        let ink = self.ink;
+        let size = scaled_font(30.).clamp(28., 42.);
+        button()
+            .size(size, size)
+            .shrink_0()
+            .p(0.)
+            .items_center()
+            .justify_center()
+            .rounded(6.)
+            .bg(rgba(0))
+            .text_color(rgb(ink.muted))
+            .focus(move |s| s.outline(2., rgb(ink.accent)).outline_offset(-2.))
+            .hover(move |s| s.bg(rgb(ink.selected)).text_color(rgb(ink.fg)))
+            .accessible_label(label.clone())
+            .child(glyph(path).tooltip(label))
+    }
+
+    fn sort_button(
+        &self,
+        column: InventoryColumn,
+        count: Option<Signal<Rc<InventoryProjection>>>,
+    ) -> View {
         let view_state = self.state.clone();
         let ink = self.ink;
-        let marker = view_state.with_untracked(|state| {
-            if state.sort_column != column {
-                ""
-            } else if state.sort_direction == InventorySortDirection::Ascending {
-                " ↑"
-            } else {
-                " ↓"
-            }
-        });
-        let Some(exec) = &self.exec else {
-            return text(column_label(column, &self.language));
+        let is_name = column == InventoryColumn::Name;
+        let key = if is_name {
+            "workbench.sort-name"
+        } else {
+            "workbench.sort-size"
         };
-        let offset = self.offset.clone();
-        state_button(
-            format!("{}{marker}", column_label(column, &self.language)),
-            view_state,
-            exec.status.clone(),
-            move |state| {
-                offset.set(0.);
-                state.sort_direction = if state.sort_column == column
-                    && state.sort_direction == InventorySortDirection::Ascending
-                {
-                    InventorySortDirection::Descending
+        let (active, ascending) = view_state.with_untracked(|state| {
+            (
+                state.sort_column == column,
+                state.sort_direction == InventorySortDirection::Ascending,
+            )
+        });
+        let mut label = tr(&self.language, key);
+        if active {
+            label.push_str(" · ");
+            label.push_str(&tr(
+                &self.language,
+                if ascending {
+                    "programs.sort-ascending"
                 } else {
-                    InventorySortDirection::Ascending
-                };
-                state.sort_column = column;
-            },
-        )
-        .bg(rgb(ink.sidebar))
-        .text_color(rgb(ink.muted))
-        .hover(move |s| s.bg(rgb(ink.selected)))
+                    "programs.sort-descending"
+                },
+            ));
+        }
+        let mut control = if let Some(count) = count {
+            button()
+                .grow()
+                .min_w(0.)
+                .flex_basis(0.)
+                .px(5.)
+                .py(4.)
+                .gap(5.)
+                .items_center()
+                .justify_start()
+                .rounded(6.)
+                .bg(rgba(0))
+                .text_color(rgb(ink.muted))
+                .focus(move |s| s.outline(2., rgb(ink.accent)).outline_offset(-2.))
+                .hover(move |s| s.bg(rgb(ink.selected)))
+                .accessible_label(label.clone())
+                .overflow_hidden()
+                .child(
+                    text(tr(&self.language, "workbench.installed"))
+                        .font_weight(600)
+                        .text_size(scaled_font(12.))
+                        .min_w(0.)
+                        .truncate()
+                        .when_container(Query::new().max_w(scaled_font(165.)), |s| s.hidden()),
+                )
+                .child(
+                    text_signal(move || count.with(|p| p.visible_entries.to_string()))
+                        .text_size(scaled_font(11.5))
+                        .tooltip(label),
+                )
+                .child(
+                    text(if active && !ascending {
+                        "↓"
+                    } else if active {
+                        "↑"
+                    } else {
+                        ""
+                    })
+                    .text_size(scaled_font(11.))
+                    .when_container(Query::new().max_w(scaled_font(228.)), |s| s.hidden()),
+                )
+        } else {
+            self.icon_action(
+                label,
+                if active && !ascending {
+                    "M2 5h10M2 10h7M2 15h4M15 7v10m-3-3 3 3 3-3"
+                } else {
+                    "M2 5h10M2 10h7M2 15h4M15 17V7m-3 3 3-3 3 3"
+                },
+            )
+        };
+        if let Some(exec) = &self.exec {
+            let offset = self.offset.clone();
+            let status = exec.status.clone();
+            control = control.on_click(move || {
+                mutate_view_state(&view_state, &status, true, |state| {
+                    offset.set(0.);
+                    state.sort_direction = if state.sort_column == column
+                        && state.sort_direction == InventorySortDirection::Ascending
+                    {
+                        InventorySortDirection::Descending
+                    } else {
+                        InventorySortDirection::Ascending
+                    };
+                    state.sort_column = column;
+                });
+            });
+        } else {
+            control = control.disabled(true);
+        }
+        control
     }
 
     fn list(&self, projection: Rc<InventoryProjection>) -> View {
@@ -1274,7 +1491,21 @@ impl Workbench {
         if projection.visible_entries == 0 {
             return ink.hint(self.empty_text(&projection)).p(16.);
         }
-        let count = projection.rows.len();
+        let language = self.language.clone();
+        let by_recency = self
+            .state
+            .with_untracked(|s| s.group_mode == InventoryGroupMode::NewInstalls);
+        // No redundant "Other programs" heading before a single baseline
+        // group. Keep user-defined group labels, keys and entry IDs intact.
+        let first = usize::from(
+            by_recency
+                && matches!(
+                    projection.rows.as_slice(),
+                    [InventoryListRow::GroupHeader { count, .. }, InventoryListRow::Entry(entry), ..]
+                    if *count == projection.visible_entries && !entry.is_new
+                ),
+        );
+        let count = projection.rows.len() - first;
         let keys = projection.clone();
         let state = self.state.clone();
         let exec = self.exec.clone();
@@ -1283,23 +1514,29 @@ impl Workbench {
             .map(|r| r.entry.stable_id);
         virtual_list(
             self.offset.clone(),
-            scaled_font(53.),
+            scaled_font(37.),
             4,
             move || count,
-            move |index| keys.rows[index].key(),
+            move |index| keys.rows[index + first].key(),
             move |index, _, _| {
-                let idx = index.with_untracked(|i| *i);
+                let idx = index.with_untracked(|i| *i) + first;
                 let Some(item) = projection.rows.get(idx) else {
                     return div();
                 };
                 let record = match item {
                     InventoryListRow::GroupHeader { name, count } => {
+                        let label = if by_recency {
+                            let is_new = matches!(projection.rows.get(idx + 1),Some(InventoryListRow::Entry(entry)) if entry.is_new);
+                            tr(&language, if is_new { "workbench.new-programs" } else { "workbench.other-programs" })
+                        } else {
+                            name.clone()
+                        };
                         return column()
                             .w_full()
                             .h_full()
                             .px(14.)
                             .justify_center()
-                            .child(ink.hint(format!("{name}  ·  {count}")).truncate());
+                            .child(ink.hint(format!("{label}  ·  {count}")).truncate());
                     }
                     InventoryListRow::Entry(item) => item,
                 };
@@ -1309,55 +1546,70 @@ impl Workbench {
                 let exec = exec.clone();
                 let state = state.clone();
                 let armed = armed.clone();
-                let fill = if selected { ink.selected } else { ink.sidebar };
-                let border = if selected { ink.accent } else { fill };
-                let publisher = entry.publisher.clone().unwrap_or_default();
+                let publisher = entry.publisher.as_deref().unwrap_or_default();
                 let size = format_size(entry.size_bytes);
-                column().w_full().h_full().px(8.).py(2.).child(
+                let label = [entry.display_name.as_str(), publisher, size.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let fill = if selected { rgb(ink.selected) } else { rgba(0) };
+                column().w_full().h_full().px(9.).py(2.).child(
                     button()
                         .w_full()
-                        .h_full()
+                        .h(scaled_font(37.) - 4.)
                         .p(0.)
                         .rounded(7.)
-                        .bg(rgb(fill))
+                        .bg(fill)
                         .border(1.)
-                        .border_color(rgb(if ink.contrast { border } else { fill }))
+                        .border_color(if ink.contrast && selected {
+                            rgb(ink.accent)
+                        } else {
+                            rgba(0)
+                        })
                         .hover(move |s| s.bg(rgb(ink.selected)))
-                        .focus(move |s| s.border_color(rgb(ink.accent)))
-                        .accessible_label(format!("{} · {publisher} · {size}", entry.display_name))
+                        .focus(move |s| {
+                            s.border_color(rgb(ink.accent)).outline(1., rgb(ink.accent))
+                        })
+                        .accessible_label(label.clone())
+                        .selected_when(move || selected)
                         .child(
                             row()
                                 .w_full()
                                 .h_full()
                                 .items_center()
                                 .gap(8.)
-                                .pr(8.)
-                                .child(div().w(3.).h_percent(75.).bg(rgb(border)).rounded(2.))
-                                .child(ink.tile(&entry.display_name, scaled_font(27.)))
+                                .pr(12.)
                                 .child(
-                                    column()
+                                    div()
+                                        .w(2.5)
+                                        .shrink_0()
+                                        .h_percent(50.)
+                                        .bg(if selected { rgb(ink.accent) } else { rgba(0) })
+                                        .rounded(2.),
+                                )
+                                .child(
+                                    ink.tile(&entry.display_name, scaled_font(19.))
+                                        .accessible_hidden(),
+                                )
+                                .child(
+                                    text(entry.display_name.clone())
+                                        .text_size(scaled_font(13.))
+                                        .text_color(rgb(ink.fg))
+                                        .font_weight(if selected { 600 } else { 400 })
                                         .grow()
-                                        .flex_basis(0.)
                                         .min_w(0.)
-                                        .gap(3.)
-                                        .child(
-                                            text(entry.display_name.clone())
-                                                .text_size(scaled_font(13.))
-                                                .font_weight(600)
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            text(publisher)
-                                                .text_size(scaled_font(11.))
-                                                .text_color(rgb(ink.muted))
-                                                .truncate(),
-                                        ),
+                                        .flex_basis(0.)
+                                        .truncate(),
                                 )
                                 .child(
                                     text(size)
-                                        .text_size(scaled_font(11.))
-                                        .font_weight(600)
-                                        .text_color(rgb(ink.muted)),
+                                        .text_size(scaled_font(11.5))
+                                        .text_color(rgb(ink.muted))
+                                        .when_container(
+                                            Query::new().max_w(scaled_font(182.)),
+                                            |s| s.hidden(),
+                                        ),
                                 ),
                         )
                         .on_click(move || {
@@ -1372,7 +1624,8 @@ impl Workbench {
                                 state.clear_selection();
                                 state.toggle_selected(&stable_id);
                             });
-                        }),
+                        })
+                        .tooltip(label),
                 )
             },
         )
@@ -1428,14 +1681,19 @@ impl Workbench {
             div()
         };
         let entry = target.entry;
-        body = body.child(ink.header(&entry, l, tr(l, "workbench.ready"), uninstall, false));
+        body = body.child(ink.header(&entry, l, uninstall, false));
         let mut info = column()
             .w_full()
             .gap(14.)
             .p(22.)
             .child(ink.title(tr(l, "workbench.evidence")))
             .child(ink.line())
-            .child(ink.tile("✓", scaled_font(35.)).mt(20.))
+            .child(
+                glyph("M2 5h6l2 2h8v10H2z M2 9h16")
+                    .size(scaled_font(32.), scaled_font(32.))
+                    .mt(20.)
+                    .text_color(rgb(ink.muted)),
+            )
             .child(ink.title(tr(l, "workbench.no-results")))
             .child(ink.hint(tr(l, "workbench.scan-intro")))
             .child(ink.hint(format!(
@@ -1543,6 +1801,10 @@ mod tests {
             table: ui.signal(false),
             language: "en".into(),
             busy: false,
+            module: ui.signal(DesktopModule::Programs),
+            hidden_modules: Rc::default(),
+            search: Rc::default(),
+            reduced_transparency: false,
             ink: super::super::palette_for(wcleaner_core::settings::Theme::Dark).into(),
         });
         let view = ui.mount(page);

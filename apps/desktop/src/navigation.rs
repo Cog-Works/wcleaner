@@ -4,6 +4,7 @@ use std::{rc::Rc, sync::Arc};
 use wcleaner_core::{resources::tr, settings::Theme};
 use zgx::{
     compose::{Placement, PlacementEdge, PlacementSide, Tooltip, prelude::*},
+    container_query::Query,
     reactive::Signal,
     theme::Themes,
 };
@@ -43,6 +44,63 @@ const MODULES: [(DesktopModule, &str, &str); 12] = [
     (DesktopModule::Settings, "settings", "nav.settings"),
 ];
 
+// Reflow the same retained controls; never move focus to an invisible
+// duplicate toolbar when resizing or switching modules. Below this width the
+// named, vertically scrollable rail also accommodates large type.
+fn wide() -> Query {
+    Query::new().min_w(scaled_font(820.))
+}
+
+pub(super) fn shell(layout: View) -> View {
+    column()
+        .w_full()
+        .h_full()
+        .container()
+        .child(layout.when_container(wide(), |s| s.flex_col()))
+}
+
+fn wordmark(language: Rc<str>, selected: Signal<DesktopModule>) -> View {
+    // Static vector geometry only. Never load a path or graphic from a
+    // discovered program in the navigation chrome.
+    let mark = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 25 18"><path d="M0 0h5.6l4.5 13-3.3 5ZM9 0h5.4l4 12-3.2 6Z" fill="#b69ce8"/><path d="M6.8 18L12.6 0H16L10 18ZM15.2 18L21 0H25l-6.8 18Z" fill="#e5d9fb"/></svg>"##;
+    let graphic = SvgData::new(mark.as_bytes().to_vec()).expect("built-in WCleaner mark");
+    let machine = tr(&language, "workbench.machine");
+    row()
+        .id("slate-title")
+        .hidden()
+        .when_container(wide(), |s| s.flex().flex_row())
+        .items_center()
+        .grow()
+        .flex_basis(0.)
+        .min_w(0.)
+        .gap(9.)
+        .pl(5.)
+        .child(
+            svg("", Arc::new(graphic))
+                .size(scaled_font(25.), scaled_font(18.))
+                .accessible_hidden(),
+        )
+        .child(
+            text("WCleaner")
+                .text_size(scaled_font(14.))
+                .font_weight(700),
+        )
+        .child(
+            text_signal(move || {
+                let current = selected.get();
+                let key = MODULES
+                    .iter()
+                    .find(|(module, _, _)| *module == current)
+                    .map_or("nav.programs", |(_, _, key)| *key);
+                format!("{machine}   ›   {}", tr(&language, key))
+            })
+            .ml(scaled_font(18.))
+            .text_size(scaled_font(12.5))
+            .min_w(0.)
+            .truncate(),
+        )
+}
+
 pub(super) fn module_navigation(
     host: Rc<Themes>,
     selected: Signal<DesktopModule>,
@@ -63,51 +121,62 @@ pub(super) fn module_navigation(
             }
         };
         let surface = appearance.clone();
-        let mut rail = scroll(cx.state(0.0))
+        let rail = scroll(cx.state(0.0))
             .w((scaled_font(74.) + 18.).max(84.))
             .h_full()
             .shrink_0()
             .scrollbar(true)
             .px(6.)
             .py(8.)
-            .gap(3.)
             .reactive_style(move || {
                 let theme = surface();
                 let palette = palette_for(theme);
                 let base = Styles::new()
-                    .bg(rgb(palette.nav_bg))
+                    .bg(rgb(if theme == Theme::Dark {
+                        0x242429
+                    } else {
+                        palette.nav_bg
+                    }))
                     .text_color(rgb(palette.nav_text));
                 if theme != Theme::Dark || host.system_preferences().reduced_transparency {
                     return base;
                 }
                 base.backdrop_blur(12.)
-                    .text_color(rgb(0xb9c9df))
+                    .text_color(rgb(0xcccbd4))
                     .bg_gradient(
                         std::f32::consts::PI,
                         [
                             GradientStop {
                                 offset: 0.,
-                                color: rgba(0x243653ed),
+                                color: rgba(0x292830fa),
                             },
                             GradientStop {
                                 offset: 0.55,
-                                color: rgba(0x151c2be8),
+                                color: rgba(0x242429f7),
                             },
                             GradientStop {
                                 offset: 1.,
-                                color: rgba(0x20334eed),
+                                color: rgba(0x222227fa),
                             },
                         ],
                     )
+            })
+            .when_container(wide(), |s| {
+                s.w_full().h(scaled_font(44.)).px(12.).py(scaled_font(5.))
             });
 
+        let mut controls = column()
+            .w_full()
+            .gap(3.)
+            .when_container(wide(), |s| s.flex_row().items_center())
+            .child(wordmark(language.clone(), selected.clone()));
         for (module, id, key) in MODULES {
             if module == DesktopModule::Settings {
-                rail = rail.child(div().grow());
+                controls = controls.child(div().grow().when_container(wide(), |s| s.hidden()));
             } else if hidden_modules.iter().any(|hidden| hidden == id) {
                 continue;
             }
-            rail = rail.child(nav_button(
+            controls = controls.child(nav_button(
                 selected.clone(),
                 appearance.clone(),
                 module,
@@ -116,18 +185,24 @@ pub(super) fn module_navigation(
             ));
         }
 
-        // Programs already owns these controls in its inventory footer.
+        // Programs already owns these controls in its inventory header.
         let showing_help = help_open.clone();
-        rail.child(refresh_control.reactive_style(move || {
-            if selected.get() == DesktopModule::Programs && !showing_help.get() {
-                Styles::new().hidden()
-            } else {
-                Styles::new().flex()
-            }
-        }))
-        .child(rail_action(&language, "action.help").on_click(move || {
-            help_open.set(!help_open.get());
-        }))
+        controls = controls
+            .child(
+                refresh_control
+                    .reactive_style(move || {
+                        if selected.get() == DesktopModule::Programs && !showing_help.get() {
+                            Styles::new().hidden()
+                        } else {
+                            Styles::new().flex()
+                        }
+                    })
+                    .when_container(wide(), |s| s.w_auto().flex_row().items_center()),
+            )
+            .child(rail_action(&language, "action.help").on_click(move || {
+                help_open.set(!help_open.get());
+            }));
+        rail.child(controls)
     })
 }
 
@@ -143,8 +218,8 @@ fn rail_control(label: String) -> View {
         .justify_center()
         .bg(rgba(0))
         .accessible_label(label)
-        .hover(|s| s.outline(1., rgb(0x91aac8)).outline_offset(-1.))
-        .active(|s| s.outline(2., rgb(0xb9d3ff)).outline_offset(-2.))
+        .hover(|s| s.outline(1., rgb(0xaaa6b6)).outline_offset(-1.))
+        .active(|s| s.outline(2., rgb(0xd7c7ec)).outline_offset(-2.))
         .focus(|s| s.outline(2., rgb(0xffffff)).outline_offset(-1.))
 }
 
@@ -158,6 +233,7 @@ pub(super) fn rail_action(language: &str, key: &str) -> View {
     let label = tr(language, key);
     rail_control(label.clone())
         .min_h(scaled_font(30.).max(30.))
+        .when_container(wide(), |s| s.w_auto().px(8.).py(0.).h(scaled_font(34.)))
         .child(
             text(tr(language, caption))
                 .text_size(scaled_font(11.5))
@@ -193,7 +269,7 @@ fn nav_button(
             let accent = if mark_theme() == Theme::HighContrast {
                 0xffffff
             } else {
-                0x95bdff
+                0xd7c7ec
             };
             Styles::new().bg(rgb(accent))
         });
@@ -208,15 +284,24 @@ fn nav_button(
             let fill = if appearance() == Theme::HighContrast {
                 0
             } else {
-                0x2c4161
+                0x403c49
             };
             Styles::new()
                 .bg(rgb(fill))
                 .text_color(rgb(0xffffff))
                 .font_weight(600)
         })
+        .when_container(wide(), |s| {
+            s.size(scaled_font(34.), scaled_font(34.))
+                .min_h(scaled_font(34.))
+                .p(0.)
+        })
         .child(rail_icon(&module))
-        .child(text(caption).text_size(scaled_font(11.5)))
+        .child(
+            text(caption)
+                .text_size(scaled_font(11.5))
+                .when_container(wide(), |s| s.hidden()),
+        )
         .child(indicator)
         .on_click(move || {
             selected.set(module.clone());
@@ -230,7 +315,7 @@ fn nav_button(
 
 // Original single-stroke glyphs on a common 20-point grid. They inherit the
 // live foreground; the button, not its decorative graphic, owns the name.
-fn rail_icon(module: &DesktopModule) -> View {
+pub(super) fn rail_icon(module: &DesktopModule) -> View {
     let path = match module {
         DesktopModule::Programs => "M3 3h14v14H3z M3 7h14 M6 11h8",
         DesktopModule::Hunter => "M3 10a7 7 0 1 0 14 0a7 7 0 1 0-14 0 M1 10h5m8 0h5M10 1v5m0 8v5",
@@ -247,11 +332,15 @@ fn rail_icon(module: &DesktopModule) -> View {
         DesktopModule::TraceLogs => "M3 3h14v14H3z M5 10h2l2-4 2 8 2-4h2",
         DesktopModule::Settings => "M6 3h8l4 7-4 7H6l-4-7z M7 10a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
     };
+    glyph(path)
+}
+
+pub(super) fn glyph(path: &'static str) -> View {
     let source = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="{path}" fill="none" stroke="black" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/></svg>"#
     );
     let data = SvgData::new(source.into_bytes()).expect("bounded built-in navigation glyph");
-    let size = scaled_font(18.).max(16.);
+    let size = scaled_font(16.).max(14.);
     svg("", Arc::new(data.current_color()))
         .size(size, size)
         .accessible_hidden()
@@ -278,6 +367,52 @@ mod tests {
             modifiers: Default::default(),
         });
         ui.prepare_frame();
+    }
+
+    #[test]
+    fn wide_toolbar_preserves_twelve_named_focus_stops_in_one_row() {
+        let mut ui = Ui::new(1120., 720.);
+        ui.set_assistive_technology(true);
+        let selected = ui.signal(DesktopModule::Programs);
+        let nav = module_navigation(
+            ui.theme().clone(),
+            selected.clone(),
+            rail_action("de", "action.refresh"),
+            "de".into(),
+            Rc::default(),
+            ui.signal(Theme::Dark),
+            (ui.signal(true), ui.signal(false)),
+        );
+        let view = ui.mount(shell(
+            row()
+                .w_full()
+                .h_full()
+                .child(nav)
+                .child(div().id("workspace").grow()),
+        ));
+        ui.prepare_frame();
+        let workspace = ui.scene.borrow().bounds(view.find("workspace").unwrap());
+        assert_eq!(workspace.y, 44.);
+        assert_eq!(workspace.width, 1120.);
+        let mut end = 0.;
+        for (module, _, key) in MODULES {
+            press(&mut ui, Key::Tab);
+            let id = ui.input.focused().unwrap();
+            let node = ui.semantics.borrow().get(id).unwrap().clone();
+            assert_eq!(node.role, Role::Button);
+            assert_eq!(node.label.as_str(), tr("de", key));
+            let rect = ui.scene.borrow().visible_bounds(id).unwrap();
+            assert!(
+                rect.width >= 32.
+                    && rect.height >= 32.
+                    && rect.x >= end
+                    && rect.y + rect.height <= workspace.y,
+                "{key}: {rect:?}"
+            );
+            end = rect.x + rect.width;
+            assert!(end <= workspace.width);
+            assert_eq!(node.selected, Some(module == DesktopModule::Programs));
+        }
     }
 
     #[test]
