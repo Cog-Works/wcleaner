@@ -737,8 +737,9 @@ install/upgrade/remove qualification. `validation/installer/msi_lifecycle_test.p
 is the guarded disposable-VM harness for the missing real install, upgrade,
 repair, removal, registration, backup-retention, and orphan-process evidence.
 It requires `-ConfirmDisposableVM`, refuses non-pristine existing
-installations, validates a product-generated registry-hive backup by exact
-manifest/payload hash across the lifecycle, and is intentionally not run in CI.
+installations, validates settings plus a product-generated registry-hive
+backup by exact content and manifest/payload hashes across the lifecycle, and
+is intentionally not run in CI.
 
 ## Update trust chain
 

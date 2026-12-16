@@ -174,6 +174,9 @@ if (-not $PlanOnly -and -not $ConfirmDisposableVM) {
 if (-not [Environment]::Is64BitOperatingSystem) {
     throw 'the current WCleaner MSI lifecycle harness requires a 64-bit Windows installation'
 }
+if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    throw 'LOCALAPPDATA is required for settings-retention validation'
+}
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $PlanOnly -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'real per-machine MSI validation requires an elevated disposable-VM shell'
@@ -193,22 +196,29 @@ if ([version]$OlderVersion -ge [version]$NewerVersion) {
     throw "older version $OlderVersion must be lower than newer version $NewerVersion"
 }
 
-$reportFullPath = [System.IO.Path]::GetFullPath($ReportPath)
-$reportDir = Split-Path -Parent $reportFullPath
-New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
-$logDir = Join-Path $reportDir 'msi-logs'
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-
 $installDir = Join-Path $env:ProgramFiles 'WCleaner'
 $programDataWcleaner = Join-Path $env:ProgramData 'WCleaner'
 $vaultDir = Join-Path $programDataWcleaner 'BackupVault'
 $menuDir = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WCleaner'
+$settingsDir = Join-Path $env:LOCALAPPDATA 'WCleaner'
+$settingsPath = Join-Path $settingsDir 'settings.json'
 $installPrefix = $installDir.TrimEnd('\') + '\'
 $programDataPrefix = $programDataWcleaner.TrimEnd('\') + '\'
-if ($reportFullPath.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
-    $reportFullPath.StartsWith($programDataPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+$settingsPrefix = $settingsDir.TrimEnd('\') + '\'
+
+$reportFullPath = [System.IO.Path]::GetFullPath($ReportPath)
+if ($reportFullPath -ieq $installDir -or
+    $reportFullPath -ieq $programDataWcleaner -or
+    $reportFullPath -ieq $settingsDir -or
+    $reportFullPath.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $reportFullPath.StartsWith($programDataPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $reportFullPath.StartsWith($settingsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw 'report path must not be inside product install or data directories'
 }
+$reportDir = Split-Path -Parent $reportFullPath
+New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+$logDir = Join-Path $reportDir 'msi-logs'
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
 $steps = New-Object System.Collections.Generic.List[object]
 $script:Steps = $steps
@@ -221,6 +231,9 @@ $uninstallCompleted = $false
 $activeMsi = $olderPath
 $sentinelPath = Join-Path $vaultDir 'installer-lifecycle-retention-sentinel.txt'
 $sentinelHash = ''
+$sentinelCreated = $false
+$settingsHash = ''
+$settingsCreated = $false
 $hiveBackupId = ''
 $hiveBackupManifestHash = ''
 $hiveBackupCreated = $false
@@ -258,6 +271,9 @@ try {
             if (Test-Path $programDataWcleaner) {
                 throw "WCleaner ProgramData state already exists: $programDataWcleaner"
             }
+            if (Test-Path $settingsDir) {
+                throw "WCleaner user settings state already exists: $settingsDir"
+            }
             if (Test-Path $sentinelPath) {
                 throw "retention sentinel already exists: $sentinelPath"
             }
@@ -272,15 +288,35 @@ try {
             if ($processes.Count -ne 0) {
                 throw "WCleaner processes are already running: $(($processes | Select-Object -ExpandProperty Id) -join ', ')"
             }
-            'no registered product, install/menu/marker/ProgramData state, prior sentinel, or running product process'
+            'no registered product, install/menu/marker/ProgramData/settings state, prior sentinel, or running product process'
         }
 
         Invoke-Step 'create synthetic backup-retention sentinel' {
             New-Item -ItemType Directory -Force -Path $vaultDir | Out-Null
             $content = "wcleaner installer lifecycle retention sentinel $([guid]::NewGuid().Guid)"
             Set-Content -Path $sentinelPath -Value $content -NoNewline -Encoding UTF8
+            $script:sentinelCreated = $true
             $script:sentinelHash = File-Hash $sentinelPath
             "sha256=$script:sentinelHash"
+        }
+
+
+        Invoke-Step 'create valid synthetic settings' {
+            New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+            $settingsJson = @'
+{
+  "schema_version": 1,
+  "theme": "dark",
+  "font_scale": 1.25,
+  "language": "en",
+  "start_module": "programs"
+}
+'@
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($settingsPath, $settingsJson, $utf8NoBom)
+            $script:settingsCreated = $true
+            $script:settingsHash = File-Hash $settingsPath
+            "sha256=$script:settingsHash"
         }
 
         Invoke-Step 'install older MSI' {
@@ -343,6 +379,9 @@ try {
             if ((File-Hash $sentinelPath) -ne $sentinelHash) {
                 throw 'backup-retention sentinel hash changed during upgrade'
             }
+            if ((File-Hash $settingsPath) -ne $settingsHash) {
+                throw 'settings hash changed during upgrade'
+            }
             $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
             $recoverStdoutPath = Join-Path $logDir 'update-recover.stdout.log'
             $recoverStderrPath = Join-Path $logDir 'update-recover.stderr.log'
@@ -354,7 +393,7 @@ try {
                 $recoverError = if (Test-Path $recoverStderrPath) { (Get-Content -Raw -Path $recoverStderrPath).Trim() } else { '' }
                 throw "update recover failed after upgrade with exit code $($recoverProcess.ExitCode): $recoverError $recoverOutput"
             }
-            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); hive_artifacts=$hiveArtifacts; recovery=exit0"
+            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); settings=retained; hive_artifacts=$hiveArtifacts; recovery=exit0"
         }
 
         Invoke-Step 'repair newer installation' {
@@ -366,8 +405,11 @@ try {
         Invoke-Step 'verify repaired installation' {
             $versionOutput = Assert-InstalledVersion -InstallDir $installDir -ExpectedVersion $NewerVersion
             Assert-Registration -ExpectedVersion $NewerVersion -ExpectedCount 1 | Out-Null
+            if ((File-Hash $settingsPath) -ne $settingsHash) {
+                throw 'settings hash changed during repair'
+            }
             $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
-            "$versionOutput; hive_artifacts=$hiveArtifacts"
+            "$versionOutput; settings=retained; hive_artifacts=$hiveArtifacts"
         }
 
         Invoke-Step 'uninstall newer MSI' {
@@ -393,12 +435,15 @@ try {
             if ((File-Hash $sentinelPath) -ne $sentinelHash) {
                 throw 'backup-retention sentinel hash changed during uninstall'
             }
+            if ((File-Hash $settingsPath) -ne $settingsHash) {
+                throw 'settings hash changed during uninstall'
+            }
             $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
             $processes = @(Get-Process -Name wcleaner-cli, wcleaner-desktop, wcleaner-elevated-worker -ErrorAction SilentlyContinue)
             if ($processes.Count -ne 0) {
                 throw "WCleaner processes survived uninstall: $(($processes | Select-Object -ExpandProperty Id) -join ', ')"
             }
-            "registration/payload/menu/marker absent; sentinel plus $hiveArtifacts hive artifact(s) retained; no product process running"
+            "registration/payload/menu/marker absent; sentinel/settings plus $hiveArtifacts hive artifact(s) retained; no product process running"
         }
     }
 } catch {
@@ -421,13 +466,28 @@ try {
                 $cleanupNotes.Add("cleanup uninstall failed: $($_.Exception.Message)") | Out-Null
             }
         }
-        if (Test-Path $sentinelPath) {
+        if ($sentinelCreated -and (Test-Path $sentinelPath)) {
             try {
                 Remove-Item $sentinelPath -Force -ErrorAction Stop
                 $cleanupNotes.Add('synthetic retention sentinel removed after evidence capture') | Out-Null
             } catch {
                 $cleanupNotes.Add("synthetic retention sentinel cleanup failed: $($_.Exception.Message)") | Out-Null
             }
+        }
+        if ($settingsCreated -and (Test-Path $settingsPath)) {
+            try {
+                Remove-Item $settingsPath -Force -ErrorAction Stop
+                $cleanupNotes.Add('synthetic settings file removed after evidence capture') | Out-Null
+            } catch {
+                $cleanupNotes.Add("synthetic settings cleanup failed: $($_.Exception.Message)") | Out-Null
+            }
+        }
+        try {
+            if ($settingsCreated -and (Test-Path $settingsDir -PathType Container) -and -not (Get-ChildItem $settingsDir -Force -ErrorAction SilentlyContinue)) {
+                Remove-Item $settingsDir -Force -ErrorAction Stop
+            }
+        } catch {
+            $cleanupNotes.Add("empty settings directory cleanup failed: $($_.Exception.Message)") | Out-Null
         }
         if ($hiveBackupCreated -and $hiveBackupId -match '^[0-9a-f]{16}$') {
             try {
