@@ -54,6 +54,9 @@ fn matrix(platform_ids: &[&str]) -> Value {
                 "legacy": true,
                 "required_for_acceptance": true,
                 "host_architecture": architecture,
+                "product_name_prefix": "Windows 7",
+                "min_build_number": 7600,
+                "max_build_number": 7601,
                 "notes": "Synthetic qualification-matrix fixture; not real platform evidence.",
             })
         })
@@ -490,5 +493,53 @@ fn evaluate_rejects_pass_with_only_compatibility_inventory_metrics() {
     assert!(
         stderr.contains("requires at least one published performance, resource, or scale metric"),
         "unexpected stderr: {stderr}"
+    );
+}
+
+fn assert_invalid_observed_platform(mutate: impl FnOnce(&mut Value), expected_error: &str) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut record = passing_record();
+    mutate(&mut record);
+    let (matrix, evidence) = write_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+    );
+    let output_json = temp.path().join("report.json");
+
+    let evaluate = run_cli(&[
+        "evaluate",
+        "--matrix",
+        &matrix,
+        "--evidence",
+        &evidence,
+        "--output-json",
+        output_json.to_str().expect("UTF-8 JSON path"),
+    ]);
+    assert!(!evaluate.status.success());
+    let stderr = utf8(&evaluate.stderr);
+    assert!(
+        stderr.contains(expected_error),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn evaluate_rejects_exact_pass_from_the_wrong_product_name() {
+    assert_invalid_observed_platform(
+        |record| {
+            record["observed_platform"]["product_name"] = json!("Synthetic Windows 10 Pro");
+        },
+        "does not match platform expectation",
+    );
+}
+
+#[test]
+fn evaluate_rejects_exact_pass_from_the_wrong_os_build() {
+    assert_invalid_observed_platform(
+        |record| {
+            record["observed_platform"]["build_number"] = json!(19045);
+        },
+        "outside the accepted range",
     );
 }

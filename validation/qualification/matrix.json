@@ -41,6 +41,9 @@
       "legacy": true,
       "required_for_acceptance": true,
       "host_architecture": "x86",
+      "product_name_prefix": "Windows 7",
+      "min_build_number": 7600,
+      "max_build_number": 7601,
       "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x86 resettable VM; WOW64 or static-import evidence is not acceptance evidence."
     },
     {
@@ -50,6 +53,9 @@
       "legacy": true,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows 7",
+      "min_build_number": 7600,
+      "max_build_number": 7601,
       "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x64 resettable VM; Win7-target current-host smoke evidence is not acceptance evidence."
     },
     {
@@ -59,6 +65,9 @@
       "legacy": true,
       "required_for_acceptance": true,
       "host_architecture": "x86",
+      "product_name_prefix": "Windows 8",
+      "min_build_number": 9200,
+      "max_build_number": 9200,
       "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x86 resettable VM and explicit runtime/API/graphics evidence."
     },
     {
@@ -68,6 +77,9 @@
       "legacy": true,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows 8",
+      "min_build_number": 9200,
+      "max_build_number": 9200,
       "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x64 resettable VM and explicit runtime/API/graphics evidence."
     },
     {
@@ -77,6 +89,9 @@
       "legacy": true,
       "required_for_acceptance": true,
       "host_architecture": "x86",
+      "product_name_prefix": "Windows 8.1",
+      "min_build_number": 9600,
+      "max_build_number": 9600,
       "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x86 resettable VM and explicit runtime/API/graphics evidence."
     },
     {
@@ -86,6 +101,9 @@
       "legacy": true,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows 8.1",
+      "min_build_number": 9600,
+      "max_build_number": 9600,
       "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x64 resettable VM and explicit runtime/API/graphics evidence."
     },
     {
@@ -95,6 +113,9 @@
       "legacy": false,
       "required_for_acceptance": true,
       "host_architecture": "x86",
+      "product_name_prefix": "Windows 10",
+      "min_build_number": 10240,
+      "max_build_number": 19045,
       "notes": "Reference-platform column already used by the Windows Tools catalog. Requires a native x86 client VM; WOW64 evidence must remain a separate non-passing relationship."
     },
     {
@@ -104,6 +125,9 @@
       "legacy": false,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows 10",
+      "min_build_number": 10240,
+      "max_build_number": 19045,
       "notes": "Primary reference qualification platform. Requires native x64 resettable client VM evidence across every suite."
     },
     {
@@ -113,6 +137,9 @@
       "legacy": false,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows 11",
+      "min_build_number": 22000,
+      "max_build_number": 29999,
       "notes": "Primary reference qualification platform. There is no native Windows 11 x86 client cell in the committed reference matrix; x86-on-x64 evidence must not be relabeled as native x86 evidence."
     },
     {
@@ -122,6 +149,9 @@
       "legacy": true,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows Server 2008 R2",
+      "min_build_number": 7600,
+      "max_build_number": 7601,
       "notes": "Windows 7-generation server cell in the provisional WC-77 matrix. Server 2008 R2 is x64-only; it requires exact resettable VM evidence and cannot be represented by client Windows 7 or later-server results."
     },
     {
@@ -131,6 +161,9 @@
       "legacy": true,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows Server 2012",
+      "min_build_number": 9200,
+      "max_build_number": 9200,
       "notes": "Windows 8-generation server cell in the provisional WC-77 matrix. It requires exact resettable VM evidence including server role, service, signing, and graphics behavior."
     },
     {
@@ -140,6 +173,9 @@
       "legacy": true,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows Server 2012 R2",
+      "min_build_number": 9600,
+      "max_build_number": 9600,
       "notes": "Windows 8.1-generation server cell and the single server column in the committed Windows Tools reference matrix. Windows Server 2022 measurements are useful engineering evidence but are not exact acceptance evidence for this cell."
     },
     {
@@ -149,6 +185,9 @@
       "legacy": false,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows Server 2016",
+      "min_build_number": 14393,
+      "max_build_number": 14393,
       "notes": "Windows Server edition included because the reference system requirements cover Windows Server editions without enumerating them. Exact resettable VM evidence is required; Server 2022 inference is not a substitute."
     },
     {
@@ -158,6 +197,9 @@
       "legacy": false,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows Server 2019",
+      "min_build_number": 17763,
+      "max_build_number": 17763,
       "notes": "Windows Server edition included because the reference system requirements cover Windows Server editions without enumerating them. Exact resettable VM evidence is required; Server 2022 inference is not a substitute."
     },
     {
@@ -167,6 +209,9 @@
       "legacy": false,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows Server 2022",
+      "min_build_number": 20348,
+      "max_build_number": 20348,
       "notes": "Windows Server edition included because the reference system requirements cover Windows Server editions without enumerating them. Existing persistent-host Server 2022 measurements map exactly to this platform cell but still do not pass without resettable-VM scenario, safety, rollback, and performance evidence."
     },
     {
@@ -176,6 +221,9 @@
       "legacy": false,
       "required_for_acceptance": true,
       "host_architecture": "x64",
+      "product_name_prefix": "Windows Server 2025",
+      "min_build_number": 26100,
+      "max_build_number": 26100,
       "notes": "Current Windows Server edition in the provisional WC-77 matrix. Exact resettable VM evidence is required before support can be claimed; absence must remain explicit rather than silently dropping the cell."
     }
   ],

@@ -123,6 +123,11 @@ pub struct QualificationPlatform {
     pub legacy: bool,
     pub required_for_acceptance: bool,
     pub host_architecture: Architecture,
+    pub product_name_prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_build_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_build_number: Option<u64>,
     pub notes: String,
 }
 
@@ -206,6 +211,21 @@ pub fn validate_matrix(matrix: &QualificationMatrix) -> Result<()> {
         if blank(&platform.label) {
             return Err(matrix_error(format!(
                 "platform `{}` has an empty label",
+                platform.id
+            )));
+        }
+        if blank(&platform.product_name_prefix) {
+            return Err(matrix_error(format!(
+                "platform `{}` must declare the expected observed product-name prefix",
+                platform.id
+            )));
+        }
+        if let (Some(minimum), Some(maximum)) =
+            (platform.min_build_number, platform.max_build_number)
+            && minimum > maximum
+        {
+            return Err(matrix_error(format!(
+                "platform `{}` has min_build_number greater than max_build_number",
                 platform.id
             )));
         }
@@ -535,6 +555,37 @@ fn validate_observed_platform(
                     set_id,
                     Some(&record.evidence_id),
                     "exact evidence must use the native process architecture for the platform cell",
+                ));
+            }
+            if !observed
+                .product_name
+                .to_ascii_lowercase()
+                .contains(&platform.product_name_prefix.to_ascii_lowercase())
+            {
+                return Err(evidence_error(
+                    set_id,
+                    Some(&record.evidence_id),
+                    format!(
+                        "exact evidence product `{}` does not match platform expectation `{}`",
+                        observed.product_name, platform.product_name_prefix
+                    ),
+                ));
+            }
+            if let Some(build) = observed.build_number
+                && (platform
+                    .min_build_number
+                    .is_some_and(|minimum| build < minimum)
+                    || platform
+                        .max_build_number
+                        .is_some_and(|maximum| build > maximum))
+            {
+                return Err(evidence_error(
+                    set_id,
+                    Some(&record.evidence_id),
+                    format!(
+                        "exact evidence build {build} is outside the accepted range for platform `{}`",
+                        platform.id
+                    ),
                 ));
             }
         }
