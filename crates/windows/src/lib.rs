@@ -7046,6 +7046,29 @@ pub enum ElevatedLaunchError {
     WorkerMissing(std::path::PathBuf),
 }
 
+#[cfg(feature = "test-elevated-launch-override")]
+pub const TEST_ELEVATED_LAUNCH_ENV: &str = "WCLEANER_TEST_ELEVATED_LAUNCH";
+
+#[cfg(feature = "test-elevated-launch-override")]
+enum TestElevatedLaunchOverride {
+    Cancelled,
+    Invalid(String),
+}
+
+#[cfg(feature = "test-elevated-launch-override")]
+fn test_elevated_launch_override() -> Option<TestElevatedLaunchOverride> {
+    let value = std::env::var_os(TEST_ELEVATED_LAUNCH_ENV)?;
+    if value.as_os_str().is_empty() {
+        return None;
+    }
+    if value.to_string_lossy().eq_ignore_ascii_case("cancelled") {
+        return Some(TestElevatedLaunchOverride::Cancelled);
+    }
+    Some(TestElevatedLaunchOverride::Invalid(format!(
+        "unsupported {TEST_ELEVATED_LAUNCH_ENV} value; expected 'cancelled'"
+    )))
+}
+
 pub fn bundled_elevated_worker_path() -> Result<std::path::PathBuf, String> {
     let current = std::env::current_exe().map_err(|error| error.to_string())?;
     let directory = current
@@ -7089,6 +7112,16 @@ pub fn launch_bundled_elevated_worker(
             .unwrap_or_else(|| std::path::Path::new(""))
             .to_string_lossy(),
     );
+    #[cfg(feature = "test-elevated-launch-override")]
+    match test_elevated_launch_override() {
+        Some(TestElevatedLaunchOverride::Cancelled) => {
+            return Err(ElevatedLaunchError::Cancelled);
+        }
+        Some(TestElevatedLaunchOverride::Invalid(message)) => {
+            return Err(ElevatedLaunchError::Failed(message));
+        }
+        None => {}
+    }
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,

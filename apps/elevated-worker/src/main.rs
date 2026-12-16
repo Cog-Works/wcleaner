@@ -504,6 +504,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::RemoveStartupFolderEntry { .. }
             | PrivilegedOperation::CleanBrowserProfileCategory { .. }
             | PrivilegedOperation::RemoveFirefoxExtension { .. }
+            | PrivilegedOperation::RemoveFirefoxExtensionBatch { .. }
             | PrivilegedOperation::RemoveInstallListing { .. }
             | PrivilegedOperation::RenameInstallListing { .. }
     );
