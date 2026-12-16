@@ -2615,17 +2615,6 @@ pub fn terminate_process_if_identity_matches(
             ));
         }
         let result = (|| {
-            let identity = process_identity_from_handle(process)
-                .ok_or_else(|| "termination target identity unavailable".to_string())?;
-            if normalized_location(&identity.executable_path)
-                != normalized_location(expected_executable_path)
-                || identity.creation_filetime != expected_creation_filetime
-            {
-                return Err(
-                    "termination target identity changed since approval; refusing to terminate"
-                        .to_string(),
-                );
-            }
             let mut exit_code = 0u32;
             if windows_sys::Win32::System::Threading::GetExitCodeProcess(process, &mut exit_code)
                 == 0
@@ -2639,6 +2628,17 @@ pub fn terminate_process_if_identity_matches(
             const STILL_ACTIVE: u32 = 259;
             if exit_code != STILL_ACTIVE {
                 return Ok(ProcessTerminationStatus::AlreadyExited);
+            }
+            let identity = process_identity_from_handle(process)
+                .ok_or_else(|| "termination target identity unavailable".to_string())?;
+            if normalized_location(&identity.executable_path)
+                != normalized_location(expected_executable_path)
+                || identity.creation_filetime != expected_creation_filetime
+            {
+                return Err(
+                    "termination target identity changed since approval; refusing to terminate"
+                        .to_string(),
+                );
             }
             if windows_sys::Win32::System::Threading::TerminateProcess(process, 1) == 0 {
                 let error = windows_sys::Win32::Foundation::GetLastError();
@@ -5384,6 +5384,21 @@ otepad.exe",
         assert!(process_identity(child.id()).is_some());
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_termination_classifies_already_exited_process_before_identity_lookup() {
+        let mut child = spawn_synthetic_sleep_process();
+        let identity = wait_for_process_identity(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let result = terminate_process_if_identity_matches(
+            child.id(),
+            &identity.executable_path,
+            identity.creation_filetime,
+        );
+        assert_eq!(result, Ok(ProcessTerminationStatus::AlreadyExited));
     }
 
     #[cfg(windows)]
