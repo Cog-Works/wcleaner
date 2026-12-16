@@ -26,6 +26,46 @@ fn stderr_json(output: &std::process::Output) -> serde_json::Value {
 }
 
 #[test]
+fn update_transport_failure_does_not_break_offline_inventory_use() {
+    let update = cli_output(&[
+        "update",
+        "check",
+        "--manifest",
+        "https://127.0.0.1:1/manifest.json",
+        "--signer-thumbprint",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ]);
+    assert_eq!(update.status.code(), Some(1));
+    assert!(
+        update.stdout.is_empty(),
+        "failed update check emitted partial stdout"
+    );
+    let error = stderr_json(&update);
+    assert_eq!(
+        error["error"]["class"].as_str(),
+        Some("operational_failure")
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("update manifest fetch failed")),
+        "unexpected update error: {error}"
+    );
+
+    let inventory = cli_output(&["inventory", "list", "--limit", "1"]);
+    assert_eq!(
+        inventory.status.code(),
+        Some(0),
+        "offline inventory use failed after update transport failure: {}",
+        String::from_utf8_lossy(&inventory.stderr)
+    );
+    assert!(
+        !inventory.stdout.is_empty(),
+        "offline inventory use returned no output"
+    );
+}
+
+#[test]
 fn revo_update_silent_fails_closed_without_signed_update_settings() {
     let output = cli_output(&["/update", "/silent"]);
     assert_eq!(output.status.code(), Some(5));

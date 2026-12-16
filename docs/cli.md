@@ -755,9 +755,11 @@ the installer in silent mode. The explicit `/update /silent` invocation is
 one-shot destructive consent and does not enable future unattended updates.
 A no-update result is `already_current` or `no_suitable_package` without
 mutation. Missing pinned settings or unsigned/untrusted metadata fail closed;
-offline use remains unaffected. Successful launch still requires the normal
-installer-invoked completion and restart recovery evidence before the update
-can be considered complete:
+offline use remains unaffected. Regression coverage proves a loopback
+transport failure is returned as a bounded operational error without partial
+stdout and that offline inventory listing still succeeds afterward. Successful
+launch still requires the normal installer-invoked completion and restart
+recovery evidence before the update can be considered complete:
 
 - Update manifests are ed25519-signed wrappers over the exact manifest bytes.
   Bare unsigned manifests are rejected by default; unattended scheduled checks
