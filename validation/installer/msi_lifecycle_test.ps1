@@ -166,6 +166,7 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $installDir = Join-Path $env:ProgramFiles 'WCleaner'
 $programDataWcleaner = Join-Path $env:ProgramData 'WCleaner'
 $vaultDir = Join-Path $programDataWcleaner 'BackupVault'
+$menuDir = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WCleaner'
 $installPrefix = $installDir.TrimEnd('\') + '\'
 $programDataPrefix = $programDataWcleaner.TrimEnd('\') + '\'
 if ($reportFullPath.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
@@ -218,7 +219,18 @@ try {
             if (Test-Path $sentinelPath) {
                 throw "retention sentinel already exists: $sentinelPath"
             }
-            'no registered product, install directory, or prior sentinel'
+            if (Test-Path $menuDir) {
+                throw "Start Menu directory already exists: $menuDir"
+            }
+            $marker = Get-ItemProperty 'HKLM:\SOFTWARE\WCleaner' -Name installed -ErrorAction SilentlyContinue
+            if ($marker) {
+                throw 'HKLM\SOFTWARE\WCleaner installed marker already exists'
+            }
+            $processes = @(Get-Process -Name wcleaner-cli, wcleaner-desktop, wcleaner-elevated-worker -ErrorAction SilentlyContinue)
+            if ($processes.Count -ne 0) {
+                throw "WCleaner processes are already running: $(($processes | Select-Object -ExpandProperty Id) -join ', ')"
+            }
+            'no registered product, install/menu/marker state, prior sentinel, or running product process'
         }
 
         Invoke-Step 'create synthetic backup-retention sentinel' {
@@ -290,7 +302,6 @@ try {
             if (Test-Path $installDir) {
                 throw "install directory survived uninstall: $installDir"
             }
-            $menuDir = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WCleaner'
             if (Test-Path $menuDir) {
                 throw "Start Menu directory survived uninstall: $menuDir"
             }
