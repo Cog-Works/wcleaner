@@ -16,3 +16,11 @@ docs/zgx-legacy-bitblt-hwnd.patch text eol=lf -whitespace
 docs/windows-rs-uia-rect-unaligned-x86.patch text eol=lf -whitespace
 docs/zgx-legacy-dcomp-factory.patch text eol=lf -whitespace
 docs/zgx-legacy-pointer-fallback.patch text eol=lf -whitespace
+
+# Generated qualification evidence and reports must compare byte-for-byte
+# across Linux and Windows validation runners.
+validation/qualification/matrix.json text eol=lf
+validation/qualification/evidence-baseline.json text eol=lf
+validation/qualification/report.json text eol=lf
+docs/cross-version-qualification.md text eol=lf
+docs/cross-version-qualification-report.md text eol=lf
