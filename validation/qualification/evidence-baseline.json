@@ -2,7 +2,7 @@
   "schema_version": 1,
   "evidence_set_id": "committed-baseline-2026-12-16",
   "title": "Committed baseline qualification fragments; not a resettable cross-version qualification run",
-  "generated_epoch_seconds": 1797395688,
+  "generated_epoch_seconds": 1797397656,
   "records": [
     {
       "evidence_id": "wc03-server-2008-r2-static-imports",
@@ -11,7 +11,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -89,7 +89,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -146,7 +146,7 @@
         {
           "name": "experimental-win7-i686-desktop-bytes",
           "kind": "compatibility",
-          "value": 78342656,
+          "value": 41131008,
           "unit": "bytes"
         },
         {
@@ -158,37 +158,37 @@
         {
           "name": "experimental-win7-i686-direct-ten-thousand-row-frames",
           "kind": "scale",
-          "value": 107,
+          "value": 150,
           "unit": "count"
         },
         {
           "name": "experimental-win7-i686-direct-ten-thousand-row-fps",
           "kind": "performance",
-          "value": 42.8,
+          "value": 60.0,
           "unit": "fps"
         },
         {
           "name": "experimental-win7-i686-direct-max-frame-gap-ms",
           "kind": "performance",
-          "value": 633.33,
+          "value": 16.67,
           "unit": "ms"
         },
         {
           "name": "experimental-win7-i686-direct-memory-before-mib",
           "kind": "resource",
-          "value": 75.6,
+          "value": 74.09,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-after-mib",
           "kind": "resource",
-          "value": 100.6,
+          "value": 78.36,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 111.32,
+          "value": 89.48,
           "unit": "MiB"
         }
       ],
@@ -208,7 +208,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, and a temporary windows-rs UiaRect repair passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass, and direct-HWND/D3D11-composition/raster 10k-row harnesses all reach size_of_set=10001. Frame pacing is materially worse than x64, however: direct bitblt repeated at 42.8/42.4 fps with 633.33/666.67 ms maximum gaps, with D3D11 composition and raster showing the same general shape. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, frame-pacing investigation, and resettable VM evidence remain absent."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass. With the optimization control, direct-HWND 10k-row validation passes at 59.6-60.0 fps with 16.67-33.33 ms maximum frame gaps and reaches size_of_set=10001, so the earlier unoptimized frame-pacing penalty is not evidence of an inherent WOW64/x86 rendering deficit. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-server-2012-static-imports",
@@ -217,7 +217,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -295,7 +295,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -350,43 +350,43 @@
         {
           "name": "experimental-win7-x64-desktop-bytes",
           "kind": "compatibility",
-          "value": 81902592,
+          "value": 48760320,
           "unit": "bytes"
         },
         {
           "name": "experimental-win7-x64-direct-ten-thousand-row-frames",
           "kind": "scale",
-          "value": 109,
+          "value": 151,
           "unit": "count"
         },
         {
           "name": "experimental-win7-x64-direct-ten-thousand-row-fps",
           "kind": "performance",
-          "value": 43.6,
+          "value": 60.0,
           "unit": "fps"
         },
         {
           "name": "experimental-win7-x64-direct-max-frame-gap-ms",
           "kind": "performance",
-          "value": 616.67,
+          "value": 16.67,
           "unit": "ms"
         },
         {
           "name": "experimental-win7-x64-direct-memory-before-mib",
           "kind": "resource",
-          "value": 77.14,
+          "value": 88.39,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-x64-direct-memory-after-mib",
           "kind": "resource",
-          "value": 111.46,
+          "value": 93.72,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-x64-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 130.9,
+          "value": 113.21,
           "unit": "MiB"
         },
         {
@@ -412,7 +412,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental x64 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, and temporary d3d11 feature enablement passes the conservative known-startup-import checker. On the current host, default-GPU and Direct3D 11 direct-HWND bitblt checked-tree pass; direct bitblt also passes repeated 10k-row validation and reaches size_of_set=10001, but at only 43.6 fps with 616.67/600 ms maximum frame gaps rather than the normal current-target 60 fps shape. Direct-HWND lifecycle evidence survives full occlusion plus minimize/restore. This is not execution on Windows 7; real Platform Update/driver behavior, unupdated-Windows-7 scope, transparent/high-DPI windows, frame-pacing investigation, signing, installer behavior, and resettable VM evidence remain absent."
+      "notes": "An experimental x64 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker. On the current host, default-GPU and Direct3D 11 direct-HWND bitblt checked-tree pass; direct bitblt also passes repeated 10k-row validation at 60 fps with 16.67 ms maximum frame gaps and reaches size_of_set=10001. Direct-HWND lifecycle evidence survives full occlusion plus minimize/restore. This is not execution on Windows 7; real Platform Update/driver behavior, unupdated-Windows-7 scope, transparent/high-DPI windows, signing, installer behavior, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-x86-static-imports",
@@ -421,7 +421,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -478,7 +478,7 @@
         {
           "name": "experimental-win7-i686-desktop-bytes",
           "kind": "compatibility",
-          "value": 78342656,
+          "value": 41131008,
           "unit": "bytes"
         },
         {
@@ -490,37 +490,37 @@
         {
           "name": "experimental-win7-i686-direct-ten-thousand-row-frames",
           "kind": "scale",
-          "value": 107,
+          "value": 150,
           "unit": "count"
         },
         {
           "name": "experimental-win7-i686-direct-ten-thousand-row-fps",
           "kind": "performance",
-          "value": 42.8,
+          "value": 60.0,
           "unit": "fps"
         },
         {
           "name": "experimental-win7-i686-direct-max-frame-gap-ms",
           "kind": "performance",
-          "value": 633.33,
+          "value": 16.67,
           "unit": "ms"
         },
         {
           "name": "experimental-win7-i686-direct-memory-before-mib",
           "kind": "resource",
-          "value": 75.6,
+          "value": 74.09,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-after-mib",
           "kind": "resource",
-          "value": 100.6,
+          "value": 78.36,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 111.32,
+          "value": 89.48,
           "unit": "MiB"
         }
       ],
@@ -540,7 +540,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, and a temporary windows-rs UiaRect repair passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass, and direct-HWND/D3D11-composition/raster 10k-row harnesses all reach size_of_set=10001. Frame pacing is materially worse than x64, however: direct bitblt repeated at 42.8/42.4 fps with 633.33/666.67 ms maximum gaps, with D3D11 composition and raster showing the same general shape. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, frame-pacing investigation, and resettable VM evidence remain absent."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass. With the optimization control, direct-HWND 10k-row validation passes at 59.6-60.0 fps with 16.67-33.33 ms maximum frame gaps and reaches size_of_set=10001, so the earlier unoptimized frame-pacing penalty is not evidence of an inherent WOW64/x86 rendering deficit. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-x64-static-imports",
@@ -549,7 +549,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -627,7 +627,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -684,7 +684,7 @@
         {
           "name": "experimental-win7-i686-desktop-bytes",
           "kind": "compatibility",
-          "value": 78342656,
+          "value": 41131008,
           "unit": "bytes"
         },
         {
@@ -696,37 +696,37 @@
         {
           "name": "experimental-win7-i686-direct-ten-thousand-row-frames",
           "kind": "scale",
-          "value": 107,
+          "value": 150,
           "unit": "count"
         },
         {
           "name": "experimental-win7-i686-direct-ten-thousand-row-fps",
           "kind": "performance",
-          "value": 42.8,
+          "value": 60.0,
           "unit": "fps"
         },
         {
           "name": "experimental-win7-i686-direct-max-frame-gap-ms",
           "kind": "performance",
-          "value": 633.33,
+          "value": 16.67,
           "unit": "ms"
         },
         {
           "name": "experimental-win7-i686-direct-memory-before-mib",
           "kind": "resource",
-          "value": 75.6,
+          "value": 74.09,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-after-mib",
           "kind": "resource",
-          "value": 100.6,
+          "value": 78.36,
           "unit": "MiB"
         },
         {
           "name": "experimental-win7-i686-direct-memory-peak-mib",
           "kind": "resource",
-          "value": 111.32,
+          "value": 89.48,
           "unit": "MiB"
         }
       ],
@@ -746,7 +746,7 @@
         "cancellation": "not-run",
         "failure-injection": "not-run"
       },
-      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, and a temporary windows-rs UiaRect repair passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass, and direct-HWND/D3D11-composition/raster 10k-row harnesses all reach size_of_set=10001. Frame pacing is materially worse than x64, however: direct bitblt repeated at 42.8/42.4 fps with 633.33/666.67 ms maximum gaps, with D3D11 composition and raster showing the same general shape. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, frame-pacing investigation, and resettable VM evidence remain absent."
+      "notes": "An experimental i686 Win7-target desktop built with nightly build-std, static CRT/delay-loading, the rebased 14-patch zgx series, a temporary windows-rs UiaRect repair, temporary d3d11 feature enablement, and dev opt-level 1 passes the conservative known-startup-import checker for Windows 7/8/8.1 with zero measured blockers. Under WOW64 on the current Server 2022 x64 host, explicit raster and Direct3D 11 direct-HWND bitblt checked-tree pass. With the optimization control, direct-HWND 10k-row validation passes at 59.6-60.0 fps with 16.67-33.33 ms maximum frame gaps and reaches size_of_set=10001, so the earlier unoptimized frame-pacing penalty is not evidence of an inherent WOW64/x86 rendering deficit. This is not execution on a real 32-bit legacy OS; upstream integration, signing, installer, graphics-driver variation, and resettable VM evidence remain absent."
     },
     {
       "evidence_id": "wc03-windows-8-1-x64-static-imports",
@@ -755,7 +755,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -833,7 +833,7 @@
       "result": "partial",
       "evidence_class": "static-analysis",
       "platform_relationship": "static-target",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
@@ -911,7 +911,7 @@
       "result": "partial",
       "evidence_class": "persistent-validation-host",
       "platform_relationship": "exact",
-      "observed_at_epoch_seconds": 1797395688,
+      "observed_at_epoch_seconds": 1797397656,
       "observed_platform": {
         "product_name": "Windows Server 2022 Standard",
         "build_number": 20348,
