@@ -1,8 +1,10 @@
 mod catalog_evidence;
+mod inventory_aliases;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+use wcleaner_core::update::{UPDATE_JOURNAL_FINGERPRINT_MARKER, UpdateRecoveryNotice};
 use wcleaner_engine::traced::{
     plan_traced_uninstall, reconcile_traced_targets, sort_traced_targets_deepest_first,
 };
@@ -11,7 +13,8 @@ use wcleaner_engine::traced::{
 #[command(
     name = "wcleaner-cli",
     version,
-    about = "WCleaner command line interface"
+    about = "WCleaner command line interface",
+    after_help = "Inventory: /m <pattern> [/i] [/u] [/p]  (see inventory list --help)\nExport: /export <path> /all|/traced /txt|/html|/xls"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -452,13 +455,12 @@ enum DiagnosticsCommand {
     Export {
         #[arg(long)]
         output: PathBuf,
-        /// Write only after the operator passes this flag, having reviewed
-        /// the printed export. Without it the review text prints and nothing
-        /// is written.
+        /// In an interactive terminal, type EXPORT after reviewing the exact preview.
         #[arg(long)]
         confirm_reviewed: bool,
-        #[arg(long, default_value_os_t = default_history_database())]
-        database: PathBuf,
+        /// Read this existing history database instead of the default.
+        #[arg(long)]
+        database: Option<PathBuf>,
     },
 }
 
@@ -2425,6 +2427,7 @@ enum TraceCommand {
         query: Option<String>,
         #[arg(long, value_parser = ["txt", "html", "xls"])]
         export: Option<String>,
+        /// New file for the exported list. Existing files are never replaced.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -2945,8 +2948,13 @@ enum InventoryCommand {
     Export {
         #[arg(long)]
         include_hidden: bool,
+        /// Add registry view, quiet command line and account SID to tabular
+        /// formats. JSON already contains the complete entry.
+        #[arg(long)]
+        include_private_details: bool,
         #[arg(long, value_enum, default_value_t = InventoryOutputFormat::Json)]
         format: InventoryOutputFormat,
+        /// New file for the exported list. Existing files are never replaced.
         #[arg(long)]
         output: PathBuf,
         #[arg(long = "match")]
@@ -2975,6 +2983,29 @@ enum InventoryOutputFormat {
     Html,
     Xls,
     Csv,
+}
+
+fn render_inventory(
+    entries: &[wcleaner_core::InstallEntry],
+    format: &InventoryOutputFormat,
+    include_private_details: bool,
+) -> anyhow::Result<String> {
+    use wcleaner_exporters::InventoryExportFormat as Table;
+    let table = match format {
+        InventoryOutputFormat::Json => return Ok(serde_json::to_string_pretty(entries)?),
+        InventoryOutputFormat::Txt => Table::Txt,
+        InventoryOutputFormat::Html => Table::Html,
+        InventoryOutputFormat::Xls => Table::Xls,
+        InventoryOutputFormat::Csv => Table::Csv,
+    };
+    if include_private_details {
+        Ok(wcleaner_exporters::export_inventory_details(entries, table))
+    } else {
+        Ok(wcleaner_exporters::export_inventory(
+            &wcleaner_exporters::inventory_rows(entries),
+            table,
+        ))
+    }
 }
 
 fn cleanup_targets_for_path(
@@ -5614,12 +5645,24 @@ fn update_journal_key_fingerprint(key: &[u8]) -> String {
 fn validated_update_journal_key() -> Result<Vec<u8>, String> {
     let key = load_journal_key()?;
     let expected = update_journal_key_fingerprint(&key);
-    let actual = wcleaner_windows::read_machine_wcleaner_marker("UpdateJournalKeyFingerprint")?;
+    let actual = wcleaner_windows::read_machine_wcleaner_marker(UPDATE_JOURNAL_FINGERPRINT_MARKER)?;
     if actual.as_deref() == Some(expected.as_str()) {
         Ok(key)
     } else {
         Err("update journal key has no matching machine provenance marker; refusing preplanted or stale state".into())
     }
+}
+
+/// Report advisory write failures without changing the update outcome or
+/// representing the notice as a substitute for the protected journal.
+fn with_desktop_notice_warning(
+    mut outcome: serde_json::Value,
+    notice: Result<(), String>,
+) -> serde_json::Value {
+    if let Err(error) = notice {
+        outcome["desktop_notice_warning"] = serde_json::json!(error);
+    }
+    outcome
 }
 
 fn apply_staged_update(
@@ -6060,15 +6103,17 @@ fn apply_staged_update(
     // Without this marker, recovery/completion must reject first-use file
     // state as potentially preplanted even if the attacker knows the key they
     // planted there themselves.
-    wcleaner_windows::write_machine_wcleaner_marker(
-        "UpdateJournalKeyFingerprint",
-        &update_journal_key_fingerprint(&apply_key),
-    )
-    .map_err(|error| {
-        operational_trace_error(format!(
-            "update journal machine provenance marker write failed: {error}"
-        ))
-    })?;
+    let generation = update_journal_key_fingerprint(&apply_key);
+    wcleaner_windows::write_machine_wcleaner_marker(UPDATE_JOURNAL_FINGERPRINT_MARKER, &generation)
+        .map_err(|error| {
+            operational_trace_error(format!(
+                "update journal machine provenance marker write failed: {error}"
+            ))
+        })?;
+    let notice = wcleaner_windows::write_update_recovery_notice(
+        &generation,
+        Some(UpdateRecoveryNotice::ApplyStarted),
+    );
     // Launch detached so the installer can replace this running binary; the
     // process must not be a child that dies with us.
     let lower = staged_package.to_ascii_lowercase();
@@ -6105,13 +6150,16 @@ fn apply_staged_update(
     command.spawn().map_err(|error| {
         operational_trace_error(format!("update installer launch failed: {error}"))
     })?;
-    Ok(serde_json::json!({
-        "outcome": "apply_launched",
-        "version": expected_version,
-        "silent": silent,
-        "journal": journal_path.display().to_string(),
-        "note": "installer launched detached; restart may be required; run `update recover` after restart to confirm completion",
-    }))
+    Ok(with_desktop_notice_warning(
+        serde_json::json!({
+            "outcome": "apply_launched",
+            "version": expected_version,
+            "silent": silent,
+            "journal": journal_path.display().to_string(),
+            "note": "installer launched detached; restart may be required; run `update recover` after restart to confirm completion",
+        }),
+        notice,
+    ))
 }
 
 fn atomic_write_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
@@ -6308,11 +6356,18 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     journal_path.display()
                 ))
             })?;
-            return Ok(serde_json::json!({
-                "outcome": "upgrade_completed",
-                "version": target_version,
-                "note": "installer-recorded completion marker present; journal cleared",
-            }));
+            let notice = wcleaner_windows::write_update_recovery_notice(
+                &update_journal_key_fingerprint(&journal_key),
+                None,
+            );
+            return Ok(with_desktop_notice_warning(
+                serde_json::json!({
+                    "outcome": "upgrade_completed",
+                    "version": target_version,
+                    "note": "installer-recorded completion marker present; journal cleared",
+                }),
+                notice,
+            ));
         }
         // Fall through: version match without a completion marker is an
         // interrupted upgrade and must be restorable.
@@ -7321,7 +7376,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 })?;
             }
         }
-        if deferred.is_empty() {
+        let recovery_notice = if deferred.is_empty() {
             // Deterministic staging cleanup: once nothing remains deferred,
             // the staged boot copies have either been consumed by the boot or
             // are no longer needed; both cases are terminal.
@@ -7334,6 +7389,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     journal_path.display()
                 ))
             })?;
+            None
         } else {
             let mut updated = journal.clone();
             updated["state"] = serde_json::json!("restore_deferred");
@@ -7353,26 +7409,37 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                     ))
                 },
             )?;
-        }
+            Some(UpdateRecoveryNotice::after_deferred_restore(
+                !boot_scheduled.is_empty(),
+                !boot_deletions_scheduled.is_empty(),
+            ))
+        };
+        let notice = wcleaner_windows::write_update_recovery_notice(
+            &update_journal_key_fingerprint(&journal_key),
+            recovery_notice,
+        );
         // ACL fidelity degradation must be visible: an uncaptured-descriptor
         // count above zero means the restore is byte-and-attribute exact but
         // not ACL exact, and reporting plain restored would overstate it.
-        return Ok(serde_json::json!({
-            "outcome": typed_outcome,
-            "acl_uncaptured": acl_uncaptured,
-            "acl_malformed": acl_malformed,
-            "time_malformed": time_malformed,
-            "time_mismatch": time_mismatch,
-            "acl_warning": acl_note,
-            "files_restored": restored,
-            "introduced_files_removed": removed_new,
-            "deferred_locked_files": deferred.iter().map(|(path, kind)| format!("{kind}:{path}")).collect::<Vec<_>>(),
-            "boot_replacements_scheduled": boot_scheduled,
-            "boot_deletions_scheduled": boot_deletions_scheduled,
-            "reparse_points_restored": reparse_restored,
-            "boot_replacement_failures": boot_schedule_failures,
-            "note": "locked running files are replaced at next boot via MoveFileEx; journal clears only when no deferred files remain",
-        }));
+        return Ok(with_desktop_notice_warning(
+            serde_json::json!({
+                "outcome": typed_outcome,
+                "acl_uncaptured": acl_uncaptured,
+                "acl_malformed": acl_malformed,
+                "time_malformed": time_malformed,
+                "time_mismatch": time_mismatch,
+                "acl_warning": acl_note,
+                "files_restored": restored,
+                "introduced_files_removed": removed_new,
+                "deferred_locked_files": deferred.iter().map(|(path, kind)| format!("{kind}:{path}")).collect::<Vec<_>>(),
+                "boot_replacements_scheduled": boot_scheduled,
+                "boot_deletions_scheduled": boot_deletions_scheduled,
+                "reparse_points_restored": reparse_restored,
+                "boot_replacement_failures": boot_schedule_failures,
+                "note": "locked running files are replaced at next boot via MoveFileEx; journal clears only when no deferred files remain",
+            }),
+            notice,
+        ));
     }
     Ok(serde_json::json!({
         "outcome": "interrupted_upgrade_detected",
@@ -7529,8 +7596,7 @@ fn run_catalog_refresh(config_path: &str) -> anyhow::Result<()> {
 fn help_index_embedded() -> anyhow::Result<wcleaner_help::HelpIndex> {
     // The checked-in index ships embedded: help must work offline from any
     // install layout without depending on a documentation directory existing.
-    let bytes = include_bytes!("../../../docs/help-topics.json");
-    wcleaner_help::HelpIndex::from_json(bytes)
+    wcleaner_help::HelpIndex::embedded()
         .map_err(|error| operational_trace_error(format!("help index invalid: {error}")))
 }
 
@@ -7581,23 +7647,9 @@ fn run_help_command(query: Option<&str>, full: bool) -> anyhow::Result<()> {
                 return Ok(());
             }
             if full && matches.len() == 1 {
-                // Documents resolve relative to the repository in development;
-                // embedded fallback prints summary only when the document is
-                // not reachable from the current working directory.
-                let doc_path = std::path::Path::new(&matches[0].document);
-                if let Ok(content) = std::fs::read_to_string(doc_path) {
-                    println!("{content}");
-                } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "outcome": "document_unavailable",
-                            "topic_id": matches[0].topic_id,
-                            "summary": matches[0].summary,
-                            "note": "full document ships with the source repository",
-                        }))?
-                    );
-                }
+                let content = wcleaner_help::document_text(&matches[0].document)
+                    .ok_or_else(|| operational_trace_error("built-in help guide unavailable"))?;
+                println!("{content}");
                 return Ok(());
             }
             let out: Vec<serde_json::Value> = matches
@@ -7630,30 +7682,19 @@ fn run_help_command(query: Option<&str>, full: bool) -> anyhow::Result<()> {
 fn run_diagnostics_export(
     output: &std::path::Path,
     confirm_reviewed: bool,
-    database: &std::path::Path,
+    database: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     use wcleaner_diagnostics::{
-        DiagnosticApplication, DiagnosticEntry, DiagnosticInput, DiagnosticSection,
-        DiagnosticSystem, prepare_export, write_approved_export,
+        DiagnosticApplication, DiagnosticInput, DiagnosticSystem, prepare_export,
+        review_in_terminal, support_sections, write_approved_export,
     };
     let generated = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut sections = vec![DiagnosticSection {
-        section_id: "export-notice".into(),
-        title: "Export notice".into(),
-        entries: vec![DiagnosticEntry::Text {
-            label: "boundary".into(),
-            value: "local review export only; no automatic upload or telemetry".into(),
-        }],
-    }];
-    if database.exists()
-        && let Ok(section) =
-            wcleaner_diagnostics::operation_history_section_from_store(database, 100)
-    {
-        sections.push(section);
-    }
+    let sections = support_sections(&default_history_database(), database).map_err(|_| {
+        operational_trace_error("Cannot read diagnostic history; check the database and permissions. Nothing was written.")
+    })?;
     let input = DiagnosticInput {
         export_id: format!("diagnostics-{generated}-{}", std::process::id()),
         generated_epoch_seconds: generated,
@@ -7698,18 +7739,26 @@ fn run_diagnostics_export(
     let prepared = prepare_export(input).map_err(|error| {
         operational_trace_error(format!("diagnostic export preparation failed: {error}"))
     })?;
-    println!("{}", prepared.review_text);
     if !confirm_reviewed {
+        println!("{}", prepared.review_text);
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "outcome": "review_required",
-                "note": "nothing written; review the redacted export above and rerun with --confirm-reviewed to write it",
+                "note": "nothing written; run with --confirm-reviewed from an interactive terminal to inspect a fresh preview and type EXPORT",
             }))?
         );
         return Ok(());
     }
-    write_approved_export(output, &prepared, &prepared.approval()).map_err(|error| {
+    let approval = review_in_terminal(&prepared, output)
+        .map_err(|error| match error {
+            wcleaner_diagnostics::DiagnosticError::InteractiveReviewRequired => {
+                approval_required(error.to_string())
+            }
+            _ => operational_trace_error(error.to_string()),
+        })?
+        .ok_or_else(|| approval_required("diagnostic export cancelled; nothing was written"))?;
+    write_approved_export(output, &prepared, &approval).map_err(|error| {
         operational_trace_error(format!("diagnostic export write failed: {error}"))
     })?;
     println!(
@@ -7935,16 +7984,21 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             let program_data = std::env::var_os("PROGRAMDATA")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
+            let notice = wcleaner_windows::write_update_recovery_notice(
+                &update_journal_key_fingerprint(&journal_key),
+                None,
+            );
             let snapshot_cleaned = cleanup_completed_rollback_snapshot(&journal, &program_data);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+            let outcome = with_desktop_notice_warning(
+                serde_json::json!({
                     "outcome": "upgrade_completed",
                     "version": target_version,
                     "rollback_snapshot_cleaned": snapshot_cleaned,
                     "note": "installer-invoked completion; journal cleared",
-                }))?
+                }),
+                notice,
             );
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         UpdateCommand::Schedule {
             action,
@@ -10823,26 +10877,8 @@ fn compatibility_args() -> Vec<std::ffi::OsString> {
     }) {
         args[1] = "--help".into();
     }
-    translate_subcommand_slash_help_args(&mut args);
-    let inventory_list = args.get(1).is_some_and(|arg| arg == "inventory")
-        && args.get(2).is_some_and(|arg| arg == "list");
-    if inventory_list {
-        for arg in args.iter_mut().skip(3) {
-            let replacement = if arg.to_string_lossy().eq_ignore_ascii_case("/m") {
-                Some("--match-name")
-            } else if arg.to_string_lossy().eq_ignore_ascii_case("/i") {
-                Some("--install-location")
-            } else if arg.to_string_lossy().eq_ignore_ascii_case("/u") {
-                Some("--uninstall-command")
-            } else if arg.to_string_lossy().eq_ignore_ascii_case("/p") {
-                Some("--interactive-page")
-            } else {
-                None
-            };
-            if let Some(replacement) = replacement {
-                *arg = replacement.into();
-            }
-        }
+    if !inventory_aliases::translate(&mut args) {
+        translate_subcommand_slash_help_args(&mut args);
     }
     args
 }
@@ -12655,26 +12691,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 }
                 Some(other) => {
                     let owned: Vec<_> = selected.iter().map(|entry| (*entry).clone()).collect();
-                    let rows = wcleaner_exporters::inventory_rows(&owned);
-                    let contents = match other {
-                        InventoryOutputFormat::Txt => wcleaner_exporters::export_inventory(
-                            &rows,
-                            wcleaner_exporters::InventoryExportFormat::Txt,
-                        ),
-                        InventoryOutputFormat::Html => wcleaner_exporters::export_inventory(
-                            &rows,
-                            wcleaner_exporters::InventoryExportFormat::Html,
-                        ),
-                        InventoryOutputFormat::Xls => wcleaner_exporters::export_inventory(
-                            &rows,
-                            wcleaner_exporters::InventoryExportFormat::Xls,
-                        ),
-                        InventoryOutputFormat::Csv => wcleaner_exporters::export_inventory(
-                            &rows,
-                            wcleaner_exporters::InventoryExportFormat::Csv,
-                        ),
-                        InventoryOutputFormat::Json => unreachable!(),
-                    };
+                    let contents = render_inventory(&owned, &other, false)?;
                     println!("{contents}");
                 }
                 None => {
@@ -12693,7 +12710,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                             if uninstall_command {
                                 fields.push(entry.uninstall_command.as_deref().unwrap_or(""));
                             }
-                            fields.join("\t")
+                            fields
+                                .into_iter()
+                                .map(wcleaner_exporters::sanitize_text_cell)
+                                .collect::<Vec<_>>()
+                                .join("\t")
                         })
                         .collect::<Vec<_>>();
                     if interactive_page {
@@ -12705,7 +12726,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                             if (page_index + 1) * page_size < lines.len() {
                                 println!("-- Press Enter for next page --");
                                 let mut input = String::new();
-                                let _ = std::io::stdin().read_line(&mut input);
+                                std::io::stdin().read_line(&mut input)?;
                             }
                         }
                     } else {
@@ -12720,6 +12741,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command:
                 InventoryCommand::Export {
                     include_hidden,
+                    include_private_details,
                     format,
                     output,
                     match_patterns,
@@ -12735,28 +12757,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 .skip(offset)
                 .take(limit.unwrap_or(usize::MAX))
                 .collect::<Vec<_>>();
-            let rows = wcleaner_exporters::inventory_rows(&entries);
-            let contents = match format {
-                InventoryOutputFormat::Json => serde_json::to_string_pretty(&entries)?,
-                InventoryOutputFormat::Txt => wcleaner_exporters::export_inventory(
-                    &rows,
-                    wcleaner_exporters::InventoryExportFormat::Txt,
-                ),
-                InventoryOutputFormat::Html => wcleaner_exporters::export_inventory(
-                    &rows,
-                    wcleaner_exporters::InventoryExportFormat::Html,
-                ),
-                InventoryOutputFormat::Xls => wcleaner_exporters::export_inventory(
-                    &rows,
-                    wcleaner_exporters::InventoryExportFormat::Xls,
-                ),
-                InventoryOutputFormat::Csv => wcleaner_exporters::export_inventory(
-                    &rows,
-                    wcleaner_exporters::InventoryExportFormat::Csv,
-                ),
-            };
-            std::fs::write(&output, contents)
-                .with_context(|| format!("failed to write {}", output.display()))?;
+            let contents = render_inventory(&entries, &format, include_private_details)?;
+            wcleaner_exporters::write_new_report(&output, &contents).with_context(|| {
+                format!("failed to create new inventory report {}", output.display())
+            })?;
             print_operation_output(&serde_json::json!({
                 "status": "exported",
                 "format": match format {
@@ -14883,7 +14887,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 confirm_reviewed,
                 database,
             } => {
-                run_diagnostics_export(&output, confirm_reviewed, &database)?;
+                run_diagnostics_export(&output, confirm_reviewed, database.as_deref())?;
             }
         },
         Command::Tools { command } => {
@@ -15494,48 +15498,21 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             };
             match (export.as_deref(), output) {
                 (Some(format), Some(output)) => {
-                    let headers = [
-                        "Log ID",
-                        "Display Name",
-                        "Product ID",
-                        "Version",
-                        "Created Epoch Seconds",
-                        "Record Count",
-                        "Automatic Records",
-                        "Review Records",
-                        "Blocked Records",
-                    ];
-                    let rows = logs
-                        .iter()
-                        .map(|log| {
-                            vec![
-                                log.log_id.clone(),
-                                log.display_name.clone(),
-                                log.product_id.clone().unwrap_or_default(),
-                                log.version.clone().unwrap_or_default(),
-                                log.created_epoch_seconds.to_string(),
-                                log.record_count.to_string(),
-                                log.automatic_records.to_string(),
-                                log.review_records.to_string(),
-                                log.blocked_records.to_string(),
-                            ]
-                        })
-                        .collect::<Vec<_>>();
                     let export_format = match format {
                         "txt" => wcleaner_exporters::InventoryExportFormat::Txt,
                         "html" => wcleaner_exporters::InventoryExportFormat::Html,
                         _ => wcleaner_exporters::InventoryExportFormat::Xls,
                     };
-                    std::fs::write(
-                        &output,
-                        wcleaner_exporters::export_table(&headers, &rows, export_format),
+                    let contents = wcleaner_exporters::export_trace_list(&logs, export_format);
+                    wcleaner_exporters::write_new_report(&output, &contents).with_context(
+                        || format!("failed to create new trace report {}", output.display()),
                     )?;
                     let format_label = format;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "exported": output.display().to_string(),
-                            "row_count": rows.len(),
+                            "row_count": logs.len(),
                             "format": format_label,
                         }))?
                     );

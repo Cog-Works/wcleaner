@@ -617,11 +617,11 @@ pub fn kernel_file_observations_with_evidence(
         if !seen.insert(key) {
             continue;
         }
-        let source_path = rename_source.map(|source| {
-            relative_event_path(&source, &root_identity)
-                .filter(|relative| !relative.is_empty())
-                .unwrap_or(source)
-        });
+        // Importing a file from another root does not delete a matching
+        // relative path inside this one. Only expand scoped source names.
+        let source_path = rename_source
+            .and_then(|source| relative_event_path(&source, &root_identity))
+            .filter(|relative| !relative.is_empty());
         observations.push(CaptureObservation {
             method: CaptureMethod::WindowsEventTracing,
             target_kind: CaptureTargetKind::File,
@@ -1610,6 +1610,22 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
         });
     let snapshot_evaluation = evaluate_capture(input.ground_truth, &snapshot_observations);
     let event_evaluation = evaluate_capture(input.ground_truth, &event_final_state_observations);
+    // A finalized ETW session with zero reported drops can still omit known work
+    // or misidentify its author. Never promote those measurements to candidates.
+    // Retain cancellation, restart and drop handling from the session itself.
+    let completeness = if input.completeness == TraceCompleteness::Complete
+        && (event_evaluation.missed_operations > 0
+            || event_evaluation.installer_attributed < event_evaluation.installer_expected
+            || event_evaluation.child_process_attributed < event_evaluation.child_process_expected
+            || event_evaluation.first_launch_attributed < event_evaluation.first_launch_expected
+            || concurrent_noise_measurement
+                .as_ref()
+                .is_some_and(|noise| noise.install_attributed_noise_observations > 0))
+    {
+        TraceCompleteness::AttributionAmbiguous
+    } else {
+        input.completeness
+    };
     CaptureBenchmarkReport {
         schema_version: CAPTURE_BENCHMARK_SCHEMA_VERSION,
         snapshot: CaptureMethodReport {
@@ -1641,8 +1657,8 @@ pub fn compare_snapshot_with_events(input: CaptureComparisonInput<'_>) -> Captur
                 .filter(|event| event.provider == KERNEL_REGISTRY_PROVIDER)
                 .count(),
         },
-        completeness: input.completeness,
-        fallback: incomplete_trace_fallback(input.completeness),
+        completeness,
+        fallback: incomplete_trace_fallback(completeness),
         pause_measurement,
         exclusion_measurement,
         lifecycle_measurement,
@@ -1677,9 +1693,10 @@ fn concurrent_noise_measurement(
     let noise_observations = observations
         .iter()
         .filter(|observation| {
-            observation
-                .process_id
-                .is_some_and(|process_id| noise_process_ids.contains(&process_id))
+            is_synthetic_noise_path(&observation.observed_path)
+                && observation
+                    .process_id
+                    .is_some_and(|process_id| noise_process_ids.contains(&process_id))
         })
         .collect::<Vec<_>>();
     Some(ConcurrentNoiseMeasurement {
@@ -1712,13 +1729,12 @@ fn event_targets_synthetic_noise(event: &KernelFileEvent, root_identity: &str) -
             .file_name
             .as_deref()
             .and_then(|file_name| relative_event_path(file_name, root_identity))
-            .is_some_and(|relative| {
-                let normalized = relative
-                    .replace('/', "\\")
-                    .trim_matches('\\')
-                    .to_ascii_lowercase();
-                normalized == "noise" || normalized.starts_with("noise\\")
-            })
+            .is_some_and(|relative| is_synthetic_noise_path(&relative))
+}
+
+fn is_synthetic_noise_path(relative: &str) -> bool {
+    let normalized = normalize_path_identity(relative);
+    normalized == "noise" || normalized.starts_with("noise\\")
 }
 
 fn event_is_in_excluded_path(event: &KernelFileEvent, excluded_paths: &[PathBuf]) -> bool {
@@ -1872,9 +1888,16 @@ fn is_duplicate_of_prior(observations: &[CaptureObservation], index: usize) -> b
 }
 
 fn paths_match(expected: &str, observed: &str) -> bool {
+    // Snapshot and scoped ETW paths are relative. An unrelated nested path
+    // ending in the same components is not a match. Legacy absolute trace
+    // observations may carry a full device/drive prefix.
+    let absolute = observed.starts_with(['\\', '/'])
+        || (observed.as_bytes().get(1) == Some(&b':')
+            && matches!(observed.as_bytes().get(2), Some(b'\\' | b'/')));
     let expected = normalize_path_identity(expected);
     let observed = normalize_path_identity(observed);
-    expected == observed || (!expected.is_empty() && observed.ends_with(&format!("\\{expected}")))
+    expected == observed
+        || (absolute && !expected.is_empty() && observed.ends_with(&format!("\\{expected}")))
 }
 
 fn relative_event_path(path: &str, root_identity: &str) -> Option<String> {
@@ -1984,6 +2007,12 @@ pub fn synthetic_paths(root: &Path) -> (PathBuf, PathBuf) {
 mod tests {
     use super::*;
 
+    // The synthetic XML names a device, not the host's C: drive. Device
+    // numbers are machine-specific and unmapped devices must stay distinct.
+    fn fixture_device_root() -> &'static Path {
+        Path::new(r"\Device\HarddiskVolume3\Fixture")
+    }
+
     fn truth() -> Vec<KnownInstallOperation> {
         vec![
             KnownInstallOperation {
@@ -2032,6 +2061,158 @@ mod tests {
         assert_eq!(evaluation.first_launch_expected, 1);
         assert_eq!(evaluation.first_launch_attributed, 0);
         assert_eq!(evaluation.recall_milli, 500);
+    }
+
+    #[test]
+    fn zero_drops_do_not_override_missing_roles_or_misattributed_noise() {
+        let directory = tempfile::tempdir().unwrap();
+        let create = |relative: &str, pid| KernelFileEvent {
+            provider: KERNEL_FILE_PROVIDER.into(),
+            event_id: 30,
+            process_id: Some(pid),
+            file_name: Some(directory.path().join(relative).display().to_string()),
+            ..KernelFileEvent::default()
+        };
+        let mut expected = truth();
+        expected.push(KnownInstallOperation {
+            operation_id: "child".into(),
+            target_kind: CaptureTargetKind::File,
+            relative_path: "app/child-state.dat".into(),
+            operation: CaptureOperation::Create,
+            process_role: ProcessRole::ChildProcess,
+        });
+        let roles = BTreeMap::from([
+            (1, ProcessRole::Installer),
+            (2, ProcessRole::FirstLaunch),
+            (3, ProcessRole::ChildProcess),
+        ]);
+        let measure = |events: &[KernelFileEvent], completeness| {
+            compare_snapshot_with_events(CaptureComparisonInput {
+                pause_ranges: &[],
+                excluded_paths: &[],
+                root: directory.path(),
+                ground_truth: &expected,
+                events,
+                process_roles: &roles,
+                baseline_wall_clock_millis: 0,
+                captured_wall_clock_millis: 0,
+                trace_bytes: 0,
+                xml_bytes: 0,
+                capture_lifecycle_wall_clock_millis: 0,
+                completeness,
+                before_snapshot: None,
+                lifecycle_file_sets: 0,
+            })
+        };
+        let events = [
+            create("app/app.exe", 1),
+            create("user/first.dat", 2),
+            create("app/child-state.dat", 3),
+            create("noise/background.tmp", 4),
+            // Merely inspecting a noise file must not turn the installer's
+            // unrelated writes to the application directory into noise.
+            KernelFileEvent {
+                event_id: 12,
+                task: "Create".into(),
+                ..create("noise/background.tmp", 1)
+            },
+        ];
+        let control = measure(&events, TraceCompleteness::Complete);
+        assert_eq!(control.event_tracing.evaluation.matched_operations, 3);
+        assert_eq!(control.event_tracing.evaluation.unrelated_observations, 1);
+        assert_eq!(
+            control.fallback,
+            IncompleteTraceFallback::NormalizedTraceCandidate
+        );
+        for (index, replacement) in [
+            (0, create("other/app/app.exe", 1)),
+            (0, create("app/app.exe", 4)),
+            (1, create("user/first.dat", 3)),
+            (2, create("app/child-state.dat", 1)),
+            (3, create("noise/background.tmp", 1)),
+        ] {
+            let mut changed = events.clone();
+            changed[index] = replacement;
+            let report = measure(&changed, TraceCompleteness::Complete);
+            assert_eq!(report.completeness, TraceCompleteness::AttributionAmbiguous);
+            assert_eq!(
+                report.fallback,
+                IncompleteTraceFallback::BlockAutomaticReplay
+            );
+        }
+        for status in [
+            TraceCompleteness::Cancelled,
+            TraceCompleteness::RestartBoundaryMissing,
+            TraceCompleteness::EventsDropped { dropped_events: 7 },
+        ] {
+            let report = measure(&[], status);
+            assert_eq!(report.completeness, status);
+            assert_eq!(report.fallback, incomplete_trace_fallback(status));
+        }
+    }
+
+    #[test]
+    fn external_rename_source_cannot_satisfy_a_matching_in_scope_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let events = [
+            KernelFileEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 12,
+                file_object: Some("file".into()),
+                file_name: Some(other.path().join("seed/before.txt").display().to_string()),
+                ..KernelFileEvent::default()
+            },
+            KernelFileEvent {
+                provider: KERNEL_FILE_PROVIDER.into(),
+                event_id: 27,
+                task: "RenamePath".into(),
+                process_id: Some(1),
+                file_object: Some("file".into()),
+                file_name: Some(root.path().join("seed/after.txt").display().to_string()),
+                ..KernelFileEvent::default()
+            },
+        ];
+        let expected = [
+            ("seed/before.txt", CaptureOperation::Delete),
+            ("seed/after.txt", CaptureOperation::Create),
+        ]
+        .map(|(name, operation)| KnownInstallOperation {
+            operation_id: name.into(),
+            target_kind: CaptureTargetKind::File,
+            relative_path: name.into(),
+            operation,
+            process_role: ProcessRole::Installer,
+        });
+        let report = compare_snapshot_with_events(CaptureComparisonInput {
+            pause_ranges: &[],
+            excluded_paths: &[],
+            root: root.path(),
+            ground_truth: &expected,
+            events: &events,
+            process_roles: &BTreeMap::from([(1, ProcessRole::Installer)]),
+            baseline_wall_clock_millis: 0,
+            captured_wall_clock_millis: 0,
+            trace_bytes: 0,
+            xml_bytes: 0,
+            capture_lifecycle_wall_clock_millis: 0,
+            completeness: TraceCompleteness::Complete,
+            before_snapshot: None,
+            lifecycle_file_sets: 1,
+        });
+        assert_eq!(report.event_tracing.evaluation.matched_operations, 1);
+        assert_eq!(report.event_tracing.evaluation.missed_operations, 1);
+        assert_eq!(
+            report
+                .lifecycle_measurement
+                .unwrap()
+                .event_renames_with_sources,
+            0
+        );
+        assert_eq!(
+            report.fallback,
+            IncompleteTraceFallback::BlockAutomaticReplay
+        );
     }
 
     #[test]
@@ -2224,6 +2405,12 @@ mod tests {
         assert_eq!(report.snapshot.observations, 1);
         assert_eq!(report.snapshot.evaluation.matched_operations, 1);
         assert_eq!(report.snapshot.evaluation.missed_operations, 0);
+        assert_eq!(report.event_tracing.evaluation.missed_operations, 1);
+        assert_eq!(report.completeness, TraceCompleteness::AttributionAmbiguous);
+        assert_eq!(
+            report.fallback,
+            IncompleteTraceFallback::BlockAutomaticReplay
+        );
         assert_eq!(report.overhead.added_wall_clock_millis, 20);
         assert_eq!(report.overhead.xml_bytes, 2);
         assert_eq!(report.overhead.capture_lifecycle_wall_clock_millis, 80);
@@ -2527,7 +2714,7 @@ mod tests {
             },
         ];
         let roles = BTreeMap::from([(42, ProcessRole::Installer)]);
-        let observations = kernel_file_observations(&events, &roles, Path::new("C:/Fixture"));
+        let observations = kernel_file_observations(&events, &roles, fixture_device_root());
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].operation, CaptureOperation::Create);
         assert_eq!(observations[0].process_role, ProcessRole::Installer);
@@ -2546,7 +2733,7 @@ mod tests {
         };
         let events = vec![event(30, "CreateNewFile"), event(16, "Write")];
         let roles = BTreeMap::from([(42, ProcessRole::Installer)]);
-        let observations = kernel_file_observations(&events, &roles, Path::new("C:/Fixture"));
+        let observations = kernel_file_observations(&events, &roles, fixture_device_root());
         assert_eq!(observations.len(), 2);
         assert!(
             observations
@@ -2601,7 +2788,7 @@ mod tests {
         let roles = infer_process_roles(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer), (42, ProcessRole::ChildProcess)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
         assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
         assert_eq!(roles.get(&44), Some(&ProcessRole::FirstLaunch));
@@ -2630,7 +2817,7 @@ mod tests {
         let roles = infer_process_roles(
             &process_events,
             &BTreeMap::from([(1, ProcessRole::Installer)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
         assert_eq!(roles.get(&42), Some(&ProcessRole::ChildProcess));
         assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
@@ -2650,7 +2837,7 @@ mod tests {
         let roles = infer_process_roles(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
         assert_eq!(roles.get(&42), Some(&ProcessRole::FirstLaunch));
         assert_eq!(roles.get(&43), Some(&ProcessRole::FirstLaunch));
@@ -2677,7 +2864,7 @@ mod tests {
         let roles = infer_process_roles(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
         assert!(!roles.contains_key(&42));
         assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
@@ -2730,7 +2917,7 @@ mod tests {
         let roles = infer_process_roles(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer), (42, ProcessRole::Installer)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
         assert_eq!(roles.get(&1), Some(&ProcessRole::Installer));
         assert!(!roles.contains_key(&42));
@@ -2759,7 +2946,7 @@ mod tests {
         let roles = infer_process_roles(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
         assert!(!roles.contains_key(&42));
         assert_eq!(roles.get(&43), Some(&ProcessRole::ChildProcess));
@@ -2829,14 +3016,11 @@ mod tests {
         let role_evidence = infer_process_role_evidence(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
         assert!(!role_evidence.process_roles.contains_key(&42));
-        let observations = kernel_file_observations_with_evidence(
-            &events,
-            &role_evidence,
-            Path::new("C:/Fixture"),
-        );
+        let observations =
+            kernel_file_observations_with_evidence(&events, &role_evidence, fixture_device_root());
         let role_for = |path: &str| {
             observations
                 .iter()
@@ -2902,13 +3086,10 @@ mod tests {
         let role_evidence = infer_process_role_evidence(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
-        let observations = kernel_file_observations_with_evidence(
-            &events,
-            &role_evidence,
-            Path::new("C:/Fixture"),
-        );
+        let observations =
+            kernel_file_observations_with_evidence(&events, &role_evidence, fixture_device_root());
         let role_for = |path: &str| {
             observations
                 .iter()
@@ -2984,7 +3165,7 @@ mod tests {
         let role_evidence = infer_process_role_evidence(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
         let observations = kernel_registry_observations_with_evidence(
             &events,
@@ -3065,13 +3246,10 @@ mod tests {
         let role_evidence = infer_process_role_evidence(
             &events,
             &BTreeMap::from([(1, ProcessRole::Installer)]),
-            Path::new("C:/Fixture"),
+            fixture_device_root(),
         );
-        let observations = kernel_file_observations_with_evidence(
-            &events,
-            &role_evidence,
-            Path::new("C:/Fixture"),
-        );
+        let observations =
+            kernel_file_observations_with_evidence(&events, &role_evidence, fixture_device_root());
         let role_for = |path: &str| {
             observations
                 .iter()

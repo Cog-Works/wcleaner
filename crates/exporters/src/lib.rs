@@ -1,5 +1,8 @@
+pub mod list;
+
 use serde::Serialize;
 use wcleaner_core::InstallEntry;
+use wcleaner_trace_library::TraceLogSummary;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InventoryExportFormat {
@@ -78,27 +81,24 @@ fn wildcard_tokens(pattern: &str) -> Vec<WildcardToken> {
 pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let text = text.to_lowercase().chars().collect::<Vec<_>>();
     let pattern_tokens = wildcard_tokens(&pattern.to_lowercase());
-    let mut dp = vec![vec![false; text.len() + 1]; pattern_tokens.len() + 1];
-    dp[0][0] = true;
-    for pattern_index in 1..=pattern_tokens.len() {
-        if pattern_tokens[pattern_index - 1] == WildcardToken::AnyMany {
-            dp[pattern_index][0] = dp[pattern_index - 1][0];
-        }
-    }
-    for pattern_index in 1..=pattern_tokens.len() {
-        for text_index in 1..=text.len() {
-            dp[pattern_index][text_index] = match pattern_tokens[pattern_index - 1] {
-                WildcardToken::AnyMany => {
-                    dp[pattern_index - 1][text_index] || dp[pattern_index][text_index - 1]
-                }
-                WildcardToken::AnySingle => dp[pattern_index - 1][text_index - 1],
-                WildcardToken::Literal(character) => {
-                    dp[pattern_index - 1][text_index - 1] && character == text[text_index - 1]
-                }
+    // One row rather than a pattern × metadata matrix: long registry values
+    // must not multiply memory use by the length of a user-supplied pattern.
+    let mut matches = vec![false; text.len() + 1];
+    matches[0] = true;
+    for token in pattern_tokens {
+        let mut previous = matches[0];
+        matches[0] &= token == WildcardToken::AnyMany;
+        for (index, character) in text.iter().enumerate() {
+            let above = matches[index + 1];
+            matches[index + 1] = match token {
+                WildcardToken::AnyMany => above || matches[index],
+                WildcardToken::AnySingle => previous,
+                WildcardToken::Literal(expected) => previous && expected == *character,
             };
+            previous = above;
         }
     }
-    dp[pattern_tokens.len()][text.len()]
+    matches[text.len()]
 }
 
 pub fn inventory_rows(entries: &[InstallEntry]) -> Vec<InventoryExportRow> {
@@ -108,6 +108,82 @@ pub fn inventory_rows(entries: &[InstallEntry]) -> Vec<InventoryExportRow> {
 pub fn export_inventory(rows: &[InventoryExportRow], format: InventoryExportFormat) -> String {
     let values = rows.iter().map(row_values).collect::<Vec<_>>();
     export_table(&HEADERS, &values, format)
+}
+
+/// Keep the normal 13-column contract unchanged. Including the remaining
+/// source fields can disclose an account SID and a silent command line, so
+/// this is only used after explicit opt-in.
+pub fn export_inventory_details(entries: &[InstallEntry], format: InventoryExportFormat) -> String {
+    let mut headers = HEADERS.to_vec();
+    headers.extend(["Registry View", "Quiet Uninstall Command", "Owner SID"]);
+    let values = entries
+        .iter()
+        .map(|entry| {
+            let mut row = row_values(&InventoryExportRow::from(entry));
+            row.extend([
+                entry
+                    .registry_view
+                    .as_ref()
+                    .map(|view| format!("{view:?}"))
+                    .unwrap_or_default(),
+                entry.quiet_uninstall_command.clone().unwrap_or_default(),
+                entry.owner_sid.clone().unwrap_or_default(),
+            ]);
+            row
+        })
+        .collect::<Vec<_>>();
+    export_table(&headers, &values, format)
+}
+
+/// Export the complete list metadata, never the trace payload or icon bytes.
+/// Retain the original column order for existing consumers.
+pub fn export_trace_list(logs: &[TraceLogSummary], format: InventoryExportFormat) -> String {
+    let headers = [
+        "Log ID",
+        "Display Name",
+        "Product ID",
+        "Version",
+        "Created Epoch Seconds",
+        "Record Count",
+        "Automatic Records",
+        "Review Records",
+        "Blocked Records",
+        "Architecture",
+        "Has Icon",
+    ];
+    let rows = logs
+        .iter()
+        .map(|log| {
+            vec![
+                log.log_id.clone(),
+                log.display_name.clone(),
+                log.product_id.clone().unwrap_or_default(),
+                log.version.clone().unwrap_or_default(),
+                log.created_epoch_seconds.to_string(),
+                log.record_count.to_string(),
+                log.automatic_records.to_string(),
+                log.review_records.to_string(),
+                log.blocked_records.to_string(),
+                format!("{:?}", log.architecture),
+                log.has_icon.to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    export_table(&headers, &rows, format)
+}
+
+/// Stage beside the selected destination. A second export to an existing
+/// path must not truncate the first report, a live trace, or unrelated data.
+pub fn write_new_report(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut report = tempfile::NamedTempFile::new_in(parent)?;
+    report.write_all(contents.as_bytes())?;
+    report.as_file().sync_all()?;
+    report
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 pub fn export_table(
@@ -170,23 +246,21 @@ fn csv_field(value: &str) -> String {
 }
 
 fn table_csv(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut out = headers
+    let mut output = headers
         .iter()
-        .map(|h| csv_field(h))
+        .map(|header| csv_field(&formula_safe(header)))
         .collect::<Vec<_>>()
-        .join(",")
-        + "
-";
+        .join(",");
+    output.push('\n');
     for row in rows {
-        out += &row
+        output += &row
             .iter()
-            .map(|v| csv_field(v))
+            .map(|value| csv_field(&formula_safe(value)))
             .collect::<Vec<_>>()
             .join(",");
-        out += "
-";
+        output.push('\n');
     }
-    out
+    output
 }
 
 fn table_txt(headers: &[&str], rows: &[Vec<String>]) -> String {
@@ -234,7 +308,7 @@ fn table_xls(headers: &[&str], rows: &[Vec<String>]) -> String {
     for row in rows {
         output.push_str("<Row>");
         for value in row {
-            output.push_str(&spreadsheet_cell(&formula_safe(value)));
+            output.push_str(&spreadsheet_cell(value));
         }
         output.push_str("</Row>");
     }
@@ -243,21 +317,31 @@ fn table_xls(headers: &[&str], rows: &[Vec<String>]) -> String {
 }
 
 fn spreadsheet_cell(value: &str) -> String {
+    // String-typed SpreadsheetML data, not a formula. XML 1.0 cannot
+    // represent most C0 controls (even via character references).
+    let xml_text = formula_safe(value).replace(
+        |c: char| matches!(c, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'),
+        "\u{fffd}",
+    );
     format!(
         "<Cell><Data ss:Type=\"String\">{}</Data></Cell>",
-        escape_html(value)
+        escape_html(&xml_text)
     )
 }
 
-fn formula_safe(value: &str) -> String {
-    if matches!(value.chars().next(), Some('=' | '+' | '-' | '@')) {
-        format!("'{value}")
+fn formula_safe(value: &str) -> std::borrow::Cow<'_, str> {
+    // Look through importer-trimmable prefixes, but do not trim the actual
+    // value: leading spaces and literal signs belong to the original data.
+    let start =
+        value.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
+    if start.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠']) {
+        format!("'{value}").into()
     } else {
         value.into()
     }
 }
 
-fn sanitize_text_cell(value: &str) -> String {
+pub fn sanitize_text_cell(value: &str) -> String {
     value
         .chars()
         .map(|character| match character {

@@ -15,6 +15,23 @@ software raster presentation path does not paint on this display stack. The
 shell also exposes its full AccessKit tree through Windows UI Automation, so
 these harnesses validate both visible output and assistive-technology state.
 
+## Synthetic workload boundary
+
+Use the WC-02 harnesses in a disposable interactive session with an isolated
+`TEMP` and `TMP` for captures, redirected process output and the tree journal.
+They isolate `LOCALAPPDATA` for the launched process. `--fixture-tree` uses the
+light fixture before shell setup. `--fixture-rows=10000` runs the normal
+Programs renderer with generated entries, empty auxiliary modules, default
+settings and no live discovery, update recovery lookup, saved preferences,
+catalog lookup, exports or cleanup executor. The row fixture is pinned to
+Programs, including refresh and hotkeys. Malformed or conflicting fixture
+selectors fail before the app opens. A search value is not a selector.
+
+`--smoke-test` **alone is not synthetic**. The localization and settings tests
+also use ordinary app sessions, not the isolated fixture route. Neither
+fixture exercises the real updater, worker, inventory adapters or recovery.
+Do not use these checks as evidence for those paths or a release decision.
+
 ## Harnesses
 
 - `uia_keyboard_test.ps1` — module navigation through the accessibility
@@ -65,6 +82,21 @@ these harnesses validate both visible output and assistive-technology state.
   fixture state journal, independently verifies the resulting UIA tree item
   expansion/selection and checkbox toggle states, and captures the visibly
   painted expanded tree and checked boxes.
+
+## Controlled DPI runs (WC-02 / WC-72)
+
+Set the display scale in a disposable interactive Windows session, then pass
+`-ExpectedDpi 96`, `120`, `144`, `168` or `192` for 100%, 125%, 150%, 175%
+or 200% to both WC-02 harnesses, one run per scale. This parameter **checks**
+the observed scale; it never changes display settings. The render harness
+checks the visible and settled frames; the tree harness samples before input
+and at capture. Each sample must have the requested effective DPI on a
+per-monitor-aware fixture HWND. A [system-aware or unaware window](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getdpiforwindow)
+can report the system DPI or 96 regardless of monitor, so it cannot qualify.
+On older systems missing the APIs, ordinary smoke runs report unavailable
+instead of substituting desktop DPI; an explicit scale check fails closed.
+This tests sampled windows, not a live mixed-monitor transition or Narrator.
+`wc02_window_dpi_test.ps1` checks the policy with synthetic inputs only.
 
 ## NVDA prerequisite
 

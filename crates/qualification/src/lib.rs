@@ -4,6 +4,9 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod standard_uninstall;
+use standard_uninstall::StandardUninstall;
+
 pub const QUALIFICATION_MATRIX_SCHEMA_VERSION: u32 = 1;
 pub const QUALIFICATION_EVIDENCE_SCHEMA_VERSION: u32 = 1;
 pub const QUALIFICATION_REPORT_SCHEMA_VERSION: u32 = 1;
@@ -484,6 +487,8 @@ pub struct EvidenceRecord {
     pub source_refs: Vec<String>,
     pub metrics: Vec<QualificationMetric>,
     pub safety: SafetyEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_uninstall: Option<Box<StandardUninstall>>,
     pub scenario_coverage: BTreeMap<String, ScenarioState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scenario_rationales: BTreeMap<String, String>,
@@ -829,8 +834,15 @@ fn validate_record(
         }
     }
 
+    let standard = suite.wc == "WC-27" || suite.id == "wc27-standard-uninstall";
     if record.result == CellResult::Pass {
         let mut failures = Vec::new();
+        if standard && record.standard_uninstall.is_none() {
+            failures.push(
+                "WC-27 requires paired Safe, Moderate and Advanced standard_uninstall evidence"
+                    .into(),
+            );
+        }
         if record.evidence_class != EvidenceClass::ResettableVm {
             failures.push(format!(
                 "pass evidence must come from a resettable VM, not {}",
@@ -946,6 +958,19 @@ fn validate_record(
                 format!("pass result is inconsistent: {}", failures.join("; ")),
             ));
         }
+    }
+
+    if let Some(comparison) = &record.standard_uninstall {
+        if !standard {
+            return Err(evidence_error(
+                set_id,
+                Some(&record.evidence_id),
+                "standard_uninstall is only valid for WC-27",
+            ));
+        }
+        comparison
+            .validate(record)
+            .map_err(|reason| evidence_error(set_id, Some(&record.evidence_id), reason))?;
     }
 
     Ok(())
@@ -1110,6 +1135,8 @@ pub struct EvaluatedCell {
     pub environment: Option<EnvironmentEvidence>,
     pub metrics: Vec<QualificationMetric>,
     pub safety: SafetyEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_uninstall: Option<Box<StandardUninstall>>,
     pub scenario_coverage: BTreeMap<String, ScenarioState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scenario_rationales: BTreeMap<String, String>,
@@ -1389,6 +1416,7 @@ pub fn evaluate_qualification(
                     environment: Some(record.environment.clone()),
                     metrics: record.metrics.clone(),
                     safety: record.safety,
+                    standard_uninstall: record.standard_uninstall.clone(),
                     scenario_coverage: record.scenario_coverage.clone(),
                     scenario_rationales: record.scenario_rationales.clone(),
                     result_rationale: record.result_rationale.clone(),
@@ -1413,6 +1441,7 @@ pub fn evaluate_qualification(
                     environment: None,
                     metrics: Vec::new(),
                     safety: SafetyEvidence::default(),
+                    standard_uninstall: None,
                     scenario_coverage: matrix
                         .scenario_dimensions
                         .iter()
@@ -1815,6 +1844,12 @@ pub fn render_markdown_report(report: &QualificationReport) -> String {
                 write!(output, " {} |", markdown_escape(&value)).expect("write markdown");
             }
             writeln!(output).expect("write markdown");
+        }
+    }
+
+    for cell in &report.cells {
+        if let Some(comparison) = &cell.standard_uninstall {
+            comparison.render(&cell.platform_label, &mut output);
         }
     }
 

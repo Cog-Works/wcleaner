@@ -2667,6 +2667,119 @@ fn cli_inventory_list_supports_revo_compatible_help_match_and_column_aliases() {
 }
 
 #[test]
+fn cli_top_level_match_and_literal_slash_values_use_inventory_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+    let fixture_arg = fixture.display().to_string();
+    let output = cli_output(&[
+        "/M",
+        &setup.machine_name,
+        "/i",
+        "/U",
+        "--inventory-fixture",
+        &fixture_arg,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(rows.lines().count(), 1);
+    assert_eq!(rows.split('\t').nth(1), Some(setup.machine_name.as_str()));
+    assert!(rows.contains(&setup.machine_location));
+    assert!(rows.contains("msiexec"));
+    for literal in ["/i", "/u", "/p", "/m", "/?", "/help"] {
+        let out = cli_output(&["/m", literal, "--inventory-fixture", &fixture_arg]);
+        assert!(
+            out.status.success(),
+            "{literal} must remain a literal value"
+        );
+        assert!(out.stdout.is_empty());
+    }
+    assert!(!setup.maintenance_marker.exists());
+}
+
+#[test]
+fn cli_installed_and_traced_workbooks_need_no_spreadsheet_executable_on_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+    let fixture_arg = fixture.display().to_string();
+    for (name, args, header) in [
+        (
+            "installed",
+            vec![
+                "inventory",
+                "export",
+                "--inventory-fixture",
+                &fixture_arg,
+                "--format",
+                "xls",
+                "--include-private-details",
+            ],
+            "Owner SID",
+        ),
+        (
+            "traced",
+            vec!["trace", "logs", "--export", "xls"],
+            "Architecture",
+        ),
+    ] {
+        let path = temp.path().join(format!("{name}.xls"));
+        let output = Command::new(env!("CARGO_BIN_EXE_wcleaner-cli"))
+            .args(args)
+            .arg("--output")
+            .arg(&path)
+            .env("LOCALAPPDATA", temp.path())
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = std::fs::read_to_string(path).unwrap();
+        assert!(report.contains(header));
+        assert!(report.ends_with("</Table></Worksheet></Workbook>"));
+    }
+    assert!(!setup.maintenance_marker.exists());
+}
+
+#[test]
+fn cli_list_exports_never_truncate_existing_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let setup = fixture_setup(&temp);
+    let fixture = write_fixture(&temp, &setup.document);
+    let before = std::fs::read(&fixture).unwrap();
+    let existing = fixture.display().to_string();
+    for args in [
+        vec![
+            "inventory",
+            "export",
+            "--inventory-fixture",
+            &existing,
+            "--output",
+            &existing,
+        ],
+        vec!["trace", "logs", "--export", "html", "--output", &existing],
+        vec!["/export", &existing, "/traced", "/xls"],
+    ] {
+        let result = cli_output_with_localappdata(&args, temp.path());
+        assert!(
+            !result.status.success(),
+            "{args:?} replaced an existing file"
+        );
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("failed to create new"));
+        assert_eq!(std::fs::read(&fixture).unwrap(), before);
+    }
+    assert!(!setup.maintenance_marker.exists());
+}
+
+#[test]
 fn cli_subcommand_slash_help_aliases_show_scoped_help() {
     for args in [
         vec!["inventory", "/?"],

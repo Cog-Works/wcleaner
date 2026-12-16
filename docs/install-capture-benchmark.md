@@ -100,7 +100,7 @@ Chosen direction for WC-50 design: use ETW as the primary monitored-install capt
 
 ## Incomplete-trace fallback
 
-- Complete trace: eligible for WC-51 normalization as a trace candidate.
+- A finalized session with no reported drops is a trace candidate only if every known operation is matched and correctly attributed, and synthetic noise was not attributed to install roles. Otherwise the benchmark reports `attribution-ambiguous` / `block-automatic-replay` even when ETW reports no loss. This is a ground-truth check on measured fixtures, not a claim about live installer ownership. Missing restart boundaries, reported event loss, and cancellation retain their separate outcomes below.
 - Dropped events, missing capture-finalization state, or missing restart boundary: require snapshot reconciliation; automatic replay remains blocked until reconciliation proves completeness.
 - Attribution ambiguity such as command-less script interpreters, scripts outside the install root, or missing script-file evidence: block automatic replay for manual review. Snapshot reconciliation cannot solve this because snapshots contain no process identity.
 - Cancelled capture: discard the capture; cancellation must never produce a successful install trace.

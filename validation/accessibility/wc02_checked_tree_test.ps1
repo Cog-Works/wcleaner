@@ -6,10 +6,12 @@
 
 param(
     [string]$Exe = 'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe',
-    [string]$CapturePath = (Join-Path $env:TEMP 'wcleaner-wc02-checked-tree.png')
+    [string]$CapturePath = (Join-Path $env:TEMP 'wcleaner-wc02-checked-tree.png'),
+    [ValidateRange(96,192)][int]$ExpectedDpi = 0
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'wc02_window_dpi.ps1')
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -80,6 +82,7 @@ function Capture-FixtureWindow {
     if ($width -lt 100 -or $height -lt 100) {
         throw "fixture window rectangle is unusable: ${width}x${height}"
     }
+    $dpiSample = Get-Wc02WindowDpi $Hwnd
     $bitmap = New-Object System.Drawing.Bitmap($width, $height)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     $graphics.CopyFromScreen([int]$rect.Left, [int]$rect.Top, 0, 0, $bitmap.Size)
@@ -99,6 +102,7 @@ function Capture-FixtureWindow {
     $graphics.Dispose()
     $bitmap.Dispose()
     return @{
+        DpiSample = $dpiSample
         Width = $width
         Height = $height
         BackgroundPct = 100.0 * $background / $total
@@ -166,6 +170,7 @@ try {
         exit 1
     }
 
+    Confirm-Wc02WindowDpi (Get-Wc02WindowDpi $hwnd) $ExpectedDpi | Out-Null
     [Wc02TreeInput]::SetForegroundWindow($hwnd) | Out-Null
     Start-Sleep -Milliseconds 400
     $rect = New-Object Wc02TreeInput+RECT
@@ -283,6 +288,7 @@ try {
     }
 
     Write-Output "capture: $CapturePath"
+    Write-Output (Confirm-Wc02WindowDpi $captureMetrics.DpiSample $ExpectedDpi)
     Write-Output ("window: {0}x{1}; painted background {2}%; dark text/control ink {3}%" -f
         $captureMetrics.Width, $captureMetrics.Height,
         $captureMetrics.BackgroundPct.ToString('0.00'), $captureMetrics.DarkPct.ToString('0.000'))

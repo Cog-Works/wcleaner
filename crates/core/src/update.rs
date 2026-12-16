@@ -468,46 +468,205 @@ fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Desktop/CLI shared startup notice for interrupted upgrade recovery.
-/// Pure logic: reads the update journal and classifies what the operator
-/// must be told. Returns None when no recovery state exists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Small, read-only projection of authenticated update events. The desktop
+/// neither reads the journal/key nor treats this hint as recovery authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateRecoveryNotice {
-    /// An interrupted upgrade was detected but no restore has run yet.
-    InterruptedUpgrade { version: String },
-    /// Restore ran but a locked file (typically the running image) is
-    /// outstanding; replacement is scheduled at boot.
-    RestartPending {
-        version: String,
-        boot_scheduled: bool,
-    },
+    ApplyStarted,
+    RestoreDeferred,
+    RestartScheduled,
 }
 
-pub fn update_journal_path_for(base: &std::path::Path) -> std::path::PathBuf {
-    base.join("WCleaner").join("update-journal.json")
-}
+pub const UPDATE_JOURNAL_FINGERPRINT_MARKER: &str = "UpdateJournalKeyFingerprint";
+pub const UPDATE_RECOVERY_NOTICE_MARKER: &str = "UpdateRecoveryNotice";
 
-pub fn update_recovery_notice(journal_path: &std::path::Path) -> Option<UpdateRecoveryNotice> {
-    let text = std::fs::read_to_string(journal_path).ok()?;
-    let journal: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let version = journal
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    match journal.get("state").and_then(|v| v.as_str()) {
-        Some("restore_deferred") => {
-            let boot_scheduled = journal
-                .get("pending_boot_replacements")
-                .and_then(|v| v.as_array())
-                .map(|arr| !arr.is_empty())
-                .unwrap_or(false);
-            Some(UpdateRecoveryNotice::RestartPending {
-                version,
-                boot_scheduled,
-            })
+impl UpdateRecoveryNotice {
+    pub fn after_deferred_restore(boot_replacements: bool, boot_deletions: bool) -> Self {
+        if boot_replacements || boot_deletions {
+            Self::RestartScheduled
+        } else {
+            Self::RestoreDeferred
         }
-        Some(_) => Some(UpdateRecoveryNotice::InterruptedUpgrade { version }),
-        None => None,
+    }
+
+    pub fn message_key(self) -> &'static str {
+        match self {
+            Self::ApplyStarted => "status.update-recovery-recorded",
+            Self::RestoreDeferred => "status.update-rollback-manual",
+            Self::RestartScheduled => "status.update-rollback-boot",
+        }
+    }
+}
+
+fn valid_recovery_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// An empty value clears the hint without widening the registry delete surface.
+fn encode_update_recovery_notice(
+    generation: &str,
+    notice: Option<UpdateRecoveryNotice>,
+) -> Option<String> {
+    if !valid_recovery_fingerprint(generation) {
+        return None;
+    }
+    let tag = match notice {
+        Some(UpdateRecoveryNotice::ApplyStarted) => "apply_started",
+        Some(UpdateRecoveryNotice::RestoreDeferred) => "restore_deferred",
+        Some(UpdateRecoveryNotice::RestartScheduled) => "restart_scheduled",
+        None => return Some(String::new()),
+    };
+    Some(format!("{generation}:{tag}"))
+}
+
+/// Publish only a bounded hint tied to the current generation. Do not try a
+/// write if provenance is stale or unreadable. The stores are not transactional:
+/// a newer apply can interleave, and the UI may miss the hint or see old status.
+pub fn publish_update_recovery_notice(
+    generation: &str,
+    notice: Option<UpdateRecoveryNotice>,
+    read: impl FnOnce(&str) -> Result<Option<String>, String>,
+    write: impl FnOnce(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let encoded = encode_update_recovery_notice(generation, notice)
+        .ok_or_else(|| "invalid recovery notice generation".to_owned())?;
+    if read(UPDATE_JOURNAL_FINGERPRINT_MARKER)?.as_deref() != Some(generation) {
+        return Err("update journal generation changed; desktop notice not changed".into());
+    }
+    write(UPDATE_RECOVERY_NOTICE_MARKER, &encoded)
+}
+
+/// Refuse missing, unreadable, stale or malformed marker data. The registry
+/// adapter supplies only the product's two fixed machine-scoped values.
+pub fn read_update_recovery_notice<E>(
+    read: impl Fn(&str) -> Result<Option<String>, E>,
+) -> Option<UpdateRecoveryNotice> {
+    let marker = read(UPDATE_RECOVERY_NOTICE_MARKER).ok()??;
+    let (generation, tag) = marker.split_once(':')?;
+    let current_generation = read(UPDATE_JOURNAL_FINGERPRINT_MARKER).ok()??;
+    if !valid_recovery_fingerprint(generation) || current_generation != generation {
+        return None;
+    }
+    match tag {
+        "apply_started" => Some(UpdateRecoveryNotice::ApplyStarted),
+        "restore_deferred" => Some(UpdateRecoveryNotice::RestoreDeferred),
+        "restart_scheduled" => Some(UpdateRecoveryNotice::RestartScheduled),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod recovery_notice_tests {
+    use super::*;
+
+    const CURRENT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OLD: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    fn notice(
+        marker: Result<Option<&str>, ()>,
+        generation: Result<Option<&str>, ()>,
+    ) -> Option<UpdateRecoveryNotice> {
+        read_update_recovery_notice(|name| match name {
+            UPDATE_RECOVERY_NOTICE_MARKER => marker.map(|value| value.map(str::to_owned)),
+            UPDATE_JOURNAL_FINGERPRINT_MARKER => generation.map(|value| value.map(str::to_owned)),
+            _ => panic!("unexpected marker"),
+        })
+    }
+
+    #[test]
+    fn fixed_statuses_are_projected_and_an_empty_marker_is_cleared() {
+        for state in [
+            UpdateRecoveryNotice::ApplyStarted,
+            UpdateRecoveryNotice::RestoreDeferred,
+            UpdateRecoveryNotice::RestartScheduled,
+        ] {
+            let encoded = encode_update_recovery_notice(CURRENT, Some(state)).unwrap();
+            assert_eq!(notice(Ok(Some(&encoded)), Ok(Some(CURRENT))), Some(state));
+            assert!(encoded.len() < 128);
+        }
+        let cleared = encode_update_recovery_notice(CURRENT, None).unwrap();
+        assert!(cleared.is_empty());
+        assert_eq!(notice(Ok(Some(&cleared)), Ok(Some(CURRENT))), None);
+    }
+
+    #[test]
+    fn rejects_stale_missing_and_unreadable_markers() {
+        let encoded =
+            encode_update_recovery_notice(CURRENT, Some(UpdateRecoveryNotice::ApplyStarted))
+                .unwrap();
+        assert_eq!(notice(Ok(Some(&encoded)), Ok(Some(OLD))), None);
+        assert_eq!(notice(Ok(Some(&encoded)), Ok(None)), None);
+        assert_eq!(notice(Ok(Some(&encoded)), Err(())), None);
+        assert_eq!(notice(Ok(None), Ok(Some(CURRENT))), None);
+        assert_eq!(notice(Err(()), Ok(Some(CURRENT))), None);
+    }
+
+    #[test]
+    fn rejects_plaintext_arbitrary_tags_and_bad_generations() {
+        for raw in [
+            r#"{"state":"apply_started","version":"999"}"#.to_owned(),
+            format!("{CURRENT}:upgrade_completed"),
+            format!("{CURRENT}:restart_scheduled:extra"),
+            format!("{CURRENT}:restore_deferred\n"),
+            "bad:apply_started".to_owned(),
+        ] {
+            assert_eq!(notice(Ok(Some(&raw)), Ok(Some(CURRENT))), None);
+        }
+        assert_eq!(encode_update_recovery_notice("bad", None), None);
+        assert_eq!(
+            encode_update_recovery_notice(
+                &CURRENT.to_ascii_uppercase(),
+                Some(UpdateRecoveryNotice::ApplyStarted)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn clearing_requires_current_readable_generation_and_reports_write_failure() {
+        for provenance in [Ok(Some(OLD)), Ok(None), Err("cannot read provenance")] {
+            assert!(
+                publish_update_recovery_notice(
+                    CURRENT,
+                    None,
+                    |key| {
+                        assert_eq!(key, UPDATE_JOURNAL_FINGERPRINT_MARKER);
+                        provenance
+                            .map(|value| value.map(str::to_owned))
+                            .map_err(str::to_owned)
+                    },
+                    |_, _| panic!("must not write on missing, stale, or unreadable provenance"),
+                )
+                .is_err()
+            );
+        }
+        let result = publish_update_recovery_notice(
+            CURRENT,
+            None,
+            |_| Ok(Some(CURRENT.to_owned())),
+            |key, value| {
+                assert_eq!(key, UPDATE_RECOVERY_NOTICE_MARKER);
+                assert!(value.is_empty());
+                Err("write failed".to_owned())
+            },
+        );
+        assert_eq!(result, Err("write failed".to_owned()));
+    }
+
+    #[test]
+    fn scheduled_deletion_alone_is_enough_for_the_restart_hint() {
+        for (replacements, deletions) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                UpdateRecoveryNotice::after_deferred_restore(replacements, deletions),
+                UpdateRecoveryNotice::RestartScheduled
+            );
+        }
+        assert_eq!(
+            UpdateRecoveryNotice::after_deferred_restore(false, false),
+            UpdateRecoveryNotice::RestoreDeferred
+        );
     }
 }

@@ -2,15 +2,16 @@
 
 Implemented:
 
-- Installed-program inventory listing accepts repeated case-insensitive `--match` wildcard patterns using `*` and `?` against stable IDs, display names, versions, publishers, install locations, uninstall commands, registry keys, and product IDs. `inventory list` also accepts Revo-compatible `/m` as a name-only wildcard alias, `/i` and `/u` aliases that include install-location and uninstall-command columns in legacy tab-separated output, and `/p` as an interactive pager alias; `/help` and `/?` alias `--help` at the top level and after subcommands.
-- Inventory export supports JSON, TXT, HTML, and SpreadsheetML `.xls` output. Top-level `/export <path> /all|/traced /txt|/html|/xls` compatibility syntax is translated to the corresponding inventory or trace-log export command.
+- Installed-program inventory listing accepts repeated case-insensitive `--match` wildcard patterns using `*` and `?` against stable IDs, display names, versions, publishers, install locations, uninstall commands, registry keys, and product IDs. Both `/m <pattern>` and `inventory list /m <pattern>` perform name-only matching. They accept `/i` and `/u` aliases that include install-location and uninstall-command columns in legacy tab-separated output, and `/p` as an interactive pager alias; `/help` and `/?` alias `--help` at the top level and after subcommands.
+- Inventory export supports JSON, TXT, HTML, CSV and SpreadsheetML `.xls` output. Top-level `/export <path> /all|/traced /txt|/html|/xls` compatibility syntax is translated to the corresponding inventory or trace-log export command. **Compatibility change:** these list exports now require a new filename. Neither the modern command nor a slash alias overwrites existing data.
 - `/hunter` is translated to the unelevated picker launch. `/tu <exact trace-log name>` is translated to traced-uninstall execution by exact display-name resolution; ambiguous or absent names fail closed, and WCleaner still requires explicit `--approve` consent before mutation.
 - `/mu <exact program name> /path <install path> /mode Safe|Moderate|Advanced /32|/64` is translated to a read-only forced-removal scan after exact inventory-name, path, and bitness cross-checks. It never mutates in reference-compatible form. A WCleaner-specific `--execute` extension translates the same target identity to `forced-clean`, where the fingerprint from scan output plus `--approve` and `--approve-automatic-cleanup` are still required.
 - `/wa <exact app name[;exact app name...]>` is translated to read-only Windows-app removal planning by exact package display name. Zero, duplicate, or ambiguous name resolution fails closed. A WCleaner-specific `--execute` extension translates the same batch to removal, but `--approve` and the existing scope confirmations are still required.
 - `/be <exact extension name[;exact extension name...]> /ie|/edge|/chrome|/firefox|/opera [profile name]` is translated to read-only browser-extension planning. Exact-name resolution uses the selected browser and either the explicit profile or the default-profile compatibility heuristic; zero, duplicate, or ambiguous matches fail closed. A WCleaner-specific `--execute` extension translates the batch to removal, but `--approve` remains required.
-- TXT sanitizes embedded control characters; HTML XML-escapes untrusted values; spreadsheet cells prefix formula-leading `=`, `+`, `-`, and `@` values before XML encoding.
+- TXT sanitizes embedded control characters; HTML XML-escapes untrusted values; CSV and SpreadsheetML guard leading `=`, `+`, `-`, and `@` values with an apostrophe even behind initial whitespace, while keeping the literal sign.
 - Export rows include name, version, publisher, install location, uninstall command, registry key, product ID, account scope, kind, size, hidden state, and system-component state.
-- Exporters live in `wcleaner-exporters` so the GUI can reuse the same escaping and field coverage.
+- Add `--include-hidden` for hidden installations. Use `inventory export --include-private-details` only for a private report: this adds registry view, quiet command and owner SID to tabular formats. JSON already includes those fields.
+- `trace logs --export txt|html|xls --output <path>` writes summary fields, including architecture and icon presence, without archive payloads. Programs and Tracing logs share the CLI table serializers. The desktop also supports exporting just the visible program columns.
 
 Explicit gaps:
 
@@ -731,6 +732,16 @@ can be considered complete:
   are internally consistent. Rollback cleanup accepts only the exact real
   generated snapshot directory and refuses reparse-shaped roots instead of
   following them.
+- Desktop startup can display a last-recorded hint from a separate HKLM
+  notice containing only the journal key's public fingerprint and a fixed
+  status. It never reads the protected journal or key, follows no paths
+  from the hint, and offers no restore command. Unreadable, malformed,
+  obsolete-generation or absent notices are not shown. Notice maintenance
+  follows authenticated journal writes or successful journal removal and is
+  best effort: a crash or failed write can leave the hint missing or
+  historical. A write failure appears as an optional
+  desktop_notice_warning field in otherwise successful CLI JSON and does
+  not change recover/complete authority or the outcome.
 - Update recovery serializes machine-wide through a global kernel mutex, so
   concurrent recovery attempts across sessions cannot interleave snapshot
   copies/journal deletion; crash death releases the mutex without stale pid
