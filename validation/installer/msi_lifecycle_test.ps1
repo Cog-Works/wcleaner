@@ -69,6 +69,33 @@ function Assert-InstalledVersion {
     return $output
 }
 
+function Assert-StartMenuShortcut {
+    param(
+        [Parameter(Mandatory=$true)][string]$MenuDir,
+        [Parameter(Mandatory=$true)][string]$InstallDir
+    )
+    $shortcutPath = Join-Path $MenuDir 'WCleaner.lnk'
+    if (-not (Test-Path $shortcutPath -PathType Leaf)) {
+        throw "Start Menu shortcut is missing: $shortcutPath"
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        $expectedTarget = Join-Path $InstallDir 'wcleaner-desktop.exe'
+        if ([string]$shortcut.TargetPath -ine $expectedTarget) {
+            throw "Start Menu shortcut target is '$($shortcut.TargetPath)', expected '$expectedTarget'"
+        }
+        $expectedWorkingDirectory = $InstallDir.TrimEnd('\')
+        $actualWorkingDirectory = ([string]$shortcut.WorkingDirectory).TrimEnd('\')
+        if ($actualWorkingDirectory -ine $expectedWorkingDirectory) {
+            throw "Start Menu shortcut working directory is '$($shortcut.WorkingDirectory)', expected '$InstallDir'"
+        }
+    } finally {
+        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    }
+    return "shortcut=$shortcutPath"
+}
+
 function Assert-Registration {
     param(
         [Parameter(Mandatory=$true)][string]$ExpectedVersion,
@@ -331,7 +358,8 @@ try {
         Invoke-Step 'verify older installation' {
             $versionOutput = Assert-InstalledVersion -InstallDir $installDir -ExpectedVersion $OlderVersion
             $registration = Assert-Registration -ExpectedVersion $OlderVersion -ExpectedCount 1
-            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress)"
+            $shortcutDetails = Assert-StartMenuShortcut -MenuDir $menuDir -InstallDir $installDir
+            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); $shortcutDetails"
         }
 
 
@@ -376,6 +404,7 @@ try {
         Invoke-Step 'verify upgraded installation and retention' {
             $versionOutput = Assert-InstalledVersion -InstallDir $installDir -ExpectedVersion $NewerVersion
             $registration = Assert-Registration -ExpectedVersion $NewerVersion -ExpectedCount 1
+            $shortcutDetails = Assert-StartMenuShortcut -MenuDir $menuDir -InstallDir $installDir
             if ((File-Hash $sentinelPath) -ne $sentinelHash) {
                 throw 'backup-retention sentinel hash changed during upgrade'
             }
@@ -393,7 +422,7 @@ try {
                 $recoverError = if (Test-Path $recoverStderrPath) { (Get-Content -Raw -Path $recoverStderrPath).Trim() } else { '' }
                 throw "update recover failed after upgrade with exit code $($recoverProcess.ExitCode): $recoverError $recoverOutput"
             }
-            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); settings=retained; hive_artifacts=$hiveArtifacts; recovery=exit0"
+            "$versionOutput; registration=$($registration | ConvertTo-Json -Compress); $shortcutDetails; settings=retained; hive_artifacts=$hiveArtifacts; recovery=exit0"
         }
 
         Invoke-Step 'repair newer installation' {
@@ -405,11 +434,12 @@ try {
         Invoke-Step 'verify repaired installation' {
             $versionOutput = Assert-InstalledVersion -InstallDir $installDir -ExpectedVersion $NewerVersion
             Assert-Registration -ExpectedVersion $NewerVersion -ExpectedCount 1 | Out-Null
+            $shortcutDetails = Assert-StartMenuShortcut -MenuDir $menuDir -InstallDir $installDir
             if ((File-Hash $settingsPath) -ne $settingsHash) {
                 throw 'settings hash changed during repair'
             }
             $hiveArtifacts = Assert-RealHiveBackupRetention -VaultDir $vaultDir -BackupId $hiveBackupId -ExpectedManifestHash $hiveBackupManifestHash
-            "$versionOutput; settings=retained; hive_artifacts=$hiveArtifacts"
+            "$versionOutput; $shortcutDetails; settings=retained; hive_artifacts=$hiveArtifacts"
         }
 
         Invoke-Step 'uninstall newer MSI' {

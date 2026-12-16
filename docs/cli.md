@@ -738,8 +738,9 @@ is the guarded disposable-VM harness for the missing real install, upgrade,
 repair, removal, registration, backup-retention, and orphan-process evidence.
 It requires `-ConfirmDisposableVM`, refuses non-pristine existing
 installations, validates settings plus a product-generated registry-hive
-backup by exact content and manifest/payload hashes across the lifecycle, and
-is intentionally not run in CI.
+backup by exact content and manifest/payload hashes across the lifecycle,
+verifies Start Menu shortcut shell registration while installed, and is
+intentionally not run in CI.
 
 ## Update trust chain
 

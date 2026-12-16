@@ -21,7 +21,8 @@ Start Menu directory already exists, the installer registry marker exists, any
 running, or a prior sentinel exists. It creates one synthetic `BackupVault`
 retention sentinel, one valid non-default synthetic `settings.json`, and one
 product-generated HKCU registry-hive backup, verifies all survive upgrade,
-repair, and uninstall by exact content or manifest/payload hash, records MSI
+repair, and uninstall by exact content or manifest/payload hash, verifies the
+Start Menu shortcut target and working directory while installed, records MSI
 logs under the report directory, attempts cleanup uninstall after failures,
 removes only the exact synthetic artifacts it created after evidence capture,
 and writes a schema-one JSON report. Report paths inside install, machine-data,
