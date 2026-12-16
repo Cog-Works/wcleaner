@@ -9,6 +9,7 @@ mod programs;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
+    io::Read as _,
     rc::Rc,
     sync::{
         Arc,
@@ -139,6 +140,8 @@ struct DesktopData {
     operation_history: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
 
     trace_logs: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
+
+    trace_logs_error: Option<String>,
 }
 
 impl PartialEq for DesktopData {
@@ -185,6 +188,8 @@ impl DesktopData {
             operation_history: Rc::new(Vec::new()),
 
             trace_logs: Rc::new(Vec::new()),
+
+            trace_logs_error: None,
         }
     }
 }
@@ -220,6 +225,8 @@ struct DesktopDataLoad {
 
     trace_logs: Vec<wcleaner_trace_library::TraceLogSummary>,
 
+    trace_logs_error: Option<String>,
+
     privacy_rows: Vec<BrowserPrivacyRow>,
 }
 
@@ -229,17 +236,11 @@ enum DesktopLoadOutcome {
     Cancelled,
 }
 
-fn load_trace_log_summaries() -> Vec<wcleaner_trace_library::TraceLogSummary> {
-    let root = if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        std::path::PathBuf::from(base)
-            .join("WCleaner")
-            .join("TraceLibrary")
-    } else {
-        return Vec::new();
-    };
-    wcleaner_trace_library::TraceLibrary::new(root)
-        .list()
-        .unwrap_or_default()
+fn load_trace_log_summaries() -> (Vec<wcleaner_trace_library::TraceLogSummary>, Option<String>) {
+    match wcleaner_trace_library::TraceLibrary::new(desktop_trace_library_root()).list() {
+        Ok(logs) => (logs, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    }
 }
 
 fn load_browser_privacy_rows(cancel: Arc<AtomicBool>) -> Vec<BrowserPrivacyRow> {
@@ -406,7 +407,7 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         return DesktopLoadOutcome::Cancelled;
     }
 
-    let trace_logs = load_trace_log_summaries();
+    let (trace_logs, trace_logs_error) = load_trace_log_summaries();
 
     if cancel.load(Ordering::Acquire) {
         return DesktopLoadOutcome::Cancelled;
@@ -438,6 +439,8 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         operation_history,
 
         trace_logs,
+
+        trace_logs_error,
 
         hunter_windows,
 
@@ -512,7 +515,20 @@ impl DesktopData {
             operation_history: Rc::new(loaded.operation_history),
 
             trace_logs: Rc::new(loaded.trace_logs),
+
+            trace_logs_error: loaded.trace_logs_error,
         }
+    }
+}
+
+fn combine_operation_refresh_status(
+    operation_status: Option<&str>,
+    refresh_status: String,
+) -> String {
+    match operation_status.filter(|status| !status.trim().is_empty()) {
+        Some(operation) if refresh_status.is_empty() => operation.to_string(),
+        Some(operation) => format!("{operation}; {refresh_status}"),
+        None => refresh_status,
     }
 }
 
@@ -531,6 +547,36 @@ fn start_desktop_inventory_load(
 
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
 ) {
+    start_desktop_inventory_load_with_operation_status(
+        pool,
+        tasks,
+        desktop_data,
+        inventory_status,
+        scan_running,
+        inventory_view,
+        cancel_state,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_desktop_inventory_load_with_operation_status(
+    pool: &BackgroundPool,
+
+    tasks: &TaskSpawner,
+
+    desktop_data: Signal<DesktopData>,
+
+    inventory_status: Signal<String>,
+
+    scan_running: Signal<bool>,
+
+    inventory_view: Signal<wcleaner_core::inventory_view::InventoryViewState>,
+
+    cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+
+    operation_status: Option<String>,
+) {
     if scan_running.with_untracked(|running| *running) {
         return;
     }
@@ -539,9 +585,9 @@ fn start_desktop_inventory_load(
 
     let language = wcleaner_core::settings::load_settings().language;
 
-    inventory_status.set(wcleaner_core::resources::tr(
-        &language,
-        "status.inventory-loading",
+    inventory_status.set(combine_operation_refresh_status(
+        operation_status.as_deref(),
+        wcleaner_core::resources::tr(&language, "status.inventory-loading"),
     ));
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -566,6 +612,9 @@ fn start_desktop_inventory_load(
 
             tasks.spawn(async move {
                 let outcome = job.await;
+                let combine_status = |refresh_status: String| {
+                    combine_operation_refresh_status(operation_status.as_deref(), refresh_status)
+                };
 
                 let is_current = completion_state
                     .borrow()
@@ -582,10 +631,10 @@ fn start_desktop_inventory_load(
 
                 if completion_cancel.load(Ordering::Acquire) {
                     let language = wcleaner_core::settings::load_settings().language;
-                    status_result.set(wcleaner_core::resources::tr(
+                    status_result.set(combine_status(wcleaner_core::resources::tr(
                         &language,
                         "status.inventory-cancelled",
-                    ));
+                    )));
 
                     return;
                 }
@@ -629,40 +678,40 @@ fn start_desktop_inventory_load(
                         ));
 
                         if let Some(error) = discovery_error {
-                            status_result.set(format!(
+                            status_result.set(combine_status(format!(
                                 "Inventory discovery failed: {error}; no program rows were changed"
-                            ));
+                            )));
                         } else if let Some(error) = view_save_error {
-                            status_result.set(format!(
+                            status_result.set(combine_status(format!(
                                 "Inventory loaded, but new-install view state was not saved: {error}"
-                            ));
+                            )));
                         } else if was_initial {
-                            status_result.set(String::new());
+                            status_result.set(combine_status(String::new()));
                         } else {
                             let summary =
                                 data_result.with_untracked(|data| data.inventory_merge);
-                            status_result.set(format!(
+                            status_result.set(combine_status(format!(
                                 "Inventory refreshed incrementally: +{} added, ~{} changed, -{} removed, {} unchanged",
                                 summary.added, summary.changed, summary.removed, summary.unchanged
-                            ));
+                            )));
                         }
                     }
 
                     Ok(DesktopLoadOutcome::Cancelled) => {
                         let language = wcleaner_core::settings::load_settings().language;
-                        status_result.set(wcleaner_core::resources::tr(
+                        status_result.set(combine_status(wcleaner_core::resources::tr(
                             &language,
                             "status.inventory-cancelled",
-                        ));
+                        )));
                     }
 
                     Err(error) => {
                         let language = wcleaner_core::settings::load_settings().language;
-                        status_result.set(wcleaner_core::resources::trf(
+                        status_result.set(combine_status(wcleaner_core::resources::trf(
                             &language,
                             "status.inventory-failed",
                             &[&error.to_string()],
-                        ));
+                        )));
                     }
                 }
             });
@@ -671,10 +720,13 @@ fn start_desktop_inventory_load(
         Err(error) => {
             cancel_state.borrow_mut().take();
 
-            inventory_status.set(wcleaner_core::resources::trf(
-                &language,
-                "status.inventory-queue-error",
-                &[&error.to_string()],
+            inventory_status.set(combine_operation_refresh_status(
+                operation_status.as_deref(),
+                wcleaner_core::resources::trf(
+                    &language,
+                    "status.inventory-queue-error",
+                    &[&error.to_string()],
+                ),
             ));
 
             scan_running.set(false);
@@ -695,6 +747,58 @@ struct DesktopExec {
     status: Signal<String>,
     running: Signal<bool>,
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+}
+
+#[derive(Clone)]
+struct TraceUi {
+    dialogs: zgx_desktop::FileDialogs,
+    tasks: TaskSpawner,
+    rename_input: Signal<String>,
+    monitor_path: Signal<String>,
+    monitor_artifact: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    monitor_revision: Signal<u64>,
+    detail_state: Arc<std::sync::Mutex<TraceDetailState>>,
+    detail_revision: Signal<u64>,
+    detail_scroll: Signal<f32>,
+    list_scroll: Signal<f32>,
+    armed_delete: Signal<Option<String>>,
+}
+
+#[derive(Default)]
+struct TraceDetailState {
+    log_id: Option<String>,
+    generation: u64,
+    loading: bool,
+    lines: Vec<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TraceExportKind {
+    Json,
+    Zip,
+    Text,
+    Html,
+}
+
+impl TraceExportKind {
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Json => "trace.export-json",
+            Self::Zip => "trace.export-zip",
+            Self::Text => "trace.export-text",
+            Self::Html => "trace.export-html",
+        }
+    }
+
+    fn suggested_file_name(self, log_id: &str) -> String {
+        match self {
+            Self::Json => format!("{log_id}.wctrace.json"),
+            Self::Zip => format!("{log_id}.wctrace.zip"),
+            Self::Text => format!("{log_id}.txt"),
+            Self::Html => format!("{log_id}.html"),
+        }
+    }
 }
 
 fn desktop_history_database() -> std::path::PathBuf {
@@ -751,24 +855,30 @@ fn spawn_desktop_operation(
                     return;
                 }
                 exec.cancel_state.borrow_mut().take();
-                match outcome {
+                let operation_completion_status = match outcome {
                     Ok(Ok(message)) => {
-                        exec.status.set(message);
+                        exec.status.set(message.clone());
                         on_success(&exec);
+                        message
                     }
                     Ok(Err(error)) => {
-                        exec.status.set(error);
+                        exec.status.set(error.clone());
+                        error
                     }
                     Err(error) => {
                         let language = wcleaner_core::settings::load_settings().language;
-                        exec.status.set(wcleaner_core::resources::trf(
+                        let error_text = error.to_string();
+                        let message = wcleaner_core::resources::trf(
                             &language,
                             "status.autoruns-op-failed",
-                            &[&error.to_string()],
-                        ));
+                            &[&error_text],
+                        );
+                        exec.status.set(message.clone());
+                        message
                     }
-                }
-                start_desktop_inventory_load(
+                };
+                exec.running.set(false);
+                start_desktop_inventory_load_with_operation_status(
                     &exec.pool,
                     &exec.tasks,
                     exec.data.clone(),
@@ -776,6 +886,7 @@ fn spawn_desktop_operation(
                     exec.running.clone(),
                     exec.inventory_view.clone(),
                     exec.cancel_state.clone(),
+                    Some(operation_completion_status),
                 );
             });
         }
@@ -1660,6 +1771,955 @@ fn execute_backup_rollback(row: BackupRow, operation_remainder: bool) -> Result<
     Ok(message)
 }
 
+fn desktop_trace_library_root() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("WCleaner")
+        .join("TraceLibrary")
+}
+
+fn execute_trace_import(path: std::path::PathBuf) -> Result<String, String> {
+    let metadata = std::fs::metadata(&path)
+        .map_err(|error| format!("trace archive is not readable: {error}"))?;
+    if metadata.len() > wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES {
+        return Err(format!(
+            "trace archive exceeds the {} byte schema limit",
+            wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES
+        ));
+    }
+    let file = std::fs::File::open(&path)
+        .map_err(|error| format!("trace archive is not readable: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("trace archive is not readable: {error}"))?;
+    if bytes.len() as u64 > wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES {
+        return Err(format!(
+            "trace archive exceeds the {} byte schema limit",
+            wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES
+        ));
+    }
+    let library = wcleaner_trace_library::TraceLibrary::new(desktop_trace_library_root());
+    let is_zip = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+    let summary = if is_zip {
+        library.import_zip_archive(&bytes)
+    } else {
+        library.import_archive(&bytes)
+    }
+    .map_err(|error| format!("trace archive rejected: {error}"))?;
+    Ok(format!(
+        "imported trace log `{}` ({} records; archive treated as data only)",
+        summary.log_id, summary.record_count
+    ))
+}
+
+fn installed_trace_archive_path(log_id: &str) -> std::path::PathBuf {
+    desktop_trace_library_root().join(format!(
+        "{log_id}.{}",
+        wcleaner_trace_library::TRACE_LOG_EXTENSION
+    ))
+}
+
+fn trace_output_path_identity(path: &std::path::Path) -> String {
+    let candidate =
+        path.canonicalize()
+            .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+                (Some(parent), Some(file_name)) => {
+                    let parent = if parent.as_os_str().is_empty() {
+                        std::path::Path::new(".")
+                    } else {
+                        parent
+                    };
+                    parent
+                        .canonicalize()
+                        .map(|parent| parent.join(file_name))
+                        .unwrap_or_else(|_| path.to_path_buf())
+                }
+                _ => path.to_path_buf(),
+            });
+    let text = candidate.display().to_string().replace('/', "\\");
+    let without_verbatim = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix(r"\??\"))
+        .unwrap_or(&text);
+    let normalized = if let Some(unc) = without_verbatim.strip_prefix(r"UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        without_verbatim.to_string()
+    };
+    normalized.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn execute_trace_export(
+    log_id: String,
+    output: std::path::PathBuf,
+    kind: TraceExportKind,
+) -> Result<String, String> {
+    let library_path = installed_trace_archive_path(&log_id);
+    if trace_output_path_identity(&output) == trace_output_path_identity(&library_path) {
+        return Err(
+            "refusing to overwrite the installed trace archive; choose a separate export path"
+                .to_string(),
+        );
+    }
+    let library = wcleaner_trace_library::TraceLibrary::new(desktop_trace_library_root());
+    let bytes = match kind {
+        TraceExportKind::Json => library.export_archive(&log_id),
+        TraceExportKind::Zip => library.export_zip_archive(&log_id),
+        TraceExportKind::Text => library.export_text(&log_id).map(String::into_bytes),
+        TraceExportKind::Html => library.export_html(&log_id).map(String::into_bytes),
+    }
+    .map_err(|error| format!("trace export failed: {error}"))?;
+    std::fs::write(&output, &bytes)
+        .map_err(|error| format!("trace export target is not writable: {error}"))?;
+    Ok(format!(
+        "exported trace log `{log_id}` to {} ({} bytes)",
+        output.display(),
+        bytes.len()
+    ))
+}
+
+fn execute_trace_rename(log_id: String, new_name: String) -> Result<String, String> {
+    if new_name.trim().is_empty() {
+        return Err("trace log name cannot be empty".to_string());
+    }
+    let library = wcleaner_trace_library::TraceLibrary::new(desktop_trace_library_root());
+    let summary = library
+        .rename(&log_id, new_name.trim())
+        .map_err(|error| format!("trace rename failed: {error}"))?;
+    Ok(format!(
+        "renamed trace log `{log_id}` to `{}`",
+        summary.display_name
+    ))
+}
+
+fn execute_trace_delete(log_id: String) -> Result<String, String> {
+    let library = wcleaner_trace_library::TraceLibrary::new(desktop_trace_library_root());
+    let removed = library
+        .delete(&log_id)
+        .map_err(|error| format!("trace delete failed: {error}"))?;
+    if removed {
+        Ok(format!(
+            "deleted trace log `{log_id}` permanently; no recovery backup is created"
+        ))
+    } else {
+        Err(format!("trace log `{log_id}` was not found"))
+    }
+}
+
+fn execute_trace_set_icon(log_id: String, icon_path: std::path::PathBuf) -> Result<String, String> {
+    let format = match icon_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => wcleaner_trace_library::TraceIconFormat::Png,
+        Some("ico") => wcleaner_trace_library::TraceIconFormat::Ico,
+        _ => return Err("trace icons must be .png or .ico files".to_string()),
+    };
+    let file = std::fs::File::open(&icon_path)
+        .map_err(|error| format!("trace icon is not readable: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take((wcleaner_trace_library::MAX_TRACE_ICON_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("trace icon is not readable: {error}"))?;
+    if bytes.len() > wcleaner_trace_library::MAX_TRACE_ICON_BYTES {
+        return Err(format!(
+            "trace icon exceeds the {} byte schema limit",
+            wcleaner_trace_library::MAX_TRACE_ICON_BYTES
+        ));
+    }
+    let library = wcleaner_trace_library::TraceLibrary::new(desktop_trace_library_root());
+    library
+        .set_icon(&log_id, format, &bytes)
+        .map_err(|error| format!("trace icon rejected: {error}"))?;
+    Ok(format!("updated icon for trace log `{log_id}`"))
+}
+
+fn execute_trace_clear_icon(log_id: String) -> Result<String, String> {
+    let library = wcleaner_trace_library::TraceLibrary::new(desktop_trace_library_root());
+    library
+        .clear_icon(&log_id)
+        .map_err(|error| format!("trace icon clear failed: {error}"))?;
+    Ok(format!("cleared icon for trace log `{log_id}`"))
+}
+
+fn load_trace_detail_lines(log_id: &str) -> Result<Vec<String>, String> {
+    let library = wcleaner_trace_library::TraceLibrary::new(desktop_trace_library_root());
+    let bytes = library
+        .export_archive(log_id)
+        .map_err(|error| format!("trace log unavailable: {error}"))?;
+    let log = wcleaner_trace_library::decode_trace_log(&bytes)
+        .map_err(|error| format!("trace log invalid: {error}"))?;
+    let mut lines = vec![
+        format!("Log id: {}", log.log_id),
+        format!("Display name: {}", log.display_name),
+        format!(
+            "Product: {} · version: {} · architecture: {:?}",
+            log.product_id.as_deref().unwrap_or("unknown"),
+            log.version.as_deref().unwrap_or("unknown"),
+            log.normalized_trace.architecture
+        ),
+        format!(
+            "Records: {} ({} automatic, {} review, {} blocked)",
+            log.normalized_trace.records.len(),
+            log.normalized_trace.replay.automatic,
+            log.normalized_trace.replay.requires_review,
+            log.normalized_trace.replay.blocked
+        ),
+        "Records are evidence for review/planning only; importing or inspecting never executes them."
+            .to_string(),
+        String::new(),
+    ];
+    let maximum_detail_records = 80usize;
+    for record in log
+        .normalized_trace
+        .records
+        .iter()
+        .take(maximum_detail_records)
+    {
+        lines.push(format!(
+            "#{} {:?} {:?} · ownership {:?} · disposition {:?}{}",
+            record.sequence,
+            record.operation,
+            record.target,
+            record.ownership_confidence,
+            record.disposition,
+            if record.review_reasons.is_empty() {
+                String::new()
+            } else {
+                format!(" · review {:?}", record.review_reasons)
+            }
+        ));
+    }
+    if log.normalized_trace.records.len() > maximum_detail_records {
+        lines.push(format!(
+            "… {} additional record(s) omitted from this preview; export text/HTML for the full data-only report.",
+            log.normalized_trace.records.len() - maximum_detail_records
+        ));
+    }
+    Ok(lines)
+}
+
+fn bundled_trace_cli_path() -> Result<std::path::PathBuf, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("desktop executable path unavailable: {error}"))?;
+    let Some(directory) = executable.parent() else {
+        return Err("desktop executable has no installation directory".to_string());
+    };
+    for name in ["wcleaner-cli.exe", "wcleaner-cli"] {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "wcleaner-cli is not installed beside the desktop app in {}",
+        directory.display()
+    ))
+}
+
+fn trace_cli_command(program: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn trace_cli_error_detail(stderr: &[u8], status: std::process::ExitStatus) -> String {
+    let detail = serde_json::from_slice::<serde_json::Value>(stderr)
+        .ok()
+        .and_then(|payload| {
+            payload
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or_else(|| String::from_utf8_lossy(stderr).trim().to_string());
+    if detail.is_empty() {
+        format!("wcleaner-cli exited with {status}")
+    } else {
+        format!("wcleaner-cli exited with {status}: {detail}")
+    }
+}
+
+fn run_trace_cli(arguments: &[std::ffi::OsString]) -> Result<Vec<u8>, String> {
+    let program = bundled_trace_cli_path()?;
+    let output = trace_cli_command(&program)
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("failed to start wcleaner-cli: {error}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(trace_cli_error_detail(&output.stderr, output.status))
+    }
+}
+
+fn run_trace_cli_cancellable(
+    arguments: &[std::ffi::OsString],
+    cancellation: Option<(Arc<AtomicBool>, Vec<std::ffi::OsString>, std::path::PathBuf)>,
+) -> Result<Vec<u8>, String> {
+    let program = bundled_trace_cli_path()?;
+    let child = trace_cli_command(&program)
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to start wcleaner-cli: {error}"))?;
+    let (completion_sender, completion_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = completion_sender.send(child.wait_with_output());
+    });
+    let mut cancellation_delivered = false;
+    let mut last_cancel_attempt = None::<std::time::Instant>;
+    loop {
+        match completion_receiver.try_recv() {
+            Ok(Ok(output)) => {
+                if output.status.success() {
+                    return Ok(output.stdout);
+                }
+                return Err(trace_cli_error_detail(&output.stderr, output.status));
+            }
+            Ok(Err(error)) => {
+                return Err(format!("failed to read wcleaner-cli output: {error}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if let Some((token, cancel_arguments, control_path)) = &cancellation
+                    && !cancellation_delivered
+                    && token.load(Ordering::Acquire)
+                {
+                    if control_path.exists() {
+                        cancellation_delivered = true;
+                    } else if last_cancel_attempt
+                        .is_none_or(|instant| instant.elapsed() >= Duration::from_millis(500))
+                    {
+                        last_cancel_attempt = Some(std::time::Instant::now());
+                        if let Ok(output) = trace_cli_command(&program)
+                            .args(cancel_arguments)
+                            .stdin(std::process::Stdio::null())
+                            .output()
+                        {
+                            cancellation_delivered =
+                                output.status.success() || control_path.exists();
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err("wcleaner-cli output reader stopped unexpectedly".to_string());
+            }
+        }
+    }
+}
+
+fn execute_trace_monitor(
+    installer_input: String,
+    artifact_root: std::path::PathBuf,
+    cancel_requested: Option<Arc<AtomicBool>>,
+) -> Result<String, String> {
+    let installer_text = installer_input.trim().trim_matches('"');
+    if installer_text.is_empty() {
+        return Err("choose an installer before starting monitored capture".to_string());
+    }
+    let installer_path = std::path::PathBuf::from(installer_text);
+    if !installer_path.is_file() {
+        return Err(format!(
+            "installer does not exist or is not a file: {}",
+            installer_path.display()
+        ));
+    }
+    std::fs::create_dir_all(&artifact_root)
+        .map_err(|error| format!("capture artifact directory is not writable: {error}"))?;
+    let arguments = vec![
+        std::ffi::OsString::from("trace"),
+        std::ffi::OsString::from("monitor-installer"),
+        std::ffi::OsString::from("--artifact-root"),
+        artifact_root.clone().into_os_string(),
+        std::ffi::OsString::from("--installer"),
+        installer_path.clone().into_os_string(),
+    ];
+    let cancel_arguments = vec![
+        std::ffi::OsString::from("trace"),
+        std::ffi::OsString::from("cancel-capture"),
+        std::ffi::OsString::from("--artifact-root"),
+        artifact_root.clone().into_os_string(),
+    ];
+    let cancellation_token = cancel_requested.clone();
+    let cancellation = cancel_requested.map(|token| {
+        (
+            token,
+            cancel_arguments,
+            artifact_root.join(wcleaner_capture::CAPTURE_CONTROL_FILE_NAME),
+        )
+    });
+    let stdout = run_trace_cli_cancellable(&arguments, cancellation).map_err(|error| {
+        format!(
+            "monitored capture did not complete successfully and is not reported as a successful trace. {error}; inspect the trace library before retrying; partial artifacts may remain at {}",
+            artifact_root.display()
+        )
+    })?;
+    if cancellation_token.is_some_and(|token| token.load(Ordering::Acquire)) {
+        return Err(format!(
+            "cancellation was requested for the monitored capture; it is not reported as successful even if capture completed before the request was observed. Inspect the trace library before retrying; partial artifacts may remain at {}",
+            artifact_root.display()
+        ));
+    }
+    let payload: serde_json::Value = serde_json::from_slice(&stdout)
+        .map_err(|error| format!("wcleaner-cli returned malformed capture output: {error}"))?;
+    let log_id = payload
+        .get("installed_log_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let records = payload
+        .get("record_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let review = payload
+        .get("review_records")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let blocked = payload
+        .get("blocked_records")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    Ok(format!(
+        "monitored installation captured as `{log_id}` ({records} records; {review} review, {blocked} blocked); inspect and review before uninstall"
+    ))
+}
+
+fn execute_trace_cancel(artifact_root: std::path::PathBuf) -> Result<String, String> {
+    let arguments = vec![
+        std::ffi::OsString::from("trace"),
+        std::ffi::OsString::from("cancel-capture"),
+        std::ffi::OsString::from("--artifact-root"),
+        artifact_root.clone().into_os_string(),
+    ];
+    run_trace_cli(&arguments)?;
+    Ok(format!(
+        "cancellation requested for the monitored capture; artifacts at {} will not be reported as a successful trace",
+        artifact_root.display()
+    ))
+}
+
+fn new_trace_monitor_artifact_root() -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!("wc-monitor-{}-{nanos}", std::process::id()))
+}
+
+fn spawn_trace_library_operation(
+    exec: &Rc<DesktopExec>,
+    in_progress: String,
+    operation: impl FnOnce() -> Result<String, String> + Send + 'static,
+) {
+    spawn_desktop_operation(exec, in_progress, operation, |_| {});
+}
+
+fn trace_action_button(label: String, disabled: bool, action: impl FnMut() + 'static) -> View {
+    button()
+        .px(8.)
+        .py(4.)
+        .disabled(disabled)
+        .child(text(label).text_size(scaled_font(12.)))
+        .on_click(action)
+}
+
+fn spawn_trace_import_dialog(exec: Rc<DesktopExec>, trace: TraceUi) {
+    let dialogs = trace.dialogs.clone();
+    trace.tasks.spawn(async move {
+        match dialogs
+            .open_file(
+                zgx_desktop::FileDialogOptions::new("Import trace archive").filter(
+                    zgx_desktop::FileFilter::new("WCleaner trace archives", ["json", "zip"]),
+                ),
+            )
+            .await
+        {
+            Ok(Some(path)) => {
+                spawn_trace_library_operation(
+                    &exec,
+                    format!("Importing trace archive {}...", path.display()),
+                    move || execute_trace_import(path),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                exec.status
+                    .set(format!("trace archive dialog unavailable: {error}"));
+            }
+        }
+    });
+}
+
+fn spawn_trace_export_dialog(
+    exec: Rc<DesktopExec>,
+    trace: TraceUi,
+    log_id: String,
+    kind: TraceExportKind,
+) {
+    let dialogs = trace.dialogs.clone();
+    let extension = match kind {
+        TraceExportKind::Json => "json",
+        TraceExportKind::Zip => "zip",
+        TraceExportKind::Text => "txt",
+        TraceExportKind::Html => "html",
+    };
+    let file_name = kind.suggested_file_name(&log_id);
+    trace.tasks.spawn(async move {
+        match dialogs
+            .save_file(
+                zgx_desktop::FileDialogOptions::new("Export trace log")
+                    .file_name(file_name)
+                    .filter(zgx_desktop::FileFilter::new(
+                        "Selected export format",
+                        [extension],
+                    )),
+            )
+            .await
+        {
+            Ok(Some(path)) => {
+                let progress = format!("Exporting trace log `{log_id}`...");
+                spawn_trace_library_operation(&exec, progress, move || {
+                    execute_trace_export(log_id, path, kind)
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                exec.status
+                    .set(format!("trace export dialog unavailable: {error}"));
+            }
+        }
+    });
+}
+
+fn spawn_trace_icon_dialog(exec: Rc<DesktopExec>, trace: TraceUi, log_id: String) {
+    let dialogs = trace.dialogs.clone();
+    trace.tasks.spawn(async move {
+        match dialogs
+            .open_file(
+                zgx_desktop::FileDialogOptions::new("Choose trace log icon").filter(
+                    zgx_desktop::FileFilter::new("PNG or ICO images", ["png", "ico"]),
+                ),
+            )
+            .await
+        {
+            Ok(Some(path)) => {
+                let progress = format!("Updating icon for trace log `{log_id}`...");
+                spawn_trace_library_operation(&exec, progress, move || {
+                    execute_trace_set_icon(log_id, path)
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                exec.status
+                    .set(format!("trace icon dialog unavailable: {error}"));
+            }
+        }
+    });
+}
+
+fn spawn_trace_installer_dialog(exec: Rc<DesktopExec>, trace: TraceUi) {
+    let dialogs = trace.dialogs.clone();
+    let monitor_path = trace.monitor_path.clone();
+    trace.tasks.spawn(async move {
+        match dialogs
+            .open_file(
+                zgx_desktop::FileDialogOptions::new("Choose installer to monitor").filter(
+                    zgx_desktop::FileFilter::new("Executable installers", ["exe"]),
+                ),
+            )
+            .await
+        {
+            Ok(Some(path)) => {
+                monitor_path.set(path.display().to_string());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                exec.status
+                    .set(format!("installer dialog unavailable: {error}"));
+            }
+        }
+    });
+}
+
+fn clear_trace_detail_if(trace: &TraceUi, log_id: &str) {
+    let mut state = trace.detail_state.lock().unwrap();
+    if state.log_id.as_deref() != Some(log_id) {
+        return;
+    }
+    state.generation = state.generation.wrapping_add(1);
+    state.log_id = None;
+    state.loading = false;
+    state.lines.clear();
+    state.error = None;
+    drop(state);
+    trace.detail_revision.update(|revision| *revision += 1);
+}
+
+fn spawn_trace_detail_load(exec: &DesktopExec, trace: &TraceUi, log_id: String) {
+    let generation = {
+        let mut state = trace.detail_state.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        state.log_id = Some(log_id.clone());
+        state.loading = true;
+        state.lines.clear();
+        state.error = None;
+        state.generation
+    };
+    trace.detail_scroll.set(0.);
+    trace.detail_revision.update(|revision| *revision += 1);
+    let worker_log_id = log_id.clone();
+    match exec
+        .pool
+        .spawn(move || load_trace_detail_lines(&worker_log_id))
+    {
+        Ok(job) => {
+            let trace = trace.clone();
+            trace.tasks.spawn(async move {
+                let outcome = job.await;
+                let mut state = trace.detail_state.lock().unwrap();
+                if state.generation != generation {
+                    return;
+                }
+                state.loading = false;
+                match outcome {
+                    Ok(Ok(lines)) => {
+                        state.lines = lines;
+                        state.error = None;
+                    }
+                    Ok(Err(error)) => {
+                        state.lines.clear();
+                        state.error = Some(error);
+                    }
+                    Err(error) => {
+                        state.lines.clear();
+                        state.error = Some(format!("trace detail task failed: {error}"));
+                    }
+                }
+                drop(state);
+                trace.detail_revision.update(|revision| *revision += 1);
+            });
+        }
+        Err(error) => {
+            let mut state = trace.detail_state.lock().unwrap();
+            state.loading = false;
+            state.error = Some(format!("trace detail could not be queued: {error}"));
+            drop(state);
+            trace.detail_revision.update(|revision| *revision += 1);
+        }
+    }
+}
+
+fn spawn_trace_monitor_operation(exec: &Rc<DesktopExec>, trace: &TraceUi, installer: String) {
+    if exec.running.with_untracked(|running| *running) {
+        let language = wcleaner_core::settings::load_settings().language;
+        exec.status.set(wcleaner_core::resources::tr(
+            &language,
+            "status.another-op-running",
+        ));
+        return;
+    }
+    if trace.monitor_artifact.lock().unwrap().is_some() {
+        exec.status
+            .set("a monitored installation capture is already running".to_string());
+        return;
+    }
+    let artifact_root = new_trace_monitor_artifact_root();
+    *trace.monitor_artifact.lock().unwrap() = Some(artifact_root.clone());
+    trace.monitor_revision.update(|revision| *revision += 1);
+    exec.running.set(true);
+    exec.status.set(format!(
+        "monitored installation capture running; artifacts are in {}",
+        artifact_root.display()
+    ));
+    let generation = Arc::new(AtomicBool::new(false));
+    *exec.cancel_state.borrow_mut() = Some(generation.clone());
+    let worker_cancel = generation.clone();
+    let worker_artifact = artifact_root.clone();
+    let job = exec
+        .pool
+        .spawn(move || execute_trace_monitor(installer, worker_artifact, Some(worker_cancel)));
+    match job {
+        Ok(job) => {
+            let exec = exec.clone();
+            let trace = trace.clone();
+            let completion_generation = generation.clone();
+            let completion_artifact = artifact_root.clone();
+            trace.tasks.spawn(async move {
+                let outcome = job.await;
+                {
+                    let mut active = trace.monitor_artifact.lock().unwrap();
+                    if active.as_ref() == Some(&completion_artifact) {
+                        active.take();
+                    }
+                }
+                trace.monitor_revision.update(|revision| *revision += 1);
+                let is_current = exec
+                    .cancel_state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &completion_generation));
+                if !is_current {
+                    return;
+                }
+                exec.cancel_state.borrow_mut().take();
+                let operation_completion_status = match outcome {
+                    Ok(Ok(message)) => {
+                        exec.status.set(message.clone());
+                        message
+                    }
+                    Ok(Err(error)) => {
+                        exec.status.set(error.clone());
+                        error
+                    }
+                    Err(error) => {
+                        let message = format!("monitored capture task failed: {error}");
+                        exec.status.set(message.clone());
+                        message
+                    }
+                };
+                exec.running.set(false);
+                start_desktop_inventory_load_with_operation_status(
+                    &exec.pool,
+                    &exec.tasks,
+                    exec.data.clone(),
+                    exec.status.clone(),
+                    exec.running.clone(),
+                    exec.inventory_view.clone(),
+                    exec.cancel_state.clone(),
+                    Some(operation_completion_status),
+                );
+            });
+        }
+        Err(error) => {
+            exec.cancel_state.borrow_mut().take();
+            exec.running.set(false);
+            {
+                let mut active = trace.monitor_artifact.lock().unwrap();
+                if active.as_ref() == Some(&artifact_root) {
+                    active.take();
+                }
+            }
+            trace.monitor_revision.update(|revision| *revision += 1);
+            exec.status
+                .set(format!("monitored capture could not be queued: {error}"));
+        }
+    }
+}
+
+fn spawn_trace_cancel_operation(
+    exec: &Rc<DesktopExec>,
+    trace: &TraceUi,
+    artifact_root: std::path::PathBuf,
+) {
+    if let Some(token) = exec.cancel_state.borrow().as_ref() {
+        token.store(true, Ordering::Release);
+    }
+    exec.status.set(format!(
+        "requesting cancellation for monitored capture at {}...",
+        artifact_root.display()
+    ));
+    match exec.pool.spawn(move || execute_trace_cancel(artifact_root)) {
+        Ok(job) => {
+            let exec = exec.clone();
+            trace.tasks.spawn(async move {
+                match job.await {
+                    Ok(Ok(message)) => {
+                        exec.status.set(message);
+                    }
+                    Ok(Err(error)) => {
+                        exec.status.set(error);
+                    }
+                    Err(error) => {
+                        exec.status
+                            .set(format!("capture cancellation task failed: {error}"));
+                    }
+                }
+            });
+        }
+        Err(error) => {
+            exec.status
+                .set(format!("capture cancellation could not be queued: {error}"));
+        }
+    }
+}
+
+fn trace_detail_panel(palette: ShellPalette, trace: &TraceUi) -> View {
+    let (log_id, loading, lines, error) = {
+        let state = trace.detail_state.lock().unwrap();
+        (
+            state.log_id.clone(),
+            state.loading,
+            state.lines.clone(),
+            state.error.clone(),
+        )
+    };
+    let Some(log_id) = log_id else {
+        return column().w_full();
+    };
+    let mut panel = column()
+        .w_full()
+        .p(8.)
+        .gap(4.)
+        .bg(rgb(palette.card_bg))
+        .child(
+            text(format!("Trace log detail: {log_id}"))
+                .text_size(scaled_font(15.))
+                .text_color(rgb(0xf4f7fa)),
+        );
+    if loading {
+        panel = panel.child(
+            text("loading validated trace detail...")
+                .text_size(scaled_font(12.))
+                .text_color(rgb(0xf4f7fa)),
+        );
+    }
+    if let Some(error) = error {
+        panel = panel.child(
+            text(format!("trace detail unavailable: {error}"))
+                .text_size(scaled_font(12.))
+                .text_color(rgb(0xf4f7fa)),
+        );
+    }
+    if !lines.is_empty() {
+        let mut detail_lines = column().w_full().gap(4.);
+        for line in lines {
+            detail_lines = detail_lines.child(
+                text(line)
+                    .text_size(scaled_font(11.))
+                    .text_color(rgb(0xf4f7fa)),
+            );
+        }
+        panel = panel.child(
+            scroll(trace.detail_scroll.clone())
+                .w_full()
+                .h(260.)
+                .scrollbar(true)
+                .child(detail_lines),
+        );
+    }
+    panel
+}
+
+fn trace_management_panel(
+    palette: ShellPalette,
+    exec: Option<Rc<DesktopExec>>,
+    trace: Option<TraceUi>,
+    language: &str,
+) -> View {
+    let mut panel = column()
+        .w_full()
+        .p(8.)
+        .gap(6.)
+        .bg(rgb(palette.card_bg))
+        .child(
+            text(tr(language, "trace.monitor-title"))
+                .text_size(scaled_font(16.))
+                .text_color(rgb(0xf4f7fa)),
+        );
+    let Some((exec, trace)) = exec.zip(trace) else {
+        return panel.child(
+            text("trace operations unavailable because the background worker is offline")
+                .text_size(scaled_font(12.))
+                .text_color(rgb(0xf4f7fa)),
+        );
+    };
+    let monitor_active = trace.monitor_artifact.lock().unwrap().is_some();
+    let browse_exec = exec.clone();
+    let browse_trace = trace.clone();
+    let start_exec = exec.clone();
+    let start_trace = trace.clone();
+    let cancel_exec = exec.clone();
+    let cancel_trace = trace.clone();
+    let import_exec = exec.clone();
+    let import_trace = trace.clone();
+    panel = panel
+        .child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .items_center()
+                .child(
+                    text_input(
+                        tr(language, "trace.installer-placeholder"),
+                        trace.monitor_path.clone(),
+                    )
+                    .w(390.),
+                )
+                .child(trace_action_button(
+                    tr(language, "trace.browse-installer"),
+                    false,
+                    move || spawn_trace_installer_dialog(browse_exec.clone(), browse_trace.clone()),
+                ))
+                .child(trace_action_button(
+                    tr(language, "trace.start-monitor"),
+                    monitor_active,
+                    move || {
+                        let installer = start_trace
+                            .monitor_path
+                            .with_untracked(|value| value.clone());
+                        spawn_trace_monitor_operation(&start_exec, &start_trace, installer);
+                    },
+                ))
+                .child(trace_action_button(
+                    tr(language, "trace.cancel-monitor"),
+                    !monitor_active,
+                    move || {
+                        let artifact = cancel_trace.monitor_artifact.lock().unwrap().clone();
+                        if let Some(artifact) = artifact {
+                            spawn_trace_cancel_operation(&cancel_exec, &cancel_trace, artifact);
+                        }
+                    },
+                ))
+                .child(trace_action_button(
+                    tr(language, "trace.import-archive"),
+                    false,
+                    move || spawn_trace_import_dialog(import_exec.clone(), import_trace.clone()),
+                )),
+        )
+        .child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .items_center()
+                .child(
+                    text_input(
+                        tr(language, "trace.rename-placeholder"),
+                        trace.rename_input.clone(),
+                    )
+                    .w(300.),
+                )
+                .child(
+                    text(tr(language, "trace.rename-note"))
+                        .text_size(scaled_font(12.))
+                        .text_color(rgb(0xf4f7fa)),
+                ),
+        )
+        .child(
+            text(tr(language, "trace.monitor-note"))
+                .text_size(scaled_font(12.))
+                .text_color(rgb(0xf4f7fa)),
+        );
+    panel
+}
+
 /// Execute the traced uninstall for one library log through the exact shared
 /// planning pipeline as the CLI: decode the validated archive, plan in
 /// complete mode, refuse wholesale on blocked/unresolvable records, reconcile
@@ -1667,11 +2727,7 @@ fn execute_backup_rollback(row: BackupRow, operation_remainder: bool) -> Result<
 /// contents become review-only), then run the journaled engine. Deepest-first
 /// ordering removes children before their parent directories.
 fn execute_traced_uninstall_log(log_id: String) -> Result<String, String> {
-    let root = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("WCleaner")
-        .join("TraceLibrary");
+    let root = desktop_trace_library_root();
     let library = wcleaner_trace_library::TraceLibrary::new(&root);
     let bytes = library
         .export_archive(&log_id)
@@ -2161,6 +3217,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cancel_state: cancel_state.clone(),
                 })
             });
+            let trace_ui = TraceUi {
+                dialogs: cx.dialogs.clone(),
+                tasks: cx.tasks.clone(),
+                rename_input: cx.ui.signal(String::new()),
+                monitor_path: cx.ui.signal(String::new()),
+                monitor_artifact: Arc::new(std::sync::Mutex::new(None)),
+                monitor_revision: cx.ui.signal(0_u64),
+                detail_state: Arc::new(std::sync::Mutex::new(TraceDetailState::default())),
+                detail_revision: cx.ui.signal(0_u64),
+                detail_scroll: cx.ui.signal(0.0_f32),
+                list_scroll: cx.ui.signal(0.0_f32),
+                armed_delete: cx.ui.signal(None::<String>),
+            };
             let mut shortcut_handles: Option<(BackgroundPool, TaskSpawner)> = None;
             let refresh_control = match pool_result {
                 Ok(pool) => {
@@ -2302,11 +3371,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let content_armed = armed_uninstall.clone();
 
+            let content_trace_ui = trace_ui.clone();
+
             let content_inventory_view = inventory_view_state.clone();
 
             let content_inventory_group_input = inventory_group_input.clone();
 
             let content_inventory_comment_input = inventory_comment_input.clone();
+
+            let content_trace_ui_key = content_trace_ui.clone();
+            let content_armed_key = content_armed.clone();
 
             // Keyboard shortcuts: Ctrl+1..Ctrl+9,Ctrl+0 switch modules in nav
             // order; F5 refreshes inventories through the exact same pipeline
@@ -2462,9 +3536,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
                                 inventory_view_for_key.get(),
                                 (theme_key.get(), system_dark_key.get()),
+                                (
+                                    content_trace_ui_key.detail_revision.get(),
+                                    content_trace_ui_key.monitor_revision.get(),
+                                    content_trace_ui_key.armed_delete.get(),
+                                    content_armed_key.get(),
+                                ),
                             )
                         },
-                        move |((selected, search, data, status, settings_status_text, _, help_shown, diag_state_text), _, (live_theme, live_system_dark)), _cx| {
+                        move |((selected, search, data, status, settings_status_text, _, help_shown, diag_state_text), _, (live_theme, live_system_dark), _), _cx| {
                             // Recomputed inside the reactive closure so a live
                             // theme change rethemes every content surface, not
                             // just the chrome.
@@ -2642,9 +3722,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     trace_logs_list(
                                         palette,
                                         data.trace_logs.clone(),
+                                        data.trace_logs_error.as_deref(),
                                         &search,
-                                        content_exec.clone(),
-                                        content_armed.clone(),
+                                        TraceListContext {
+                                            exec: content_exec.clone(),
+                                            trace_ui: Some(content_trace_ui.clone()),
+                                            armed_uninstall: content_armed.clone(),
+                                        },
                                         &language,
                                     ),
                                 &language
@@ -2925,19 +4009,30 @@ fn inventory_entries() -> (Vec<InstallEntry>, Option<String>) {
     }
 }
 
+struct TraceListContext {
+    exec: Option<Rc<DesktopExec>>,
+    trace_ui: Option<TraceUi>,
+    armed_uninstall: Signal<Option<String>>,
+}
+
 fn trace_logs_list(
     palette: ShellPalette,
 
     entries: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
 
+    load_error: Option<&str>,
+
     search: &str,
 
-    exec: Option<Rc<DesktopExec>>,
-
-    armed_uninstall: Signal<Option<String>>,
+    context: TraceListContext,
 
     language: &str,
 ) -> View {
+    let TraceListContext {
+        exec,
+        trace_ui,
+        armed_uninstall,
+    } = context;
     let filtered = entries
         .iter()
         .filter(|entry| {
@@ -2950,6 +4045,12 @@ fn trace_logs_list(
                     .unwrap_or_default()
                     .to_lowercase()
                     .contains(search)
+                || entry
+                    .version
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(search)
         })
         .take(200)
         .cloned()
@@ -2958,6 +4059,146 @@ fn trace_logs_list(
     let rows = filtered
         .into_iter()
         .map(|entry| {
+            let log_id = entry.log_id.clone();
+            let mut action_row = row().gap(6.).flex_wrap().items_center();
+            let mut export_row = row().gap(6.).flex_wrap().items_center();
+            if let Some((exec_action, trace_action)) = exec.clone().zip(trace_ui.clone()) {
+                let inspect_exec = exec_action.clone();
+                let inspect_trace = trace_action.clone();
+                let inspect_id = log_id.clone();
+                action_row = action_row.child(trace_action_button(
+                    tr(language, "trace.inspect"),
+                    false,
+                    move || {
+                        spawn_trace_detail_load(&inspect_exec, &inspect_trace, inspect_id.clone());
+                    },
+                ));
+                let rename_exec = exec_action.clone();
+                let rename_trace = trace_action.clone();
+                let rename_id = log_id.clone();
+                action_row = action_row.child(trace_action_button(
+                    tr(language, "trace.rename"),
+                    false,
+                    move || {
+                        let new_name = rename_trace
+                            .rename_input
+                            .with_untracked(|value| value.clone());
+                        let operation_id = rename_id.clone();
+                        let detail_trace = rename_trace.clone();
+                        let detail_id = rename_id.clone();
+                        spawn_desktop_operation(
+                            &rename_exec,
+                            format!("renaming trace log `{rename_id}`..."),
+                            move || execute_trace_rename(operation_id, new_name),
+                            move |exec| {
+                                let inspecting =
+                                    detail_trace.detail_state.lock().unwrap().log_id.as_deref()
+                                        == Some(detail_id.as_str());
+                                if inspecting {
+                                    spawn_trace_detail_load(exec, &detail_trace, detail_id.clone());
+                                }
+                            },
+                        );
+                    },
+                ));
+                let icon_exec = exec_action.clone();
+                let icon_trace = trace_action.clone();
+                let icon_id = log_id.clone();
+                action_row = action_row.child(trace_action_button(
+                    tr(language, "trace.change-icon"),
+                    false,
+                    move || {
+                        spawn_trace_icon_dialog(
+                            icon_exec.clone(),
+                            icon_trace.clone(),
+                            icon_id.clone(),
+                        );
+                    },
+                ));
+                let clear_exec = exec_action.clone();
+                let clear_id = log_id.clone();
+                action_row = action_row.child(trace_action_button(
+                    tr(language, "trace.clear-icon"),
+                    !entry.has_icon,
+                    move || {
+                        let operation_id = clear_id.clone();
+                        spawn_trace_library_operation(
+                            &clear_exec,
+                            format!("clearing icon for trace log `{clear_id}`..."),
+                            move || execute_trace_clear_icon(operation_id),
+                        );
+                    },
+                ));
+                let delete_exec = exec_action.clone();
+                let delete_trace = trace_action.clone();
+                let delete_id = log_id.clone();
+                let delete_armed = delete_trace
+                    .armed_delete
+                    .with_untracked(|armed| armed.as_deref() == Some(delete_id.as_str()));
+                action_row = action_row.child(trace_action_button(
+                    if delete_armed {
+                        tr(language, "trace.confirm-delete")
+                    } else {
+                        tr(language, "trace.delete")
+                    },
+                    false,
+                    move || {
+                        let id = delete_id.clone();
+                        let is_armed = delete_trace
+                            .armed_delete
+                            .with_untracked(|armed| armed.as_deref() == Some(id.as_str()));
+                        if !is_armed {
+                            delete_trace.armed_delete.set(Some(id));
+                            return;
+                        }
+                        delete_trace.armed_delete.set(None);
+                        let operation_id = delete_id.clone();
+                        let detail_trace = delete_trace.clone();
+                        let detail_id = delete_id.clone();
+                        spawn_desktop_operation(
+                            &delete_exec,
+                            format!("deleting trace log `{delete_id}` permanently..."),
+                            move || execute_trace_delete(operation_id),
+                            move |_| {
+                                clear_trace_detail_if(&detail_trace, &detail_id);
+                            },
+                        );
+                    },
+                ));
+                for kind in [
+                    TraceExportKind::Json,
+                    TraceExportKind::Zip,
+                    TraceExportKind::Text,
+                    TraceExportKind::Html,
+                ] {
+                    let export_exec = exec_action.clone();
+                    let export_trace = trace_action.clone();
+                    let export_id = log_id.clone();
+                    export_row = export_row.child(trace_action_button(
+                        tr(language, kind.label_key()),
+                        false,
+                        move || {
+                            spawn_trace_export_dialog(
+                                export_exec.clone(),
+                                export_trace.clone(),
+                                export_id.clone(),
+                                kind,
+                            );
+                        },
+                    ));
+                }
+            } else {
+                action_row = action_row.child(trace_action_button(
+                    tr(language, "trace.inspect"),
+                    true,
+                    || {},
+                ));
+                export_row = export_row.child(trace_action_button(
+                    tr(language, TraceExportKind::Json.label_key()),
+                    true,
+                    || {},
+                ));
+            }
             column()
                 .w_full()
                 .p(8.)
@@ -2978,6 +4219,8 @@ fn trace_logs_list(
                     ))
                     .text_size(scaled_font(13.)),
                 )
+                .child(action_row)
+                .child(export_row)
                 .child(row().gap(10.).items_center().child({
                     // Two-click destructive consent armed on the exact log
                     // id; execution decodes, plans, reconciles, and runs
@@ -3029,16 +4272,49 @@ fn trace_logs_list(
         })
         .collect::<Vec<_>>();
 
+    let row_count = rows.len();
+    let rows_view = match trace_ui.as_ref() {
+        Some(trace) => scroll(trace.list_scroll.clone())
+            .w_full()
+            .grow()
+            .min_h(0.)
+            .scrollbar(true)
+            .children_vec(rows),
+        None => column().w_full().children_vec(rows),
+    };
+
     column()
         .w_full()
         .h_full()
         .gap(6.)
+        .child(trace_management_panel(
+            palette,
+            exec.clone(),
+            trace_ui.clone(),
+            language,
+        ))
+        .child(trace_ui.as_ref().map_or_else(
+            || column().w_full(),
+            |trace| trace_detail_panel(palette, trace),
+        ))
+        .child(load_error.map_or_else(
+            || column().w_full(),
+            |error| {
+                text(wcleaner_core::resources::trf(
+                    language,
+                    "traces.load-error",
+                    &[error],
+                ))
+                .text_size(scaled_font(12.))
+                .text_color(rgb(0xf4b8b8))
+            },
+        ))
         .child(text(wcleaner_core::resources::trf(
             language,
             "traces.counts-note",
-            &[&rows.len().to_string()],
+            &[&row_count.to_string()],
         )))
-        .children_vec(rows)
+        .child(rows_view)
 }
 
 fn browser_privacy_list(

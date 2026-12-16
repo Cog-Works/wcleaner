@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -93,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("exported {log_id} to {}", output.display());
         }
         Command::Import { library, archive } => {
-            let bytes = std::fs::read(archive)?;
+            let bytes = read_archive_bounded(&archive)?;
             let summary = TraceLibrary::new(library).import_archive(&bytes)?;
             println!(
                 "imported {} with {} records",
@@ -110,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("exported zip archive {log_id} to {}", output.display());
         }
         Command::ImportZip { library, archive } => {
-            let bytes = std::fs::read(archive)?;
+            let bytes = read_archive_bounded(&archive)?;
             let summary = TraceLibrary::new(library).import_zip_archive(&bytes)?;
             println!(
                 "imported zip archive {} with {} records",
@@ -118,7 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::InspectZip { archive } => {
-            let bytes = std::fs::read(archive)?;
+            let bytes = read_archive_bounded(&archive)?;
             let log = decode_zip_trace_log(&bytes)?;
             println!(
                 "log={} records={} icon={} sha256={}",
@@ -129,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Inspect { archive } => {
-            let bytes = std::fs::read(archive)?;
+            let bytes = read_archive_bounded(&archive)?;
             let log = decode_trace_log(&bytes)?;
             println!(
                 "log={} records={} sha256={}",
@@ -140,6 +141,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn read_archive_bounded(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn fixture_log(log_id: &str, display_name: &str) -> TraceLog {

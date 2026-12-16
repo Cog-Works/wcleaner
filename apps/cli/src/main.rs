@@ -2409,12 +2409,18 @@ enum TraceCommand {
         /// Export a human-readable HTML report instead of the portable archive.
         #[arg(long)]
         html: bool,
+        /// Export a human-readable plain-text report instead of the portable archive.
+        #[arg(long)]
+        text: bool,
     },
     Import {
         #[arg(long)]
         archive: PathBuf,
     },
     Logs {
+        /// Case-insensitive substring search over log id, display name, product id, and version.
+        #[arg(long)]
+        query: Option<String>,
         #[arg(long, value_parser = ["txt", "html", "xls"])]
         export: Option<String>,
         #[arg(long)]
@@ -15206,7 +15212,13 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
         Command::Trace {
             command: TraceCommand::SetIcon { log_id, path },
         } => {
-            let bytes = std::fs::read(&path)
+            use std::io::Read as _;
+
+            let file = std::fs::File::open(&path)
+                .map_err(|error| target_invalid(format!("icon file unreadable: {error}")))?;
+            let mut bytes = Vec::new();
+            file.take(wcleaner_trace_library::MAX_TRACE_ICON_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
                 .map_err(|error| target_invalid(format!("icon file unreadable: {error}")))?;
             let format = match std::path::Path::new(&path)
                 .extension()
@@ -15264,25 +15276,49 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     output,
                     zip,
                     html,
+                    text,
                 },
         } => {
             let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
-            if zip && html {
-                return Err(target_invalid("--zip and --html are mutually exclusive"));
+            let report_formats = [zip, html, text]
+                .into_iter()
+                .filter(|selected| *selected)
+                .count();
+            if report_formats > 1 {
+                return Err(target_invalid(
+                    "--zip, --html, and --text are mutually exclusive",
+                ));
             }
-            let bytes = if zip {
-                library
-                    .export_zip_archive(&log_id)
-                    .map_err(|error| target_invalid(format!("export failed: {error}")))?
+            let (bytes, format) = if zip {
+                (
+                    library
+                        .export_zip_archive(&log_id)
+                        .map_err(|error| target_invalid(format!("export failed: {error}")))?,
+                    "zip",
+                )
             } else if html {
-                library
-                    .export_html(&log_id)
-                    .map_err(|error| target_invalid(format!("export failed: {error}")))?
-                    .into_bytes()
+                (
+                    library
+                        .export_html(&log_id)
+                        .map_err(|error| target_invalid(format!("export failed: {error}")))?
+                        .into_bytes(),
+                    "html",
+                )
+            } else if text {
+                (
+                    library
+                        .export_text(&log_id)
+                        .map_err(|error| target_invalid(format!("export failed: {error}")))?
+                        .into_bytes(),
+                    "text",
+                )
             } else {
-                library
-                    .export_archive(&log_id)
-                    .map_err(|error| target_invalid(format!("export failed: {error}")))?
+                (
+                    library
+                        .export_archive(&log_id)
+                        .map_err(|error| target_invalid(format!("export failed: {error}")))?,
+                    "json",
+                )
             };
             std::fs::write(&output, &bytes)?;
             println!(
@@ -15291,6 +15327,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "log_id": log_id,
                     "exported": output.display().to_string(),
                     "bytes": bytes.len(),
+                    "format": format,
                     "zip": zip,
                 }))?
             );
@@ -15299,11 +15336,47 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command: TraceCommand::Import { archive },
         } => {
             let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
-            let bytes = std::fs::read(&archive)?;
-            let summary = if archive
+            let metadata = std::fs::metadata(&archive).map_err(|error| {
+                target_invalid(format!(
+                    "failed to inspect trace archive {}: {error}",
+                    archive.display()
+                ))
+            })?;
+            if metadata.len() > wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES {
+                return Err(target_invalid(format!(
+                    "trace archive {} exceeds the {} byte archive size limit",
+                    archive.display(),
+                    wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES
+                )));
+            }
+            use std::io::Read as _;
+
+            let file = std::fs::File::open(&archive).map_err(|error| {
+                target_invalid(format!(
+                    "failed to read trace archive {}: {error}",
+                    archive.display()
+                ))
+            })?;
+            let mut bytes = Vec::new();
+            file.take(wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| {
+                    target_invalid(format!(
+                        "failed to read trace archive {}: {error}",
+                        archive.display()
+                    ))
+                })?;
+            if bytes.len() as u64 > wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES {
+                return Err(target_invalid(format!(
+                    "trace archive {} exceeds the {} byte archive size limit",
+                    archive.display(),
+                    wcleaner_trace_library::MAX_TRACE_ARCHIVE_BYTES
+                )));
+            }
+            let is_zip = archive
                 .extension()
-                .is_some_and(|extension| extension == "zip")
-            {
+                .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("zip"));
+            let summary = if is_zip {
                 library
                     .import_zip_archive(&bytes)
                     .map_err(|error| target_invalid(format!("import failed: {error}")))?
@@ -15315,12 +15388,23 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Command::Trace {
-            command: TraceCommand::Logs { export, output },
+            command:
+                TraceCommand::Logs {
+                    query,
+                    export,
+                    output,
+                },
         } => {
             let library = wcleaner_trace_library::TraceLibrary::new(default_trace_library_root());
-            let logs = library
-                .list()
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let logs = if let Some(query) = query.as_deref() {
+                library
+                    .search(query)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            } else {
+                library
+                    .list()
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            };
             match (export.as_deref(), output) {
                 (Some(format), Some(output)) => {
                     let headers = [

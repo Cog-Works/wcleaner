@@ -226,9 +226,9 @@
         "export",
         "archive exchange"
       ],
-      "destructive": false,
+      "destructive": true,
       "requires_elevation": false,
-      "cli_command": "wcleaner-trace-archive inspect --archive <ARCHIVE>"
+      "cli_command": "wcleaner-cli trace logs"
     },
     {
       "topic_id": "install-tracing",
@@ -240,11 +240,11 @@
         "install tracing",
         "monitor setup",
         "trace",
-        "snapshot diff"
+        "monitored installer"
       ],
-      "destructive": false,
-      "requires_elevation": false,
-      "cli_command": "wcleaner-cli trace snapshot --root <PATH> --output <OUTPUT>"
+      "destructive": true,
+      "requires_elevation": true,
+      "cli_command": "wcleaner-cli trace monitor-installer --installer <EXE>"
     },
     {
       "topic_id": "hunter-mode",

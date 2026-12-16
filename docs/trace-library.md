@@ -24,6 +24,8 @@
 - Pre-release compatibility: archives written when capture-level incompleteness was incorrectly normalized as `Blocked` are migrated in memory at decode time to `RequiresReview` when `CaptureIncomplete` is the only blocking evidence. `RecordIncomplete` remains blocked. The archive bytes are not rewritten by decode; new writes use the current contract.
 - Text export and escaped HTML export.
 - Portable round-trip between separate library roots using scoped placeholders rather than machine-specific profile roots.
+- Product CLI management for listing/searching, importing JSON or zip archives, renaming, setting/clearing icons, deleting behind explicit confirmation, and exporting JSON, zip, text, or HTML.
+- A desktop Tracing logs module wired to the same validated library and product-CLI capture boundary: monitored-installer launch with cancellation request, archive import, detail inspection, rename, icon set/clear, JSON/zip/text/HTML export, permanent-delete confirmation, and the existing traced-uninstall entry point. Native dialogs select paths only; archive/icon bytes are read and validated in library operations on background workers, and imported records remain data only.
 
 ## Safety boundary
 
@@ -59,8 +61,8 @@ Product-CLI cross-VM evidence on 2026-12-15 used a live `trace capture-run` arch
 
 ## Remaining WC-52 gaps
 
-- Product CLI integration now exists: `trace capture-run` creates library logs from real captures, trace-library management commands import/export/rename/delete logs, and complete/advanced/custom traced-uninstall workflows consume imported or captured logs. The desktop has a read-only Tracing logs module.
-- No monitored-setup zgx UI or Explorer context-menu launch workflow exists yet.
-- Icon selection/change UI is not implemented; the archive/library metadata primitive is implemented.
-- Cross-VM byte-identical zip exchange, product-CLI JSON+zip exchange across two real VMs/distinct isolated profile roots, and same-machine distinct-local-user byte-identical round-trip evidence now exist. Cross-Windows-version and interactive signed-in-user exchange evidence remain unproven even though the archive format stores scoped placeholders rather than profile-specific roots.
-- Zip-compatible multi-file archive primitives and product CLI export/import commands exist, but desktop import/export and icon workflows are absent.
+- The desktop implementation is compile-checked, but it has not been exercised in an interactive Windows desktop session. Native file dialogs, zgx rendering, monitored-installer launch through the real UAC/worker path, cancellation timing, error presentation, and inventory refresh behavior remain unvalidated.
+- The desktop monitor surface is start/cancel/status only; it does not yet show real-time capture progress, event counts, or pause/resume controls.
+- The per-user Explorer `exefile` verb exists and invokes the product monitored-installer command, but actual Explorer rendering/launch behavior, interactive UAC consent, resettable-VM register/unregister evidence, `.lnk`/MSI-advertised shortcut behavior, and MSI/package monitoring remain unproven.
+- Icon metadata and set/clear workflows exist, but icons are not decoded or rendered by the zgx module. Future display must treat them as untrusted image input with a hardened decoder and dimension/resource limits.
+- Cross-VM byte-identical zip exchange, product-CLI JSON+zip exchange across two real VMs/distinct isolated profile roots, and same-machine distinct-local-user byte-identical round-trip evidence exist. Cross-Windows-version and interactive signed-in-user exchange evidence remain unproven even though the archive format stores scoped placeholders rather than profile-specific roots.
