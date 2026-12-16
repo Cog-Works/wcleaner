@@ -350,14 +350,16 @@ was not changed.
   `docs/zgx-legacy-dxgi-chain1-fallback.patch` (174 lines including
   context), applies after the interface patch and prototypes the Windows 8
   presentation fallback. The chain is stored as base `IDXGISwapChain1`;
-  `IDXGISwapChain2` is optional. When it exists, presentation keeps the
-  Windows-8.1 `Present1` dirty-rectangle path and frame-latency waitable
-  object. When it does not, the chain is recreated without the waitable
-  object flag and presents through plain `Present`; frame-start throttling
-  then relies on the swap chain's default queueing behavior rather than the
-  waitable. The D3D12 owner still requires `IDXGISwapChain2` and
-  `IDXGISwapChain3`. `ZGX_DXGI_CHAIN1=1` is an explicit test hook that hides
-  the chain-2 interface so current hosts can exercise the fallback branch.
+  `IDXGISwapChain2` is optional. When it exists and the chain was created
+  with the waitable-object flag, presentation keeps the Windows-8.1
+  `Present1` dirty-rectangle path and frame-latency waitable object; resize
+  preserves that flag only when the waitable actually exists. When chain 2
+  does not exist, the chain is recreated without the waitable object flag
+  and presents through plain `Present`; frame-start throttling then relies
+  on the swap chain's default queueing behavior rather than the waitable.
+  The D3D12 owner still requires `IDXGISwapChain2` and `IDXGISwapChain3`.
+  `ZGX_DXGI_CHAIN1=1` is an explicit test hook that hides the chain-2
+  interface so current hosts can exercise the fallback branch.
   The ordered DXGI-factory/interface/chain-1 patch series applies cleanly to
   the pinned checkout, and the resulting `dxgi_present.rs` matched the
   experiment exactly after ignoring line-ending differences.

@@ -109,7 +109,7 @@
                  height,
                  DXGI_FORMAT_B8G8R8A8_UNORM,
 -                DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0),
-+                DXGI_SWAP_CHAIN_FLAG(if self.chain2.is_some() {
++                DXGI_SWAP_CHAIN_FLAG(if self.waitable.is_some() {
 +                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0
 +                } else {
 +                    0
