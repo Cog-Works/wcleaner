@@ -29,6 +29,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+      - name: Validate experimental zgx legacy patch series
+        run: python scripts/check_zgx_legacy_patches.py
       - name: Catalog benchmark regression gate
         run: python scripts/check_catalog_benchmark_ci.py
       - name: Build x64 artifacts

@@ -1,6 +1,6 @@
 # M0 feasibility notes
 
-Evidence version: `2026-12-16.8`
+Evidence version: `2026-12-16.9`
 Host: Windows Server 2022 x64 Devin VM, no attached GPU, Microsoft remote/display-driver environment  
 Rust: 1.100.1 (`x86_64-pc-windows-msvc`)  
 zgx: `a8acdd717cf6ab8dbc9510875bda1fe337113c69` (0.3.0)
@@ -363,6 +363,14 @@ was not changed.
   The ordered DXGI-factory/interface/chain-1 patch series applies cleanly to
   the pinned checkout, and the resulting `dxgi_present.rs` matched the
   experiment exactly after ignoring line-ending differences.
+- `scripts/check_zgx_legacy_patches.py` now makes the ordered artifact
+  validation repeatable: it locates the exact pinned zgx checkout, verifies
+  `rev-parse HEAD` matches `a8acdd717cf6ab8dbc9510875bda1fe337113c69`,
+  copies only files touched by the patches into a temporary directory, and
+  applies all six patches in order. It passed locally (6 patches, 11 files)
+  and is wired into CI after Cargo has fetched the dependency. This is an
+  applicability gate only; compile and runtime evidence remain the separate
+  measurements above.
 - Applying the four startup-import patches and rebuilding the Win7-target
   desktop with the same linker flags passed in 1m40s, plus a 10.03-second
   incremental rebuild after the final pointer patch. The 79,563,264-byte
