@@ -85,7 +85,23 @@ fn same_or_child(path: &str, root: &str) -> bool {
         && path.as_bytes().get(root.len()) == Some(&b'\\')
 }
 
-fn msi_icon(entry: &InstallEntry, user: bool) -> Option<Vec<u8>> {
+fn corroborated_product_code(entry: &InstallEntry, user: bool) -> Option<String> {
+    let code = entry.product_id.as_deref().filter(|id| id.len() == 38)?;
+    let code = canonical_msi_product_code(code)?;
+    if let Some(key) = entry.registry_key.as_deref() {
+        let (parent, terminal) = key.rsplit_once('\\')?;
+        let hive = if user { "HKCU" } else { "HKLM" };
+        let expected = format!(r"{hive}\{}", crate::UNINSTALL_KEY);
+        if !parent.eq_ignore_ascii_case(&expected)
+            || canonical_msi_product_code(terminal).as_deref() != Some(code.as_str())
+        {
+            return None;
+        }
+    }
+    Some(code)
+}
+
+fn msi_icon(code: &str, user: bool) -> Option<Vec<u8>> {
     use windows::{
         Win32::System::ApplicationInstallationAndServicing::{
             MSIINSTALLCONTEXT_MACHINE, MSIINSTALLCONTEXT_USERMANAGED,
@@ -93,11 +109,7 @@ fn msi_icon(entry: &InstallEntry, user: bool) -> Option<Vec<u8>> {
         },
         core::{PCWSTR, PWSTR, w},
     };
-    if entry.kind != InstallKind::Msi {
-        return None;
-    }
-    let code = entry.product_id.as_deref().filter(|id| id.len() == 38)?;
-    let code = wide_null(&canonical_msi_product_code(code)?);
+    let code = wide_null(code);
     let contexts = if user {
         &[
             MSIINSTALLCONTEXT_USERMANAGED,
@@ -233,42 +245,150 @@ pub fn program_icon_for_entry(entry: &InstallEntry, display_icon: Option<&str>) 
     if !(user || machine) {
         return None;
     }
-    if let Some(icon) = msi_icon(entry, user) {
-        return Some(icon);
+    if entry.kind == InstallKind::Msi {
+        let code = corroborated_product_code(entry, user)?;
+        if let Some(icon) = msi_icon(&code, user) {
+            return Some(icon);
+        }
     }
-    let (dir, name) = match family(entry)? {
-        Family::Python { version, tag, x64 } => return python_icon(entry, version, tag, x64, user),
-        Family::Launcher => ("Launcher", "py.exe"),
-        Family::Red => ("REDlauncher", "REDlauncher.exe"),
-        Family::Riot => ("Riot Client", "RiotClientServices.exe"),
-    };
-    let path = if let Some(root) = entry.install_location.as_deref() {
-        let leaf = root.trim_end_matches('\\').rsplit('\\').next()?;
-        // The system-wide CPython launcher can register the Windows directory.
-        let windows_launcher = dir == "Launcher"
-            && !user
-            && std::env::var("SystemRoot").is_ok_and(|windows| {
-                windows
-                    .trim_end_matches('\\')
-                    .eq_ignore_ascii_case(root.trim_end_matches('\\'))
-            });
-        if !leaf.eq_ignore_ascii_case(dir) && !windows_launcher {
-            return None;
-        }
-        child(root, name)?
-    } else {
-        match (dir, user) {
-            ("Launcher", true) => child(
-                &std::env::var("LOCALAPPDATA").ok()?,
-                r"Programs\Python\Launcher\py.exe",
-            )?,
-            ("Launcher", false) => child(&std::env::var("SystemRoot").ok()?, "py.exe")?,
-            ("REDlauncher", true) => child(
-                &std::env::var("LOCALAPPDATA").ok()?,
-                r"Programs\CD Projekt Red\REDlauncher\REDlauncher.exe",
-            )?,
-            _ => return None,
-        }
-    };
+    let app = family(entry)?;
+    if let Family::Python { version, tag, x64 } = app {
+        return python_icon(entry, version, tag, x64, user);
+    }
+    let local = user.then(|| std::env::var("LOCALAPPDATA").ok()).flatten();
+    let windows = (!user).then(|| std::env::var("SystemRoot").ok()).flatten();
+    let path = vendor_icon_path(
+        app,
+        user,
+        entry.install_location.as_deref(),
+        local.as_deref(),
+        windows.as_deref(),
+    )?;
     program_icon(&path)
+}
+
+fn vendor_icon_path(
+    app: Family<'_>,
+    user: bool,
+    registered: Option<&str>,
+    local: Option<&str>,
+    windows: Option<&str>,
+) -> Option<String> {
+    // Only same-scope established roots. A plausible directory leaf in ARP
+    // is not enough evidence, and a custom Riot install remains a miss.
+    let (root, exe) = match (app, user) {
+        (Family::Red, true) => (
+            format!(
+                r"{}\Programs\CD Projekt Red\REDlauncher",
+                local?.trim_end_matches('\\')
+            ),
+            "REDlauncher.exe",
+        ),
+        (Family::Launcher, true) => (
+            format!(
+                r"{}\Programs\Python\Launcher",
+                local?.trim_end_matches('\\')
+            ),
+            "py.exe",
+        ),
+        (Family::Launcher, false) => (windows?.to_owned(), "py.exe"),
+        (Family::Riot, false) if registered.is_some() => (
+            r"C:\Riot Games\Riot Client".into(),
+            "RiotClientServices.exe",
+        ),
+        _ => return None,
+    };
+    if registered.is_some_and(|r| {
+        !r.trim_end_matches('\\')
+            .eq_ignore_ascii_case(root.trim_end_matches('\\'))
+    }) {
+        return None;
+    }
+    child(&root, exe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msi_entry(key: Option<&str>, product: &str) -> InstallEntry {
+        InstallEntry {
+            stable_id: "msi-icon-fixture".into(),
+            display_name: "Fixture".into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: key.map(str::to_owned),
+            product_id: Some(product.into()),
+            owner_sid: None,
+            registry_view: None,
+            account_scope: AccountScope::Machine,
+            kind: InstallKind::Msi,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn msi_cache_requires_exact_registered_product_identity() {
+        let a = "{966AC2F7-AB81-4F31-A75D-692B193E5F89}";
+        let b = "{966AC2F7-AB81-4F31-A75D-692B193E5F88}";
+        let key = format!(r"HKLM\{}\{a}", crate::UNINSTALL_KEY);
+        assert_eq!(
+            corroborated_product_code(&msi_entry(Some(&key), a), false).as_deref(),
+            Some(a)
+        );
+        assert!(corroborated_product_code(&msi_entry(Some(&key), b), false).is_none());
+        assert!(corroborated_product_code(&msi_entry(Some(&key), a), true).is_none());
+        assert_eq!(
+            corroborated_product_code(&msi_entry(None, a), false).as_deref(),
+            Some(a)
+        );
+    }
+
+    #[test]
+    fn launcher_fallbacks_use_only_approved_same_scope_roots() {
+        let local = Some(r"C:\Users\Test\AppData\Local");
+        let system = Some(r"C:\Windows");
+        let red = r"C:\Users\Test\AppData\Local\Programs\CD Projekt Red\REDlauncher";
+        let riot = r"C:\Riot Games\Riot Client";
+        assert_eq!(
+            vendor_icon_path(Family::Red, true, Some(red), local, system),
+            Some(format!(r"{red}\REDlauncher.exe"))
+        );
+        assert!(
+            vendor_icon_path(
+                Family::Red,
+                true,
+                Some(r"C:\Temp\REDlauncher"),
+                local,
+                system
+            )
+            .is_none()
+        );
+        assert!(vendor_icon_path(Family::Red, false, Some(red), local, system).is_none());
+        assert_eq!(
+            vendor_icon_path(Family::Launcher, false, Some(r"c:\windows\"), local, system),
+            Some(r"C:\Windows\py.exe".into())
+        );
+        assert!(
+            vendor_icon_path(
+                Family::Launcher,
+                false,
+                Some(r"C:\Temp\Launcher"),
+                local,
+                system
+            )
+            .is_none()
+        );
+        assert_eq!(
+            vendor_icon_path(Family::Riot, false, Some(riot), local, system),
+            Some(format!(r"{riot}\RiotClientServices.exe"))
+        );
+        assert!(vendor_icon_path(Family::Riot, false, None, local, system).is_none());
+        assert!(vendor_icon_path(Family::Riot, true, Some(riot), local, system).is_none());
+    }
 }

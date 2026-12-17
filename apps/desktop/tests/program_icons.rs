@@ -76,7 +76,7 @@ fn assert_image(pixels: &[u8]) {
         pixels.len(),
         (PROGRAM_ICON_SIZE * PROGRAM_ICON_SIZE * 4) as usize
     );
-    assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+    assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
 }
 
 // Single 16×16 32-bit ICO plus AND mask. The solid blue fixture must differ
@@ -128,7 +128,7 @@ fn entry(name: &str, publisher: &str, folder: &Path, kind: InstallKind) -> Insta
 }
 
 #[test]
-fn registered_display_icon_precedes_a_known_redlauncher_fallback() {
+fn registered_display_icon_wins_and_arbitrary_redlauncher_root_is_refused() {
     let fixture = FixtureDir::new();
     let folder = fixture.folder("REDlauncher");
     executable_fixture(&folder, "REDlauncher.exe");
@@ -145,20 +145,16 @@ fn registered_display_icon_precedes_a_known_redlauncher_fallback() {
         Some(expected),
         "an explicit valid registration wins"
     );
-    assert_eq!(
-        program_icon_for_entry(&entry, None),
-        Some(fallback.clone()),
-        "known launcher lookup reads the exact local executable resource"
-    );
-    assert_eq!(
-        program_icon_for_entry(&entry, Some(&display_icon(&folder.join("missing.ico"), 0))),
-        Some(fallback),
-        "a stale explicit resource does not suppress a verified fallback"
+    assert!(program_icon_for_entry(&entry, None).is_none());
+    assert!(
+        program_icon_for_entry(&entry, Some(&display_icon(&folder.join("missing.ico"), 0)))
+            .is_none(),
+        "matching the registered name and filename under TEMP is not sufficient evidence"
     );
 }
 
 #[test]
-fn riot_client_and_python_launcher_use_only_their_known_executable_resource() {
+fn matching_riot_and_python_launcher_filenames_in_temp_do_not_count_as_install_evidence() {
     for (name, publisher, folder_name, filename, kind) in [
         (
             "Riot Client",
@@ -182,10 +178,9 @@ fn riot_client_and_python_launcher_use_only_their_known_executable_resource() {
         let miss = program_icon_for_entry(&entry, None);
         assert!(miss.is_none(), "do not guess another executable for {name}");
         executable_fixture(&folder, filename);
-        assert_eq!(
-            program_icon_for_entry(&entry, None),
-            Some(registered_exe_pixels()),
-            "valid known resource for {name}"
+        assert!(
+            program_icon_for_entry(&entry, None).is_none(),
+            "unverified install directory for {name}"
         );
     }
 }
