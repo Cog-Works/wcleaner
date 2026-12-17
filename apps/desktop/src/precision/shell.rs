@@ -40,10 +40,21 @@ impl Shell {
 }
 
 fn compact() -> Query {
-    Query::new().max_w(980_f32.max(scaled_font(820.)))
+    Query::new().max_w(compact_limit())
 }
-fn medium() -> Query {
-    Query::new().max_w(1152.)
+fn compact_limit() -> f32 {
+    980_f32.max(scaled_font(820.))
+}
+fn rail_width(viewport_width: f32) -> f32 {
+    if viewport_width <= 0. {
+        236. // Before the root reports its first layout.
+    } else if viewport_width <= compact_limit() {
+        64.
+    } else if viewport_width <= 1152. {
+        208.
+    } else {
+        236.
+    }
 }
 fn tight() -> Query {
     Query::new().max_w(760_f32.max(scaled_font(640.)))
@@ -165,11 +176,11 @@ fn toolbar_action(label: &str) -> View {
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
 }
 
-fn breadcrumb(shell: &Shell, active: &DesktopModule, collapsed: Signal<bool>) -> View {
+fn breadcrumb(shell: &Shell, active: &DesktopModule, navigation_open: Signal<bool>) -> View {
     let c = colors();
     let lang = &shell.language;
     let name = phrase(lang, "Toggle navigation", "Navigation umschalten");
-    let show_nav = collapsed.clone();
+    let show_nav = navigation_open.clone();
     let mut crumbs = row()
         .items_center()
         .gap(space::PANEL)
@@ -178,10 +189,10 @@ fn breadcrumb(shell: &Shell, active: &DesktopModule, collapsed: Signal<bool>) ->
         .child(
             toolbar_action(name)
                 .id("toggle-rail")
-                .pressed_when(move || !show_nav.get())
+                .pressed_when(move || show_nav.get())
                 .child(icon("panel-left", c.secondary, 18.))
                 .on_click(move || {
-                    collapsed.update(|hidden| *hidden = !*hidden);
+                    navigation_open.update(|open| *open = !*open);
                 }),
         )
         .child(separator().when_container(compact(), |s| s.hidden()));
@@ -224,7 +235,7 @@ pub(crate) fn active_label(language: &str, module: &DesktopModule) -> String {
     module_label(language, id)
 }
 
-fn header(shell: &Shell, cancel: View, collapsed: Signal<bool>) -> View {
+fn header(shell: &Shell, cancel: View, navigation_open: Signal<bool>) -> View {
     let paint = shell.clone();
     let active = shell.clone();
     let crumbs = shell.clone();
@@ -254,7 +265,7 @@ fn header(shell: &Shell, cancel: View, collapsed: Signal<bool>) -> View {
             move || (active.appearance(), active.module.get()),
             move |((theme, pattern, accent), route), _| {
                 configure(theme, pattern, accent);
-                breadcrumb(&crumbs, &route, collapsed.clone())
+                breadcrumb(&crumbs, &route, navigation_open.clone())
             },
         ))
         .child(div().grow().flex_basis(0.).min_w(0.))
@@ -278,6 +289,7 @@ fn header(shell: &Shell, cancel: View, collapsed: Signal<bool>) -> View {
                     .gap(space::PANEL)
                     .child(
                         toolbar_action(phrase(&lang, "Help & shortcuts", "Hilfe & Tastenkürzel"))
+                            .id("toggle-help")
                             .shortcut("F1")
                             .child(icon("circle-question-mark", c.primary, 18.))
                             .child(
@@ -625,12 +637,10 @@ fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Sign
         );
     column()
         .id("precision-rail")
-        .w(236.)
+        .w_full()
         .h_full()
         .shrink_0()
         .bg(rgb(c.sidebar))
-        .when_container(medium(), |s| s.w(208.))
-        .when_container(compact(), |s| s.w(64.))
         .border_edges(Insets {
             right: 1.,
             ..Default::default()
@@ -721,32 +731,48 @@ pub(crate) fn work_area(
     )
 }
 
-pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View) -> View {
+pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View, help: View) -> View {
     component(move |cx| {
         let offset = cx.state(0.);
-        let collapsed = cx.state(false);
+        let navigation_open = cx.state(true);
+        let reveal = crate::motion::Reveal::new(cx, navigation_open.clone());
+        let viewport = cx.state((0_f32, 0_f32));
+        let full = viewport.clone();
+        let clipped = viewport.clone();
         let paint = shell.clone();
         let rail = shell.clone();
-        let hidden = collapsed.clone();
         let rail_shell = shell.clone();
         let nav = switch_keeping_focus(
-            move || {
-                (
-                    rail.appearance(),
-                    rail.module.get(),
-                    rail.data.get(),
-                    hidden.get(),
-                )
-            },
-            move |((theme, pattern, accent), active, data, hidden), _| {
-                if hidden {
-                    return div().hidden();
-                }
+            move || (rail.appearance(), rail.module.get(), rail.data.get()),
+            move |((theme, pattern, accent), active, data), _| {
                 configure(theme, pattern, accent);
                 sidebar(&rail_shell, active, data, offset.clone())
             },
         );
-        let viewport = cx.state((0_f32, 0_f32));
+        let phase = reveal.fraction.clone();
+        let slide = reveal.fraction.clone();
+        let ready = navigation_open.clone();
+        let nav = row()
+            .id("precision-rail-slot")
+            .h_full()
+            .min_w(0.)
+            .shrink_0()
+            .overflow_hidden()
+            .reactive_style(move || Styles::new().w(rail_width(clipped.get().0) * phase.get()))
+            .child(crate::motion::gated_input(
+                column()
+                    .h_full()
+                    .shrink_0()
+                    .reactive_style(move || {
+                        let width = rail_width(full.get().0);
+                        Styles::new()
+                            .w(width)
+                            .translate(width * (slide.get() - 1.), 0.)
+                    })
+                    .child(nav),
+                move || ready.get() && reveal.fraction.get() == 1.,
+                false,
+            ));
         let measured = viewport.clone();
         let runtime = cx.runtime();
         let window = row()
@@ -777,8 +803,9 @@ pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View) -> Vie
                     .min_w(0.)
                     .h_full()
                     .overflow_hidden()
-                    .child(header(&shell, refresh, collapsed))
-                    .child(content.w_full()),
+                    .child(header(&shell, refresh, navigation_open))
+                    .child(content.w_full())
+                    .child(help.absolute()),
             );
         provide(super::Viewport(viewport), window)
     })
@@ -832,7 +859,7 @@ mod tests {
             .flex_basis(0.)
             .min_h(0.)
             .min_w(0.);
-            let tree = ui.mount(precision_shell(shell, div(), route));
+            let tree = ui.mount(precision_shell(shell, div(), route, div().hidden()));
             let settle = || {
                 for _ in 0..4 {
                     ui.prepare_frame();

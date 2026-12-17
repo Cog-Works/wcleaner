@@ -577,11 +577,18 @@ pub fn help_panel(
         let t = |en: &'static str, de: &'static str| phrase(&lang, en, de);
         let label = t("Help", "Hilfe");
         let hint = t("Search help topics", "Hilfethemen durchsuchen");
+        const MAX_WIDTH: f32 = 548.;
         let query = cx.state(String::new());
         let expanded = cx.state(None);
         let search = query.clone();
+        let reveal = crate::motion::Reveal::new(cx, open.clone());
+        let phase = reveal.fraction.clone();
+        let interactive = reveal.fraction.clone();
+        let usable = open.clone();
         let dismiss = open.clone();
         let close = open.clone();
+        let backdrop = open.clone();
+        let presented = reveal.present.clone();
         let reset = scroll_offset.clone();
         let contents = Contents {
             module,
@@ -678,6 +685,7 @@ pub fn help_panel(
                 .min_w(0.),
             );
         let panel = column()
+            .id("help-panel-content")
             .w_full()
             .h_full()
             .p(space::LARGE)
@@ -687,24 +695,28 @@ pub fn help_panel(
             .child(body)
             .child(footer);
         let viewport = cx.try_service::<crate::precision::Viewport>();
-        modal(label, open)
+        modal(label, reveal.present)
             .id("help-drawer")
+            .lazy()
+            // The dialog itself takes focus until its controls have fully arrived.
+            .autofocus(false)
             .modal_placement(ModalPlacement {
                 x: PlacementEdge::End,
                 y: PlacementEdge::Start,
                 insets: [0.; 4],
             })
-            .w(548.)
+            .w(MAX_WIDTH)
             .max_w_percent(100.)
             .reactive_style(move || {
-                let Some((_, h)) = viewport
+                let (w, h) = viewport
                     .as_ref()
                     .map(|v| v.0.get())
-                    .filter(|(_, h)| *h > 0.)
-                else {
-                    return Styles::new().h(900.);
-                };
-                Styles::new().h(h).max_h(h)
+                    .filter(|(w, h)| *w > 0. && *h > 0.)
+                    .unwrap_or((MAX_WIDTH, 900.));
+                Styles::new()
+                    .h(h)
+                    .max_h(h)
+                    .translate(w.min(MAX_WIDTH) * (1. - phase.get()), 0.)
             })
             .p(0.)
             .gap(0.)
@@ -716,23 +728,40 @@ pub fn help_panel(
             })
             .border_color(rgb(c.border))
             .overflow_hidden()
-            .on_event(move |cx| {
-                if cx.phase != EventPhase::Bubble
-                    && matches!(
-                        cx.event,
-                        InputEvent::KeyDown {
-                            key: Key::Function(1),
-                            repeat: false,
-                            ..
-                        }
-                    )
-                {
-                    dismiss.set(false);
-                    cx.prevent_default();
-                    cx.stop_propagation();
+            .on_dismiss(move || {
+                // Native backdrop and accessibility dismissal set the portal's
+                // flag before this callback, in the same input batch. Keep the
+                // scope until the exit finishes rather than exposing the page.
+                backdrop.set(false);
+                if reveal.fraction.with_untracked(|x| *x > 0.) {
+                    presented.set(true);
                 }
             })
-            .child(crate::motion::drawer(panel))
+            .on_event(move |cx| {
+                if cx.phase == EventPhase::Bubble {
+                    return;
+                }
+                match cx.event {
+                    InputEvent::KeyDown {
+                        key: Key::Function(1),
+                        repeat: false,
+                        ..
+                    } => {
+                        dismiss.update(|requested| *requested = !*requested);
+                    }
+                    InputEvent::KeyDown {
+                        key: Key::Escape, ..
+                    } => dismiss.set(false),
+                    _ => return,
+                }
+                cx.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(crate::motion::gated_input(
+                panel,
+                move || usable.get() && interactive.get() == 1.,
+                true,
+            ))
     })
 }
 

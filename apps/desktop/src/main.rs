@@ -3211,7 +3211,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let module = cx.ui.signal(initial_module);
             let help_open = cx.ui.signal(false);
             let help_scroll = cx.ui.signal(0.);
-            let help_open_key = help_open.clone();
             let help_open_panel = help_open.clone();
             let help_scroll_panel = help_scroll.clone();
 
@@ -3803,6 +3802,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let motion =
                             motion::Motion::new(scope, &shell, motion_setting, scan_running);
                         let route = motion.route.clone();
+                        let help_shell = shell.clone();
+                        let help_revision = review_revision.clone();
+                        let help_exec = content_exec.clone();
+                        let help_language = language.clone();
+                        // Own Help outside the workspace switch so background
+                        // refreshes cannot interrupt its slide or reset its editor.
+                        let help_drawer = zgx::compose::switch_keeping_focus(
+                            move || {
+                                help_revision.with(|_| ());
+                                let blocked = help_exec.as_ref().is_some_and(|exec| {
+                                    exec.cleanup.revision.with(|_| ());
+                                    exec.review.is_open() || exec.cleanup.is_open()
+                                });
+                                (
+                                    if synthetic {
+                                        DesktopModule::Programs
+                                    } else {
+                                        help_shell.module.get()
+                                    },
+                                    (
+                                        help_shell.theme.get(),
+                                        help_shell.pattern.get(),
+                                        help_shell.accent.get(),
+                                    ),
+                                    blocked,
+                                )
+                            },
+                            move |(module, (theme, pattern, accent), blocked), _| {
+                                if blocked {
+                                    help_open_panel.set(false);
+                                    return div().hidden();
+                                }
+                                precision::configure(theme, pattern, accent);
+                                help_content::help_panel(
+                                    module_help_ids(&module),
+                                    &module,
+                                    help_open_panel.clone(),
+                                    help_scroll_panel.clone(),
+                                    &help_language,
+                                )
+                            },
+                        );
                         let desktop = precision::precision_shell(
                             shell,
                             refresh_control,
@@ -3830,7 +3871,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     .as_ref()
                                                     .map(|e| e.cleanup.revision.get()),
                                             ),
-                                            help_open_key.get(),
                                             tuple_diag_state.get(),
                                             (
                                                 tuple_update_state.get(),
@@ -3861,7 +3901,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         status,
                                         (settings_status_text, _),
                                         _,
-                                        help_shown,
                                         diag_state,
                                         (update_state, _, _),
                                     ),
@@ -3878,17 +3917,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         } else {
                                             exec.review_view(cx, &language)
                                         }
-                                    } else {
-                                        None
-                                    };
-                                    let help_drawer = if help_shown && review.is_none() {
-                                        Some(help_content::help_panel(
-                                            module_help_ids(&selected),
-                                            &selected,
-                                            help_open_panel.clone(),
-                                            help_scroll_panel.clone(),
-                                            &language,
-                                        ))
                                     } else {
                                         None
                                     };
@@ -4053,7 +4081,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &startup_advisories,
                                         feedback,
                                     );
-                                    if let Some(portal) = review.or(help_drawer) {
+                                    if let Some(portal) = review {
                                         page = page.child(portal);
                                     }
                                     page
@@ -4065,6 +4093,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .flex_basis(0.)
                             .overflow_hidden()
                             .reactive_style(move || motion::fade(route.get())),
+                            help_drawer,
                         );
                         provide(motion, desktop)
                     })),

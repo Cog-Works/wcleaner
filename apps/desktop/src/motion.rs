@@ -1,5 +1,5 @@
-//! Bounded, display-paced motion for Sweep. The clock is subscribed only by
-//! paint properties, never the route selector or virtualized inventory.
+//! Bounded, display-paced motion for Sweep. The clock drives paint and
+//! panel geometry, never the route selector or virtualized inventory.
 //! Accept, cancel, focus and hit targets don't wait for a transition.
 mod instrument;
 pub(crate) use instrument::{ReceiptTile, platter, receipt_platter, reticle, sector_color};
@@ -101,6 +101,112 @@ impl Driver {
     }
 }
 
+/// Geometry shared by the navigation rail and Help drawer. A reversal
+/// starts at the last displayed fraction, not at either endpoint.
+#[derive(Clone)]
+pub(crate) struct Reveal {
+    pub fraction: Signal<f32>,
+    pub present: Signal<bool>,
+}
+
+impl Reveal {
+    pub fn new(cx: &mut Context, open: Signal<bool>) -> Self {
+        let driver = cx.try_service::<Motion>().and_then(|m| m.driver.clone());
+        Self::bind(cx, driver, open)
+    }
+
+    fn bind(cx: &mut Context, driver: Option<Driver>, open: Signal<bool>) -> Self {
+        let initial = open.with_untracked(|v| *v);
+        let fraction = cx.state(if initial { 1. } else { 0. });
+        let present = cx.state(initial);
+        let value = fraction.clone();
+        let shown = present.clone();
+        let mut task: Option<TaskToken> = None;
+        cx.retain(cx.runtime().effect(move || {
+            let opening = open.get();
+            let to = if opening { 1. } else { 0. };
+            let from = value.with_untracked(|v| *v);
+            drop(task.take());
+            let Some(driver) = driver.as_ref().filter(|d| !d.quiet.get() && from != to) else {
+                value.set(to);
+                shown.set(opening);
+                return;
+            };
+            let start = zgx::clock::now();
+            let duration = (240. * (to - from).abs()).max(64.);
+            if opening {
+                shown.set(true);
+            }
+            let clock = driver.clock.clone();
+            let value = value.clone();
+            let shown = shown.clone();
+            task = Some(driver.runner.spawn(Box::pin(async move {
+                loop {
+                    let t = clock
+                        .next()
+                        .await
+                        .time
+                        .saturating_duration_since(start)
+                        .as_secs_f32()
+                        * 1000.
+                        / duration;
+                    if t >= 1. {
+                        value.set(to);
+                        shown.set(opening);
+                        break;
+                    }
+                    value.set(from + (to - from) * ease(t));
+                }
+            })));
+        }));
+        Self { fraction, present }
+    }
+}
+
+/// A clipped or sliding-off subtree must not leave ghost hit targets or
+/// tabbable controls behind. Inertness does not dim the outgoing artwork.
+pub(crate) fn gated_input(
+    view: View,
+    ready: impl FnMut() -> bool + 'static,
+    return_to_parent: bool,
+) -> View {
+    component(move |cx| {
+        let runtime = cx.runtime();
+        view.on_mount(move |node| {
+            let watched = node.clone();
+            let mut ready = ready;
+            let mut previous = None;
+            node.retain(runtime.effect(move || {
+                let enabled = ready();
+                if previous.replace(enabled) == Some(enabled) {
+                    return;
+                }
+                if enabled {
+                    if let Some(scene) = watched.scene() {
+                        scene.borrow_mut().set_inert(watched.node(), false);
+                    }
+                } else {
+                    if return_to_parent && let Some(ui) = watched.ui() {
+                        let parent = {
+                            let scene = ui.scene.borrow();
+                            ui.input.focused().and_then(|focus| {
+                                scene
+                                    .is_within(focus, watched.node())
+                                    .then(|| scene.parent(watched.node()))
+                                    .flatten()
+                            })
+                        };
+                        if parent.is_some() {
+                            ui.input.focus_in_place(&ui.scene, parent);
+                        }
+                    }
+                    watched.leave();
+                }
+            }));
+        })
+    })
+}
+
 struct Panel {
     identity: Signal<u64>,
     progress: Signal<f32>,
@@ -129,7 +235,6 @@ pub(crate) struct Motion {
     inspector: Panel,
     focus_target: Panel,
     review: Panel,
-    help: Signal<f32>,
     help_open: Signal<bool>,
 }
 
@@ -172,23 +277,20 @@ impl Motion {
         }));
         let driver = Driver::from(cx, quiet);
         let entered = Rc::new(Cell::new(zgx::clock::now()));
-        let help_open = open.clone();
-        let (route, help) = match &driver {
+        let route = match &driver {
             Some(driver) => {
                 let start = entered.clone();
                 let mut last = None;
-                let route = driver.transition(cx, 440, false, move || {
+                driver.transition(cx, 440, false, move || {
                     let id = module.get();
                     if last.as_ref() != Some(&id) {
                         start.set(zgx::clock::now());
                         last = Some(id.clone());
                     }
                     Some(id)
-                });
-                let help = driver.transition(cx, 460, true, move || open.get().then_some(()));
-                (route, help)
+                })
             }
-            None => (cx.state(1.), cx.state(1.)),
+            None => cx.state(1.),
         };
         Self {
             route,
@@ -197,8 +299,7 @@ impl Motion {
             inspector: Panel::new(cx, driver.as_ref(), 300),
             focus_target: Panel::new(cx, driver.as_ref(), 460),
             review: Panel::new(cx, driver.as_ref(), 340),
-            help,
-            help_open,
+            help_open: open,
             driver,
         }
     }
@@ -381,13 +482,6 @@ pub(crate) fn inspector(panel: View, key: u64) -> View {
 
 pub(crate) fn review(panel: View, key: u64) -> View {
     keyed_panel(panel, key, |m| &m.review)
-}
-
-pub(crate) fn drawer(panel: View) -> View {
-    component(move |cx| match cx.try_service::<Motion>() {
-        Some(m) => paint(panel, m.help.clone()),
-        None => panel,
-    })
 }
 
 pub(crate) fn dialog(panel: View) -> View {
