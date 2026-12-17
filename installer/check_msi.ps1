@@ -88,6 +88,10 @@ try {
     Require-Condition ($properties['ProductCode'] -match '^\{[0-9A-Fa-f-]{36}\}$') 'MSI ProductCode is missing or malformed'
     Require-Condition ($properties['ProductCode'] -ine $properties['UpgradeCode']) 'MSI ProductCode must differ from UpgradeCode'
 
+    $icons = @(Get-MsiRows -Database $database -Sql 'SELECT `Name` FROM `Icon`')
+    Require-Condition ($properties['ARPPRODUCTICON'] -eq 'WCleaner.ico' -and
+        $icons.Count -eq 1 -and ($icons[0] -join '') -eq 'WCleaner.ico') 'Installed Apps must use the bundled WCleaner icon'
+
     $actions = @(Get-MsiRows -Database $database -Sql 'SELECT `Action`, `Type`, `Source`, `Target` FROM `CustomAction`')
     Require-Condition ($actions.Count -eq 2) "expected exactly two custom actions, found $($actions.Count)"
     $completionActions = @()
@@ -121,6 +125,12 @@ try {
     $removeFiles = @(Get-MsiRows -Database $database -Sql 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence` WHERE `Action`=''RemoveFiles''')
     Require-Condition ($removeFiles.Count -eq 1) 'RemoveFiles standard action is not sequenced exactly once'
     Require-Condition ([int]$shellSequence[0][2] -lt [int]$removeFiles[0][2]) 'shell-integration removal must run before payload files are removed'
+
+    $media = @(Get-MsiRows -Database $database -Sql 'SELECT `Cabinet`, `LastSequence` FROM `Media`')
+    Require-Condition ($media.Count -eq 1 -and $media[0][0] -match '^#.+' -and $media[0][1] -eq '3') 'MSI must contain one embedded cabinet with all three executables'
+    $links = @(Get-MsiRows -Database $database -Sql 'SELECT `Directory_`, `Target`, `WkDir` FROM `Shortcut`')
+    Require-Condition ($links.Count -eq 1 -and $links[0][0] -eq 'ApplicationProgramsFolder' -and
+        $links[0][1] -eq '[INSTALLFOLDER]wcleaner-desktop.exe' -and $links[0][2] -eq 'INSTALLFOLDER') 'Start Menu entry must launch the desktop in the installation directory'
 
     $fileRows = Get-MsiRows -Database $database -Sql 'SELECT `File`, `FileName`, `FileSize` FROM `File`'
     $files = @{}

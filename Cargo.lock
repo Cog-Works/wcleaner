@@ -4418,6 +4418,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "find-msvc-tools",
  "roxmltree",
  "serde",
  "serde_json",
@@ -4463,6 +4464,7 @@ dependencies = [
 name = "wcleaner-desktop"
 version = "0.2.0"
 dependencies = [
+ "find-msvc-tools",
  "serde_json",
  "tracing-subscriber",
  "wcleaner-backup",
@@ -4507,6 +4509,7 @@ name = "wcleaner-elevated-worker"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "find-msvc-tools",
  "rusqlite",
  "serde_json",
  "tempfile",

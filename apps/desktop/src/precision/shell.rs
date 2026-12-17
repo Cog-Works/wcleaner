@@ -1,12 +1,12 @@
 //! Native, responsive shell. Search is mounted outside the content switch so
 //! filtering 10,000 virtual rows cannot replace the editor or lose IME focus.
-use super::{
-    Pattern, PatternMode, bottom_edge, caption, colors, configure, control, icon, mono, palette,
-    phrase, rule, space, texture,
+use super::{Pattern, bottom_edge, caption, colors, configure, icon, palette, phrase, rule, space};
+use crate::{DesktopData, DesktopModule, scaled_font};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+use wcleaner_core::{
+    resources::tr,
+    settings::{AccentColor, Theme},
 };
-use crate::{DesktopData, DesktopModule, resolve_live_theme, scaled_font};
-use std::{cell::RefCell, rc::Rc};
-use wcleaner_core::{resources::tr, settings::Theme};
 use zgx::{
     compose::{prelude::*, switch_keeping_focus},
     container_query::Query,
@@ -23,8 +23,9 @@ pub(crate) struct Shell {
     pub data: Signal<DesktopData>,
     pub language: Rc<str>,
     pub hidden_modules: Rc<Vec<String>>,
+    /// Already resolved, including any system appearance preferences.
     pub theme: Signal<Theme>,
-    pub system_dark: Signal<bool>,
+    pub accent: Signal<AccentColor>,
     pub help_open: Signal<bool>,
     pub pattern: Signal<Pattern>,
     pub search: ViewRef,
@@ -33,92 +34,49 @@ pub(crate) struct Shell {
 }
 
 impl Shell {
-    fn appearance(&self) -> (Theme, Pattern) {
-        (
-            resolve_live_theme(self.theme.get(), self.system_dark.get()),
-            self.pattern.get(),
-        )
+    fn appearance(&self) -> (Theme, Pattern, AccentColor) {
+        (self.theme.get(), self.pattern.get(), self.accent.get())
     }
 }
 
 fn compact() -> Query {
-    Query::new().max_w(980.)
+    Query::new().max_w(980_f32.max(scaled_font(820.)))
 }
 fn medium() -> Query {
-    Query::new().max_w(1200.)
+    Query::new().max_w(1152.)
 }
 fn tight() -> Query {
-    Query::new().max_w(scaled_font(720.))
+    Query::new().max_w(760_f32.max(scaled_font(640.)))
 }
 
-fn wordmark(shell: &Shell) -> View {
-    let c = colors();
-    let lang = &shell.language;
-    let (mode, ink, tint) = if shell.synthetic {
-        (
-            phrase(lang, "FIXTURE · READ ONLY", "TEST · SCHREIBGESCHÜTZT"),
-            c.caution,
-            c.caution_soft,
-        )
-    } else {
-        match shell.elevated {
-            Some(false) => (
-                phrase(lang, "OFFLINE · UNELEVATED", "OFFLINE · BENUTZERMODUS"),
-                c.safe,
-                c.safe_soft,
-            ),
-            Some(true) => (
-                phrase(lang, "OFFLINE · ELEVATED", "OFFLINE · ADMINISTRATOR"),
-                c.caution,
-                c.caution_soft,
-            ),
-            None => ("OFFLINE", c.secondary, c.surface),
-        }
-    };
+fn wordmark() -> View {
+    let logo = SvgData::new(include_bytes!("sweep.svg").to_vec()).expect("bundled Sweep mark");
     row()
-        .gap(space::RELATED)
-        .items_center()
+        .h(76.)
+        .w_full()
+        .window_drag()
         .shrink_0()
+        .items_center()
+        .gap(space::RELATED)
+        .pl(space::PAGE)
+        .when_container(compact(), |s| s.pl(0.).justify_center())
         .child(
-            div()
-                .size(24., 24.)
-                .items_center()
-                .justify_center()
-                .rounded(6.)
-                .bg_gradient(
-                    std::f32::consts::FRAC_PI_4,
-                    [
-                        GradientStop {
-                            offset: 0.,
-                            color: rgb(0x3b82f6),
-                        },
-                        GradientStop {
-                            offset: 1.,
-                            color: rgb(0x1d4ed8),
-                        },
-                    ],
-                )
-                .child(icon("wcleaner", 0xffffff, 14.)),
+            svg("", Arc::new(logo))
+                .size(40., 40.)
+                .shrink_0()
+                .accessible_hidden()
+                .pointer_events(false),
         )
         .child(
             text("WCleaner")
-                .font_weight(650)
-                .text_size(scaled_font(14.))
-                .text_color(rgb(c.primary))
-                .letter_spacing(-0.2)
-                .when_container(tight(), |s| s.hidden()),
-        )
-        .child(
-            row()
-                .px(space::RELATED)
-                .min_h(scaled_font(20.))
-                .gap(space::TIGHT)
-                .items_center()
-                .rounded(4.)
-                .bg(rgb(tint))
-                .when_container(compact(), |s| s.hidden())
-                .child(div().size(6., 6.).rounded(3.).bg(rgb(ink)))
-                .child(mono(mode, 10., ink).letter_spacing(0.35)),
+                .font_family(FontFamily::from("Geist"))
+                .font_weight(700)
+                .text_size(scaled_font(23.))
+                .text_color(rgb(colors().primary))
+                .letter_spacing(-0.85)
+                .truncate()
+                .min_w(0.)
+                .when_container(compact(), |s| s.hidden()),
         )
 }
 
@@ -126,19 +84,15 @@ fn search_box(shell: &Shell) -> View {
     let c = colors();
     let focus = shell.search.clone();
     let label = tr(&shell.language, "action.search");
-    let placeholder = if scaled_font(12.) > 14. {
-        phrase(&shell.language, "Search…", "Suchen…")
+    let prompt = if scaled_font(13.) > 16. {
+        phrase(&shell.language, "Search", "Suchen")
     } else {
-        phrase(
-            &shell.language,
-            "Filter programs, publishers, or tools…",
-            "Programme, Hersteller oder Tools filtern…",
-        )
+        phrase(&shell.language, "Search WCleaner", "WCleaner durchsuchen")
     };
     row()
-        .max_w(448.)
+        .max_w(328.)
         .grow()
-        .flex_basis(0.)
+        .flex_basis(328.)
         .min_w(0.)
         .items_center()
         .relative()
@@ -147,17 +101,17 @@ fn search_box(shell: &Shell) -> View {
                 .id("precision-search")
                 .shortcut("Ctrl+K")
                 .on_mount(move |handle| *focus.borrow_mut() = Some(handle))
-                .placeholder(placeholder)
+                .placeholder(prompt)
                 .text_wrap(false)
-                .placeholder_color(rgb(c.secondary))
+                .placeholder_color(rgb(c.muted))
                 .w_full()
                 .min_w(0.)
-                .h(scaled_font(32.).max(32.))
-                .rounded(6.)
+                .h(scaled_font(26.).max(36.))
+                .rounded(8.)
                 .text_color(rgb(c.primary))
-                .text_size(scaled_font(12.))
-                .pl(space::LARGE)
-                .pr(space::LARGE + space::LARGE)
+                .text_size(scaled_font(13.))
+                .pl(space::GUTTER)
+                .pr(space::LARGE * 2.)
                 .py(space::TIGHT)
                 .when_container(compact(), |s| s.pr(space::RELATED))
                 .bg(rgb(c.surface))
@@ -165,141 +119,190 @@ fn search_box(shell: &Shell) -> View {
                 .border_color(rgb(c.border))
                 .focus(move |s| s.border_color(rgb(c.accent))),
         )
-        .child(icon("search", c.muted, 14.).absolute().left(space::GROUP))
+        .child(icon("search", c.muted, 16.).absolute().left(space::GROUP))
         .child(
-            mono("Ctrl+K", 10., c.muted)
+            text("Ctrl K")
+                .text_size(scaled_font(12.))
+                .font_weight(500)
+                .text_color(rgb(c.secondary))
                 .absolute()
                 .right(space::RELATED)
                 .bg(rgb(c.elevated))
-                .border(1.)
-                .border_color(rgb(c.border))
-                .rounded(4.)
-                .px(space::TIGHT)
-                .line_height(scaled_font(18.))
+                .rounded(6.)
+                .px(space::RELATED)
+                .line_height(scaled_font(26.))
                 .pointer_events(false)
                 .accessible_hidden()
                 .when_container(compact(), |s| s.hidden()),
         )
 }
 
-fn header_actions(shell: &Shell) -> View {
-    let c = colors();
-    let pattern = shell.pattern.clone();
-    let theme = shell.theme.clone();
-    let help = shell.help_open.clone();
-    let (current_theme, current_pattern) = shell.appearance();
-    let (theme_icon, next_theme) = match current_theme {
-        Theme::Light => ("sun", Theme::HighContrast),
-        Theme::HighContrast => ("contrast", Theme::Dark),
-        Theme::Dark | Theme::System => ("moon", Theme::Light),
-    };
-    let pattern_title = phrase(&shell.language, "Cycle dither pattern", "Raster wechseln");
-    let mode_label = if c.contrast() {
-        PatternMode::Off.label()
-    } else {
-        current_pattern.mode.label()
-    };
-    let theme_title = phrase(&shell.language, "Cycle theme", "Darstellung wechseln");
-    let shortcuts = phrase(&shell.language, "Help & shortcuts", "Hilfe & Tastenkürzel");
-    row()
-        .gap(space::RELATED)
-        .items_center()
+fn separator() -> View {
+    div()
+        .w(1.)
+        .h(20.)
+        .bg(rgb(colors().border))
         .shrink_0()
-        .child(
-            control(pattern_title, false)
-                .px(space::RELATED)
-                .disabled(c.contrast())
-                .when_container(tight(), |s| s.hidden())
-                .child(icon("grid-3x3", c.accent, 14.))
-                .child(mono(mode_label, 11., c.primary).when_container(compact(), |s| s.hidden()))
-                .on_click(move || {
-                    pattern.update(|p| p.mode = p.mode.next());
-                }),
-        )
-        .child(
-            control(theme_title, false)
-                .w(32.)
-                .px(space::TIGHT)
-                .child(icon(theme_icon, c.primary, 14.))
-                .on_click(move || {
-                    theme.set(next_theme);
-                }),
-        )
-        .child(
-            control(shortcuts, true)
-                .shortcut("F1")
-                .when_container(compact(), |s| s.px(space::RELATED))
-                .when_container(tight(), |s| s.hidden())
-                .child(icon("sparkles", c.on_accent(), 14.))
-                .child(
-                    text(shortcuts)
-                        .text_size(scaled_font(12.))
-                        .when_container(compact(), |s| s.hidden()),
-                )
-                .on_click(move || {
-                    help.set(!help.get());
-                }),
-        )
+        .accessible_hidden()
 }
 
-fn header(shell: &Shell, refresh: View) -> View {
+fn toolbar_action(label: &str) -> View {
+    let c = colors();
+    button()
+        .accessible_label(label)
+        .h(36.)
+        .min_w(32.)
+        .px(space::RELATED)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(space::RELATED)
+        .shrink_0()
+        .bg(rgba(0))
+        .rounded(8.)
+        .border(0.)
+        .hover(move |s| s.bg(rgb(c.hover)))
+        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
+}
+
+fn breadcrumb(shell: &Shell, active: &DesktopModule, collapsed: Signal<bool>) -> View {
+    let c = colors();
+    let lang = &shell.language;
+    let name = phrase(lang, "Toggle navigation", "Navigation umschalten");
+    let show_nav = collapsed.clone();
+    let mut crumbs = row()
+        .items_center()
+        .gap(space::PANEL)
+        .min_w(0.)
+        .when_container(compact(), |s| s.gap(space::TIGHT))
+        .child(
+            toolbar_action(name)
+                .id("toggle-rail")
+                .pressed_when(move || !show_nav.get())
+                .child(icon("panel-left", c.secondary, 18.))
+                .on_click(move || {
+                    collapsed.update(|hidden| *hidden = !*hidden);
+                }),
+        )
+        .child(separator().when_container(compact(), |s| s.hidden()));
+    let group = SECTIONS
+        .iter()
+        .find_map(|(en, de, items)| {
+            items
+                .iter()
+                .any(|item| &item.0 == active)
+                .then(|| phrase(lang, en, de))
+        })
+        .unwrap_or("WCleaner");
+    crumbs = crumbs
+        .child(
+            text(group)
+                .text_size(scaled_font(14.))
+                .font_weight(500)
+                .text_color(rgb(c.muted))
+                .truncate()
+                .when_container(medium(), |s| s.hidden()),
+        )
+        .child(icon("chevron-right", c.muted, 14.).when_container(medium(), |s| s.hidden()));
+    crumbs.child(
+        text(active_label(lang, active))
+            .font_weight(500)
+            .text_size(scaled_font(14.))
+            .text_color(rgb(c.primary))
+            .min_w(0.)
+            .truncate()
+            .when_container(tight(), |s| s.hidden()),
+    )
+}
+
+pub(crate) fn active_label(language: &str, module: &DesktopModule) -> String {
+    let id = SECTIONS
+        .iter()
+        .flat_map(|group| group.2)
+        .find(|item| &item.0 == module)
+        .map_or("settings", |item| item.1);
+    module_label(language, id)
+}
+
+fn header(shell: &Shell, cancel: View, collapsed: Signal<bool>) -> View {
     let paint = shell.clone();
-    let brand = shell.clone();
+    let active = shell.clone();
+    let crumbs = shell.clone();
     let search = shell.clone();
-    let actions = shell.clone();
+    let help = shell.help_open.clone();
+    let lang = shell.language.clone();
     let appearance = shell.clone();
     let watch = move || appearance.appearance();
     row()
         .id("precision-header")
+        .window_drag()
         .w_full()
-        .min_h(scaled_font(48.).max(48.))
+        .h(space::CAPTION_HEIGHT)
         .shrink_0()
         .items_center()
-        .justify_between()
-        .px(space::GROUP)
+        .pl(space::PAGE)
+        .pr(space::CAPTION_BUTTONS)
         .gap(space::PANEL)
+        .when_container(compact(), |s| s.pl(space::RELATED).gap(space::RELATED))
         .border_edges(bottom_edge())
         .reactive_style(move || {
-            let c = palette(paint.appearance().0);
-            Styles::new().bg(rgb(c.sidebar)).border_color(rgb(c.border))
+            let (theme, _, accent) = paint.appearance();
+            let c = palette(theme, accent);
+            Styles::new().bg(rgb(c.canvas)).border_color(rgb(c.border))
         })
-        .child(switch(watch.clone(), move |(theme, pattern), _| {
-            configure(theme, pattern);
-            wordmark(&brand)
-        }))
+        .child(switch_keeping_focus(
+            move || (active.appearance(), active.module.get()),
+            move |((theme, pattern, accent), route), _| {
+                configure(theme, pattern, accent);
+                breadcrumb(&crumbs, &route, collapsed.clone())
+            },
+        ))
+        .child(div().grow().flex_basis(0.).min_w(0.))
+        .child(cancel)
         .child(switch_keeping_focus(
             watch.clone(),
-            move |(theme, pattern), _| {
-                configure(theme, pattern);
+            move |(theme, pattern, accent), _| {
+                configure(theme, pattern, accent);
                 search_box(&search)
             },
         ))
-        .child(
-            row()
-                .items_center()
-                .gap(space::RELATED)
-                .shrink_0()
-                .child(refresh)
-                .child(switch_keeping_focus(watch, move |(theme, pattern), _| {
-                    configure(theme, pattern);
-                    header_actions(&actions)
-                })),
-        )
+        .child(switch_keeping_focus(
+            watch,
+            move |(theme, pattern, accent), _| {
+                configure(theme, pattern, accent);
+                let c = colors();
+                let help = help.clone();
+                row()
+                    .shrink_0()
+                    .items_center()
+                    .gap(space::PANEL)
+                    .child(
+                        toolbar_action(phrase(&lang, "Help & shortcuts", "Hilfe & Tastenkürzel"))
+                            .shortcut("F1")
+                            .child(icon("circle-question-mark", c.primary, 18.))
+                            .child(
+                                text(phrase(&lang, "Help", "Hilfe"))
+                                    .font_weight(500)
+                                    .text_size(scaled_font(14.))
+                                    .text_color(rgb(c.primary))
+                                    .when_container(compact(), |s| s.hidden()),
+                            )
+                            .on_click(move || {
+                                help.set(!help.get());
+                            }),
+                    )
+                    .child(separator())
+            },
+        ))
 }
 
 fn module_count(module: &DesktopModule, data: &DesktopData) -> Option<usize> {
     Some(match module {
         DesktopModule::Programs => data.entries.len(),
-        DesktopModule::Hunter => data.hunter_windows.len(),
         DesktopModule::WindowsApps => data.windows_apps.len(),
         DesktopModule::JunkFiles => data.junk_inventory.rows.len(),
         DesktopModule::BrowserExtensions => data.browser_inventory.extensions.len(),
-        DesktopModule::Autoruns => {
-            data.autoruns.len() + data.services.len() + data.scheduled_tasks.len()
-        }
         DesktopModule::TraceLogs => data.trace_logs.len(),
-        DesktopModule::Backups => data.backup_rows.len(),
-        DesktopModule::OperationHistory => data.operation_history.len(),
         _ => return None,
     })
 }
@@ -314,33 +317,6 @@ struct Item(
 type Section = (&'static str, &'static str, &'static [Item]);
 
 const SECTIONS: [Section; 4] = [
-    (
-        "Uninstall",
-        "Deinstallieren",
-        &[
-            Item(
-                DesktopModule::Programs,
-                "programs",
-                "nav.programs",
-                "Programs",
-                "package",
-            ),
-            Item(
-                DesktopModule::Hunter,
-                "hunter",
-                "nav.hunter",
-                "Hunter Mode",
-                "crosshair",
-            ),
-            Item(
-                DesktopModule::WindowsApps,
-                "windows-apps",
-                "nav.windows-apps",
-                "Windows Apps",
-                "layout-grid",
-            ),
-        ],
-    ),
     (
         "Cleanup",
         "Bereinigung",
@@ -369,6 +345,33 @@ const SECTIONS: [Section; 4] = [
         ],
     ),
     (
+        "Uninstall",
+        "Deinstallieren",
+        &[
+            Item(
+                DesktopModule::Programs,
+                "programs",
+                "nav.programs",
+                "Programs",
+                "blocks",
+            ),
+            Item(
+                DesktopModule::Hunter,
+                "hunter",
+                "nav.hunter",
+                "Hunter Mode",
+                "crosshair",
+            ),
+            Item(
+                DesktopModule::WindowsApps,
+                "windows-apps",
+                "nav.windows-apps",
+                "Windows Apps",
+                "layout-grid",
+            ),
+        ],
+    ),
+    (
         "System",
         "System",
         &[
@@ -391,7 +394,7 @@ const SECTIONS: [Section; 4] = [
                 "trace-logs",
                 "nav.trace-logs",
                 "Trace Logs",
-                "activity",
+                "scan-line",
             ),
         ],
     ),
@@ -436,86 +439,145 @@ fn nav_item(shell: &Shell, item: &Item, active: &DesktopModule, data: &DesktopDa
     let selected = active == &item.0;
     let module = item.0.clone();
     let label = module_label(&shell.language, item.1);
-    let foreground = if selected { c.primary } else { c.secondary };
+    let foreground = if selected && !c.contrast() {
+        c.accent
+    } else if selected {
+        c.primary
+    } else {
+        c.secondary
+    };
     let next = shell.module.clone();
     let help = shell.help_open.clone();
-    let mut button = button()
+    let mut destination = button()
         .id(format!("nav-{}", item.1))
         .accessible_label(tr(&shell.language, item.2))
         .selected_when(move || selected)
         .disabled(shell.synthetic && module != DesktopModule::Programs)
-        .relative()
         .w_full()
         .shrink_0()
-        .min_h(scaled_font(32.).max(32.))
-        .rounded(6.)
-        .px(space::RELATED)
+        .min_h(scaled_font(32.).max(40.))
+        .rounded(9.)
+        .px(space::GROUP)
         .py(space::TIGHT)
         .border(0.)
         .flex_row()
         .items_center()
         .justify_start()
-        .gap(space::RELATED)
+        .gap(space::GROUP)
         .when_container(compact(), |s| s.justify_center().px(space::TIGHT))
         .bg(if selected { rgb(c.active) } else { rgba(0) })
         .hover(move |s| s.bg(rgb(if selected { c.active } else { c.hover })))
+        .active(move |s| s.bg(rgb(if selected { c.active } else { c.selected })))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .on_click(move || {
             help.set(false);
             next.set(module.clone());
-        });
-    if selected {
-        button = button.child(texture::rail()).child(
-            div()
-                .absolute()
-                .left(0.)
-                .top(space::TIGHT)
-                .bottom(space::TIGHT)
-                .w(3.)
-                .rounded(2.)
-                .bg(rgb(c.accent))
-                .pointer_events(false)
-                .accessible_hidden(),
+        })
+        .child(icon(item.4, foreground, 18.))
+        .child(
+            text(label)
+                .text_size(scaled_font(14.))
+                .font_weight(if selected { 600 } else { 500 })
+                .text_color(rgb(foreground))
+                .grow()
+                .flex_basis(0.)
+                .min_w(0.)
+                .truncate()
+                .when_container(compact(), |s| s.hidden()),
         );
-    }
-    button = button.child(icon(item.4, foreground, 14.)).child(
-        text(label)
-            .text_size(scaled_font(12.))
-            .font_weight(if selected { 550 } else { 400 })
-            .text_color(rgb(foreground))
-            .grow()
-            .flex_basis(0.)
-            .min_w(0.)
-            .truncate()
-            .when_container(compact(), |s| s.hidden()),
-    );
     if let Some(count) = module_count(&item.0, data) {
-        button = button.child(
-            mono(count.to_string(), 10., c.muted)
-                .min_w(20.)
-                .text_align(TextAlign::Center)
-                .line_height(scaled_font(20.))
-                .rounded(4.)
-                .px(space::TIGHT)
+        destination = destination.child(
+            text(count.to_string())
+                .text_size(scaled_font(12.))
+                .font_weight(500)
+                .text_color(rgb(if selected { foreground } else { c.muted }))
                 .shrink_0()
-                .bg(rgb(c.surface))
-                .border(1.)
-                .border_color(rgb(c.border))
                 .when_container(compact(), |s| s.hidden()),
         );
     }
-    button
+    row()
+        .min_h(42.)
+        .w_full()
+        .items_center()
+        .shrink_0()
+        .child(destination)
+}
+
+fn local_status(shell: &Shell) -> View {
+    let c = colors();
+    let lang = &shell.language;
+    // A design placeholder is not evidence of successful journal verification.
+    let (label, state, tint) = if shell.synthetic {
+        (
+            phrase(lang, "Fixture", "Testdaten"),
+            phrase(lang, "Read only", "Schreibgeschützt"),
+            c.caution,
+        )
+    } else {
+        let mode = match shell.elevated {
+            Some(false) => phrase(lang, "Offline  ·  Unelevated", "Offline  ·  Benutzermodus"),
+            Some(true) => phrase(lang, "Offline  ·  Elevated", "Offline  ·  Administrator"),
+            None => "Offline",
+        };
+        (
+            phrase(lang, "Local journal", "Lokales Protokoll"),
+            mode,
+            if shell.elevated == Some(true) {
+                c.caution
+            } else {
+                c.safe
+            },
+        )
+    };
+    row()
+        .w_full()
+        .min_h(44.)
+        .gap(space::GROUP)
+        .items_center()
+        .px(space::GROUP)
+        .when_container(compact(), |s| s.hidden())
+        .child(icon(
+            if tint == c.caution {
+                "shield-alert"
+            } else {
+                "shield"
+            },
+            tint,
+            21.,
+        ))
+        .child(
+            column()
+                .grow()
+                .min_w(0.)
+                .gap(space::TIGHT)
+                .child(
+                    text(label)
+                        .font_weight(500)
+                        .text_size(scaled_font(13.))
+                        .text_color(rgb(c.primary))
+                        .truncate(),
+                )
+                .child(
+                    text(state)
+                        .text_size(scaled_font(12.))
+                        .text_color(rgb(c.muted))
+                        .truncate(),
+                ),
+        )
 }
 
 fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Signal<f32>) -> View {
     let c = colors();
     let mut groups = column()
         .w_full()
-        .gap(space::SECTION)
-        .p(space::GROUP)
-        .pt(space::PANEL);
+        .items_center()
+        .gap(space::PANEL)
+        .px(space::GROUP)
+        .pt(space::RELATED)
+        .pb(space::GROUP)
+        .when_container(compact(), |s| s.px(space::RELATED));
     for (en, de, items) in SECTIONS {
-        let mut group = column().w_full();
+        let mut group = column().w_full().max_w(208.);
         let mut visible = false;
         for item in items {
             if shell.hidden_modules.iter().any(|hidden| hidden == item.1) {
@@ -524,8 +586,9 @@ fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Sign
             if !visible {
                 group = group.child(
                     caption(phrase(&shell.language, en, de))
-                        .px(space::RELATED)
-                        .mb(space::RELATED)
+                        .px(space::GROUP)
+                        .line_height(scaled_font(28.))
+                        .truncate()
                         .when_container(compact(), |s| s.hidden()),
                 );
                 visible = true;
@@ -536,7 +599,6 @@ fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Sign
             groups = groups.child(group);
         }
     }
-    let help = shell.help_open.clone();
     let settings = Item(
         DesktopModule::Settings,
         "settings",
@@ -544,89 +606,26 @@ fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Sign
         "Settings",
         "settings",
     );
-    let help_label = tr(&shell.language, "action.help");
     let foot = column()
         .w_full()
         .shrink_0()
-        .gap(space::RELATED)
-        .p(space::GROUP)
+        .items_center()
+        .px(space::GROUP)
+        .pt(space::RELATED)
+        .pb(space::SECTION)
+        .when_container(compact(), |s| s.p(space::RELATED))
         .child(
-            row()
-                .items_center()
-                .gap(space::RELATED)
-                .px(space::RELATED)
-                .py(space::RELATED)
-                .rounded(6.)
-                .border(1.)
-                .border_color(rgb(c.border))
-                .bg(rgb(c.surface))
-                .when_container(compact(), |s| s.hidden())
-                .child(
-                    column()
-                        .grow()
-                        .min_w(0.)
-                        .flex_basis(0.)
-                        .child(
-                            text(phrase(
-                                &shell.language,
-                                "Operation journal",
-                                "Vorgangsprotokoll",
-                            ))
-                            .text_color(rgb(c.primary))
-                            .text_size(scaled_font(11.))
-                            .font_weight(500)
-                            .truncate(),
-                        )
-                        .child(
-                            mono(
-                                phrase(
-                                    &shell.language,
-                                    "SQLite · Local only",
-                                    "SQLite · Nur lokal",
-                                ),
-                                10.,
-                                c.muted,
-                            )
-                            .truncate(),
-                        ),
-                )
-                .child(icon("shield-check", c.safe, 14.)),
-        )
-        .child(
-            row()
-                .gap(space::TIGHT)
-                .items_center()
+            column()
                 .w_full()
-                .when_container(compact(), |s| s.flex_col())
-                .child(
-                    nav_item(shell, &settings, &active, &data)
-                        .w_auto()
-                        .grow()
-                        .min_w(0.)
-                        .when_container(compact(), |s| s.w_full()),
-                )
-                .child(
-                    button()
-                        .accessible_label(help_label.clone())
-                        .shortcut("F1")
-                        .size(32., 32.)
-                        .border(0.)
-                        .rounded(6.)
-                        .bg(rgba(0))
-                        .p(space::TIGHT)
-                        .items_center()
-                        .justify_center()
-                        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-                        .hover(move |s| s.bg(rgb(c.hover)))
-                        .child(icon("help-circle", c.secondary, 14.))
-                        .on_click(move || {
-                            help.set(!help.get());
-                        }),
-                ),
+                .max_w(208.)
+                .gap(space::GROUP)
+                .child(nav_item(shell, &settings, &active, &data))
+                .child(rule().when_container(compact(), |s| s.hidden()))
+                .child(local_status(shell)),
         );
     column()
         .id("precision-rail")
-        .w(240.)
+        .w(236.)
         .h_full()
         .shrink_0()
         .bg(rgb(c.sidebar))
@@ -637,73 +636,236 @@ fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Sign
             ..Default::default()
         })
         .border_color(rgb(c.border))
+        .child(wordmark())
         .child(
             scroll(offset)
                 .w_full()
                 .grow()
                 .flex_basis(0.)
                 .min_h(0.)
-                .scrollbar(true)
+                .scrollbar_style(super::rail())
                 .child(groups),
         )
-        .child(rule())
         .child(foot)
 }
 
+/// Keep notices and prose at reading width. Multi-pane workspaces distribute
+/// the entire client area among the list, inspector and action surfaces.
+pub(crate) fn work_area(
+    cx: &Context,
+    module: &DesktopModule,
+    page: View,
+    advisories: &[String],
+    status: Option<&str>,
+) -> View {
+    let limit = 1920_f32.max(scaled_font(1920.));
+    let reading_column = || {
+        column()
+            .w_full()
+            .min_w(0.)
+            .max_w(limit)
+            .align_self(zgx::scene::Align::Center)
+    };
+    let mut area = column().w_full().h_full().min_w(0.).min_h(0.);
+    if !advisories.is_empty() || status.is_some() {
+        let c = colors();
+        // Allow large type and multiple diagnostics to wrap without pushing
+        // the module's own scrolling and controls out of the window.
+        let mut notices = scroll(cx.state(0.))
+            .id("precision-feedback")
+            .w_full()
+            .min_w(0.)
+            .max_h_percent(35.)
+            .shrink_0()
+            .scrollbar(true)
+            .scrollbar_style(super::rail())
+            .bg(rgb(c.elevated));
+        for message in advisories.iter().map(String::as_str).chain(status) {
+            notices = notices.child(
+                column()
+                    .w_full()
+                    .shrink_0()
+                    .container()
+                    .border_edges(bottom_edge())
+                    .border_color(rgb(c.border))
+                    .child(
+                        reading_column()
+                            .px(space::GUTTER)
+                            .py(space::RELATED)
+                            .when_container(Query::new().max_w(scaled_font(824.)), |s| {
+                                s.px(space::PANEL)
+                            })
+                            .child(
+                                text(message.to_owned())
+                                    .role(zgx::semantics::Role::Status)
+                                    .text_color(rgb(c.primary))
+                                    .text_wrap(true)
+                                    .w_full()
+                                    .text_size(scaled_font(12.)),
+                            ),
+                    ),
+            );
+        }
+        area = area.child(notices);
+    }
+    let body = match module {
+        DesktopModule::Programs | DesktopModule::JunkFiles => column().w_full().min_w(0.),
+        _ => reading_column(),
+    };
+    area.child(
+        body.grow()
+            .flex_basis(0.)
+            .min_h(0.)
+            .overflow_hidden()
+            .child(page),
+    )
+}
+
 pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View) -> View {
-    let paint = shell.clone();
-    let rail = shell.clone();
-    let canvas = shell.clone();
-    let nav = component(move |cx| {
+    component(move |cx| {
         let offset = cx.state(0.);
-        switch_keeping_focus(
-            move || (rail.appearance(), rail.module.get(), rail.data.get()),
-            move |((theme, pattern), active, data), _| {
-                configure(theme, pattern);
-                sidebar(&shell, active, data, offset.clone())
-            },
-        )
-    });
-    column()
-        .w_full()
-        .h_full()
-        .container()
-        .min_w(0.)
-        .min_h(0.)
-        .overflow_hidden()
-        .font_family(FontFamily::from("Inter"))
-        .reactive_style({
-            let surface = paint.clone();
+        let collapsed = cx.state(false);
+        let paint = shell.clone();
+        let rail = shell.clone();
+        let hidden = collapsed.clone();
+        let rail_shell = shell.clone();
+        let nav = switch_keeping_focus(
             move || {
-                let c = palette(surface.appearance().0);
+                (
+                    rail.appearance(),
+                    rail.module.get(),
+                    rail.data.get(),
+                    hidden.get(),
+                )
+            },
+            move |((theme, pattern, accent), active, data, hidden), _| {
+                if hidden {
+                    return div().hidden();
+                }
+                configure(theme, pattern, accent);
+                sidebar(&rail_shell, active, data, offset.clone())
+            },
+        );
+        let viewport = cx.state((0_f32, 0_f32));
+        let measured = viewport.clone();
+        let runtime = cx.runtime();
+        let window = row()
+            .on_mount(move |node| {
+                if let Some(size) = node.observe_size() {
+                    node.retain(runtime.effect(move || {
+                        measured.set(size.get());
+                    }));
+                }
+            })
+            .w_full()
+            .h_full()
+            .container()
+            .min_w(0.)
+            .min_h(0.)
+            .overflow_hidden()
+            .font_family(zgx::theme::tok::FONT_SANS)
+            .reactive_style(move || {
+                let (theme, _, accent) = paint.appearance();
+                let c = palette(theme, accent);
                 Styles::new().bg(rgb(c.canvas)).text_color(rgb(c.primary))
-            }
-        })
-        .child(header(&paint, refresh))
-        .child(
-            row()
-                .w_full()
-                .grow()
-                .flex_basis(0.)
-                .min_h(0.)
-                .overflow_hidden()
-                .child(nav)
-                .child(
-                    column()
-                        .grow()
-                        .flex_basis(0.)
-                        .min_w(0.)
-                        .h_full()
-                        .overflow_hidden()
-                        .relative()
-                        .child(switch(
-                            move || canvas.appearance(),
-                            move |(theme, pattern), _| {
-                                configure(theme, pattern);
-                                texture::ambient()
-                            },
-                        ))
-                        .child(content),
-                ),
-        )
+            })
+            .child(nav)
+            .child(
+                column()
+                    .grow()
+                    .flex_basis(0.)
+                    .min_w(0.)
+                    .h_full()
+                    .overflow_hidden()
+                    .child(header(&shell, refresh, collapsed))
+                    .child(content.w_full()),
+            );
+        provide(super::Viewport(viewport), window)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zgx::widgets::Ui;
+
+    #[test]
+    fn feedback_fills_the_pane_and_only_reading_pages_are_width_limited() {
+        for (width, height, module) in [
+            (3440., 1440., DesktopModule::JunkFiles),
+            (3440., 1440., DesktopModule::Programs),
+            (3440., 1440., DesktopModule::Settings),
+            (1440., 900., DesktopModule::Programs),
+            (640., 480., DesktopModule::JunkFiles),
+        ] {
+            let prose = module == DesktopModule::Settings;
+            let mut ui = Ui::new(width, height);
+            let shell = Shell {
+                module: ui.signal(module.clone()),
+                query: ui.signal(String::new()),
+                data: ui.signal(DesktopData::empty()),
+                language: "en".into(),
+                hidden_modules: Rc::default(),
+                theme: ui.signal(Theme::Dark),
+                accent: ui.signal(AccentColor::Orange),
+                help_open: ui.signal(false),
+                pattern: ui.signal(Pattern::default()),
+                search: ViewRef::default(),
+                synthetic: false,
+                elevated: Some(false),
+            };
+            let visible = ui.signal(true);
+            let show = visible.clone();
+            let route = switch_keeping_focus(
+                move || show.get(),
+                move |show, cx| {
+                    work_area(
+                        cx,
+                        &module,
+                        div().id("test-module").w_full().h_full(),
+                        &[],
+                        show.then_some("Cleanup stopped. Check Operation History."),
+                    )
+                },
+            )
+            .grow()
+            .flex_basis(0.)
+            .min_h(0.)
+            .min_w(0.);
+            let tree = ui.mount(precision_shell(shell, div(), route));
+            let settle = || {
+                for _ in 0..4 {
+                    ui.prepare_frame();
+                    ui.scene.borrow_mut().flush();
+                }
+            };
+            let rect = |name: &str| ui.scene.borrow().bounds(tree.find(name).unwrap());
+            settle();
+            let rail = rect("precision-rail");
+            let header = rect("precision-header");
+            let strip = rect("precision-feedback");
+            let body = rect("test-module");
+            assert_eq!(strip.x, rail.x + rail.width);
+            assert_eq!(strip.x + strip.width, width);
+            assert_eq!(strip.y, header.y + header.height);
+            assert!(strip.height > 0. && body.height > 0.);
+            assert_eq!(body.y, strip.y + strip.height);
+            assert_eq!(
+                body.width,
+                if prose {
+                    strip.width.min(1920.)
+                } else {
+                    strip.width
+                }
+            );
+            assert_eq!(body.x, strip.x + (strip.width - body.width) / 2.);
+
+            visible.set(false);
+            settle();
+            assert!(tree.find("precision-feedback").is_none());
+            let clear = rect("test-module");
+            assert_eq!((clear.x, clear.width), (body.x, body.width));
+            assert_eq!(clear.y, strip.y);
+        }
+    }
 }

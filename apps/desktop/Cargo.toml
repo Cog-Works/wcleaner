@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+build = "../../installer/build_icon.rs"
+
+[build-dependencies]
+find-msvc-tools = "0.1.18"
 
 [features]
 store-channel = ["wcleaner-windows/store-channel"]

@@ -7,11 +7,13 @@ fn popup(title: &str, anchor: View, body: View, size: f32) -> View {
         let opened = cx.state(false);
         let toggle = opened.clone();
         popover(
-            title,
+            title.clone(),
             opened,
-            anchor.on_click(move || {
-                toggle.update(|v| *v = !*v);
-            }),
+            anchor
+                .on_click(move || {
+                    toggle.update(|v| *v = !*v);
+                })
+                .tooltip(title.clone()),
         )
         .lazy()
         .w(size)
@@ -26,108 +28,129 @@ fn popup(title: &str, anchor: View, body: View, size: f32) -> View {
                 .w_full()
                 .max_h(396.)
                 .scrollbar(true)
+                .scrollbar_style(crate::precision::rail())
                 .child(body),
         )
     })
+}
+
+fn segmented_group() -> View {
+    let c = colors();
+    row()
+        .items_center()
+        .flex_wrap()
+        .bg(rgb(c.sidebar))
+        .gap(space::TIGHT)
+        .border(1.)
+        .border_color(rgb(c.border))
+        .rounded(9.)
+        .p(space::TIGHT)
 }
 
 fn pill(label: impl Into<String>, active: bool, segmented: bool) -> View {
     let label = label.into();
     let c = colors();
     let (fg, bg, edge) = match (active, segmented) {
-        (true, true) => (c.primary, c.elevated, c.elevated),
+        (true, true) => (c.primary, c.selected, c.selected),
         (true, false) => (c.accent, c.accent_soft, c.accent),
-        (false, _) => (c.secondary, c.surface, c.border),
+        (false, true) => (c.secondary, c.sidebar, c.border),
+        (false, false) => (c.secondary, c.surface, c.border),
     };
     control(&label, false)
-        .px(space::RELATED)
+        .px(if segmented {
+            space::GROUP
+        } else {
+            space::RELATED
+        })
         .py(0.)
-        .rounded(if segmented { 4. } else { 6. })
-        .min_h(scaled_font(if segmented { 24. } else { 28. }).max(24.))
+        .rounded(6.)
+        .min_h(scaled_font(30.).max(30.))
         .selected_when(move || active)
         .bg(rgb(bg))
         .border(if segmented { 0. } else { 1. })
         .border_color(rgb(edge))
-        .hover(move |s| s.bg(rgb(c.hover)))
+        .hover(move |s| s.bg(rgb(if active { bg } else { c.hover })))
+        .active(move |s| s.bg(rgb(if active { bg } else { c.selected })))
         .child(
             text(label)
                 .text_color(rgb(fg))
-                .text_size(scaled_font(if segmented { 11. } else { 12. })),
+                .font_weight(500)
+                .text_size(scaled_font(13.)),
         )
 }
 
+// Hidden selections survive a filter. They must not cause Export to leak
+// other programs (or silently fall back to exporting the full projection).
+fn export_rows(
+    projection: &InventoryProjection,
+    selected_only: bool,
+) -> impl Iterator<Item = &InventoryRow> {
+    visible_rows(projection).filter(move |item| !selected_only || item.selected)
+}
+
 impl Programs {
-    pub(super) fn toolbar(
+    pub(super) fn page_header(
         &self,
         projection: &Rc<InventoryProjection>,
         detail: Option<&InventoryRow>,
         state: &InventoryViewState,
-        group_input: Signal<String>,
-        delta: InventoryMergeSummary,
         total: u64,
+        measured: usize,
     ) -> View {
         let c = colors();
         let lang = &self.language;
-        let count = state.selected_ids.len();
         let n = projection.visible_entries;
-        let footprint = if total > 0 {
+        let footprint = if measured > 0 {
             format_size(Some(total))
         } else {
             "—".to_owned()
         };
+        let noun = if n == 1 {
+            self.t("program", "Programm")
+        } else {
+            self.t("programs", "Programme")
+        };
         let subtitle = format!(
-            "{} · {n} {} · {footprint} {}",
-            self.t("Virtualized inventory", "Inventar"),
-            self.t("apps", "Apps"),
-            self.t("total footprint", "indiziert")
+            "{n} {noun}   ·   {footprint} {}",
+            if measured == n {
+                self.t("total footprint", "Gesamtgröße")
+            } else {
+                self.t("known footprint", "bekannte Größe")
+            }
         );
-        let mut controls = row()
-            .gap(space::RELATED)
-            .items_center()
-            .flex_wrap()
-            .min_w(0.);
-        if count > 0 {
-            let title = format!(
-                "{count} {}",
-                self.t("selected · Clear", "· Auswahl aufheben")
-            );
-            let compact = scaled_font(400.);
-            let clear = control(&title, false)
-                .child(
-                    text(title)
-                        .text_size(scaled_font(12.))
-                        .when_container(Query::new().max_w(compact), |s| s.hidden()),
-                )
-                .child(
-                    text(format!("{count} ×"))
-                        .text_size(scaled_font(12.))
-                        .when_container(Query::new().min_w(compact + 1.), |s| s.hidden()),
-                );
-            controls = controls.child(self.change(clear, false, |s| {
-                s.clear_selection();
-            }));
-        }
         let export = self.t("Export", "Export");
         let anchor = control(export, false)
-            .child(icon("download", c.primary, 14.))
+            .px(space::PANEL)
+            .min_h(scaled_font(38.).max(38.))
+            .child(icon("download", c.primary, 17.))
             .child(
                 text(export)
-                    .text_size(scaled_font(12.))
-                    .when_container(Query::new().max_w(scaled_font(640.)), |s| s.hidden()),
+                    .text_size(scaled_font(14.))
+                    .font_weight(600)
+                    .when_container(Query::new().max_w(scaled_font(620.)), |s| s.hidden()),
             );
-        controls = controls.child(if let Some(exec) = self.exec.clone() {
+        let selected_only = !state.selected_ids.is_empty();
+        let export_control = if let Some(exec) = self.exec.clone() {
             let columns = exec
                 .export_visible_columns
                 .get()
                 .then(|| state.visible_columns.clone());
             let snapshot = projection.clone();
             let language = self.language.clone();
-            // A closed popup shouldn't deep-clone thousands of rows on every
-            // keystroke. Capture the exact projection the user inspected and
-            // materialize the export snapshot when the portal first opens.
+            let visible = if selected_only {
+                export_rows(projection, true).count()
+            } else {
+                n
+            };
+            let scope = if selected_only {
+                self.t("Selected and visible", "Ausgewählt und sichtbar")
+            } else {
+                self.t("All visible programs", "Alle sichtbaren Programme")
+            };
+            // Do not copy a large snapshot on every keystroke.
             let buttons = component(move |_| {
                 let snap = crate::list_export::Snapshot::Programs(
-                    visible_rows(&snapshot).cloned().collect(),
+                    export_rows(&snapshot, selected_only).cloned().collect(),
                     columns,
                 );
                 crate::list_export::controls(exec, snap, &language)
@@ -137,47 +160,78 @@ impl Programs {
                 .p(space::PANEL)
                 .gap(space::GROUP)
                 .child(caption(tr(lang, "export.programs")))
+                .child(
+                    text(format!("{scope}: {visible}"))
+                        .text_size(scaled_font(13.))
+                        .text_wrap(true),
+                )
                 .child(buttons);
-            popup(export, anchor.disabled(n == 0), body, 352.)
+            popup(export, anchor.disabled(visible == 0), body, 352.)
         } else {
             anchor.disabled(true)
-        });
+        };
         let review_label = self.t("Review Leftovers (F2)", "Reste prüfen (F2)");
-        controls = controls.child(
-            self.review(detail.map(|r| &r.entry), review_label, true)
-                .shortcut("F2"),
-        );
-        let title = row()
+        let review = control(review_label, true)
+            .px(space::PANEL)
+            .child(icon("scan-search", c.on_accent(), 17.))
+            .child(
+                text(self.t("Review leftovers   F2", "Reste prüfen   F2"))
+                    .font_weight(600)
+                    .text_size(scaled_font(14.))
+                    .text_color(rgb(c.on_accent()))
+                    .when_container(Query::new().max_w(scaled_font(504.)), |s| s.hidden()),
+            );
+        let controls = row()
+            .gap(space::GROUP)
+            .items_center()
+            .min_w(0.)
+            .child(export_control)
+            .child(
+                self.review(detail.map(|r| &r.entry), review_label, review)
+                    .shortcut("F2")
+                    .tooltip(review_label),
+            );
+        row()
             .w_full()
+            .min_h(scaled_font(66.))
+            .shrink_0()
             .items_center()
             .flex_wrap()
-            .gap(space::RELATED)
+            .gap(space::GROUP)
             .child(
                 column()
                     .grow()
                     .flex_basis(0.)
-                    .min_w(scaled_font(160.))
+                    .min_w(scaled_font(180.))
                     .gap(space::TIGHT)
-                    .child(
-                        text(self.t("Installed Programs", "Installierte Programme"))
-                            .text_size(scaled_font(16.))
-                            .font_weight(600)
-                            .text_color(rgb(c.primary))
-                            .truncate(),
-                    )
+                    .child(crate::motion::route_label(
+                        heading(self.t("Installed Programs", "Installierte Programme"), 32.)
+                            .heading(1)
+                            .line_height(scaled_font(42.))
+                            .when_container(Query::new().max_w(scaled_font(592.)), |s| {
+                                s.text_size(scaled_font(22.)).line_height(scaled_font(30.))
+                            })
+                            .text_wrap(true)
+                            .w_full(),
+                    ))
                     .child(
                         text(subtitle)
-                            .when_container(Query::new().max_w(scaled_font(380.)), |s| s.hidden())
-                            .text_size(scaled_font(12.))
-                            .text_color(rgb(c.muted))
-                            .truncate(),
+                            .text_size(scaled_font(14.))
+                            .text_color(rgb(c.secondary))
+                            .text_wrap(true),
                     ),
             )
-            .child(controls);
-        let filters = row()
-            .items_center()
-            .gap(space::RELATED)
-            .flex_wrap()
+            .child(controls)
+    }
+
+    pub(super) fn toolbar(
+        &self,
+        state: &InventoryViewState,
+        group_input: Signal<String>,
+        delta: InventoryMergeSummary,
+    ) -> View {
+        let lang = &self.language;
+        let filters = segmented_group()
             .child(self.change(
                 pill(
                     self.t("All", "Alle"),
@@ -185,7 +239,7 @@ impl Programs {
                         || state.include_hidden
                         || state.new_only
                         || state.updates_only),
-                    false,
+                    true,
                 ),
                 true,
                 |s| {
@@ -196,32 +250,24 @@ impl Programs {
                 },
             ))
             .child(self.change(
-                pill(self.t("New", "Neu"), state.new_only, false),
+                pill(self.t("New", "Neu"), state.new_only, true),
                 true,
                 |s| s.new_only = !s.new_only,
             ))
             .child(
-                self.change(pill("Updates", state.updates_only, false), true, |s| {
+                self.change(pill("Updates", state.updates_only, true), true, |s| {
                     s.updates_only = !s.updates_only
                 }),
             )
             .child(
                 self.change(
-                    pill("System", state.include_system, false)
+                    pill("System", state.include_system, true)
                         .accessible_label(tr(lang, "programs.show-system")),
                     true,
                     |s| s.include_system = !s.include_system,
                 ),
-            )
-            .child(self.options(state, group_input, delta));
-        let mut modes = row()
-            .items_center()
-            .bg(rgb(c.surface))
-            .border(1.)
-            .border_color(rgb(c.border))
-            .rounded(6.)
-            .p(space::TIGHT)
-            .flex_wrap();
+            );
+        let mut modes = segmented_group();
         for mode in [
             InventoryViewMode::Details,
             InventoryViewMode::List,
@@ -233,27 +279,133 @@ impl Programs {
                 move |s| s.view_mode = mode,
             ));
         }
-        column()
+        row()
             .w_full()
+            .min_h(scaled_font(40.))
             .shrink_0()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
             .gap(space::RELATED)
-            .px(space::SECTION)
-            .pt(space::PANEL)
-            .pb(space::GROUP)
-            .bg(rgb(c.canvas))
-            .border_edges(bottom_edge())
-            .border_color(rgb(c.border))
-            .child(title)
+            .child(filters)
             .child(
                 row()
-                    .w_full()
                     .items_center()
-                    .justify_between()
                     .flex_wrap()
-                    .gap(space::RELATED)
-                    .child(filters)
+                    .gap(space::TIGHT)
+                    .child(crate::precision_modules::refresh_control(
+                        &self.exec, lang, "",
+                    ))
+                    .child(self.options(state, group_input, delta))
                     .child(modes),
             )
+    }
+
+    pub(super) fn selection_actions(
+        &self,
+        projection: &InventoryProjection,
+        state: &InventoryViewState,
+        detail: Option<&InventoryRow>,
+    ) -> View {
+        let c = colors();
+        let count = state.selected_ids.len();
+        let tray = row()
+            .w_full()
+            .shrink_0()
+            .min_h(scaled_font(52.).max(52.))
+            .items_center()
+            .gap(space::RELATED)
+            .rounded(10.);
+        if count == 0 {
+            return tray.px(space::TIGHT).child(
+                text(self.t(
+                    "Select programs to export a custom list.",
+                    "Programme für eine eigene Exportliste auswählen.",
+                ))
+                .text_size(scaled_font(13.))
+                .text_color(rgb(c.muted))
+                .text_wrap(true),
+            );
+        }
+        // Navigate the visible checked items, never dispatch or pre-authorize
+        // an uninstall. Avoid retaining full entry copies for a large queue.
+        let mut first = None;
+        let mut next = None;
+        let mut take_next = false;
+        let mut visible = 0;
+        for selected in export_rows(projection, true) {
+            let id = &selected.entry.stable_id;
+            first.get_or_insert(id);
+            if take_next {
+                next = Some(id);
+            }
+            take_next = detail.is_some_and(|d| d.entry.stable_id == *id);
+            visible += 1;
+        }
+        let title = match count {
+            1 => self
+                .t("1 program selected", "1 Programm ausgewählt")
+                .to_owned(),
+            _ => format!(
+                "{count} {}",
+                self.t("programs selected", "Programme ausgewählt")
+            ),
+        };
+        let title = if count > visible {
+            format!("{title} · {visible} {}", self.t("visible", "sichtbar"))
+        } else {
+            title
+        };
+        let mut tray = tray
+            .px(space::PANEL)
+            .py(space::TIGHT)
+            .flex_wrap()
+            .bg(rgb(c.surface))
+            .child(
+                text(title)
+                    .min_w(scaled_font(94.))
+                    .grow()
+                    .flex_basis(0.)
+                    .text_wrap(true)
+                    .font_weight(600)
+                    .text_size(scaled_font(13.))
+                    .text_color(rgb(c.primary)),
+            );
+        if let Some(next) = next.or(first).filter(|_| visible > 1) {
+            let ctx = self.clone();
+            let next = next.clone();
+            let title = format!("{} ({visible})", self.t("Next selected", "Nächste Auswahl"));
+            tray = tray.child(
+                control(&title, false)
+                    .min_h(scaled_font(32.).max(32.))
+                    .px(space::RELATED)
+                    .bg(rgba(0))
+                    .border(0.)
+                    .child(icon("chevron-right", c.secondary, 16.))
+                    .on_click(move || ctx.focus(&next))
+                    .tooltip(title),
+            );
+        }
+        let clear = control(
+            format!(
+                "{count} {}",
+                self.t("selected · Clear", "· Auswahl aufheben")
+            ),
+            false,
+        )
+        .min_h(scaled_font(32.).max(32.))
+        .px(0.)
+        .bg(rgba(0))
+        .border(0.)
+        .child(
+            text(self.t("Clear selection", "Auswahl löschen"))
+                .font_weight(500)
+                .text_size(scaled_font(13.))
+                .text_color(rgb(c.accent)),
+        );
+        tray.child(self.change(clear, false, |s| {
+            s.clear_selection();
+        }))
     }
 
     fn options(
@@ -266,7 +418,9 @@ impl Programs {
         let language = &self.language;
         let title = self.t("Inventory options", "Ansicht anpassen");
         let anchor = control(title, false)
-            .min_h(scaled_font(28.).max(28.))
+            .min_h(scaled_font(36.).max(36.))
+            .bg(rgba(0))
+            .border(0.)
             .px(space::RELATED)
             .child(icon(
                 "sliders-horizontal",
@@ -406,5 +560,27 @@ impl Programs {
                 c.muted,
             ));
         popup(title, anchor, body, 412.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filter_cannot_silently_widen_a_selected_export() {
+        let apps = [
+            super::super::tests::entry("chosen"),
+            super::super::tests::entry("different"),
+        ];
+        let mut state = initial_state(InventoryViewState::default());
+        state.toggle_selected("chosen");
+        let filtered = project_inventory(&state, &apps, &BTreeMap::new(), "different", 0);
+        assert_eq!(export_rows(&filtered, false).count(), 1);
+        assert_eq!(export_rows(&filtered, true).count(), 0);
+        let all = project_inventory(&state, &apps, &BTreeMap::new(), "", 0);
+        let mut selected = export_rows(&all, true);
+        assert_eq!(selected.next().unwrap().entry.stable_id, "chosen");
+        assert!(selected.next().is_none());
     }
 }

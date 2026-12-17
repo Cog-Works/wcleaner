@@ -20,7 +20,7 @@ pub(crate) fn backup_list(
 ) -> View {
     let c = colors();
     let mut rows = Vec::new();
-    for backup in backups
+    let shown = backups
         .iter()
         .filter(|entry| {
             search.is_empty()
@@ -30,7 +30,10 @@ pub(crate) fn backup_list(
                 || entry.verification.to_lowercase().contains(search)
         })
         .take(200)
-    {
+        .collect::<Vec<_>>();
+    let mut verified = 0;
+    for backup in &shown {
+        let backup = *backup;
         let (item_available, operation_available) = restore_available(backup);
         let integrity = match backup.verification.as_str() {
             "verified" => active_badge(copy(language, "Verified", "Geprüft"), true),
@@ -41,29 +44,25 @@ pub(crate) fn backup_list(
             ),
             _ => badge(backup.verification.clone(), c.danger, c.danger_soft),
         };
+        if item_available {
+            verified += 1;
+        }
         let details = identity()
+            .gap(space::TIGHT)
+            .child(note(format!(
+                "{}   ·   {}: {}",
+                backup.backup_id,
+                copy(language, "Operation", "Vorgang"),
+                backup.operation_id
+            )))
             .child(
-                cluster()
-                    .child(title(backup.source.clone()))
-                    .child(integrity),
-            )
-            .child(mono(
-                format!(
-                    "{} · {} · {} · {} · {}: {}",
-                    backup.backup_id,
-                    utc(backup.created_epoch_seconds),
-                    backup.kind,
-                    backup.detail,
-                    copy(language, "Operation", "Vorgang"),
-                    backup.operation_id
-                ),
-                11.,
-                c.secondary,
-            ));
+                note(format!("{}   ·   {}", backup.kind, backup.detail))
+                    .text_size(scaled_font(14.)),
+            );
         let restore = {
             let row = backup.clone();
             let pending = trf(language, "history.restoring", &[&row.backup_id]);
-            guarded(
+            guarded_control(
                 &exec,
                 &armed_restore,
                 format!("backup:item:{}", row.backup_id),
@@ -72,6 +71,13 @@ pub(crate) fn backup_list(
                     tr(language, "action.confirm-item-restore"),
                 ],
                 item_available,
+                |label, armed| {
+                    if armed {
+                        confirm(label, true)
+                    } else {
+                        icon_action("archive-restore", label, false)
+                    }
+                },
                 move |exec| {
                     let row = row.clone();
                     spawn_autoruns_operation(exec, pending.clone(), move || {
@@ -100,26 +106,70 @@ pub(crate) fn backup_list(
                 },
             )
         };
-        rows.push(
-            item()
-                .when_container(narrow(1024.), |s| s.flex_col().items_start())
-                .child(details.when_container(narrow(1024.), |s| s.w_full()))
-                .child(cluster().child(restore).child(rollback)),
-        );
+        let item = card()
+            .min_h(168.)
+            .justify_center()
+            .px(space::PAGE)
+            .py(space::SECTION)
+            .gap(space::PANEL)
+            .child(
+                cluster()
+                    .w_full()
+                    .min_h(32.)
+                    .child(
+                        headline(backup.source.clone(), 19.)
+                            .min_w(0.)
+                            .grow()
+                            .max_w_percent(100.),
+                    )
+                    .child(integrity),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(space::PANEL)
+                    .when_container(narrow(1120.), |s| s.flex_col().items_start())
+                    .child(details.when_container(narrow(1120.), |s| s.w_full()))
+                    .child(cluster().child(restore).child(rollback)),
+            );
+        rows.push(event(
+            backup.created_epoch_seconds,
+            rows.len(),
+            shown.len(),
+            item,
+            language,
+        ));
     }
-    let body = stack()
-        .child(records(rows, search, language))
-        .child(note(tr(language, "backups.rollback-note")));
+    let key = if verified == 0 {
+        note(copy(
+            language,
+            "Verified backups only",
+            "Nur geprüfte Sicherungen",
+        ))
+    } else {
+        note(format!(
+            "{verified} {}",
+            copy(language, "verified", "geprüft")
+        ))
+    };
     page(
         tr(language, "nav.backups"),
         copy(
             language,
-            "File and registry snapshots. Restore requires verified integrity.",
-            "Datei- und Registrysicherungen. Die Wiederherstellung erfordert eine erfolgreiche Prüfung.",
+            "Restore selected files or registry keys from verified local backups.",
+            "Ausgewählte Dateien oder Registrierungsschlüssel aus geprüften lokalen Sicherungen wiederherstellen.",
         ),
-        None,
+        Some(refresh(&exec, language)),
         offset,
-        body,
+        timeline(
+            copy(language, "Recovery points", "Wiederherstellungspunkte"),
+            key,
+            rows,
+            search,
+            language,
+            &tr(language, "backups.rollback-note"),
+        ),
     )
 }
 
@@ -139,10 +189,11 @@ pub(crate) fn operation_history_list(
     search: &str,
     language: &str,
     offset: Signal<f32>,
+    exec: Option<Rc<DesktopExec>>,
 ) -> View {
     let c = colors();
     let mut rows = Vec::new();
-    for entry in entries
+    let shown = entries
         .iter()
         .filter(|entry| {
             search.is_empty()
@@ -151,7 +202,8 @@ pub(crate) fn operation_history_list(
                 || entry.state.to_lowercase().contains(search)
         })
         .take(200)
-    {
+        .collect::<Vec<_>>();
+    for entry in &shown {
         let mut state_counts = BTreeMap::new();
         for entry_item in &entry.items {
             *state_counts
@@ -173,41 +225,145 @@ pub(crate) fn operation_history_list(
             })
             .collect::<Vec<_>>()
             .join(" · ");
-        let mut info = identity()
-            .child(title(entry.operation_id.clone()))
-            .child(note(format!(
-                "{} · {} · {}",
-                entry.module,
+        let module = match entry.module.as_str() {
+            "DesktopUninstall" | "ForcedRemoval" => "programs",
+            "HunterMode" => "hunter",
+            "WindowsApps" => "windows-apps",
+            "BrowserExtensions" => "browser-extensions",
+            "TracedPrograms" => "trace-logs",
+            "Autoruns" => "autoruns",
+            "JunkFiles" => "junk-files",
+            "BrowserHistory" => "browser-cleaner",
+            "WindowsTools" | "windows_tools" | "Windows Tools" => "windows-tools",
+            other => other,
+        };
+        // The tool journal records a successful *launch*, not the result of a
+        // separate utility's system operation. Avoid implying a repair succeeded.
+        let launched =
+            module == "windows-tools" && matches!(entry.state.as_str(), "completed" | "launched");
+        let status = if launched {
+            active_badge(copy(language, "Launched", "Gestartet"), true)
+        } else {
+            state_badge(language, &entry.state)
+        };
+        let module_name = localized_module_label(module, language);
+        let summary = if launched {
+            copy(
+                language,
+                "Process started; result not monitored.",
+                "Prozess gestartet, Ergebnis nicht überwacht.",
+            )
+            .to_owned()
+        } else {
+            format!(
+                "{}   ·   {}",
                 entry.account_scope,
                 trf(
                     language,
                     "history.items-word",
                     &[&entry.items.len().to_string()]
                 )
+            )
+        };
+        let heading = column()
+            .w_full()
+            .min_h(132.)
+            .justify_center()
+            .gap(space::PANEL)
+            .px(space::PAGE)
+            .py(space::SECTION)
+            .child(
+                cluster()
+                    .w_full()
+                    .min_h(32.)
+                    .child(
+                        headline(entry.operation_id.clone(), 19.)
+                            .grow()
+                            .min_w(0.)
+                            .max_w_percent(100.),
+                    )
+                    .child(status),
+            )
+            .child(
+                cluster()
+                    .w_full()
+                    .gap(space::GROUP)
+                    .child(
+                        note(module_name.clone())
+                            .text_size(scaled_font(14.))
+                            .font_weight(500)
+                            .text_color(rgb(c.peach)),
+                    )
+                    .child(div().size(1., 14.).bg(rgb(c.border)))
+                    .child(note(summary).text_size(scaled_font(14.))),
+            );
+        let mut details = column()
+            .w_full()
+            .px(space::PAGE)
+            .pb(space::SECTION)
+            .gap(space::RELATED)
+            .child(note(format!(
+                "{}   ·   {}   ·   {}",
+                entry.module,
+                entry.account_scope,
+                localized_state(language, &entry.state)
             )));
+        if module == "junk-files"
+            && let Some(reason) =
+                crate::precision_cleanup::failure_detail(&entry.operation_id, &entry.items)
+        {
+            details = details.child(note(reason).text_color(rgb(c.danger)));
+        }
         if !items.is_empty() {
-            info = info
+            details = details
                 .child(note(format!("{} {states}", tr(language, "history.states"))))
                 .child(mono(
                     format!("{} {items}", tr(language, "history.items")),
-                    11.,
+                    12.,
                     c.secondary,
                 ));
         }
-        rows.push(
-            item().child(info).child(
-                cluster()
-                    .child(state_badge(language, &entry.state))
-                    .child(mono(utc(entry.updated_epoch_seconds), 11., c.secondary)),
-            ),
+        let caption = format!(
+            "{} · {module_name} · {}",
+            entry.operation_id,
+            if launched {
+                copy(language, "Launched", "Gestartet").to_owned()
+            } else {
+                localized_state(language, &entry.state)
+            }
         );
+        let journal = card().child(trace::disclosure(caption, heading, false, details));
+        rows.push(event(
+            entry.updated_epoch_seconds,
+            rows.len(),
+            shown.len(),
+            journal,
+            language,
+        ));
     }
+    let policy = trf(language, "history.counts-note", &[&rows.len().to_string()]);
     page(
         copy(language, "Operation History", "Operationsverlauf"),
-        trf(language, "history.counts-note", &[&rows.len().to_string()]),
-        None,
+        copy(
+            language,
+            "Read the local journal without changing any stored records.",
+            "Lokalen Verlauf ansehen, ohne gespeicherte Einträge zu ändern.",
+        ),
+        Some(refresh(&exec, language)),
         offset,
-        records(rows, search, language),
+        timeline(
+            copy(language, "Recent activity", "Letzte Aktivitäten"),
+            seal(
+                copy(language, "Read only", "Schreibgeschützt"),
+                "lock-keyhole",
+                c.secondary,
+                c.elevated,
+            ),
+            rows,
+            search,
+            language,
+            &policy,
+        ),
     )
 }
 

@@ -1379,6 +1379,11 @@ impl ItemExecutor for ElevatedItemExecutor {
         if response.get("status").and_then(serde_json::Value::as_str) == Some("completed") {
             Ok(response)
         } else {
+            // Carry the worker's structured, non-mutating refusal intact.
+            // run_plan_items validates it against the exact dispatched item.
+            if response.get("junk_preflight").is_some() {
+                return Err(response.to_string());
+            }
             let worker_error = response
                 .get("error")
                 .or_else(|| response.get("detail"))
@@ -1467,6 +1472,11 @@ fn run_plan_items(
     previous: &[wcleaner_storage::OperationItemRecord],
 ) -> Result<ExecutionReport, EngineError> {
     let app_batch = is_app_removal_batch(plan);
+    let junk_batch = plan.module == wcleaner_core::Module::JunkFiles
+        && plan
+            .targets
+            .iter()
+            .all(|target| matches!(target, CleanupTarget::File { .. }));
     let mut report = ExecutionReport {
         operation_id: plan.id.clone(),
         completed_items: 0,
@@ -1569,13 +1579,28 @@ fn run_plan_items(
                 report.completed_items += 1;
             }
             Err(error) => {
-                let error = executor_error_value(target, &error);
+                let lock = if junk_batch {
+                    serde_json::from_str::<serde_json::Value>(&error)
+                        .ok()
+                        .filter(|failure| {
+                            wcleaner_core::junk::is_source_in_use(&plan.id, target, failure)
+                        })
+                } else {
+                    None
+                };
+                let in_use = lock.is_some();
+                let error = lock.unwrap_or_else(|| executor_error_value(target, &error));
                 let kind = error["store_app_error"]["kind"].as_str();
                 let blocked = app_batch
                     && matches!(
                         kind,
                         Some("store_app_protected_target" | "store_app_dependency_cascade_risk")
                     );
+                let mut failure = serde_json::json!({"error": error});
+                if in_use {
+                    // Keep the text-only diagnostic export useful as well.
+                    failure["message"] = error["detail"].clone();
+                }
                 store.record_item_checkpoint(
                     &plan.id,
                     target,
@@ -1584,7 +1609,7 @@ fn run_plan_items(
                     } else {
                         OperationItemState::Failed
                     },
-                    &serde_json::json!({"error": error}),
+                    &failure,
                     now_epoch_seconds + 2,
                 )?;
                 if blocked {
@@ -1592,9 +1617,10 @@ fn run_plan_items(
                     continue;
                 }
                 report.failed_items += 1;
-                // Only a known per-package deployment failure permits continuing.
-                // Transport, approval and postcondition failures still stop the queue.
-                if app_batch && can_continue_app_removal(&error) {
+                // A busy source was not touched. Count it as a failed item,
+                // but don't let it strand other approved files. Never infer
+                // continuability from a generic IO/backup/transport error.
+                if in_use || (app_batch && can_continue_app_removal(&error)) {
                     continue;
                 }
                 store.update_operation_state(
@@ -1611,6 +1637,8 @@ fn run_plan_items(
     let mut summary = serde_json::json!({"completed_items": report.completed_items});
     if app_batch {
         summary["skipped_items"] = skipped_items.into();
+    }
+    if app_batch || junk_batch {
         summary["failed_items"] = report.failed_items.into();
     }
     store.update_operation_state(
@@ -2180,6 +2208,92 @@ mod tests {
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
             expires_epoch_seconds: 100,
+        }
+    }
+
+    #[test]
+    fn junk_source_lock_does_not_strand_other_reviewed_files_or_hide_a_failure() {
+        struct FirstFails {
+            first_error: String,
+            calls: usize,
+        }
+        impl ItemExecutor for FirstFails {
+            fn execute(&mut self, _target: &CleanupTarget) -> Result<serde_json::Value, String> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Err(self.first_error.clone())
+                } else {
+                    Ok(serde_json::json!({"executed": true}))
+                }
+            }
+        }
+        let mut plan = plan("op-junk-mixed");
+        plan.targets = (0..20)
+            .map(|i| CleanupTarget::File {
+                path: format!(r"C:\Fixture\{i}.tmp"),
+            })
+            .collect();
+        let lock = |index| {
+            wcleaner_core::junk::source_in_use(
+                &PrivilegedOperation::QuarantineFile {
+                    operation_id: plan.id.clone(),
+                    path: format!(r"C:\Fixture\{index}.tmp"),
+                },
+                32,
+            )
+            .unwrap()
+            .to_string()
+        };
+        for (module, first_error, expected) in [
+            (Module::JunkFiles, lock(0), 19),
+            (Module::JunkFiles, lock(1), 0),
+            (Module::DesktopUninstall, lock(0), 0),
+            (Module::JunkFiles, "vault IO failed (os error 32)".into(), 0),
+            (Module::JunkFiles, "access denied (os error 5)".into(), 0),
+            (Module::JunkFiles, "worker disconnected".into(), 0),
+        ] {
+            plan.module = module;
+            let mut store = Store::in_memory().unwrap();
+            let mut executor = FirstFails {
+                first_error,
+                calls: 0,
+            };
+            let result = execute_plan(
+                &mut store,
+                &plan,
+                &approval(&plan),
+                &mut executor,
+                &mut || false,
+                2,
+            )
+            .unwrap();
+            assert_eq!(result.failed_items, 1);
+            assert_eq!(result.completed_items, expected);
+            assert_eq!(executor.calls, expected + 1);
+            assert_eq!(
+                store.operation_state(&plan.id).unwrap().as_deref(),
+                Some("failed")
+            );
+            let items = store.all_operation_items(&plan.id).unwrap();
+            assert_eq!(items.len(), plan.targets.len());
+            let count = |state: &str| items.iter().filter(|item| item.state == state).count();
+            assert_eq!(count("completed"), expected);
+            assert_eq!(count("failed"), 1);
+            assert_eq!(count("pending"), plan.targets.len() - expected - 1);
+            let failed = items.iter().find(|item| item.state == "failed").unwrap();
+            assert_eq!(
+                failed.item_key,
+                wcleaner_storage::operation_item_key(&plan.targets[0]).unwrap()
+            );
+            if expected > 0 {
+                let payload: serde_json::Value =
+                    serde_json::from_str(&failed.payload_json).unwrap();
+                assert!(wcleaner_core::junk::is_source_in_use(
+                    &plan.id,
+                    &plan.targets[0],
+                    &payload["error"]
+                ));
+            }
         }
     }
 

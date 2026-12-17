@@ -1171,17 +1171,10 @@ fn native_reset_deployment(
         "process_lifecycle",
     );
     evidence.progress.push(reset_lifecycle_event("started"));
-    let output = std::process::Command::new(
-        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-    )
-    .args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
+    let output = crate::background_powershell::output(
         "$package = $env:WCLEANER_STORE_APP_PACKAGE; if ([string]::IsNullOrWhiteSpace($package)) { Write-Error 'missing approved package identity'; exit 2 }; try { Reset-AppxPackage -Package $package -ErrorAction Stop } catch { Write-Error $_; exit 1 }",
-    ])
-    .env("WCLEANER_STORE_APP_PACKAGE", package_full_name)
-    .output();
+        &[("WCLEANER_STORE_APP_PACKAGE", package_full_name)],
+    );
     let output = output.map_err(|error| {
         evidence
             .progress
@@ -1216,16 +1209,12 @@ fn native_reset_deployment(
 }
 
 pub fn reset_appx_package_available() -> bool {
-    std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "if (Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }",
-        ])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    crate::background_powershell::output(
+        "if (Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }",
+        &[],
+    )
+    .map(|output| output.status.success())
+    .unwrap_or(false)
 }
 
 impl StoreAppOperationBackend for NativeStoreAppOperationBackend {

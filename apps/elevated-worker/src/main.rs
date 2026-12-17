@@ -1,3 +1,7 @@
+// The release worker speaks authenticated IPC, not a terminal UI. This
+// affects console allocation only; ShellExecuteEx("runas") still prompts.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use anyhow::Context;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -628,7 +632,33 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             })
         }
         PrivilegedOperation::QuarantineFile { operation_id, path } => {
-            if !std::path::Path::new(path).exists() {
+            let source = std::path::Path::new(path);
+            let junk = request.plan.module == wcleaner_core::Module::JunkFiles;
+            let preflight = if junk {
+                wcleaner_backup::preflight_junk_file(source)
+            } else {
+                std::fs::symlink_metadata(source).map(|_| ()).map_err(Into::into)
+            };
+            let absent = match preflight {
+                Ok(()) => false,
+                Err(wcleaner_backup::BackupError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => {
+                    if junk
+                        && let wcleaner_backup::BackupError::Io(io) = &error
+                        && let Some(code) = io.raw_os_error()
+                        && let Some(refusal) = wcleaner_core::junk::source_in_use(&request.operation, code)
+                    {
+                        return refusal;
+                    }
+                    return serde_json::json!({
+                        "status": "failed",
+                        "operation": request.operation,
+                        "detail": format!("File preflight failed: {error}")
+                    });
+                }
+            };
+            if absent {
                 Ok(serde_json::json!({
                     "file_backup": {
                         "status": "already_absent",
@@ -636,9 +666,13 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     }
                 }))
             } else {
-                let target = file_target_for_path(path);
+                let target = if junk {
+                    CleanupTarget::File { path: path.clone() }
+                } else {
+                    file_target_for_path(path)
+                };
                 wcleaner_backup::remove_recoverably(
-                    std::path::Path::new(path),
+                    source,
                     &target,
                     recoverable_removal_context(
                         &vault,

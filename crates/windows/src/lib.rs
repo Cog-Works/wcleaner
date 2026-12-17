@@ -26,10 +26,13 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 
+mod background_powershell;
+mod icons;
 mod recycle_bin;
 mod restore_point;
 mod store_app_inventory;
 mod store_app_operations;
+pub use icons::{PROGRAM_ICON_SIZE, apply_window_icons, program_icon};
 pub use recycle_bin::WindowsRecycleBinIo;
 pub use restore_point::*;
 pub use store_app_inventory::*;
@@ -3714,8 +3717,8 @@ fn picker_tray_thread(started: std::sync::mpsc::Sender<Result<PickerTrayThreadTo
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW,
-        MSG, RegisterClassW, TranslateMessage, WNDCLASSW,
+        CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, LoadIconW, MSG,
+        RegisterClassW, TranslateMessage, WNDCLASSW,
     };
 
     let class_name = wide_null("WCleanerPickerTrayReturn");
@@ -3726,7 +3729,7 @@ fn picker_tray_thread(started: std::sync::mpsc::Sender<Result<PickerTrayThreadTo
         // SAFETY: all windowing objects in this block are created and owned on
         // this thread. The class name and window name vectors outlive their
         // synchronous registration/create calls; the tray icon is the shared
-        // system application icon and is never destroyed by WCleaner.
+        // process resource and is never destroyed by WCleaner.
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
             if instance.is_null() {
@@ -3767,9 +3770,9 @@ fn picker_tray_thread(started: std::sync::mpsc::Sender<Result<PickerTrayThreadTo
                     std::io::Error::last_os_error()
                 ));
             }
-            let tray_icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            let tray_icon = LoadIconW(instance, icons::SWEEP);
             if tray_icon.is_null() {
-                return Err("system tray placeholder icon unavailable".into());
+                return Err("bundled WCleaner tray icon unavailable".into());
             }
             icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             icon.hWnd = hwnd;
@@ -6061,9 +6064,7 @@ pub fn reparse_point_target(path: &std::path::Path) -> Result<(bool, String), St
     let script = format!(
         "$i = Get-Item -LiteralPath '{escaped}' -Force; if ($i.LinkType) {{ Write-Output $i.LinkType; Write-Output ($i.Target -join '|') }} else {{ Write-Output 'NOT-REPARSE' }}"
     );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()
+    let output = background_powershell::output(&script, &[])
         .map_err(|error| format!("reparse query spawn failed: {error}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -6252,9 +6253,7 @@ pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSign
         "$s = Get-AuthenticodeSignature -FilePath '{}'; Write-Output $s.Status.ToString(); if ($s.SignerCertificate) {{ Write-Output $s.SignerCertificate.Thumbprint }} else {{ Write-Output 'NONE' }}",
         display
     );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
+    let output = background_powershell::output(&script, &[])
         .map_err(|error| format!("signature verification runtime unavailable: {error}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -9297,13 +9296,14 @@ fn run_scheduled_task_powershell(
     task_name: &str,
     error_context: &str,
 ) -> Result<std::process::Output, String> {
-    let output =
-        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("WCLEANER_TASK_PATH", task_path)
-            .env("WCLEANER_TASK_NAME", task_name)
-            .output()
-            .map_err(|error| format!("failed to start PowerShell {error_context}: {error}"))?;
+    let output = background_powershell::output(
+        script,
+        &[
+            ("WCLEANER_TASK_PATH", task_path),
+            ("WCLEANER_TASK_NAME", task_name),
+        ],
+    )
+    .map_err(|error| format!("failed to start PowerShell {error_context}: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "PowerShell {error_context} failed: {}",
@@ -9354,17 +9354,16 @@ pub fn create_scheduled_task_logon(
         ));
     }
     let script = "$action = if ([string]::IsNullOrEmpty($env:WCLEANER_TASK_ARGUMENTS)) { New-ScheduledTaskAction -Execute $env:WCLEANER_TASK_PROGRAM } else { New-ScheduledTaskAction -Execute $env:WCLEANER_TASK_PROGRAM -Argument $env:WCLEANER_TASK_ARGUMENTS }; $trigger = New-ScheduledTaskTrigger -AtLogOn; Register-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -Action $action -Trigger $trigger -ErrorAction Stop | Out-Null";
-    let output =
-        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("WCLEANER_TASK_PATH", task_path)
-            .env("WCLEANER_TASK_NAME", task_name)
-            .env("WCLEANER_TASK_PROGRAM", program)
-            .env("WCLEANER_TASK_ARGUMENTS", arguments)
-            .output()
-            .map_err(|error| {
-                format!("failed to start PowerShell scheduled task creation: {error}")
-            })?;
+    let output = background_powershell::output(
+        script,
+        &[
+            ("WCLEANER_TASK_PATH", task_path),
+            ("WCLEANER_TASK_NAME", task_name),
+            ("WCLEANER_TASK_PROGRAM", program),
+            ("WCLEANER_TASK_ARGUMENTS", arguments),
+        ],
+    )
+    .map_err(|error| format!("failed to start PowerShell scheduled task creation: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "PowerShell scheduled task creation failed: {}",
@@ -9624,12 +9623,11 @@ pub fn remove_scheduled_task(
         task_name,
         "scheduled task removal",
     )?;
-    let verify = std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", "if (Get-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -ErrorAction SilentlyContinue) { exit 1 }"])
-        .env("WCLEANER_TASK_PATH", task_path)
-        .env("WCLEANER_TASK_NAME", task_name)
-        .output()
-        .map_err(|error| format!("failed to verify scheduled task removal: {error}"))?;
+    let verify = background_powershell::output(
+        "if (Get-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -ErrorAction SilentlyContinue) { exit 1 }",
+        &[("WCLEANER_TASK_PATH", task_path), ("WCLEANER_TASK_NAME", task_name)],
+    )
+    .map_err(|error| format!("failed to verify scheduled task removal: {error}"))?;
     if !verify.status.success() {
         return Err("scheduled task still exists after removal".into());
     }
@@ -10043,11 +10041,8 @@ fn run_readonly_powershell_json(
     command: &str,
     error_context: &str,
 ) -> Result<serde_json::Value, String> {
-    let output =
-        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", command])
-            .output()
-            .map_err(|error| format!("failed to start PowerShell {error_context}: {error}"))?;
+    let output = background_powershell::output(command, &[])
+        .map_err(|error| format!("failed to start PowerShell {error_context}: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "PowerShell {error_context} failed: {}",

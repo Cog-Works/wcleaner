@@ -6,11 +6,19 @@ download or dependency on a design editor.
 
 ## Layout
 
-- At 1440 × 900 logical points: a 48-point app bar, 240-point grouped
-  navigation, a flexible workspace and, in Programs, a 320-point inspector.
-  Navigation collapses to icons on narrow windows. The Programs inspector
-  moves below the table at narrow content widths; the workspace can scroll
-  when a large system font would otherwise squeeze out every inventory row.
+- At 1440 × 900 logical points: a 64-point app bar, 236-point grouped
+  navigation and a flexible workspace. Programs and Junk Files use the
+  available width next to navigation, while text-heavy pages and notices
+  retain a reading-width limit. Navigation collapses to icons on narrow
+  windows.
+- Programs shares extra room between the name, metadata and a bounded
+  inspector. As the window shrinks, trailing columns fold away before the
+  inspector moves below the table. A short workspace scrolls so enlarged
+  text can't obscure the list. Resizing does not change saved columns.
+- On ultrawide displays Junk Files groups the chart, scan results and
+  actions in three panes. Narrower windows place the actions below the
+  results and eventually stack the chart as well. During confirmation, only
+  the list of paths scrolls; the decision controls stay in a separate rail.
 - `apps/desktop/src/precision.rs` owns all app-level spacing, surfaces, ink,
   borders, actions and type helpers. Use `space::TIGHT` (4) for a label and
   its value, `RELATED` (8) for peer controls, `GROUP` (12) between groups,
@@ -18,11 +26,15 @@ download or dependency on a design editor.
   major boundaries and `LARGE` (32) for separated regions. These are
   logical points. One-point separators, glyph extents, radii and the text
   scale are not spacing.
-- New settings start dark. Saved themes and customized inventory views take
-  precedence. Header theme and texture controls preview changes in-session.
-  Settings retains the existing save flow for persisted preferences. High
-  contrast suppresses the decorative raster. Lucide artwork and its license
-  are embedded, including the notice in Help.
+- New settings start dark with the original orange accent. **Settings →
+  Appearance → Accent color** offers Orange, Blue, Teal, Violet and Slate.
+  Presets apply immediately, persist on restart and follow the selected
+  light/dark appearance. Reset defaults restores orange. High contrast
+  keeps its own palette and remembers the preference for other themes.
+  System follows the OS contrast preference as well as light/dark.
+  Destructive confirmation, errors, warnings and success keep their semantic
+  colors. Lucide artwork and its license are embedded, including the notice
+  in Help.
 - A real operation, recovery notice or failed refresh may insert a status
   line. Counts come from the current inventory, not the prototype. Unavailable
   evidence is never replaced with a simulated trust score or success claim.
@@ -30,8 +42,12 @@ download or dependency on a design editor.
 
 ## Working with Programs
 
-Click the program name to inspect it. Checkboxes mark a separate selection.
-The header checkbox operates on **visible** rows, leaving hidden selections
+Click the program name to inspect it. An accent stripe and subtle full-row
+tint show the inspected record. A neutral checked-row surface and the
+checkbox distinguish bulk selection from inspection. Sub-controls don't
+draw a competing hover fill; keyboard focus shows an outline on the current
+target. The icon still opens leftovers review. The header checkbox operates
+on **visible** rows, leaving hidden selections
 alone. Clear removes all checks. With several visible items marked, **Next
 selected** in the inspector steps through the queue, wrapping at the end.
 The sliders control opens saved filters, grouping, sorting and column options.

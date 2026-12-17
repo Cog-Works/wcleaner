@@ -877,13 +877,9 @@ fn discover_powershell_protection_metadata(all_users: bool) -> Result<Vec<StoreA
     } else {
         r#"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-AppxPackage | Select-Object Name,PackageFullName,Version,Publisher,InstallLocation,IsFramework,IsResourcePackage,SignatureKind,NonRemovable,@{Name='Dependencies';Expression={@($_.Dependencies | ForEach-Object { $_.PackageFullName })}} | ConvertTo-Json -Compress -Depth 4"#
     };
-    let output =
-        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", query])
-            .output()
-            .map_err(|error| {
-                format!("failed to start PowerShell package protection inventory: {error}")
-            })?;
+    let output = crate::background_powershell::output(query, &[]).map_err(|error| {
+        format!("failed to start PowerShell package protection inventory: {error}")
+    })?;
     if !output.status.success() {
         return Err(format!(
             "PowerShell package protection inventory failed: {}",

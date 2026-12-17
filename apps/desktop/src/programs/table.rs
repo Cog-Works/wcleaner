@@ -1,24 +1,58 @@
 use super::*;
+use crate::precision::Colors;
+
+// Only the row paints its resting, hovered or inspected surface. A
+// nested ZGX button otherwise layers its default hover/pressed fill over
+// the cells (and not the checkbox or icon), especially with Windows tokens.
+fn row_target(c: Colors) -> View {
+    button()
+        .p(0.)
+        .border(0.)
+        .bg(rgba(0))
+        .hover(|s| s.bg(rgba(0)))
+        .active(|s| s.bg(rgba(0)))
+        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
+}
+
+fn row_surface(body: View, c: Colors, rest: u32, inspected: bool, checked: bool) -> View {
+    let fill = if inspected {
+        c.active
+    } else if checked {
+        c.selected
+    } else {
+        rest
+    };
+    let hovered = if inspected || checked { fill } else { c.hover };
+    let body = body
+        .relative()
+        .bg(rgb(fill))
+        .hover(move |s| s.bg(rgb(hovered)));
+    if inspected {
+        body.child(
+            div()
+                .absolute()
+                .left(0.)
+                .top(0.)
+                .h_full()
+                .w(space::UNIT)
+                .bg(rgb(c.accent))
+                .pointer_events(false)
+                .accessible_hidden(),
+        )
+    } else {
+        body
+    }
+}
 
 fn check(label: String, checked: bool, partial: bool) -> View {
     let c = colors();
-    let mark = if checked || partial {
-        c.accent
-    } else {
-        c.secondary
-    };
+    let active = checked || partial;
     let mut face = div()
-        .size(14., 14.)
-        .rounded(2.)
+        .size(19., 19.)
+        .rounded(5.)
         .border(1.)
-        .border_color(rgb(mark))
-        .bg(rgb(if checked || partial {
-            c.accent
-        } else if c.canvas > 0xdddddd || c.contrast() {
-            c.canvas
-        } else {
-            c.primary
-        }))
+        .border_color(rgb(if active { c.accent } else { c.muted }))
+        .bg(if active { rgb(c.accent) } else { rgba(0) })
         .items_center()
         .justify_center()
         .pointer_events(false);
@@ -27,9 +61,8 @@ fn check(label: String, checked: bool, partial: bool) -> View {
     } else if partial {
         face = face.child(div().w(8.).h(2.).bg(rgb(c.on_accent())));
     }
-    button()
-        .size(20., 28.)
-        .p(0.)
+    row_target(c)
+        .size(20., 36.)
         .shrink_0()
         .items_center()
         .justify_center()
@@ -37,9 +70,6 @@ fn check(label: String, checked: bool, partial: bool) -> View {
         .role(Role::CheckBox)
         .accessible_label(label)
         .checked_when(move || checked)
-        .bg(rgba(0))
-        .border(0.)
-        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .child(face)
 }
 
@@ -53,18 +83,18 @@ struct CellSpec {
 }
 fn layout(visible: &[InventoryColumn]) -> Vec<CellSpec> {
     use InventoryColumn::*;
-    let mut need = scaled_font(312.).max(312.);
+    // The header has the same checkbox and tile reservation as the rows.
+    // Split spare width by content instead of pouring it all into Name.
+    let mut need = 2. * space::PANEL + 20. + 38. + 2. * space::GROUP + scaled_font(168.).max(168.);
     visible
         .iter()
         .copied()
         .map(|col| {
             let width = match col {
-                Name => 0.,
-                Size => 76.,
-                Version => 92.,
-                InstallationDate => 104.,
-                AccountScope => 112.,
-                Type => 80.,
+                Name => 168.,
+                Size => 96.,
+                Version | InstallationDate => 112.,
+                AccountScope | Type => 88.,
                 _ => 152.,
             };
             let width = scaled_font(width).max(width as f32);
@@ -81,29 +111,24 @@ fn layout(visible: &[InventoryColumn]) -> Vec<CellSpec> {
 }
 impl CellSpec {
     fn fit(&self, cell: View) -> View {
+        let weight = match self.col {
+            InventoryColumn::Name => 2.,
+            InventoryColumn::Version => 1.5,
+            _ => 1.,
+        };
+        let cell = cell
+            .flex_grow(weight)
+            .flex_basis(self.width)
+            .min_w(0.)
+            .overflow_hidden();
         if self.col == InventoryColumn::Name {
-            cell.grow().flex_basis(0.).min_w(0.).overflow_hidden()
+            cell
         } else {
-            cell.w(self.width)
-                .shrink_0()
-                .overflow_hidden()
+            cell.shrink_0()
                 .when_container(Query::new().max_w(self.threshold), |s| s.hidden())
         }
     }
-    fn align(&self, cell: View) -> View {
-        if self.col == InventoryColumn::Size {
-            cell.justify_end()
-        } else {
-            cell.justify_start()
-        }
-    }
 }
-fn action_slot(view: View) -> View {
-    view.w(scaled_font(76.).max(76.))
-        .shrink_0()
-        .when_container(Query::new().max_w(scaled_font(380.)), |s| s.hidden())
-}
-
 fn line() -> View {
     let c = colors();
     row()
@@ -112,9 +137,9 @@ fn line() -> View {
         .min_w(0.)
         .items_center()
         .gap(space::GROUP)
-        .px(space::GROUP)
+        .px(space::PANEL)
         .border_edges(bottom_edge())
-        .border_color(rgb(c.border))
+        .border_color(rgb(c.soft))
         .overflow_hidden()
 }
 
@@ -124,7 +149,7 @@ fn row_title(item: &InventoryRow, details: bool, language: &str) -> View {
         text(item.entry.display_name.clone())
             .min_w(0.)
             .truncate()
-            .text_size(scaled_font(13.))
+            .text_size(scaled_font(14.))
             .text_color(rgb(c.primary))
             .font_weight(500),
     );
@@ -161,51 +186,36 @@ fn row_title(item: &InventoryRow, details: bool, language: &str) -> View {
             text(value_or_dash(
                 item.entry.publisher.clone().unwrap_or_default(),
             ))
-            .text_size(scaled_font(11.))
-            .text_color(rgb(c.muted))
+            .text_size(scaled_font(13.))
+            .text_color(rgb(c.secondary))
             .truncate(),
         );
     }
-    row()
-        .min_w(0.)
-        .items_center()
-        .gap(space::RELATED)
-        .child(monogram(&item.entry.display_name, false))
-        .child(labels)
+    row().min_w(0.).items_center().child(labels)
 }
 fn value(col: InventoryColumn, item: &InventoryRow, language: &str) -> View {
     let c = colors();
     if col == InventoryColumn::Name {
         return row_title(item, true, language);
     }
-    if col == InventoryColumn::AccountScope {
-        return row().items_center().child(
-            mono(
-                scope_label(&item.entry.account_scope, language),
-                10.,
-                c.secondary,
-            )
-            .rounded(4.)
-            .px(space::TIGHT)
-            .border(1.)
-            .border_color(rgb(c.strong))
-            .bg(rgb(c.elevated))
+    let label = match col {
+        InventoryColumn::AccountScope => {
+            scope_label(&item.entry.account_scope, language).to_owned()
+        }
+        InventoryColumn::InstallationDate => {
+            date_label(item.install_date.as_deref().unwrap_or_default())
+        }
+        _ => column_value(col, item),
+    };
+    let size = col == InventoryColumn::Size;
+    row().items_center().child(
+        text(value_or_dash(label))
+            .min_w(0.)
+            .text_size(scaled_font(13.))
+            .font_weight(if size { 500 } else { 400 })
+            .text_color(rgb(if size { c.primary } else { c.secondary }))
             .truncate(),
-        );
-    }
-    let value = if col == InventoryColumn::InstallationDate {
-        date_label(item.install_date.as_deref().unwrap_or_default())
-    } else {
-        column_value(col, item)
-    };
-    let color = match col {
-        InventoryColumn::Size => c.primary,
-        InventoryColumn::InstallationDate => c.muted,
-        _ => c.secondary,
-    };
-    row()
-        .items_center()
-        .child(mono(value_or_dash(value), 12., color).truncate())
+    )
 }
 
 impl Programs {
@@ -229,19 +239,26 @@ impl Programs {
             .accessible_label(label.clone())
             .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
             .hover(move |s| s.bg(rgb(c.hover)))
-            .child(caption(label).font_weight(600).truncate());
+            .child(
+                text(label)
+                    .min_w(0.)
+                    .text_size(scaled_font(12.))
+                    .text_color(rgb(c.secondary))
+                    .font_weight(500)
+                    .truncate(),
+            );
         if col == state.sort_column {
             button = button.child(icon(
                 if state.sort_direction == InventorySortDirection::Descending {
-                    "chevron-down"
+                    "arrow-down"
                 } else {
-                    "chevron-up"
+                    "arrow-up"
                 },
                 c.secondary,
                 12.,
             ));
         }
-        self.change(spec.fit(spec.align(button)), true, move |s| {
+        self.change(spec.fit(button), true, move |s| {
             if s.sort_column == col {
                 s.sort_direction = match s.sort_direction {
                     InventorySortDirection::Ascending => InventorySortDirection::Descending,
@@ -284,23 +301,17 @@ impl Programs {
             }
         });
         let mut head = line()
-            .h(scaled_font(40.).max(40.))
+            .h(scaled_font(46.).max(46.))
             .shrink_0()
             .bg(rgb(c.elevated))
-            .child(master);
+            .child(master)
+            .child(div().w(38.).shrink_0().accessible_hidden());
         if state.view_mode == InventoryViewMode::Details {
             for spec in specs {
                 head = head.child(self.column_header(*spec, state));
             }
         } else {
             head = head.child(caption(self.t("Program", "Programm")).grow());
-        }
-        if state.view_mode != InventoryViewMode::Icons {
-            head = head.child(action_slot(
-                row()
-                    .justify_end()
-                    .child(caption(self.t("Action", "Aktion")).font_weight(600)),
-            ));
         }
         head
     }
@@ -316,31 +327,33 @@ impl Programs {
             &[&item.entry.display_name],
         );
         let id = item.entry.stable_id.clone();
-        self.change(check(label, item.selected, false), false, move |s| {
-            s.toggle_selected(&id);
-        })
+        self.change(
+            check(label, item.selected, false).id(format!("program-check-{id}")),
+            false,
+            move |s| {
+                s.toggle_selected(&id);
+            },
+        )
     }
 
     fn item_focus(&self, item: &InventoryRow, focused: bool) -> View {
         let c = colors();
         let ctx = self.clone();
         let id = item.entry.stable_id.clone();
-        button()
-            .p(0.)
+        row_target(c)
+            .id(format!("program-inspect-{id}"))
             .h_full()
             .grow()
             .flex_basis(0.)
             .min_w(0.)
+            .rounded(6.)
             .overflow_hidden()
-            .bg(rgba(0))
-            .border(0.)
             .selected_when(move || focused)
             .accessible_label(format!(
                 "{} · {}",
                 item.entry.display_name,
                 item.entry.publisher.as_deref().unwrap_or("")
             ))
-            .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
             .on_click(move || ctx.focus(&id))
     }
 
@@ -359,37 +372,50 @@ impl Programs {
             .gap(space::GROUP);
         if mode == InventoryViewMode::Details {
             for spec in specs {
-                cells = cells.child(spec.fit(spec.align(value(spec.col, item, &self.language))));
+                cells = cells.child(spec.fit(value(spec.col, item, &self.language)));
             }
         } else {
             cells = cells
                 .child(row_title(item, false, &self.language).grow().flex_basis(0.))
                 .child(
-                    mono(
-                        value_or_dash(item.entry.version.clone().unwrap_or_default()),
-                        11.,
-                        c.secondary,
-                    )
+                    text(value_or_dash(
+                        item.entry.version.clone().unwrap_or_default(),
+                    ))
+                    .text_size(scaled_font(13.))
+                    .text_color(rgb(c.secondary))
                     .max_w(132.)
                     .truncate()
                     .when_container(Query::new().max_w(scaled_font(540.)), |s| s.hidden()),
                 );
         }
-        line()
-            .bg(rgb(if focused { c.active } else { c.surface }))
-            .hover(move |s| s.bg(rgb(if focused { c.active } else { c.hover })))
-            .child(self.item_check(item))
-            .child(cells)
-            .child(action_slot(self.review(
-                Some(&item.entry),
-                self.t("Leftovers", "Reste"),
-                false,
-            )))
+        // The tile retains the per-row shortcut without a duplicate action
+        // column. The remaining cells focus this record; only the checkbox
+        // changes selection. These three targets must stay independent.
+        let label = self.t("Leftovers", "Reste");
+        let tile = row_target(c)
+            .id(format!("program-leftovers-{}", item.entry.stable_id))
+            .size(38., 38.)
+            .shrink_0()
+            .rounded(8.)
+            .accessible_label(label)
+            .child(self.program_icon(item, false));
+        let tile = self.review(Some(&item.entry), label, tile).tooltip(format!(
+            "{}: {}",
+            self.t("Review leftovers", "Reste prüfen"),
+            item.entry.display_name
+        ));
+        row_surface(
+            line().child(self.item_check(item)).child(tile).child(cells),
+            c,
+            c.sidebar,
+            focused,
+            item.selected,
+        )
     }
 
     fn icon_card(&self, item: &InventoryRow, focused: bool) -> View {
         let c = colors();
-        row()
+        let tile = row()
             .items_center()
             .grow()
             .flex_basis(0.)
@@ -397,7 +423,6 @@ impl Programs {
             .h_full()
             .gap(space::TIGHT)
             .px(space::RELATED)
-            .bg(rgb(if focused { c.active } else { c.surface }))
             .border(1.)
             .border_color(rgb(c.border))
             .child(self.item_check(item))
@@ -407,7 +432,7 @@ impl Programs {
                     .items_center()
                     .justify_center()
                     .gap(space::RELATED)
-                    .child(monogram(&item.entry.display_name, true))
+                    .child(self.program_icon(item, true))
                     .child(
                         text(item.entry.display_name.clone())
                             .w_full()
@@ -415,7 +440,8 @@ impl Programs {
                             .text_color(rgb(c.primary))
                             .text_size(scaled_font(12.)),
                     ),
-            )
+            );
+        row_surface(tile, c, c.surface, focused, item.selected)
     }
 
     pub(super) fn table(
@@ -431,11 +457,13 @@ impl Programs {
         let items = visual_inventory_rows(projection, mode);
         let count = items.len();
         let h = match mode {
-            InventoryViewMode::Details => 56.,
-            InventoryViewMode::List => 40.,
-            InventoryViewMode::Icons => 96.,
+            InventoryViewMode::Details => 83.,
+            InventoryViewMode::List => 52.,
+            InventoryViewMode::Icons => 112.,
         };
-        let height = (scaled_font(h).max(h as f32) / space::UNIT).ceil() * space::UNIT;
+        // The one-point rule is part of the row pitch, not a layout gap.
+        // The virtual list must use the identical pitch at every text scale.
+        let height = scaled_font(h).max(h as f32).ceil();
         let focused = detail.map(|r| r.entry.stable_id.clone());
         let ctx = self.clone();
         let c = colors();
@@ -469,30 +497,119 @@ impl Programs {
         .flex_basis(0.)
         .keyboard_navigation(true)
         .scrollbar(true)
+        .scrollbar_style(crate::precision::rail())
         .id("inventory-list");
         column()
             .w_full()
+            .container()
             .grow()
             .flex_basis(0.)
             .min_h(0.)
-            .px(space::SECTION)
-            .pt(space::GROUP)
-            .pb(space::PANEL)
-            .child(
-                column()
-                    .w_full()
-                    .container()
-                    .grow()
-                    .flex_basis(0.)
-                    .min_h(0.)
-                    .max_h(count as f32 * height + scaled_font(40.).max(40.) + 2.)
-                    .rounded(12.)
-                    .border(1.)
-                    .border_color(rgb(c.border))
-                    .bg(rgb(c.surface))
-                    .overflow_hidden()
-                    .child(header)
-                    .child(list),
-            )
+            .max_h(count as f32 * height + scaled_font(46.).max(46.) + 2.)
+            .rounded(13.)
+            .border(1.)
+            .border_color(rgb(c.border))
+            .bg(rgb(c.surface))
+            .overflow_hidden()
+            .child(header)
+            .child(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wcleaner_core::settings::{AccentColor, Theme};
+    use zgx::input::{InputEvent, Key, PointerButton};
+    use zgx::scene::Rect;
+    use zgx::theme::tok;
+    use zgx::widgets::Ui;
+
+    #[test]
+    fn programs_row_owns_the_fill_on_hover_press_and_keyboard_focus() {
+        const W: usize = 320;
+        const H: usize = 64;
+        for (theme, accent) in [
+            (Theme::Dark, AccentColor::Orange),
+            (Theme::Dark, AccentColor::Teal),
+            (Theme::Light, AccentColor::Violet),
+            (Theme::HighContrast, AccentColor::Slate),
+        ] {
+            let c = crate::precision::palette(theme, accent);
+            for (inspected, checked) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut ui = Ui::new(W as f32, H as f32);
+                // Simulate an unrelated toolkit accent, including hosts that
+                // change their widget-state tokens underneath the app.
+                let foreign = rgb(0x0264ff);
+                ui.theme().set_system_tokens([
+                    (tok::BUTTON_HOVER.0, foreign.into()),
+                    (tok::BUTTON_PRESSED.0, foreign.into()),
+                ]);
+                let view = ui.mount(row_surface(
+                    row()
+                        .size(W as f32, H as f32)
+                        .pl(space::PANEL)
+                        .child(row_target(c).id("test-icon").size(48., 48.))
+                        .child(row_target(c).id("test-body").w(224.).h_full()),
+                    c,
+                    c.sidebar,
+                    inspected,
+                    checked,
+                ));
+                let mut raster = zgx_desktop::raster::Raster::new(W, H);
+                let fill = if inspected {
+                    c.active
+                } else if checked {
+                    c.selected
+                } else {
+                    c.sidebar
+                };
+                let hover = if inspected || checked { fill } else { c.hover };
+                let raster_frame = |ui: &mut Ui, raster: &mut zgx_desktop::raster::Raster, bg| {
+                    ui.prepare_frame();
+                    ui.scene.borrow_mut().flush();
+                    raster.render(&ui.scene.borrow(), &[Rect::new(0., 0., W as f32, H as f32)]);
+                    for x in [8, 24, 186, 300] {
+                        assert_eq!(raster.pixels[28 * W + x], bg, "{theme:?} {accent:?}, x={x}");
+                    }
+                    assert_eq!(
+                        raster.pixels[28 * W + 1],
+                        if inspected { c.accent } else { bg }
+                    );
+                };
+                raster_frame(&mut ui, &mut raster, fill);
+                for (x, y) in [(24., 24.), (186., 24.)] {
+                    ui.dispatch(InputEvent::PointerMove { x, y });
+                    raster_frame(&mut ui, &mut raster, hover);
+                    let button = PointerButton::Primary;
+                    ui.dispatch(InputEvent::PointerDown { x, y, button });
+                    raster_frame(&mut ui, &mut raster, hover);
+                    ui.dispatch(InputEvent::PointerUp { x, y, button });
+                    raster_frame(&mut ui, &mut raster, hover);
+                }
+                ui.dispatch(InputEvent::KeyDown {
+                    key: Key::Tab,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+                raster_frame(&mut ui, &mut raster, hover);
+                let target = ui
+                    .input
+                    .focused()
+                    .expect("keyboard focus must remain available");
+                assert!(
+                    view.find("test-icon") == Some(target)
+                        || view.find("test-body") == Some(target)
+                );
+                let bounds = ui.scene.borrow().bounds(target);
+                let x = (bounds.x + bounds.width * 0.5) as usize;
+                let y = bounds.y as usize;
+                assert!(
+                    (y..y + 3).any(|y| raster.pixels[y * W + x] == c.accent),
+                    "the focused control must retain a visible keyboard outline"
+                );
+            }
+        }
     }
 }

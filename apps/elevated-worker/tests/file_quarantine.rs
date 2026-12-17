@@ -144,6 +144,70 @@ fn status(value: &serde_json::Value) -> &str {
     value["status"].as_str().unwrap_or_default()
 }
 
+#[test]
+fn junk_worker_refuses_only_the_locked_source_and_keeps_the_session_usable() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    let locked = temp.path().join("busy.tmp");
+    let other = temp.path().join("clear.tmp");
+    let changed = temp.path().join("changed.tmp");
+    for file in [&locked, &other, &changed] {
+        std::fs::write(file, b"fixture contents").unwrap();
+    }
+    let mut plan = quarantine_plan(file_target(&locked));
+    plan.module = Module::JunkFiles;
+    plan.account_scope = AccountScope::CurrentUser;
+    plan.targets
+        .extend([file_target(&other), file_target(&changed)]);
+    let mut session = Session::start(temp.path(), &vault, &plan);
+    let quarantine = |path: &Path| {
+        request(
+            &plan,
+            PrivilegedOperation::QuarantineFile {
+                operation_id: plan.id.clone(),
+                path: path.display().to_string(),
+            },
+        )
+    };
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+    let first = session.send(&quarantine(&locked));
+    assert!(
+        wcleaner_core::junk::is_source_in_use(&plan.id, &plan.targets[0], &first),
+        "{first}"
+    );
+    assert!(!vault.join("backups").exists());
+    let second = session.send(&quarantine(&other));
+    assert_eq!(status(&second), "completed", "{second}");
+    let id = second["result"]["file_backup"]["backup_id"]
+        .as_str()
+        .unwrap();
+    let manifest = wcleaner_backup::verify_backup(&vault, id).unwrap();
+    assert_eq!(manifest.original_path, other.display().to_string());
+    assert!(!other.exists());
+    drop(held);
+    assert_eq!(std::fs::read(&locked).unwrap(), b"fixture contents");
+
+    std::fs::remove_file(&changed).unwrap();
+    std::fs::create_dir(&changed).unwrap();
+    std::fs::write(changed.join("keep"), b"not reviewed").unwrap();
+    let refused = session.send(&quarantine(&changed));
+    assert_eq!(status(&refused), "failed", "{refused}");
+    assert!(refused.get("junk_preflight").is_none());
+    assert_eq!(
+        std::fs::read(changed.join("keep")).unwrap(),
+        b"not reviewed"
+    );
+
+    let restored = session.send(&restore_request(&plan, id));
+    assert_eq!(status(&restored), "completed", "{restored}");
+    assert_eq!(std::fs::read(&other).unwrap(), b"fixture contents");
+}
+
 fn long_unicode_dir(root: &Path) -> PathBuf {
     let mut dir = root.join("Ünïcødé-日本語-🧹");
     while dir.to_string_lossy().encode_utf16().count() < 320 {

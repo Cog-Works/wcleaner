@@ -1,5 +1,51 @@
 use super::*;
 
+fn window_key(window: &wcleaner_windows::HunterWindowIdentity) -> String {
+    format!(
+        "{}:{}:{:?}",
+        window.hwnd, window.process_id, window.creation_filetime
+    )
+}
+
+fn executable_name(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+// A process match alone is not an install identity. Resolve against the
+// same inventory used by Programs and reject stale, missing or duplicate IDs.
+fn matched_install(exec: &DesktopExec, id: &str) -> Option<InstallEntry> {
+    exec.data
+        .with_untracked(|data| {
+            data.entries
+                .iter()
+                .find(|entry| entry.stable_id == id)
+                .cloned()
+        })
+        .filter(|entry| crate::programs::is_current(exec, entry))
+}
+
+fn install_caption(entry: &InstallEntry, language: &str) -> String {
+    let mut parts = vec![crate::programs::scope_label(&entry.account_scope, language).to_owned()];
+    if let Some(view) = &entry.registry_view {
+        // A registry view is not a proof of executable architecture.
+        let view = match view {
+            wcleaner_core::RegistryView::X64 => "x64",
+            wcleaner_core::RegistryView::X86 => "x86",
+        };
+        parts.push(format!(
+            "{} {view}",
+            copy(language, "Registry", "Registrierung")
+        ));
+    }
+    if let Some(version) = entry.version.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("Version {version}"));
+    }
+    parts.join("   ·   ")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hunter_windows_list(
     entries: Rc<Vec<wcleaner_windows::HunterWindowIdentity>>,
     search: &str,
@@ -8,6 +54,7 @@ pub(crate) fn hunter_windows_list(
     language: &str,
     offset: Signal<f32>,
     programs: Option<(Signal<DesktopModule>, Signal<String>)>,
+    window_selection: Signal<Option<String>>,
 ) -> View {
     let c = colors();
     let windows = entries
@@ -27,15 +74,135 @@ pub(crate) fn hunter_windows_list(
                     .iter()
                     .any(|matched| matched.display_name.to_lowercase().contains(search))
         })
-        .take(200);
+        .take(200)
+        .collect::<Vec<_>>();
+    let focused = window_selection.with_untracked(|active| {
+        windows
+            .iter()
+            .position(|w| active.as_ref() == Some(&window_key(w)))
+            .unwrap_or_default()
+    });
+    // Match the three-card viewport in Pen. At larger text scales allow
+    // room for two lines, while keeping the selected window in the viewport
+    // when the host remounts this page to display its new target.
+    let card_height = (scaled_font(44.) + 2. * space::SECTION + space::RELATED).max(100.);
     let mut cards = Vec::new();
-    for window in windows {
+    for (index, window) in windows.iter().enumerate() {
+        let active = focused == index;
+        let id = window_key(window);
+        let select = window_selection.clone();
+        let clear = armed_uninstall.clone();
+        let fallback = tr(language, "picker.path-unknown");
+        let path = window.process_path.as_deref().unwrap_or(&fallback);
+        let exe = executable_name(path);
+        cards.push(
+            button()
+                .w_full()
+                .min_h(card_height)
+                .shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(space::PANEL)
+                .p(space::SECTION)
+                .rounded(12.)
+                .border_1()
+                .bg(rgb(if active { c.accent_soft } else { c.sidebar }))
+                .border_color(rgb(if active { c.accent } else { c.border }))
+                .hover(move |s| {
+                    if active {
+                        s.brightness(1.04)
+                    } else {
+                        s.bg(rgb(c.hover))
+                    }
+                })
+                .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
+                .selected_when(move || active)
+                .accessible_label(format!(
+                    "{} · {path} · PID {}",
+                    window.title, window.process_id
+                ))
+                .on_click(move || {
+                    if !active {
+                        clear.set(None);
+                        select.set(Some(id.clone()));
+                    }
+                })
+                .child(glyph_tile("app-window", index, 40.))
+                .child(
+                    identity()
+                        .gap(space::TIGHT)
+                        .child(title(window.title.clone()).truncate())
+                        .child(
+                            note(format!("{exe}   ·   PID {}", window.process_id))
+                                .text_color(rgb(c.muted))
+                                .truncate(),
+                        ),
+                )
+                .child(if active {
+                    icon("circle-check", c.accent, 20.)
+                } else {
+                    icon("circle", c.muted, 20.)
+                })
+                .tooltip(path.to_owned()),
+        );
+    }
+    let mut picker = split_body().gap(space::PANEL).child(
+        cluster()
+            .min_h(50.)
+            .gap(space::GROUP)
+            .child(headline(
+                copy(language, "Detected windows", "Erkannte Fenster"),
+                21.,
+            ))
+            .child(count_badge(cards.len())),
+    );
+    let target_id = windows.get(focused).map_or(0, |window| {
+        // Motion is keyed on process identity, never on the row number.
+        // A search that reorders windows should not replay the focus pulse.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (window.hwnd, window.process_id, window.creation_filetime).hash(&mut hasher);
+        hasher.finish().max(1)
+    });
+    let mut target_panel = card()
+        .w(466.)
+        .max_w_percent(100.)
+        .min_h(682.)
+        .shrink_0()
+        .min_w(0.)
+        .gap(space::GROUP)
+        .p(space::PAGE)
+        .items_center()
+        .justify_center()
+        .bg(rgb(c.sidebar))
+        .when_container(narrow(1072.), |s| s.w_full().min_h(0.).p(space::PANEL))
+        .child(instrument(400., move |diameter| {
+            crate::motion::reticle(diameter, target_id)
+        }));
+    if let Some(window) = windows.get(focused) {
+        let count = cards.len().min(3);
+        let stride = card_height + space::PANEL;
+        let first = (focused + 1).saturating_sub(count);
+        picker = picker.child(component(move |cx| {
+            scroll(cx.state(first as f32 * stride))
+                .w_full()
+                .h(count as f32 * stride - space::PANEL)
+                .scrollbar(true)
+                .scrollbar_style(crate::precision::rail())
+                .child(
+                    column()
+                        .w_full()
+                        .shrink_0()
+                        .gap(space::PANEL)
+                        .children_vec(cards),
+                )
+        }));
         let pid = window.process_id;
         let path = window
             .process_path
             .clone()
             .unwrap_or_else(|| tr(language, "picker.path-unknown"));
-        let executable = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+        let executable = executable_name(&path).to_owned();
         let match_id = match window.install_matches.as_slice() {
             [matched] if !window.ambiguous && !matched.stable_id.trim().is_empty() => {
                 Some(matched.stable_id.clone())
@@ -51,52 +218,95 @@ pub(crate) fn hunter_windows_list(
                 .map(|item| item.display_name.clone())
                 .unwrap_or_else(|| tr(language, "picker.no-inventory-match"))
         };
-        let inspect_label = copy(language, "Inspect Leftovers", "Reste prüfen").to_owned();
-        let inspect = if let Some(((worker, id), (review, query))) =
-            exec.clone().zip(match_id.clone()).zip(programs.clone())
+
+        let resolved = exec
+            .as_ref()
+            .zip(match_id.as_ref())
+            .and_then(|(worker, id)| matched_install(worker, id));
+        let publisher = resolved
+            .as_ref()
+            .and_then(|entry| entry.publisher.as_deref())
+            .filter(|name| !name.trim().is_empty());
+        let pid_caption = publisher.map_or_else(
+            || format!("PID {pid}"),
+            |name| format!("PID {pid}   ·   {name}"),
+        );
+        let caption = resolved
+            .as_ref()
+            .map(|entry| install_caption(entry, language));
+        let state = if resolved.is_some() {
+            seal(
+                copy(language, "Read-only match", "Schreibgeschützter Treffer"),
+                "shield-check",
+                c.safe,
+                c.safe_soft,
+            )
+        } else {
+            seal(
+                copy(language, "Unresolved", "Nicht zugeordnet"),
+                "shield-alert",
+                c.caution,
+                c.caution_soft,
+            )
+        };
+        target_panel = target_panel
+            .child(
+                headline(executable, 22.)
+                    .max_w_percent(100.)
+                    .truncate()
+                    .tooltip(path.clone()),
+            )
+            .child(
+                note(pid_caption)
+                    .max_w_percent(100.)
+                    .text_size(scaled_font(14.)),
+            )
+            .child(state);
+        let inspect_label = copy(language, "Inspect leftovers", "Reste prüfen").to_owned();
+        let inspect = if let Some(((worker, expected), (review, query))) =
+            exec.clone().zip(resolved.clone()).zip(programs.clone())
         {
             let armed = armed_uninstall.clone();
             let revision = worker.data.with_untracked(|data| data.revision);
             let resolution_error = tr(language, "picker.no-inventory-match");
-            action(inspect_label).grow().on_click(move || {
-                let entry = worker.data.with_untracked(|data| {
-                    if data.revision != revision {
-                        return None;
+            icon_action("scan-search", inspect_label, true)
+                .min_h(44.)
+                .on_click(move || {
+                    if worker.data.with_untracked(|data| data.revision != revision)
+                        || !crate::programs::is_current(&worker, &expected)
+                    {
+                        worker.status.set(resolution_error.clone());
+                        return;
                     }
-                    let mut matches = data
-                        .entries
-                        .iter()
-                        .filter(|candidate| candidate.stable_id == id);
-                    let candidate = matches.next()?;
-                    matches.next().is_none().then(|| candidate.clone())
-                });
-                let Some(entry) = entry else {
-                    worker.status.set(resolution_error.clone());
-                    return;
-                };
-                if worker.running.with_untracked(|busy| *busy) {
-                    return;
-                }
-                query.set(String::new());
-                worker.focused_program.set(Some(id.clone()));
-                review.set(DesktopModule::Programs);
-                worker.open_review(entry, &armed);
-            })
+                    let entry = expected.clone();
+                    query.set(String::new());
+                    worker.focused_program.set(Some(entry.stable_id.clone()));
+                    review.set(DesktopModule::Programs);
+                    worker.open_review(entry, &armed);
+                })
         } else {
-            action(inspect_label).disabled(true).grow()
+            icon_action("scan-search", inspect_label, true)
+                .min_h(44.)
+                .disabled(true)
         };
         // A recycled PID must never redirect an approval to another process.
         let proof = match_id.zip(window.creation_filetime.filter(|stamp| *stamp != 0));
         let uninstall = guarded(
             &exec,
             &armed_uninstall,
-            format!("hunter:{pid}:{proof:?}"),
+            format!("hunter:{}:{proof:?}", window_key(window)),
             [
                 tr(language, "action.uninstall"),
                 tr(language, "action.confirm-uninstall"),
             ],
-            proof.is_some(),
+            proof.is_some() && resolved.is_some(),
             move |exec| {
+                if !resolved
+                    .as_ref()
+                    .is_some_and(|entry| crate::programs::is_current(exec, entry))
+                {
+                    return;
+                }
                 let Some((stable_id, created)) = proof.clone() else {
                     return;
                 };
@@ -107,63 +317,104 @@ pub(crate) fn hunter_windows_list(
                 )
             },
         );
-        cards.push(
-            card()
-                .p(space::PANEL)
-                .gap(space::GROUP)
-                .min_w(0.)
-                .child(
-                    cluster()
-                        .justify_between()
-                        .child(mono(format!("PID {pid}"), 11., c.secondary))
-                        .child(active_badge(executable, false)),
-                )
-                .child(
-                    column()
-                        .gap(space::TIGHT)
-                        .grow()
-                        .child(
-                            title(window.title.clone())
-                                .text_size(scaled_font(14.))
-                                .font_weight(600),
-                        )
-                        .child(note(target))
-                        .child(
-                            mono(path.clone(), 11., c.secondary)
-                                .text_wrap(false)
-                                .truncate()
-                                .tooltip(path),
-                        ),
-                )
-                .child(cluster().child(inspect).child(uninstall)),
-        );
-    }
-    let info = card().relative().child(dither(c.accent))
-        .child(item().py(space::PANEL)
-            .child(row().size(40., 40.).bg(rgb(c.accent_soft)).rounded(space::RELATED)
-                .items_center().justify_center().child(icon("crosshair", c.accent, 20.)))
-            .child(identity()
-                .child(title(copy(language, "Desktop Target Picker", "Fensterauswahl")).font_weight(600))
-                .child(note(copy(language,
-                    "Inspect a matched app without changing it. Only unambiguous matches can uninstall.",
-                    "Prüfen ohne Änderung. Nur eindeutige Treffer können deinstalliert werden."))))
-            .child(active_badge(format!("{} / 200 · {}", cards.len(), copy(language, "Read-only inspection", "Schreibgeschützt prüfen")), true)));
-    let body = if cards.is_empty() {
-        records(cards, search, language)
+
+        let details = column()
+            .w_full()
+            .gap(space::PANEL)
+            .child(line())
+            .child(
+                note(copy(language, "MATCHED PROGRAM", "ZUGEORDNETES PROGRAMM"))
+                    .font_weight(600)
+                    .text_size(scaled_font(12.))
+                    .text_color(rgb(c.muted)),
+            )
+            .child(headline(target, 20.))
+            .child(
+                note(caption.unwrap_or_else(|| path.clone()))
+                    .text_size(scaled_font(14.))
+                    .tooltip(path),
+            )
+            .child(cluster().w_full().child(inspect).child(uninstall));
+        picker = picker.child(details);
     } else {
-        grid(3).children_vec(cards)
-    };
+        picker = picker.child(records(cards, search, language));
+    }
     page(
         copy(language, "Hunter Mode", "Jägermodus"),
         copy(
             language,
-            "Find the process and installed app behind a running window.",
-            "Prozess und installiertes Programm eines Fensters ermitteln.",
+            "Select an open window to identify the installed program behind it.",
+            "Wählen Sie ein offenes Fenster, um das zugehörige Programm zu identifizieren.",
         ),
-        None,
+        Some(refresh_control(
+            &exec,
+            language,
+            copy(language, "Refresh windows", "Fenster aktualisieren"),
+        )),
         offset,
-        stack().child(info).child(body),
+        split().child(target_panel).child(picker),
     )
+}
+
+/// Installed packages carry identity and removal evidence, but neither a
+/// verified disk footprint nor machine provisioning data. The bar therefore
+/// reports the actual number of packages in each mutually exclusive group.
+fn package_summary(counts: [u64; 4], labels: [&str; 4], language: &str) -> View {
+    let total = counts.iter().sum::<u64>();
+    let proportions = std::array::from_fn::<_, 4, _>(|i| (counts[i], swatch(i).0));
+    let mut key = cluster().w_full().justify_between();
+    for (index, label) in labels.iter().enumerate() {
+        if counts[index] > 0 {
+            key = key.child(legend(
+                format!("{} {label}", counts[index]),
+                swatch(index).0,
+            ));
+        }
+    }
+    card()
+        .min_h(144.)
+        .gap(space::PANEL)
+        .px(space::PAGE)
+        .py(space::SECTION)
+        .justify_center()
+        .child(
+            cluster()
+                .w_full()
+                .min_h(34.)
+                .child(headline(total.to_string(), 25.))
+                .child(
+                    note(copy(language, "packages shown", "angezeigte Pakete"))
+                        .text_size(scaled_font(14.)),
+                )
+                .child(div().grow())
+                .child(
+                    note(format!(
+                        "{} {}   ·   {} {}",
+                        counts[0],
+                        copy(language, "removable", "entfernbar"),
+                        total - counts[0],
+                        copy(language, "protected", "geschützt")
+                    ))
+                    .text_size(scaled_font(14.)),
+                ),
+        )
+        .child(distribution(&proportions))
+        .child(key)
+}
+
+fn package_glyph(name: &str) -> &'static str {
+    let name = name.to_lowercase();
+    if name.contains("clipchamp") || name.contains("video") {
+        "clapperboard"
+    } else if name.contains("xbox") || name.contains("gaming") {
+        "gamepad-2"
+    } else if name.contains("terminal") {
+        "terminal"
+    } else if name.contains("news") {
+        "newspaper"
+    } else {
+        "package"
+    }
 }
 
 pub(crate) fn windows_apps_list(
@@ -176,6 +427,13 @@ pub(crate) fn windows_apps_list(
 ) -> View {
     let c = colors();
     let mut rows = Vec::new();
+    let mut counts = [0_u64; 4];
+    let labels = [
+        copy(language, "User", "Benutzer"),
+        copy(language, "System", "System"),
+        copy(language, "Framework", "Framework"),
+        copy(language, "Other protected", "Weitere geschützte"),
+    ];
     for entry in entries
         .iter()
         .filter(|entry| {
@@ -188,26 +446,27 @@ pub(crate) fn windows_apps_list(
     {
         let protection =
             wcleaner_windows::validate_store_app_removable_with_inventory(entry, &entries).err();
+        let group = if protection.is_none() {
+            0
+        } else if entry.framework {
+            2
+        } else if entry.system_app {
+            1
+        } else {
+            3
+        };
+        counts[group] += 1;
         let status = match &protection {
-            Some(reason) => badge(
-                tr(
-                    language,
-                    if entry.framework {
-                        "storeapps.framework"
-                    } else {
-                        "storeapps.protected"
-                    },
-                ),
+            Some(reason) => seal(
+                tr(language, "storeapps.protected"),
+                "lock-keyhole",
                 c.caution,
                 c.caution_soft,
             )
             .tooltip(reason.clone()),
-            None => active_badge(copy(language, "User", "Benutzer"), false),
+            None => active_badge(copy(language, "Removable", "Entfernbar"), true),
         };
-        let mut controls =
-            cluster()
-                .child(status)
-                .child(mono(entry.version.clone(), 12., c.secondary));
+        let mut controls = table_cell(STATUS_WIDTH);
         if protection.is_none() && exec.is_some() {
             let package = entry.package_full_name.clone();
             let in_progress = trf(language, "storeapps.removing", &[&package]);
@@ -228,36 +487,74 @@ pub(crate) fn windows_apps_list(
                 },
             ));
         }
+        if protection.is_some() || exec.is_none() {
+            controls = controls.child(status);
+        }
+        let id = entry.package_full_name.clone();
+        let label = labels[group];
+        let info = identity()
+            .child(title(entry.name.clone()))
+            .child(note(id.clone()).truncate().tooltip(id));
         rows.push(
-            item()
-                .child(identity().child(title(entry.name.clone())).child(mono(
-                    entry.package_full_name.clone(),
-                    11.,
-                    c.secondary,
-                )))
+            record()
+                .min_h(92.)
+                .child(record_identity(
+                    glyph_tile(package_glyph(&entry.name), rows.len(), 46.),
+                    info,
+                ))
+                .child(
+                    table_cell(210.)
+                        .gap(space::TIGHT)
+                        .child(note(label).text_size(scaled_font(14.)))
+                        .child(note(entry.version.clone()).text_color(rgb(c.muted))),
+                )
                 .child(controls),
         );
     }
+    let mut body = stack();
+    if !rows.is_empty() {
+        body = body.child(package_summary(counts, labels, language));
+    }
+    let header = table_header(
+        [
+            copy(language, "Package", "Paket"),
+            copy(language, "Scope", "Bereich"),
+            copy(language, "Status", "Status"),
+        ],
+        210.,
+        false,
+    );
     page(
+        copy(language, "Windows Apps", "Windows-Apps"),
         copy(
             language,
-            "Windows Apps (Store / UWP)",
-            "Windows-Apps (Store / UWP)",
+            "Review Store apps installed for your account and protected Windows components.",
+            "Store-Apps Ihres Kontos und geschützte Windows-Komponenten prüfen.",
         ),
-        format!(
-            "{} · {} {} (200 max)",
-            copy(
-                language,
-                "Only eligible user packages can be removed",
-                "Nur zulässige Benutzerpakete können entfernt werden"
-            ),
-            rows.len(),
-            copy(language, "shown", "sichtbar")
-        ),
-        None,
+        Some(refresh(&exec, language)),
         offset,
-        records(rows, search, language),
+        body.child(table(header, rows, search, language))
+            .child(notice(
+                "info",
+                c.muted,
+                copy(
+                    language,
+                    "Only eligible user packages can be removed. Showing up to 200 matches.",
+                    "Nur zulässige Benutzerpakete können entfernt werden. Maximal 200 Treffer.",
+                ),
+            )),
     )
+}
+
+fn browser_tab(kind: &wcleaner_browser::BrowserKind) -> usize {
+    use wcleaner_browser::BrowserKind::*;
+    match kind {
+        Edge => 1,
+        Chrome => 2,
+        Firefox => 3,
+        Opera => 4,
+        InternetExplorer => 5,
+    }
 }
 
 pub(crate) fn browser_extensions_list(
@@ -267,12 +564,43 @@ pub(crate) fn browser_extensions_list(
     armed_removal: Signal<Option<String>>,
     language: &str,
     offset: Signal<f32>,
+    tab: Signal<usize>,
 ) -> View {
     let c = colors();
     let mut rows = Vec::new();
+    let mut filters = tabs();
+    let current = tab.with_untracked(|tab| *tab);
+    let labels = [
+        copy(language, "All profiles", "Alle Profile"),
+        "Edge",
+        "Chrome",
+        "Firefox",
+        "Opera",
+        "Internet Explorer",
+    ];
+    for (index, label) in labels.into_iter().enumerate() {
+        if index > 3
+            && current != index
+            && !report
+                .extensions
+                .iter()
+                .any(|e| browser_tab(&e.browser) == index)
+        {
+            continue;
+        }
+        let selection = tab.clone();
+        let clear = armed_removal.clone();
+        let scroll = offset.clone();
+        filters = filters.child(choice(label, current == index).on_click(move || {
+            clear.set(None);
+            scroll.set(0.);
+            selection.set(index);
+        }));
+    }
     for entry in report
         .extensions
         .iter()
+        .filter(|entry| current == 0 || browser_tab(&entry.browser) == current)
         .filter(|entry| {
             search.is_empty()
                 || entry
@@ -295,15 +623,19 @@ pub(crate) fn browser_extensions_list(
         .take(200)
     {
         let profile = entry.profile_name.as_ref().unwrap_or(&entry.profile_id);
-        let mut name = cluster().child(title(
-            entry
-                .name
-                .clone()
-                .unwrap_or_else(|| entry.extension_id.clone()),
-        ));
-        if let Some(version) = &entry.version {
-            name = name.child(mono(format!("v{version}"), 11., c.secondary));
-        }
+        let name = entry
+            .name
+            .clone()
+            .unwrap_or_else(|| entry.extension_id.clone());
+        let version = entry
+            .version
+            .as_ref()
+            .map(|version| format!("    /    v{version}"))
+            .unwrap_or_default();
+        let profile_line = format!(
+            "{} · {profile}{version}",
+            labels[browser_tab(&entry.browser)]
+        );
         let status = if entry.managed_or_policy {
             badge(
                 copy(language, "Managed", "Verwaltet"),
@@ -323,7 +655,7 @@ pub(crate) fn browser_extensions_list(
                 entry.enabled,
             )
         };
-        let mut controls = cluster().child(status);
+        let mut controls = table_cell(STATUS_WIDTH).gap(space::RELATED).child(status);
         // Firefox only; Chromium's Secure Preferences is tamper-signed.
         if entry.browser == wcleaner_browser::BrowserKind::Firefox
             && !entry.managed_or_policy
@@ -350,24 +682,72 @@ pub(crate) fn browser_extensions_list(
                 },
             ));
         }
+        let id = entry.extension_id.clone();
+        let description = name.to_lowercase();
+        let glyph = if description.contains("pdf") {
+            "file-text"
+        } else if entry.managed_or_policy || description.contains("block") {
+            "shield"
+        } else if description.contains("developer") || description.contains("devtools") {
+            "code-xml"
+        } else {
+            "puzzle"
+        };
         rows.push(
-            item()
-                .child(identity().child(name).child(note(format!(
-                    "{:?} · {profile} · {}",
-                    entry.browser, entry.extension_id
-                ))))
+            record()
+                .child(record_identity(
+                    glyph_tile(glyph, rows.len(), 46.),
+                    identity().child(title(name)).child(note(profile_line)),
+                ))
+                .child(
+                    table_cell(280.).child(
+                        note(id.clone())
+                            .text_size(scaled_font(14.))
+                            .truncate()
+                            .max_w_percent(100.)
+                            .tooltip(id),
+                    ),
+                )
                 .child(controls),
         );
     }
+    let header = table_header(
+        [
+            copy(language, "Extension", "Erweiterung"),
+            copy(language, "Extension ID", "Erweiterungs-ID"),
+            "Status",
+        ],
+        280.,
+        false,
+    );
+    let mut body = stack().child(filters).child(table(header,rows,search,language))
+        .child(notice("shield-alert",c.caution,copy(language,
+            "Only unmanaged Firefox extensions can be removed here. Review permissions in the browser before granting access.",
+            "Nur nicht verwaltete Firefox-Erweiterungen lassen sich hier entfernen. Berechtigungen im Browser prüfen.")));
+    if !report.issues.is_empty() {
+        body = body.child(notice(
+            "info",
+            c.caution,
+            format!(
+                "{}: {}",
+                copy(
+                    language,
+                    "Browser inventory incomplete",
+                    "Browserinventar unvollständig"
+                ),
+                report.issues.len()
+            ),
+        ));
+    }
     page(
         copy(language, "Browser Extensions", "Browser-Erweiterungen"),
-        trf(
+        copy(
             language,
-            "extensions.counts-note",
-            &[&rows.len().to_string()],
+            "Inspect browser extensions by profile before making changes.",
+            "Browser-Erweiterungen vor Änderungen nach Profil prüfen.",
         ),
-        None,
+        Some(refresh(&exec, language)),
         offset,
-        records(rows, search, language),
+        body,
     )
 }

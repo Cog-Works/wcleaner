@@ -4,6 +4,8 @@
            Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of WCleaner is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="WCleaner.ico" SourceFile="WCleaner.ico" />
+    <Property Id="ARPPRODUCTICON" Value="WCleaner.ico" />
 
     <Feature Id="Main" Title="WCleaner" Level="1">
       <ComponentGroupRef Id="Binaries" />
@@ -54,6 +56,8 @@
   <Fragment>
     <ComponentGroup Id="Shortcuts" Directory="ApplicationProgramsFolder">
         <Component Id="StartMenuShortcut" Guid="B1A2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C04">
+          <!-- Non-advertised shortcut: inherit the embedded icon from the
+               target EXE. A separate .ico override can violate ICE50. -->
           <Shortcut Id="WCleanerStartMenu" Name="WCleaner"
                     Target="[INSTALLFOLDER]wcleaner-desktop.exe"
                     WorkingDirectory="INSTALLFOLDER" />

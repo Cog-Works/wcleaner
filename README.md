@@ -2,6 +2,22 @@
 
 WCleaner is an offline-first Windows uninstaller and cleanup suite written in Rust with a pinned [`zeronsh/zgx`](https://github.com/zeronsh/zgx) desktop UI. The target is workflow parity with Revo Uninstaller Pro 5.5.6, measured against reproducible Windows fixtures. The repository contains the bootstrap workspace, safety contracts, a manual-derived parity matrix, inventory, journaling/recovery, catalog/update/capture/tracing implementation slices, and validation harnesses. Destructive workflows are approval-gated and are not release-approved; see `docs/release-readiness.md`.
 
+## Windows x64 setup (test builds)
+
+In a trusted successful Windows CI run, download the **wcleaner-setup-windows-x64**
+artifact and unzip it. Compare the SHA-256 of **WCleaner-Setup-x64.msi** with the
+run summary. Open that MSI, approve installation, then start **WCleaner** from
+the Start menu. The per-machine installer puts the desktop, CLI and elevated
+worker together under Program Files; there is no separate Visual C++ runtime
+download. Keep the MSI for repairs. Uninstall via Windows Settings → Apps.
+
+These CI previews are **unsigned**, not production updates. A checksum verifies
+file integrity, not publisher identity. Do not disable Windows security checks.
+Before installing another preview of the same version, uninstall the old preview.
+The separate **wcleaner-windows-x64** portable ZIP still requires all three EXEs
+together. See [installer lifecycle testing](validation/installer/README.md) for
+the opt-in disposable-VM checks.
+
 ## Layout
 
 - `apps/desktop` — zgx desktop shell and inventory UI
@@ -53,6 +69,26 @@ cargo run -p wcleaner-desktop
 ```
 
 Destructive integration tests must remain opt-in and run only on resettable Windows VMs or disposable volumes. Never test real uninstall, registry mutation, startup mutation, free-space cleaning, or permanent deletion on a development machine.
+
+## Desktop walkthrough
+
+Run `cargo run -p wcleaner-desktop -- --fixture-rows=10000` for an isolated,
+read-only Programs list. Omit the flag to use real Windows inventory.
+
+- **Ctrl+K** focuses search. **F1** opens offline, contextual help with its own
+  search. **Esc** dismisses it. **F5** or **Ctrl+R** refreshes inventory.
+- Programs selection forms a review queue, not blanket consent to uninstall
+  applications. Inspect leftover files and registry entries before authorizing
+  changes. The Junk Files review lists the exact selected paths; its result
+  distinguishes files moved to quarantine from files already absent. Quarantine
+  size is not a claim of physical disk space recovered.
+- **Settings → Disk surface** previews the chart using sample sizes. **Reduce
+  motion** skips transitions without hiding information. Windows' own reduced
+  motion preference and high contrast take precedence.
+
+The native desktop embeds the Sweep mark, Geist, Geist Mono, Inter and Lucide
+artwork. See [asset notices](apps/desktop/src/precision/LICENSE-sweep). No
+browser, web fonts, or Pen runtime is needed.
 
 ## Roadmap
 
