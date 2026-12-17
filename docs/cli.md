@@ -754,15 +754,16 @@ installed, and is intentionally not run in CI.
 
 ## Update trust chain
 
-`update check`, `update download`, `update apply`, `update recover`, and
-`update schedule` implement the self-update workflow with a fail-closed trust
-chain. The reference `/update /silent` compatibility form uses the same trust
-chain end to end: it requires `update_manifest_url`, signer thumbprint,
-pinned verifying key, and key id in validated settings; verifies the signed
-manifest; stages exact size/SHA-256 bytes; verifies Authenticode signer trust
-immediately before launch; writes the rollback snapshot/journal; and launches
-the installer in silent mode. The explicit `/update /silent` invocation is
-one-shot destructive consent and does not enable future unattended updates.
+`update check`, `update download`, `update apply`, `update recover`,
+`update complete`, and `update schedule` implement the self-update workflow
+with a fail-closed trust chain. The reference `/update /silent` compatibility
+form uses the same trust chain end to end: it requires `update_manifest_url`,
+signer thumbprint, pinned verifying key, and key id in validated settings;
+verifies the signed manifest; stages exact size/SHA-256 bytes; verifies
+Authenticode signer trust immediately before launch; writes the rollback
+snapshot/journal; and launches the installer in silent mode. The explicit
+`/update /silent` invocation is one-shot destructive consent and does not
+enable future unattended updates.
 A no-update result is `already_current` or `no_suitable_package` without
 mutation. Missing pinned settings or unsigned/untrusted metadata fail closed;
 offline use remains unaffected. Regression coverage proves loopback transport
@@ -833,12 +834,37 @@ before the update can be considered complete:
 - `update schedule enable` registers a daily Task Scheduler entry that runs
   `update run-scheduled`, which reads manifest URL, signer thumbprint, and
   pinned key material from validated settings rather than the command line.
-  The executable path is quoted with the Windows command-line parsing contract
-  so production installs beneath `C:\Program Files` are not split at the first
-  space; regression coverage also pins quote and trailing-backslash escaping.
-  Checks are disabled by default; enabling is the explicit consent record. If
-  task registration fails after settings were staged, the prior settings are
-  restored so a missing task is never represented as enabled consent.
+  Enabling requires the complete signed-manifest trust configuration:
+  `--update-key-id` and `--update-verifying-key` must be supplied unless
+  matching values already exist in validated settings. The executable path is
+  quoted with the Windows command-line parsing contract so production installs
+  beneath `C:\Program Files` are not split at the first space; regression
+  coverage also pins quote and trailing-backslash escaping. Checks are disabled
+  by default; enabling is the explicit consent record. If task registration
+  fails after settings were staged, the prior settings are restored so a
+  missing task is never represented as enabled consent.
+- Completed manual and scheduled checks write a small schema-versioned,
+  informational `%LOCALAPPDATA%\WCleaner\update-check.json` result. It carries
+  only the outcome/version metadata plus SHA-256 fingerprints of the exact
+  manifest source and pinned verifying key. It is not update authority: the
+  desktop hides malformed, stale-schema, stale-clock, disabled, pin-mismatched,
+  or different-running-version state. Every download/apply re-fetches and
+  re-verifies the signed manifest and package. Cache persistence failure is
+  reported in optional
+  `update_notice_cache_written` / `update_notice_cache_warning` JSON fields and
+  never changes the check outcome. A scheduled check therefore can surface an
+  available update in the desktop without downloading or installing anything.
+- The desktop Settings surface exposes validated update configuration, an
+  explicit `Check now`, daily-check enable/disable controls, download/staging
+  review, and separately confirmed install/rollback handoffs. It delegates
+  those operations to the sibling CLI through fixed argv vectors, never shell
+  command lines. Downloading remains inert. Install and rollback still inherit
+  the platform privilege, UAC, restart, signed-installer, and resettable-VM
+  evidence boundaries below; in particular this slice does not implement a
+  typed elevated update operation or UAC broker, so machine-protected journal
+  and installer handoffs can refuse access from the intentionally unelevated
+  desktop. The desktop prompt is workflow integration, not proof that those
+  platform acceptance criteria are complete.
 - Offline use is never affected: every failure is reported, never fatal.
 
 Live evidence (Windows Server 2022 x64): correct-key signed manifests verify

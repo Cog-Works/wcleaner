@@ -568,9 +568,6 @@ enum UpdateCommand {
         confirm: bool,
     },
 
-    /// Enable, disable, or inspect the scheduled update check registered in
-    /// Windows Task Scheduler. Enabling requires an https manifest URL, which
-    /// is persisted in validated settings as the consent record.
     /// Mark a successful upgrade complete. Installer contract: the final step
     /// of a successful update invokes this verb from the NEW version. It is the
     /// only writer of the completion marker: version equality alone never
@@ -578,9 +575,12 @@ enum UpdateCommand {
     /// version string matching with payload files missing.
     Complete {},
 
+    /// Enable, disable, or inspect the scheduled update check registered in
+    /// Windows Task Scheduler. Enabling requires an https manifest URL, which
+    /// is persisted in validated settings as the consent record.
     Schedule {
         /// enable, disable, or status
-        #[arg(long)]
+        #[arg(value_parser = ["enable", "disable", "status"])]
         action: String,
 
         /// https update manifest URL; required for enable.
@@ -592,6 +592,16 @@ enum UpdateCommand {
         /// exact signer the operator approved, never metadata alone.
         #[arg(long)]
         signer_thumbprint: Option<String>,
+
+        /// Key id of the pinned ed25519 update-manifest signing key. Required
+        /// for enable unless already present in validated settings.
+        #[arg(long)]
+        update_key_id: Option<String>,
+
+        /// Pinned ed25519 verifying key hex for signed update manifests.
+        /// Required for enable unless already present in validated settings.
+        #[arg(long)]
+        update_verifying_key: Option<String>,
     },
 
     /// Reference-compatible `/update /silent` surface. Uses only signed,
@@ -5204,6 +5214,84 @@ fn quote_windows_command_argument(argument: &str) -> String {
     quoted
 }
 
+/// Record the newest completed update check as bounded informational local
+/// state. This cache is deliberately non-authoritative: a later download/apply
+/// re-fetches and re-verifies the signed manifest and package. It exists so a
+/// scheduled background check can surface its result in the desktop shell.
+fn record_update_check_cache(
+    source: &str,
+    signer_thumbprint: &str,
+    update_key_id: Option<&str>,
+    update_verifying_key: Option<&str>,
+    outcome: &wcleaner_core::update::UpdateCheckOutcome,
+) -> Result<(), String> {
+    let (cache_outcome, version, size_bytes, release_notes_url) = match outcome {
+        wcleaner_core::update::UpdateCheckOutcome::UpdateAvailable {
+            version,
+            size_bytes,
+            release_notes_url,
+        } => (
+            wcleaner_core::update::UpdateCheckCacheOutcome::UpdateAvailable,
+            Some(version.clone()),
+            Some(*size_bytes),
+            release_notes_url.clone(),
+        ),
+        wcleaner_core::update::UpdateCheckOutcome::AlreadyCurrent { .. } => (
+            wcleaner_core::update::UpdateCheckCacheOutcome::AlreadyCurrent,
+            None,
+            None,
+            None,
+        ),
+        wcleaner_core::update::UpdateCheckOutcome::NoSuitablePackage => (
+            wcleaner_core::update::UpdateCheckCacheOutcome::NoSuitablePackage,
+            None,
+            None,
+            None,
+        ),
+    };
+    let verifying_key_fingerprint = update_verifying_key
+        .filter(|key| !key.is_empty())
+        .map(|key| wcleaner_core::update::update_pin_fingerprint(&key.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let cache = wcleaner_core::update::UpdateCheckCache {
+        schema_version: wcleaner_core::update::UPDATE_CHECK_CACHE_SCHEMA_VERSION,
+        outcome: cache_outcome,
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+        version,
+        size_bytes,
+        release_notes_url,
+        manifest_fingerprint: wcleaner_core::update::update_source_fingerprint(source),
+        signer_thumbprint: signer_thumbprint.to_ascii_lowercase(),
+        update_key_id: update_key_id.unwrap_or_default().to_string(),
+        verifying_key_fingerprint,
+        checked_epoch_seconds: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+    };
+    wcleaner_core::update::save_update_check_cache(&cache)
+}
+
+/// Add honest cache visibility to an update-check result without making cache
+/// persistence part of the security decision. A cache write failure only hides
+/// the desktop prompt; it never changes whether the check itself succeeded.
+fn with_update_check_cache_result(
+    mut payload: serde_json::Value,
+    cache_result: Result<(), String>,
+) -> serde_json::Value {
+    match cache_result {
+        Ok(()) => {
+            payload["update_notice_cache_written"] = serde_json::json!(true);
+        }
+        Err(error) => {
+            payload["update_notice_cache_written"] = serde_json::json!(false);
+            payload["update_notice_cache_warning"] =
+                serde_json::json!(format!("desktop update notice cache unavailable: {error}"));
+        }
+    }
+    payload
+}
+
 fn compatibility_silent_update_trust(
     settings: &wcleaner_core::settings::UiSettings,
 ) -> anyhow::Result<UpdateManifestTrust> {
@@ -5346,16 +5434,28 @@ fn run_scheduled_update_check() -> anyhow::Result<serde_json::Value> {
     );
     let outcome = outcome
         .map_err(|error| operational_trace_error(format!("update evaluation failed: {error}")))?;
-    Ok(serde_json::json!({
-        "outcome": "checked",
-        "result": format!("{outcome:?}"),
-    }))
+    let cache_result = record_update_check_cache(
+        &settings.update_manifest_url,
+        &settings.update_signer_thumbprint,
+        Some(&settings.update_key_id),
+        Some(&settings.update_verifying_key),
+        &outcome,
+    );
+    Ok(with_update_check_cache_result(
+        serde_json::json!({
+            "outcome": "checked",
+            "result": format!("{outcome:?}"),
+        }),
+        cache_result,
+    ))
 }
 
 fn manage_update_schedule(
     action: &str,
     manifest: Option<&str>,
     signer_thumbprint: Option<&str>,
+    update_key_id: Option<&str>,
+    update_verifying_key: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     let mut settings = wcleaner_core::settings::load_settings();
     match action {
@@ -5369,6 +5469,29 @@ fn manage_update_schedule(
             let thumbprint = signer_thumbprint.ok_or_else(|| {
                 target_invalid("schedule enable requires --signer-thumbprint (40 hex chars)")
             })?;
+            let key_id = update_key_id
+                .map(str::to_string)
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    (!settings.update_key_id.is_empty()).then(|| settings.update_key_id.clone())
+                })
+                .ok_or_else(|| {
+                    target_invalid(
+                        "schedule enable requires --update-key-id or an existing validated update_key_id setting",
+                    )
+                })?;
+            let verifying_key = update_verifying_key
+                .map(str::to_string)
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    (!settings.update_verifying_key.is_empty())
+                        .then(|| settings.update_verifying_key.clone())
+                })
+                .ok_or_else(|| {
+                    target_invalid(
+                        "schedule enable requires --update-verifying-key or an existing validated update_verifying_key setting",
+                    )
+                })?;
             // The scheduled task runs `update run-scheduled` which reads the
             // manifest URL and signer thumbprint from validated settings, so
             // no user-controlled content ever reaches the task command line
@@ -5379,6 +5502,8 @@ fn manage_update_schedule(
             })?;
             settings.update_manifest_url = url.to_string();
             settings.update_signer_thumbprint = thumbprint.to_ascii_lowercase();
+            settings.update_key_id = key_id;
+            settings.update_verifying_key = verifying_key;
             settings.update_checks_enabled = true;
             wcleaner_core::settings::save_settings(&settings).map_err(|error| {
                 operational_trace_error(format!("settings save failed: {error}"))
@@ -7440,6 +7565,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         return Ok(with_desktop_notice_warning(
             serde_json::json!({
                 "outcome": typed_outcome,
+                "target_version": target_version,
                 "acl_uncaptured": acl_uncaptured,
                 "acl_malformed": acl_malformed,
                 "time_malformed": time_malformed,
@@ -8020,9 +8146,16 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
             action,
             manifest,
             signer_thumbprint,
+            update_key_id,
+            update_verifying_key,
         } => {
-            let outcome =
-                manage_update_schedule(&action, manifest.as_deref(), signer_thumbprint.as_deref())?;
+            let outcome = manage_update_schedule(
+                &action,
+                manifest.as_deref(),
+                signer_thumbprint.as_deref(),
+                update_key_id.as_deref(),
+                update_verifying_key.as_deref(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         UpdateCommand::CompatibilitySilent {} => {
@@ -8124,6 +8257,14 @@ fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
                     })
                 }
             };
+            let cache_result = record_update_check_cache(
+                &manifest,
+                &signer_thumbprint,
+                trust.key_id.as_deref(),
+                trust.verifying_key.as_deref(),
+                &outcome,
+            );
+            let json = with_update_check_cache_result(json, cache_result);
             println!("{}", serde_json::to_string_pretty(&json)?);
         }
     }

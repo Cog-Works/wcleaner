@@ -294,17 +294,142 @@ const EN: &[(&str, &str)] = &[
         "status.windows-tool-queue-error",
         "Could not queue Windows tool launch: {}",
     ),
+    ("updates.heading", "Updates"),
+    ("updates.toggle-show", "Show update tools"),
+    ("updates.toggle-hide", "Hide update tools"),
+    (
+        "updates.intro",
+        "Signed update checks are explicit and offline-safe. Downloading only stages verified bytes; installation re-verifies the package and writes a rollback snapshot first. Scheduled checks never install updates by themselves. The desktop does not elevate itself; install and recovery handoffs can require the privileged CLI workflow.",
+    ),
+    ("updates.manifest-label", "Manifest URL"),
+    ("updates.signer-label", "Signer thumbprint"),
+    ("updates.key-id-label", "Signing key id"),
+    ("updates.verifying-key-label", "Manifest verifying key"),
+    ("updates.save-settings", "Save update settings"),
+    ("updates.saved", "Update settings saved"),
+    (
+        "updates.incomplete",
+        "Enter the https manifest URL, signer thumbprint, key id, and verifying key together, or leave all update fields empty.",
+    ),
+    (
+        "updates.clear-while-enabled",
+        "Disable daily update checks before clearing the signed update settings.",
+    ),
+    ("updates.check-now", "Check now"),
+    ("updates.download", "Download update"),
+    ("updates.enable-schedule", "Enable daily checks"),
+    ("updates.disable-schedule", "Disable daily checks"),
+    ("updates.schedule-status", "Schedule status"),
+    ("updates.enabled", "Enabled"),
+    ("updates.disabled", "Disabled"),
+    ("updates.task-present", "present"),
+    ("updates.task-missing", "missing"),
+    (
+        "updates.settings-invalid",
+        "Update settings are invalid: {}",
+    ),
+    (
+        "updates.schedule-status-result",
+        "Daily checks in settings: {}; task registered: {}",
+    ),
+    ("updates.check-recovery", "Check recovery"),
+    ("updates.checking", "Checking the signed update manifest..."),
+    ("updates.current", "WCleaner is up to date (version {})."),
+    (
+        "updates.no-suitable",
+        "No suitable update package matches this architecture, signer, and Windows build.",
+    ),
+    (
+        "updates.available",
+        "Update {} is available ({} bytes). Downloading stages and verifies it without executing anything.",
+    ),
+    (
+        "updates.cache-warning",
+        "The desktop notice cache could not be written: {}",
+    ),
+    (
+        "updates.downloading",
+        "Downloading and verifying the update package...",
+    ),
+    (
+        "updates.staged",
+        "Update {} is staged and verified. Review the exact version and hash before installing.",
+    ),
+    ("updates.review-install", "Review installation"),
+    (
+        "updates.install-warning",
+        "Installing update {} replaces the running WCleaner installation. Administrator approval may be required, and the installer may close WCleaner or require a restart. The package is re-hashed and Authenticode-verified immediately before launch, and a rollback snapshot is written first. Installer launch is not update completion. Package SHA-256: {}",
+    ),
+    ("updates.confirm-install", "Confirm installation"),
+    ("updates.cancel-review", "Cancel review"),
+    (
+        "updates.installing",
+        "Launching the verified update installer...",
+    ),
+    (
+        "updates.install-launched",
+        "Verified installer for update {} was launched. WCleaner may close or require a restart; check update recovery after restart if completion is interrupted. Further update actions are disabled in this desktop session.",
+    ),
+    (
+        "updates.signer-changed",
+        "The signer thumbprint changed after this package was staged. Download the update again before reviewing installation.",
+    ),
+    (
+        "updates.recovery-checking",
+        "Checking the authenticated update recovery journal...",
+    ),
+    ("updates.recovery-none", "No interrupted update is pending."),
+    ("updates.recovery-status", "Update recovery state: {}"),
+    (
+        "updates.recovery-restart",
+        "Restart Windows to finish update recovery. Locked files are replaced or removed during startup; the desktop does not restart the machine automatically.",
+    ),
+    ("updates.review-rollback", "Review rollback restore"),
+    (
+        "updates.rollback-warning",
+        "Rollback restores the verified pre-upgrade installation snapshot and removes files introduced by the interrupted update. Locked files finish at restart. Confirm only when the upgrade failed or was interrupted.",
+    ),
+    ("updates.confirm-rollback", "Confirm rollback restore"),
+    (
+        "updates.restoring",
+        "Restoring the pre-upgrade installation snapshot...",
+    ),
+    (
+        "updates.schedule-status-working",
+        "Reading the scheduled update check state...",
+    ),
+    (
+        "updates.schedule-working",
+        "Updating the scheduled update check...",
+    ),
+    (
+        "updates.schedule-enabled",
+        "Daily signed update checks are enabled. They never download or install packages by themselves.",
+    ),
+    (
+        "updates.schedule-disabled",
+        "Daily update checks are disabled.",
+    ),
+    ("updates.failed", "Update operation failed: {}"),
+    (
+        "updates.unavailable",
+        "Update operations need the bundled wcleaner-cli executable and background worker.",
+    ),
+    (
+        "status.update-available",
+        "WCleaner update {} is available. Open Settings > Updates to review it.",
+    ),
     (
         "status.update-recovery-recorded",
-        "An update was started; its completion was not recorded here.",
+        "An update started but completion was not recorded. Open Settings > Updates and check recovery.",
     ),
     (
         "status.update-rollback-boot",
-        "The last recorded update recovery status was waiting for a restart.",
+        "Update recovery is waiting for a Windows restart. Restart to finish restoring the previous installation.",
     ),
     (
         "status.update-rollback-manual",
-        "The last recorded update recovery status was incomplete.",
+        "Update recovery is incomplete. Open Settings > Updates and check recovery after closing other instances.",
     ),
     (
         "status.catalog-no-keys",
@@ -837,17 +962,160 @@ const DE: &[(&str, &str)] = &[
         "status.windows-tool-queue-error",
         "Windows-Werkzeugstart konnte nicht eingereiht werden: {}",
     ),
+    ("updates.heading", "Updates"),
+    ("updates.toggle-show", "Update-Werkzeuge einblenden"),
+    ("updates.toggle-hide", "Update-Werkzeuge ausblenden"),
+    (
+        "updates.intro",
+        "Signierte Update-Prüfungen sind explizit und offline-sicher. Das Herunterladen legt nur geprüfte Bytes bereit; die Installation prüft das Paket erneut und schreibt zuerst eine Rollback-Momentaufnahme. Geplante Prüfungen installieren niemals selbst Updates. Der Desktop erhöht Rechte nicht selbst; Installations- und Wiederherstellungsübergaben können den privilegierten CLI-Ablauf erfordern.",
+    ),
+    ("updates.manifest-label", "Manifest-URL"),
+    ("updates.signer-label", "Signatur-Fingerabdruck"),
+    ("updates.key-id-label", "Signierschlüssel-ID"),
+    ("updates.verifying-key-label", "Manifest-Prüfschlüssel"),
+    ("updates.save-settings", "Update-Einstellungen speichern"),
+    ("updates.saved", "Update-Einstellungen gespeichert"),
+    (
+        "updates.incomplete",
+        "Geben Sie Manifest-URL, Signatur-Fingerabdruck, Schlüssel-ID und Prüfschlüssel gemeinsam ein oder lassen Sie alle Update-Felder leer.",
+    ),
+    (
+        "updates.clear-while-enabled",
+        "Deaktivieren Sie tägliche Update-Prüfungen, bevor Sie die signierten Update-Einstellungen löschen.",
+    ),
+    ("updates.check-now", "Jetzt prüfen"),
+    ("updates.download", "Update herunterladen"),
+    ("updates.enable-schedule", "Tägliche Prüfungen aktivieren"),
+    (
+        "updates.disable-schedule",
+        "Tägliche Prüfungen deaktivieren",
+    ),
+    ("updates.schedule-status", "Zeitplanstatus"),
+    ("updates.enabled", "Aktiviert"),
+    ("updates.disabled", "Deaktiviert"),
+    ("updates.task-present", "vorhanden"),
+    ("updates.task-missing", "fehlt"),
+    (
+        "updates.settings-invalid",
+        "Update-Einstellungen sind ungültig: {}",
+    ),
+    (
+        "updates.schedule-status-result",
+        "Tägliche Prüfungen in den Einstellungen: {}; Aufgabe registriert: {}",
+    ),
+    ("updates.check-recovery", "Wiederherstellung prüfen"),
+    (
+        "updates.checking",
+        "Signiertes Update-Manifest wird geprüft...",
+    ),
+    ("updates.current", "WCleaner ist aktuell (Version {})."),
+    (
+        "updates.no-suitable",
+        "Kein passendes Update-Paket entspricht dieser Architektur, diesem Signer und diesem Windows-Build.",
+    ),
+    (
+        "updates.available",
+        "Update {} ist verfügbar ({} Bytes). Das Herunterladen legt es geprüft bereit, ohne etwas auszuführen.",
+    ),
+    (
+        "updates.cache-warning",
+        "Der Desktop-Hinweiscache konnte nicht geschrieben werden: {}",
+    ),
+    (
+        "updates.downloading",
+        "Update-Paket wird heruntergeladen und geprüft...",
+    ),
+    (
+        "updates.staged",
+        "Update {} ist bereitgestellt und geprüft. Prüfen Sie vor der Installation die exakte Version und den Hash.",
+    ),
+    ("updates.review-install", "Installation prüfen"),
+    (
+        "updates.install-warning",
+        "Die Installation von Update {} ersetzt die laufende WCleaner-Installation. Administratorrechte können erforderlich sein, und der Installer kann WCleaner schließen oder einen Neustart erfordern. Das Paket wird unmittelbar vor dem Start erneut gehasht und per Authenticode geprüft; zuerst wird eine Rollback-Momentaufnahme geschrieben. Der Installer-Start ist kein Update-Abschluss. Paket-SHA-256: {}",
+    ),
+    ("updates.confirm-install", "Installation bestätigen"),
+    ("updates.cancel-review", "Prüfung abbrechen"),
+    (
+        "updates.installing",
+        "Geprüfter Update-Installer wird gestartet...",
+    ),
+    (
+        "updates.install-launched",
+        "Der geprüfte Installer für Update {} wurde gestartet. WCleaner kann geschlossen werden oder einen Neustart erfordern; prüfen Sie nach einem Neustart die Update-Wiederherstellung, falls der Abschluss unterbrochen wurde. Weitere Update-Aktionen sind in dieser Desktop-Sitzung deaktiviert.",
+    ),
+    (
+        "updates.signer-changed",
+        "Der Signatur-Fingerabdruck wurde nach der Bereitstellung dieses Pakets geändert. Laden Sie das Update erneut herunter, bevor Sie die Installation prüfen.",
+    ),
+    (
+        "updates.recovery-checking",
+        "Authentifiziertes Update-Wiederherstellungsjournal wird geprüft...",
+    ),
+    (
+        "updates.recovery-none",
+        "Kein unterbrochenes Update steht aus.",
+    ),
+    (
+        "updates.recovery-status",
+        "Update-Wiederherstellungsstatus: {}",
+    ),
+    (
+        "updates.recovery-restart",
+        "Starten Sie Windows neu, um die Update-Wiederherstellung abzuschließen. Gesperrte Dateien werden beim Start ersetzt oder entfernt; der Desktop startet den Computer nicht automatisch neu.",
+    ),
+    (
+        "updates.review-rollback",
+        "Rollback-Wiederherstellung prüfen",
+    ),
+    (
+        "updates.rollback-warning",
+        "Das Rollback stellt die geprüfte Momentaufnahme der Installation vor dem Upgrade wieder her und entfernt Dateien, die durch das unterbrochene Update eingeführt wurden. Gesperrte Dateien werden beim Neustart abgeschlossen. Bestätigen Sie nur, wenn das Upgrade fehlgeschlagen oder unterbrochen wurde.",
+    ),
+    (
+        "updates.confirm-rollback",
+        "Rollback-Wiederherstellung bestätigen",
+    ),
+    (
+        "updates.restoring",
+        "Momentaufnahme der Installation vor dem Upgrade wird wiederhergestellt...",
+    ),
+    (
+        "updates.schedule-status-working",
+        "Status der geplanten Update-Prüfung wird gelesen...",
+    ),
+    (
+        "updates.schedule-working",
+        "Geplante Update-Prüfung wird aktualisiert...",
+    ),
+    (
+        "updates.schedule-enabled",
+        "Tägliche signierte Update-Prüfungen sind aktiviert. Sie laden oder installieren Pakete niemals selbst.",
+    ),
+    (
+        "updates.schedule-disabled",
+        "Tägliche Update-Prüfungen sind deaktiviert.",
+    ),
+    ("updates.failed", "Update-Vorgang fehlgeschlagen: {}"),
+    (
+        "updates.unavailable",
+        "Update-Vorgänge benötigen die mitgelieferte wcleaner-cli und den Hintergrundarbeiter.",
+    ),
+    (
+        "status.update-available",
+        "WCleaner-Update {} ist verfügbar. Öffnen Sie Einstellungen > Updates, um es zu prüfen.",
+    ),
     (
         "status.update-recovery-recorded",
-        "Ein Update wurde gestartet; sein Abschluss wurde hier nicht erfasst.",
+        "Ein Update wurde gestartet, aber sein Abschluss wurde nicht erfasst. Öffnen Sie Einstellungen > Updates und prüfen Sie die Wiederherstellung.",
     ),
     (
         "status.update-rollback-boot",
-        "Die Update-Wiederherstellung wartete laut letztem Eintrag auf einen Neustart.",
+        "Die Update-Wiederherstellung wartet auf einen Windows-Neustart. Starten Sie neu, um die Wiederherstellung der vorherigen Installation abzuschließen.",
     ),
     (
         "status.update-rollback-manual",
-        "Die Update-Wiederherstellung war laut letztem Eintrag nicht abgeschlossen.",
+        "Die Update-Wiederherstellung ist unvollständig. Öffnen Sie Einstellungen > Updates und prüfen Sie die Wiederherstellung, nachdem andere Instanzen geschlossen wurden.",
     ),
     (
         "status.catalog-no-keys",
