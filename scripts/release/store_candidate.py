@@ -63,6 +63,7 @@ def info(source, channel="lab"):
                 "application_version": version, "package_version": ident["Version"],
                 "status": "unsigned lab candidate; no runtime or certification assurance"}
     if channel == "store":
+        need(ident["Version"] == version + ".0", "Store and standalone versions must agree")
         lab_version = ET.parse(ROOT / LAB_MANIFEST).getroot().find("{*}Identity").attrib["Version"]
         need(tuple(map(int, ident["Version"].split("."))) > tuple(map(int, lab_version.split("."))),
              "Store draft package version must be newer than the lab candidate")
