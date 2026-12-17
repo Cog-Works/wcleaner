@@ -170,11 +170,11 @@ def desktop_validation(stdout, rows):
     count = re.search(r"size_of_set: Some\((\d+)\)", stdout)
     if not frames or not memory or not count:
         raise RuntimeError("native window did not report frame, memory, and inventory evidence")
-    # Default New Installs grouping adds one "Other Programs" row to
-    # the already-seeded inventory fixture. Its virtual set includes it.
+    # This pinned smoke entry point exposes exactly the requested number of
+    # program rows. A different count must not silently pass.
     set_size = int(count[1])
-    if set_size != rows + 1 or int(frames[1]) < 1:
-        raise RuntimeError(f"expected {rows} programs plus one group row; set contained {set_size}")
+    if set_size != rows or int(frames[1]) < 1:
+        raise RuntimeError(f"expected {rows} virtual program rows; set contained {set_size}")
     return {
         "frames": int(frames[1]),
         "frame_fps": float(frames[2]),
@@ -208,6 +208,7 @@ def repeat(report, name, argv, root, env, repeats, validate, api, optional=False
     case["status"] = "passed"
     case["first_process"] = samples[0]
     case["warm_summary"] = phase_summary(samples[1:])
+    print(f"{name}: first-process measurements {json.dumps(case['first_process'], sort_keys=True)}", flush=True)
     print(f"{name}: warm measurements {json.dumps(case['warm_summary'], sort_keys=True)}", flush=True)
 
 
@@ -235,6 +236,7 @@ def run(args, report):
             report["workloads"][name]["fixture_unchanged"] = generated == after
             if generated != after:
                 raise RuntimeError("read-only scan modified its generated fixture")
+            print(f"{name}: all generated files unchanged", flush=True)
 
         cache = root / "catalog-cache"
         cache.mkdir()
@@ -301,6 +303,7 @@ def main():
         },
         "workloads": {},
     }
+    print(f"Windows measurement host {json.dumps(report['host'], sort_keys=True)}", flush=True)
     try:
         run(args, report)
     finally:
