@@ -42,6 +42,10 @@ impl Shell {
 fn compact() -> Query {
     Query::new().max_w(compact_limit())
 }
+const MEDIUM_WIDTH: f32 = 1152.;
+fn medium() -> Query {
+    Query::new().max_w(MEDIUM_WIDTH)
+}
 fn compact_limit() -> f32 {
     980_f32.max(scaled_font(820.))
 }
@@ -50,7 +54,7 @@ fn rail_width(viewport_width: f32) -> f32 {
         236. // Before the root reports its first layout.
     } else if viewport_width <= compact_limit() {
         64.
-    } else if viewport_width <= 1152. {
+    } else if viewport_width <= MEDIUM_WIDTH {
         208.
     } else {
         236.

@@ -730,7 +730,7 @@ pub fn help_panel(
             .overflow_hidden()
             .on_dismiss(move || {
                 // Native backdrop and accessibility dismissal set the portal's
-                // flag before this callback, in the same input batch. Keep the
+                // flag just before this callback, during the same event. Keep the
                 // scope until the exit finishes rather than exposing the page.
                 backdrop.set(false);
                 if reveal.fraction.with_untracked(|x| *x > 0.) {
@@ -751,7 +751,9 @@ pub fn help_panel(
                     }
                     InputEvent::KeyDown {
                         key: Key::Escape, ..
-                    } => dismiss.set(false),
+                    } => {
+                        dismiss.set(false);
+                    }
                     _ => return,
                 }
                 cx.prevent_default();

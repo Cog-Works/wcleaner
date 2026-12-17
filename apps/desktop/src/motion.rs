@@ -117,7 +117,7 @@ impl Reveal {
 
     fn bind(cx: &mut Context, driver: Option<Driver>, open: Signal<bool>) -> Self {
         let initial = open.with_untracked(|v| *v);
-        let fraction = cx.state(if initial { 1. } else { 0. });
+        let fraction = cx.state(if initial { 1.0_f32 } else { 0. });
         let present = cx.state(initial);
         let value = fraction.clone();
         let shown = present.clone();
