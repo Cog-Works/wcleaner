@@ -7827,8 +7827,8 @@ fn run_diagnostics_export(
     database: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     use wcleaner_diagnostics::{
-        DiagnosticApplication, DiagnosticInput, DiagnosticSystem, prepare_export,
-        review_in_terminal, support_sections, write_approved_export,
+        DiagnosticApplication, DiagnosticInput, configured_user_names, local_system_identity,
+        prepare_export, review_in_terminal, support_sections, write_approved_export,
     };
     let generated = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7845,37 +7845,8 @@ fn run_diagnostics_export(
             version: env!("CARGO_PKG_VERSION").to_string(),
             commit: None,
         },
-        system: DiagnosticSystem {
-            os_product: std::env::var("OS").unwrap_or_else(|_| "Windows".into()),
-            os_version: {
-                // Real version detection through the same CIM surface the
-                // crate-local utility uses; unknown only when detection fails.
-                let detected = std::process::Command::new("powershell.exe")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version | ConvertTo-Json -Compress",
-                    ])
-                    .output()
-                    .ok()
-                    .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
-                    .and_then(|value| {
-                        let caption = value.get("Caption").and_then(|v| v.as_str()).unwrap_or("");
-                        let version = value.get("Version").and_then(|v| v.as_str()).unwrap_or("");
-                        if caption.is_empty() {
-                            None
-                        } else {
-                            Some(format!("{caption} ({version})"))
-                        }
-                    });
-                detected.unwrap_or_else(|| "unknown".into())
-            },
-            os_build: wcleaner_windows::os_build_number().unwrap_or(0),
-            architecture: std::env::consts::ARCH.to_string(),
-            machine_name: std::env::var("COMPUTERNAME").ok(),
-        },
-        user_names: std::env::var("USERNAME").into_iter().collect(),
+        system: local_system_identity(),
+        user_names: configured_user_names(),
         sections,
     };
     let prepared = prepare_export(input).map_err(|error| {

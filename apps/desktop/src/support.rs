@@ -4,8 +4,8 @@ use super::{DesktopExec, desktop_history_database, scaled_font};
 use std::{path::PathBuf, sync::Arc};
 use wcleaner_core::resources::{tr, trf};
 use wcleaner_diagnostics::{
-    DiagnosticApplication, DiagnosticInput, DiagnosticSystem, PreparedDiagnosticExport,
-    prepare_export, support_sections, write_approved_export,
+    DiagnosticApplication, DiagnosticInput, PreparedDiagnosticExport, configured_user_names,
+    local_system_identity, prepare_export, support_sections, write_approved_export,
 };
 use zgx::{compose::prelude::*, reactive::Signal};
 
@@ -164,14 +164,8 @@ fn prepare() -> Result<State, String> {
             version: env!("CARGO_PKG_VERSION").to_string(),
             commit: None,
         },
-        system: DiagnosticSystem {
-            os_product: std::env::var("OS").unwrap_or_else(|_| "Windows".into()),
-            os_version: "desktop".into(),
-            os_build: wcleaner_windows::os_build_number().unwrap_or(0),
-            architecture: std::env::consts::ARCH.to_string(),
-            machine_name: std::env::var("COMPUTERNAME").ok(),
-        },
-        user_names: std::env::var("USERNAME").into_iter().collect(),
+        system: local_system_identity(),
+        user_names: configured_user_names(),
         sections,
     })
     .map_err(|error| error.to_string())?;
