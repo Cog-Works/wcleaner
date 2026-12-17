@@ -234,10 +234,10 @@ pub(super) fn icon(name: &str, color: u32, size: f32) -> View {
         .accessible_hidden()
 }
 
-/// Embedded variable type matches the design even on a clean Windows VM.
+/// Titles follow the same live interface-font preference as body text.
 pub(super) fn heading(label: impl Into<String>, size: f64) -> View {
     text(label.into())
-        .font_family(FontFamily::from("Geist"))
+        .font_family(tok::FONT_SANS)
         .text_size(scaled_font(size))
         .font_weight(600)
         .text_color(rgb(colors().primary))
@@ -246,7 +246,7 @@ pub(super) fn heading(label: impl Into<String>, size: f64) -> View {
 
 pub(super) fn mono(label: impl Into<String>, size: f64, color: u32) -> View {
     text(label.into())
-        .font_family(FontFamily::from("Geist Mono"))
+        .font_family(tok::FONT_MONO)
         .text_size(scaled_font(size))
         .text_color(rgb(color))
 }

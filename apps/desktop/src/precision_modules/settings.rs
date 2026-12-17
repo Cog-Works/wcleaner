@@ -84,7 +84,7 @@ fn value_control(
                         text_signal(move || format!("{:.0}%", displayed.get()))
                             .text_color(rgb(c.secondary))
                             .text_size(scaled_font(12.))
-                            .font_family(FontFamily::Monospace),
+                            .font_family(tok::FONT_MONO),
                     ),
             )
             .child(
@@ -197,7 +197,7 @@ fn surface_intensity(
                     )
                     .child(
                         text_signal(move || format!("{:.0}%", displayed.get()))
-                            .font_family(FontFamily::from("Geist Mono"))
+                            .font_family(tok::FONT_MONO)
                             .text_size(scaled_font(14.))
                             .text_color(rgb(c.secondary))
                             .shrink_0(),
@@ -899,6 +899,7 @@ mod tests {
             theme: Theme::Light,
             accent_color: AccentColor::Violet,
             font_scale: 1.5,
+            font_family: wcleaner_core::settings::UiFontFamily::Georgia,
             reduce_motion: true,
             disk_surface: Pattern {
                 mode: PatternMode::Off,
@@ -914,6 +915,10 @@ mod tests {
         assert_eq!(settings.theme, Theme::Dark);
         assert_eq!(settings.accent_color, AccentColor::Orange);
         assert_eq!(settings.font_scale, 1.);
+        assert_eq!(
+            settings.font_family,
+            wcleaner_core::settings::UiFontFamily::Georgia
+        );
         assert!(!settings.reduce_motion);
         assert_eq!(settings.disk_surface, Pattern::INITIAL);
         assert_eq!(settings.language, "de");

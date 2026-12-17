@@ -69,7 +69,8 @@ fn wordmark() -> View {
         )
         .child(
             text("WCleaner")
-                .font_family(FontFamily::from("Geist"))
+                // Branding, unlike the surrounding interface, retains its face.
+                .font_family(FontFamily::from(crate::UI_SANS))
                 .font_weight(700)
                 .text_size(scaled_font(23.))
                 .text_color(rgb(colors().primary))
@@ -788,6 +789,129 @@ pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View) -> Vie
 mod tests {
     use super::*;
     use zgx::widgets::Ui;
+
+    #[test]
+    fn existing_interface_font_choices_restyle_the_mounted_shell_and_search() {
+        use wcleaner_core::settings::{UiFontFamily, UiSettings};
+        use zgx::scene::{NodeId, NodeKind, Scene};
+
+        fn painted_query(scene: &Scene, id: NodeId) -> Option<NodeId> {
+            if matches!(scene.kind(id), NodeKind::Text { text, .. } if text.as_ref() == "Werkzeug 安装")
+            {
+                return Some(id);
+            }
+            scene
+                .children(id)
+                .iter()
+                .find_map(|id| painted_query(scene, *id))
+        }
+
+        let mut ui = Ui::new(1440., 900.);
+        crate::register_font_themes(ui.theme());
+        let theme = ui.signal(Theme::Light);
+        let accent = AccentColor::Orange;
+        let query = ui.signal("Werkzeug 安装".to_owned());
+        let themes = ui.theme().clone();
+        let apply = |appearance, family| {
+            if theme.with_untracked(|current| *current != appearance) {
+                theme.set(appearance);
+            }
+            themes
+                .set(&crate::zgx_font_theme_name(appearance, family, accent))
+                .unwrap();
+        };
+        apply(Theme::Light, UiSettings::default().font_family);
+        let shell = Shell {
+            module: ui.signal(DesktopModule::Programs),
+            query: query.clone(),
+            data: ui.signal(DesktopData::empty()),
+            language: "de".into(),
+            hidden_modules: Rc::default(),
+            theme: theme.clone(),
+            accent: ui.signal(accent),
+            help_open: ui.signal(false),
+            pattern: ui.signal(Pattern::default()),
+            search: ViewRef::default(),
+            synthetic: true,
+            elevated: None,
+        };
+        let content = column()
+            .child(super::super::heading("Installierte Programme", 32.).id("sample-heading"))
+            .child(text("Programme durchsuchen").id("sample-body"))
+            .child(
+                super::super::mono(r"C:\Programme\Werkzeug", 12., colors().secondary)
+                    .id("sample-path"),
+            );
+        let mounted = ui.mount(precision_shell(shell, div(), content));
+        let mut last_search = mounted.find("precision-search").unwrap();
+        let mut last_appearance = Theme::Light;
+        assert!(ui.input.focus(&ui.scene, Some(last_search)));
+        for (appearance, family, expected) in [
+            (
+                Theme::Light,
+                UiSettings::default().font_family,
+                FontFamily::from("Geist"),
+            ),
+            (
+                Theme::Light,
+                UiFontFamily::SegoeUi,
+                FontFamily::from("Segoe UI"),
+            ),
+            (
+                Theme::HighContrast,
+                UiFontFamily::Georgia,
+                FontFamily::from("Georgia"),
+            ),
+            (
+                Theme::Dark,
+                UiFontFamily::Consolas,
+                FontFamily::from("Consolas"),
+            ),
+            (Theme::Light, UiFontFamily::Serif, FontFamily::Serif),
+            (Theme::Light, UiFontFamily::Monospace, FontFamily::Monospace),
+            (
+                Theme::Light,
+                UiFontFamily::System,
+                FontFamily::from("Geist"),
+            ),
+        ] {
+            apply(appearance, family);
+            for _ in 0..4 {
+                ui.prepare_frame();
+                ui.scene.borrow_mut().flush();
+            }
+            let search = mounted.find("precision-search").unwrap();
+            let scene = ui.scene.borrow();
+            for id in ["sample-heading", "sample-body"] {
+                assert_eq!(
+                    scene.font(mounted.find(id).unwrap()).family,
+                    expected,
+                    "{id}"
+                );
+            }
+            assert_eq!(
+                scene.font(painted_query(&scene, search).unwrap()).family,
+                expected,
+                "search input font",
+            );
+            assert_eq!(
+                scene.font(mounted.find("sample-path").unwrap()).family,
+                FontFamily::from("Geist Mono"),
+            );
+            drop(scene);
+            if appearance == last_appearance {
+                // A font-only change should not replace the focused editor.
+                assert_eq!(search, last_search);
+                assert_eq!(ui.input.focused(), Some(search));
+            } else {
+                // Colour changes separately rebuild the toolbar.
+                let _ = ui.input.focus(&ui.scene, Some(search));
+            }
+            last_search = search;
+            last_appearance = appearance;
+            assert_eq!(query.get(), "Werkzeug 安装");
+        }
+    }
 
     #[test]
     fn feedback_fills_the_pane_and_only_reading_pages_are_width_limited() {

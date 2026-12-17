@@ -86,9 +86,12 @@ read-only Programs list. Omit the flag to use real Windows inventory.
   motion** skips transitions without hiding information. Windows' own reduced
   motion preference and high contrast take precedence.
 
-The native desktop embeds the Sweep mark, Geist, Geist Mono, Inter and Lucide
-artwork. See [asset notices](apps/desktop/src/precision/LICENSE-sweep). No
-browser, web fonts, or Pen runtime is needed.
+The native desktop embeds the Sweep mark, Geist, Geist Mono, and Lucide
+artwork. Geist is the default interface font; an explicit font choice in
+**Settings → Appearance** still applies live. Paths and aligned values use
+Geist Mono, and Windows-provided dialogs keep their system fonts. See
+[asset notices](apps/desktop/src/precision/LICENSE-sweep). No browser, web
+fonts, or Pen runtime is needed.
 
 ## Roadmap
 
