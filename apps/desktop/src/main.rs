@@ -3044,10 +3044,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let desktop_data = cx.ui.signal(DesktopData::empty());
 
-            let update_advisory = fixture::live(wcleaner_windows::read_update_recovery_notice)
-                .map(|notice| tr(&language, notice.message_key()));
-            let update_available_advisory = fixture::live(startup_available_update_version)
-                .map(|version| trf(&language, "status.update-available", &[&version]));
+            let (update_advisory, update_available_advisory) =
+                if wcleaner_windows::standalone_updates_allowed() {
+                    (
+                        fixture::live(wcleaner_windows::read_update_recovery_notice)
+                            .map(|notice| tr(&language, notice.message_key())),
+                        fixture::live(startup_available_update_version)
+                            .map(|version| trf(&language, "status.update-available", &[&version])),
+                    )
+                } else {
+                    (None, None)
+                };
             let expand_updates = !ui_settings.update_manifest_url.is_empty()
                 || update_advisory.is_some()
                 || update_available_advisory.is_some();

@@ -13,20 +13,30 @@ permissions:
 
 jobs:
   package:
-    if: github.repository == 'suryavamsi6/wcleaner'
+    if: >-
+      github.repository == 'suryavamsi6/wcleaner' &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.base.sha == '3afda55a64f576bca023fe64a9dc08f43e2a7b8b') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected))
     runs-on: windows-2025
     timeout-minutes: 60
+    env:
+      PRODUCT_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      PRODUCT_SOURCE_LANE: ${{ github.event_name == 'pull_request' && 'pr-head' || 'protected-main' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ env.PRODUCT_SOURCE_SHA }}
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: 3afda55a64f576bca023fe64a9dc08f43e2a7b8b
-          path: product
-          persist-credentials: false
-      - name: Build the actual main-branch GUI, CLI and worker
-        working-directory: product
+      - name: Verify exact product source and Store-channel guard
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/desktop/Cargo.toml
+          git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/cli/Cargo.toml
+      - name: Build the exact reviewed product revision with the Store channel enabled
         shell: pwsh
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -Ctarget-feature=+crt-static
@@ -34,7 +44,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           if ($LASTEXITCODE) { throw 'Rust install failed' }
-          cargo +1.100.1 build --release --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker
+          cargo +1.100.1 build --release --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker --features wcleaner-desktop/store-channel,wcleaner-cli/store-channel
           if ($LASTEXITCODE) { throw 'WCleaner build failed' }
       - name: Package directly as unsigned MSIX; no setup EXE or installer launch
         shell: pwsh
@@ -42,17 +52,17 @@ jobs:
           $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits/10/bin'
           $make = Get-ChildItem -Path "$sdk/*/x64/makeappx.exe" -File | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $make) { throw 'The Windows SDK MakeAppx executable is missing' }
-          python -B scripts/release/store_candidate.py stage product msix-payload
+          python -B scripts/release/store_candidate.py stage . msix-payload
           if ($LASTEXITCODE) { throw 'Input verification failed' }
           New-Item -ItemType Directory -Path msix-output | Out-Null
-          $file = 'msix-output/WCleaner-1.2.0.0-x64-LAB-UNSIGNED.msix'
+          $file = 'msix-output/WCleaner-1.2.1.0-x64-LAB-UNSIGNED.msix'
           & $make.FullName pack /d msix-payload /p $file
           if ($LASTEXITCODE) { throw 'MSIX packaging failed' }
-          python -B scripts/release/store_candidate.py verify product $file
+          python -B scripts/release/store_candidate.py verify . $file
           if ($LASTEXITCODE) { throw 'Package verification failed' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: WCleaner-1.2.0.0-lab-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          name: WCleaner-1.2.1.0-lab-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
           path: msix-output/
           if-no-files-found: error
           retention-days: 7

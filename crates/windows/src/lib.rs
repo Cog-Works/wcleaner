@@ -1,3 +1,6 @@
+mod update_channel;
+pub use update_channel::{STANDALONE_UPDATE_BLOCKED, standalone_updates_allowed};
+
 use std::os::windows::ffi::OsStrExt;
 
 use thiserror::Error;

@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+store-channel = ["wcleaner-windows/store-channel"]
+
 [dependencies]
 wcleaner-backup.workspace = true
 wcleaner-catalog.workspace = true

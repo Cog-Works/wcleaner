@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -11,7 +12,6 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
-APPROVED = "3afda55a64f576bca023fe64a9dc08f43e2a7b8b"
 PUBLISHER = "CN=BC988B44-BA0F-4E76-A8FE-9A1D2531F890"
 EXES = ("wcleaner-desktop.exe", "wcleaner-cli.exe", "wcleaner-elevated-worker.exe")
 LOGOS = {"StoreLogo.png": 50, "Square150x150Logo.png": 150, "Square44x44Logo.png": 44}
@@ -25,7 +25,11 @@ def need(condition, error):
 
 def info(source):
     sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
-    need(sha == APPROVED, "Not the reviewed main source")
+    expected = os.environ.get("PRODUCT_SOURCE_SHA", "")
+    lane = os.environ.get("PRODUCT_SOURCE_LANE", "")
+    need(re.fullmatch(r"[0-9a-f]{40}", expected) and sha == expected,
+         "Checkout does not match the requested immutable CI revision")
+    need(lane in ("pr-head", "protected-main"), "Unknown source lane")
     version = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     raw = (ROOT / "installer/store/AppxManifest.xml").read_bytes()
     doc = ET.fromstring(raw)
@@ -38,7 +42,7 @@ def info(source):
     visual = doc.find(".//{*}VisualElements")
     need(visual.attrib["Description"] == f"WCleaner {version} (MSIX {ident['Version']})",
          "Displayed application and package versions are inconsistent")
-    return raw, {"source_sha": sha, "application_version": version, "package_version": ident["Version"],
+    return raw, {"source_sha": sha, "source_lane": lane, "store_channel": True, "application_version": version, "package_version": ident["Version"],
                  "status": "unsigned lab candidate; no runtime or certification assurance"}
 
 
