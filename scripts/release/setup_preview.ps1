@@ -68,8 +68,13 @@ try {
     Check 'Compile Inno Modern Dark setup'
     $output = Join-Path $drop "WCleaner-$version-Setup-x64-UNSIGNED.exe"
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($output)
-    if ($info.FileVersion -ne "$version.0" -or (Get-AuthenticodeSignature -LiteralPath $output).Status -ne 'NotSigned') {
-        throw 'Setup version or unsigned-preview status mismatch'
+    $fixedVersion = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
+    if ($fixedVersion -ne "$version.0") {
+        throw "Setup PE fixed file version $fixedVersion, expected $version.0 (display: $($info.FileVersion))"
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $output
+    if ($signature.Status -ne 'NotSigned' -or $null -ne $signature.SignerCertificate) {
+        throw "Setup preview must be unsigned; Authenticode status: $($signature.Status)"
     }
     $sum = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText((Join-Path $drop 'SHA256SUMS.txt'), "$sum  $(Split-Path -Leaf $output)" + [char]10)
