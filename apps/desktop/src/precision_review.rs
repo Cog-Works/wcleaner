@@ -2,7 +2,7 @@
 //! paths, risk, status and counts here come from its current scan snapshot.
 use super::{Command, DesktopExec, SUMMARY_PAGE, Screen, TREE_PAGE, now, removal_ready, shortcut};
 use crate::{
-    precision::{action, colors, dither, icon, mono, phrase, space},
+    precision::{action, bottom_edge, colors, control, heading, icon, mono, phrase, rule, space},
     scaled_font,
 };
 use std::time::{Duration, Instant};
@@ -10,16 +10,26 @@ use wcleaner_core::{AccountScope, CandidateReason, Confidence, EvidenceKind, Sca
 use wcleaner_scanner::review::{Item, Tree};
 use zgx::{
     compose::{NodeHandle, RowAlign, ScrollIntoView, TaskRunner, prelude::*},
+    container_query::Query,
     input::EventPhase,
     semantics::Role,
     text_layout::TextAlign,
 };
 
-const WIDTH: f32 = 896.;
-const HEADER: f32 = 68.;
-const TOOLBAR: f32 = 48.;
-const CARD: f32 = 60.;
-const FOOTER: f32 = 60.;
+const WIDTH: f32 = 952.;
+const HEADER: f32 = 100.;
+const TOOLBAR: f32 = 78.;
+const FOOTER: f32 = 94.;
+const INSET: f32 = space::PAGE + space::TIGHT;
+const REGISTRY_ROW: f32 = 92.;
+const FILE_ROW: f32 = 98.;
+
+fn row_height(tree: Tree) -> f32 {
+    match tree {
+        Tree::Registry => REGISTRY_ROW,
+        Tree::Files => FILE_ROW,
+    }
+}
 
 /// A portal's scroll view only knows its final size after its first
 /// layout pass. Focusing sooner can scroll past a fresh page's first rows.
@@ -47,11 +57,11 @@ fn pill(value: &str, ink: u32, background: u32) -> View {
     row()
         .items_center()
         .px(space::RELATED)
-        .min_h(space::SECTION)
-        .rounded(space::TIGHT)
+        .min_h(scaled_font(26.))
+        .rounded(7.)
         .bg(rgb(background))
         .shrink_0()
-        .child(mono(value, 10., ink).font_weight(600))
+        .child(caption(value, 12., ink).font_weight(500))
 }
 
 fn byte_label(bytes: u64) -> String {
@@ -335,7 +345,7 @@ impl Panel<'_> {
         let revision = self.revision;
         let dismiss = self.exec.clone();
         let keyboard = self.exec.clone();
-        let mut panel = modal(title.clone(), cx.state(true))
+        let panel = modal(title, cx.state(true))
             .id("precision-review")
             .dismiss_on_backdrop(false)
             .autofocus(false)
@@ -365,35 +375,44 @@ impl Panel<'_> {
             .max_h_percent(90.)
             .p(0.)
             .gap(0.)
-            .rounded(space::GROUP)
+            .rounded(16.)
             .overflow_hidden()
             .bg(rgb(c.surface))
             .border(1.)
-            .border_color(rgb(c.strong))
-            .child(self.header(title));
+            .border_color(rgb(c.strong));
+        let panel = crate::precision::clear_caption(cx, panel, WIDTH);
         let busy = s.scanning || s.executing;
-        if !busy && !s.summary && s.notes_start.is_none() {
-            panel = panel.child(self.toolbar());
+        let tree_visible = !busy && !s.summary && s.notes_start.is_none();
+        let mut body = column().w_full().min_w(0.).shrink_0().child(self.header());
+        if tree_visible {
+            body = body.child(self.toolbar());
         }
-        let mut list = column()
-            .w_full()
-            .gap(space::RELATED)
-            .px(space::SECTION)
-            .py(space::GROUP);
+        let mut list =
+            column()
+                .w_full()
+                .min_w(0.)
+                .gap(if tree_visible { 0. } else { space::RELATED });
+        if !tree_visible {
+            list = list.py(space::PANEL);
+        }
         if !s.status.is_empty() {
             list = list.child(
-                caption(&s.status, 12., if busy { c.secondary } else { c.caution })
+                caption(&s.status, 13., if busy { c.secondary } else { c.caution })
                     .role(Role::Status)
                     .text_wrap(true)
-                    .w_full(),
+                    .w_full()
+                    .pb(space::RELATED),
             );
         }
         if busy {
-            list = list.child(caption(
-                self.tr("Esc requests cancellation.", "Mit Esc Abbruch anfordern."),
-                11.,
-                c.muted,
-            ));
+            list = list.child(
+                caption(
+                    self.tr("Esc requests cancellation.", "Mit Esc Abbruch anfordern."),
+                    13.,
+                    c.muted,
+                )
+                .text_wrap(true),
+            );
         } else if let Some(start) = s.notes_start {
             list = self.notes(list, start);
         } else if s.summary {
@@ -401,20 +420,71 @@ impl Panel<'_> {
         } else {
             list = self.tree(list);
         }
-        panel = panel.child(
-            scroll(self.exec.review.offset.clone())
-                .w_full()
-                .grow()
-                .flex_basis(0.)
-                .min_h(0.)
-                .focusable(false)
-                .scrollbar(true)
-                .child(list),
-        );
+
+        // Keep the footer pinned on normal displays. With enlarged text or
+        // a short window, scroll the whole dialog as well so neither a
+        // wrapped toolbar nor the approval buttons can collapse the results.
+        let viewport = cx.state(None::<zgx::reactive::Signal<(f32, f32)>>);
+        let observe = viewport.clone();
+        let min_list = if busy {
+            64.
+        } else if tree_visible {
+            row_height(s.tree)
+        } else {
+            160.
+        };
+        // At large system text sizes avoid forcing the result list into
+        // a one-row nested scroll area. The existing pager still bounds it.
+        let large_type = scaled_font(1.) >= 1.4;
+        let outer_offset = if large_type {
+            self.exec.review.offset.clone()
+        } else {
+            cx.state(0.)
+        };
+        body = if large_type {
+            body.child(list)
+        } else {
+            body.child(
+                scroll(self.exec.review.offset.clone())
+                    .w_full()
+                    .grow()
+                    .flex_basis(0.)
+                    .min_h(scaled_font(min_list as f64))
+                    .focusable(false)
+                    .scrollbar(true)
+                    .scrollbar_style(crate::precision::rail())
+                    .child(list),
+            )
+        };
         if !busy && s.notes_start.is_none() {
-            panel = panel.child(self.footer());
+            body = body.child(self.footer());
         }
-        panel
+        let body = body.reactive_style(move || {
+            let (w, h) = viewport
+                .with(|v| v.as_ref().map(zgx::reactive::Signal::get))
+                .unwrap_or_default();
+            Styles::new()
+                .min_h(h)
+                .px(if w <= 720. { space::PANEL } else { INSET })
+        });
+        let content = scroll(outer_offset)
+            .container()
+            .w_full()
+            .h_full()
+            .scrollbar(true)
+            .scrollbar_style(crate::precision::rail())
+            .focusable(false)
+            .on_mount(move |node| {
+                observe.mutate(|v| {
+                    *v = node.observe_size();
+                    true
+                });
+            })
+            .child(body);
+        panel.child(crate::motion::review(
+            content,
+            crate::programs::motion_key(&s.entry.stable_id),
+        ))
     }
 
     fn height(&self) -> f32 {
@@ -433,7 +503,8 @@ impl Panel<'_> {
                 )
             };
             let lines = len.saturating_sub(start).clamp(1, SUMMARY_PAGE) as f32;
-            return (base + lines * (CARD + space::RELATED)).min(620.) * scaled_font(1.).max(1.);
+            return (base + lines * (REGISTRY_ROW + space::RELATED)).min(620.)
+                * scaled_font(1.).max(1.);
         }
         let len = s.review.items(s.tree).len();
         let rows = len
@@ -445,19 +516,19 @@ impl Panel<'_> {
         let size = HEADER
             + TOOLBAR
             + FOOTER
-            + 2. * space::GROUP
-            + rows * CARD
-            + (rows - 1.) * space::RELATED
+            + rows * row_height(s.tree)
             + (space::LARGE + space::RELATED) * extra as f32
             + if s.expanded.is_some() {
                 3. * space::LARGE
             } else {
                 0.
             };
-        2. + size * scaled_font(1.).max(1.)
+        // Two frame edges, one list divider, and a point of headroom for
+        // fractional glyph metrics (no one-pixel phantom scrollbar).
+        4. + size * scaled_font(1.).max(1.)
     }
 
-    fn header(&self, title: String) -> View {
+    fn header(&self) -> View {
         let c = colors();
         let s = self.screen;
         let (badge, subtitle, close) = if s.executing {
@@ -495,8 +566,8 @@ impl Panel<'_> {
             )
         } else {
             (
-                self.tr("READ-ONLY PREVIEW", "VORSCHAU"),
-                self.tr("Select owned items to back up and remove. Shared or ambiguous targets stay review-only.", "Ziele zum Sichern und Entfernen auswählen. Geteilte oder unklare Einträge bleiben geschützt."),
+                self.tr("Read-only preview", "Nur Vorschau"),
+                self.tr("Only owned items can be backed up and removed. Shared items stay on your machine.", "Ziele zum Sichern und Entfernen auswählen. Geteilte oder unklare Einträge bleiben geschützt."),
                 if s.expanded.is_some() {
                     self.tr("Collapse details", "Details schließen")
                 } else {
@@ -504,92 +575,112 @@ impl Panel<'_> {
                 },
             )
         };
-        let (ink, bg) = if self.expires.is_some() {
+        let read_only = !s.executing && !s.scanning && !s.summary && s.notes_start.is_none();
+        let (ink, bg) = if read_only || self.expires.is_some() {
             (c.safe, c.safe_soft)
         } else {
             (c.caution, c.caution_soft)
         };
+        let status = row()
+            .gap(space::TIGHT)
+            .items_center()
+            .px(space::RELATED)
+            .min_h(scaled_font(26.))
+            .rounded(7.)
+            .bg(rgb(bg))
+            .child(icon(
+                if read_only {
+                    "shield-check"
+                } else {
+                    "shield-alert"
+                },
+                ink,
+                14.,
+            ))
+            .child(caption(badge, 12., ink).font_weight(500));
         let exit = button()
             .id("review-close")
-            .w(space::LARGE)
-            .h(space::LARGE)
-            .px(0.)
-            .py(0.)
+            .size(space::LARGE, space::LARGE)
+            .p(0.)
             .shrink_0()
             .items_center()
             .justify_center()
             .rounded(6.)
-            .bg(rgb(c.elevated))
-            .border(1.)
-            .border_color(rgb(c.border))
+            .bg(rgb(c.surface))
+            .border(0.)
             .hover(move |v| v.bg(rgb(c.hover)))
             .accessible_label(format!("{close} (Esc)"))
-            .child(icon("x", c.primary, 16.));
-        row()
-            .w_full()
-            .min_h(HEADER)
-            .shrink_0()
+            .child(icon("x", c.secondary, 19.));
+        let name = format!("/  {}", s.entry.display_name);
+        let title = row()
+            .min_w(0.)
+            .grow()
+            .flex_basis(0.)
             .items_center()
             .gap(space::GROUP)
-            .px(space::SECTION)
-            .py(space::GROUP)
-            .bg(rgb(c.sidebar))
-            .overflow_hidden()
-            .child(dither(ink))
+            .when_container(Query::new().max_w(scaled_font(710.)), |s| {
+                s.flex_col().items_start().gap(space::TIGHT)
+            })
             .child(
-                column()
-                    .gap(space::TIGHT)
+                heading(self.tr("Leftover review", "Rückstände prüfen"), 24.)
+                    .heading(2)
+                    .text_wrap(true)
+                    .min_w(0.),
+            )
+            .child(
+                caption(&name, 18., c.secondary)
                     .grow()
                     .flex_basis(0.)
                     .min_w(0.)
+                    .truncate()
+                    .when_container(Query::new().max_w(scaled_font(710.)), |s| {
+                        s.w_full().flex_basis(zgx::layout::Length::Auto)
+                    })
+                    .tooltip(name),
+            );
+        column()
+            .w_full()
+            .min_h(HEADER)
+            .shrink_0()
+            .pt(INSET)
+            .gap(space::PANEL)
+            .child(
+                row()
+                    .w_full()
+                    .min_h(38.)
+                    .items_center()
+                    .gap(space::RELATED)
+                    .child(title)
                     .child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .gap(space::RELATED)
-                            .child(pill(badge, ink, bg))
-                            .child(
-                                caption(title, 14., c.primary)
-                                    .heading(2)
-                                    .font_weight(600)
-                                    .grow()
-                                    .min_w(0.)
-                                    .truncate(),
-                            ),
+                        status
+                            .when_container(Query::new().max_w(scaled_font(520.)), |s| s.hidden()),
                     )
-                    .child(caption(subtitle, 11., c.secondary).text_wrap(true).w_full()),
+                    .child(
+                        self.bind(exit, Command::Cancel)
+                            .tooltip(format!("{close} (Esc)")),
+                    ),
             )
-            .child(self.bind(exit, Command::Cancel))
+            .child(
+                caption(subtitle, 14., c.secondary)
+                    .line_height(scaled_font(17.))
+                    .text_wrap(true)
+                    .w_full(),
+            )
     }
 
     fn segment(&self, label: &str, active: bool, command: Command) -> View {
         let c = colors();
         let tab = command == Command::Tree;
-        let ink = match (active, tab) {
-            (true, true) => c.accent,
-            (true, false) => c.primary,
-            (false, true) => c.secondary,
-            (false, false) => c.muted,
-        };
+        let ink = if active { c.primary } else { c.secondary };
         let mut button = button()
-            .min_h(if tab { space::PAGE } else { space::SECTION })
-            .px(space::RELATED)
+            .min_h(scaled_font(30.).max(30.))
+            .px(space::GROUP)
             .py(0.)
-            .rounded(if tab { 6. } else { space::TIGHT })
-            .bg(rgb(match (active, tab) {
-                (true, true) => c.accent_soft,
-                (true, false) => c.elevated,
-                (false, true) => c.elevated,
-                (false, false) => c.surface,
-            }))
+            .rounded(6.)
+            .border(0.)
+            .bg(rgb(if active { c.selected } else { c.sidebar }))
             .accessible_label(label)
-            .child(
-                caption(label, if tab { 12. } else { 11. }, ink).font_weight(if active {
-                    550
-                } else {
-                    400
-                }),
-            );
+            .child(caption(label, 13., ink).font_weight(500));
         if tab {
             button = button.role(Role::Tab).selected_when(move || active);
         } else {
@@ -614,54 +705,54 @@ impl Panel<'_> {
         let registry = s.tree == Tree::Registry;
         let all = opts.scope == AccountScope::AllUsers;
         let local = if s.entry.account_scope == AccountScope::Machine {
-            self.tr("Install Dir", "Installationsort")
+            self.tr("Install folder", "Installationsort")
         } else {
-            self.tr("This User", "Mein Profil")
+            self.tr("This user", "Mein Profil")
         };
         let group = || {
             row()
-                .gap(space::TIGHT)
                 .p(space::TIGHT)
+                .gap(space::TIGHT)
                 .items_center()
-                .rounded(6.)
+                .flex_wrap()
+                .rounded(9.)
                 .border(1.)
                 .border_color(rgb(c.border))
-                .bg(rgb(c.surface))
+                .bg(rgb(c.sidebar))
         };
         row()
             .w_full()
             .min_h(TOOLBAR)
             .shrink_0()
-            .px(space::SECTION)
-            .py(space::RELATED)
-            .bg(rgb(c.elevated))
+            .py(space::PANEL)
             .items_center()
             .justify_between()
             .flex_wrap()
-            .gap(space::RELATED)
+            .gap(space::GROUP)
             .child(
-                row()
-                    .gap(space::RELATED)
-                    .items_center()
+                group()
                     .role(Role::TabList)
                     .accessible_label(self.tr("Leftover tree", "Rückstände"))
                     .child(
-                        self.segment(self.tr("Registry Keys (F3)", "Registrierung (F3)"), registry, Command::Tree)
+                        self.segment(self.tr("Registry keys", "Registrierung"), registry, Command::Tree)
+                            .shortcut("F3")
                             .id("review-registry"),
                     )
                     .child(
-                        self.segment(self.tr("File Leftovers (F3)", "Dateireste (F3)"), !registry, Command::Tree)
+                        self.segment(self.tr("Files", "Dateien"), !registry, Command::Tree)
+                            .shortcut("F3")
                             .id("review-files"),
-                    ),
+                    )
+                    .tooltip(self.tr("Switch between registry and files (F3).", "Zwischen Registrierung und Dateien wechseln (F3).")),
             )
             .child(
                 row()
-                    .gap(space::RELATED)
+                    .gap(space::GROUP)
                     .flex_wrap()
                     .child(
                         group()
                             .child(self.segment(local, !all, Command::Scope))
-                            .child(self.segment(self.tr("All Profiles", "Alle Profile"), all, Command::Scope))
+                            .child(self.segment(self.tr("All profiles", "Alle Profile"), all, Command::Scope))
                             .tooltip(
                                 self.tr("File scan scope (F4). A change clears selections and rescans.", "Suchbereich für Dateien (F4). Bei Änderung beginnt die Suche ohne Auswahl neu."),
                             ),
@@ -702,7 +793,10 @@ impl Panel<'_> {
                 self.tr("Exclusions", "Ausschlüsse"),
                 s.review.options().exclusions.len()
             );
-            list = list.child(self.bind(action(label).id("review-notes"), Command::Notes));
+            list = list.child(self.bind(
+                action(label).id("review-notes").mb(space::RELATED),
+                Command::Notes,
+            ));
         }
         if items.is_empty() {
             if s.status.is_empty() {
@@ -721,8 +815,12 @@ impl Panel<'_> {
         }
         let start = s.cursor / TREE_PAGE * TREE_PAGE;
         if items.len() > TREE_PAGE {
-            list = list.child(self.pager(start, items.len(), TREE_PAGE, true));
+            list = list.child(
+                self.pager(start, items.len(), TREE_PAGE, true)
+                    .mb(space::RELATED),
+            );
         }
+        list = list.child(rule());
         for (index, item) in items.iter().enumerate().skip(start).take(TREE_PAGE) {
             list = list.child(self.item(index, item));
         }
@@ -735,24 +833,22 @@ impl Panel<'_> {
         let eligible = item.selectable();
         let expanded = self.screen.expanded == Some(index);
         let title = identity(item);
-        let mut square = row()
-            .w(14.)
-            .h(14.)
-            .rounded(2.)
-            .items_center()
-            .justify_center()
-            .border(1.)
-            .border_color(rgb(if selected { c.accent } else { c.strong }))
-            .bg(rgb(if selected {
-                c.accent
-            } else if eligible {
-                c.primary
-            } else {
-                c.muted
-            }));
-        if selected {
-            square = square.child(icon("check", c.on_accent(), 12.));
-        }
+        let square = if eligible {
+            let mut mark = row()
+                .size(19., 19.)
+                .rounded(5.)
+                .items_center()
+                .justify_center()
+                .border(1.)
+                .border_color(rgb(if selected { c.accent } else { c.muted }))
+                .bg(rgb(if selected { c.accent } else { c.surface }));
+            if selected {
+                mark = mark.child(icon("check", c.on_accent(), 14.));
+            }
+            mark
+        } else {
+            icon("lock-keyhole", c.caution, 16.)
+        };
         let check = button()
             .w(space::PAGE)
             .h(space::PAGE)
@@ -760,11 +856,13 @@ impl Panel<'_> {
             .rounded(space::TIGHT)
             .items_center()
             .justify_center()
-            .bg(rgb(c.canvas))
+            .bg(rgba(0))
+            .border(0.)
             .role(Role::CheckBox)
             .checked_when(move || selected)
             .accessible_label(format!("{} {title}", self.tr("Select", "Auswählen:")))
             .disabled(!eligible)
+            .disabled_style(|s| s.opacity(1.))
             .id(format!("review-check-{index}"))
             .child(square);
         let check = if eligible {
@@ -780,7 +878,8 @@ impl Panel<'_> {
             .grow()
             .min_w(0.)
             .items_start()
-            .bg(rgb(c.canvas))
+            .bg(rgba(0))
+            .border(0.)
             .accessible_label(format!(
                 "{} {title} · {subtitle}",
                 self.tr("Inspect", "Prüfen:")
@@ -788,17 +887,9 @@ impl Panel<'_> {
             .child(
                 column()
                     .w_full()
-                    .gap(space::TIGHT)
-                    .child(
-                        mono(
-                            path_label(item),
-                            12.,
-                            if eligible { c.primary } else { c.secondary },
-                        )
-                        .truncate()
-                        .w_full(),
-                    )
-                    .child(caption(subtitle, 11., c.muted).truncate().w_full()),
+                    .gap(space::RELATED)
+                    .child(mono(path_label(item), 13., c.primary).truncate().w_full())
+                    .child(caption(subtitle, 13., c.muted).truncate().w_full()),
             );
         let (ink, bg) = if eligible {
             (c.safe, c.safe_soft)
@@ -810,35 +901,50 @@ impl Panel<'_> {
         } else {
             byte_label(item.logical_bytes)
         };
-        let card = row()
-            .w_full()
-            .items_start()
-            .gap(space::TIGHT)
-            .child(check.shrink_0())
-            .child(self.bind(detail, Command::Inspect(index)))
+        let amounts = row()
+            .items_center()
+            .gap(space::PANEL)
             .child(pill(disposition(item, self.language), ink, bg))
             .child(
-                mono(size, 12., if eligible { c.secondary } else { c.muted })
-                    .w(scaled_font(64.))
+                mono(size, 13., c.secondary)
+                    .w(scaled_font(90.))
                     .text_align(TextAlign::Right)
                     .shrink_0(),
             );
+        let small = || Query::new().max_w(scaled_font(568.));
+        let card = row()
+            .w_full()
+            .items_center()
+            .gap(space::GROUP)
+            .child(check.shrink_0())
+            .child(
+                row()
+                    .grow()
+                    .min_w(0.)
+                    .flex_basis(0.)
+                    .gap(space::PANEL)
+                    .items_center()
+                    .when_container(small(), |s| s.flex_col().items_start().gap(space::RELATED))
+                    .child(
+                        self.bind(detail, Command::Inspect(index))
+                            .when_container(small(), |s| {
+                                s.w_full().flex_basis(zgx::layout::Length::Auto)
+                            }),
+                    )
+                    .child(amounts),
+            );
         let mut block = column()
             .w_full()
-            .min_h(CARD)
+            .shrink_0()
+            .min_h(row_height(self.screen.tree))
             .gap(space::RELATED)
             .justify_center()
             .px(space::RELATED)
-            .py(space::RELATED)
-            .border(1.)
-            .border_color(rgb(if expanded || selected {
-                c.accent
-            } else {
-                c.border
-            }))
-            .rounded(space::RELATED)
-            .bg(rgb(c.canvas))
-            .hover(move |style| style.border_color(rgb(c.strong)))
+            .py(space::GROUP)
+            .border_edges(bottom_edge())
+            .border_color(rgb(c.border))
+            .bg(rgb(if expanded { c.elevated } else { c.surface }))
+            .hover(move |style| style.bg(rgb(c.elevated)))
             .child(card);
         if expanded {
             let label = if self.screen.tree == Tree::Registry {
@@ -854,7 +960,7 @@ impl Panel<'_> {
             };
             block = block.child(
                 column()
-                    .pl(space::PAGE + space::TIGHT)
+                    .pl(space::GUTTER)
                     .gap(space::RELATED)
                     .w_full()
                     .items_start()
@@ -1073,48 +1179,49 @@ impl Panel<'_> {
     }
 
     fn footer(&self) -> View {
-        use crate::precision::control;
         let c = colors();
         let s = self.screen;
         // Registry sizes are not measured; logical file size is not a promise
         // about freed disk space (hard links and backups change that total).
-        let bytes = s
+        let (files, bytes) = s
             .review
             .items(Tree::Files)
             .iter()
             .filter(|i| i.selected())
-            .fold(0_u64, |n, i| n.saturating_add(i.logical_bytes));
-        let noun = if self.count == 1 {
-            self.tr("item", "Eintrag")
+            .fold((0usize, 0_u64), |(count, n), i| {
+                (count + 1, n.saturating_add(i.logical_bytes))
+            });
+        let measured = if self.count == 0 {
+            byte_label(0)
+        } else if files == 0 {
+            self.tr("Registry only", "Nur Registrierung").to_owned()
         } else {
-            self.tr("items", "Einträge")
-        };
-        let metric = |label: &str, value: String, ink| {
-            row()
-                .gap(space::TIGHT)
-                .items_center()
-                .child(caption(label, 12., c.muted))
-                .child(mono(value, 12., ink).font_weight(600))
-        };
-        let mut counts = row()
-            .gap(space::GROUP)
-            .items_center()
-            .flex_wrap()
-            .child(metric(
-                self.tr("Selected:", "Auswahl:"),
-                format!("{} {noun}", self.count),
-                c.primary,
-            ))
-            .child(caption("·", 12., c.muted))
-            .child(metric(
-                self.tr("File size:", "Dateigröße:"),
+            format!(
+                "{} {}",
                 byte_label(bytes),
-                c.safe,
-            ));
+                self.tr("in files", "in Dateien")
+            )
+        };
+        let mut counts = row().gap(space::GROUP).items_center().flex_wrap().child(
+            caption(
+                format!(
+                    "{} {}   ·   {}",
+                    self.count,
+                    self.tr("selected", "ausgewählt"),
+                    measured
+                ),
+                14.,
+                c.secondary,
+            )
+            .tooltip(self.tr(
+                "Logical size of selected files only. Registry sizes are not measured.",
+                "Logische Dateigröße ohne Registrierungseinträge.",
+            )),
+        );
         if let Some(expires) = self.expires {
             counts = counts.child(countdown(expires));
         }
-        let mut buttons = row().gap(space::RELATED).items_center().flex_wrap();
+        let mut buttons = row().gap(space::GROUP).items_center().flex_wrap();
         if s.summary {
             buttons = buttons.child(self.bind(
                 action(self.tr("Back (F10)", "Zurück (F10)")).id("review-back"),
@@ -1130,8 +1237,17 @@ impl Panel<'_> {
             }
             buttons = buttons.child(
                 self.bind(
-                    action(self.tr("Select Eligible (F8)", "Auswählbare (F8)"))
+                    control(self.tr("Select Eligible (F8)", "Auswählbare (F8)"), false)
                         .id("review-select-all")
+                        .child(icon("list-checks", c.primary, 17.))
+                        .child(
+                            caption(
+                                self.tr("Select eligible   F8", "Auswählbare   F8"),
+                                14.,
+                                c.primary,
+                            )
+                            .font_weight(600),
+                        )
                         .disabled(!items.iter().any(|i| i.selectable() && !i.selected())),
                     Command::SelectAll,
                 )
@@ -1156,14 +1272,21 @@ impl Panel<'_> {
                         || self.exec.running.with_untracked(|v| *v),
                 )
                 .child(icon("shield-alert", c.on_accent(), 16.))
-                .child(caption(label, 12., c.on_accent()));
+                .child(
+                    caption(label, 14., c.on_accent())
+                        .font_weight(600)
+                        .text_wrap(true),
+                );
             buttons = buttons.child(self.bind(remove, Command::Apply));
         } else {
             let (command, id, label, hint) = if s.summary {
                 (
                     Command::Approve,
                     "review-approve",
-                    self.tr("Approve Selection (15m)", "Auswahl freigeben (15 Min.)"),
+                    self.tr(
+                        "Approve selection   ·   15 min",
+                        "Auswahl freigeben (15 Min.)",
+                    ),
                     self.tr(
                         "Approve for 15 minutes (Ctrl+Enter). This does not remove anything.",
                         "Für 15 Minuten freigeben (Strg+Eingabe). Dies entfernt noch nichts.",
@@ -1173,33 +1296,31 @@ impl Panel<'_> {
                 (
                     Command::Summary,
                     "review-plan",
-                    self.tr("Approve Plan (15m)", "Plan freigeben (15 Min.)"),
+                    self.tr("Approve plan   ·   15 min", "Plan freigeben (15 Min.)"),
                     self.tr("Review the selection first (F10). Approval and removal are separate steps.", "Zuerst die Auswahl prüfen (F10). Freigabe und Entfernen sind getrennte Schritte."),
                 )
             };
             let control = control(label, true)
                 .id(id)
                 .disabled(self.count == 0)
-                .child(icon("circle-check", c.on_accent(), 14.))
-                .child(caption(label, 12., c.on_accent()));
+                .child(icon("circle-check", c.on_accent(), 17.))
+                .child(
+                    caption(label, 14., c.on_accent())
+                        .font_weight(600)
+                        .text_wrap(true),
+                );
             buttons = buttons.child(self.bind(control, command).tooltip(hint));
         }
         row()
             .w_full()
             .min_h(FOOTER)
             .shrink_0()
-            .px(space::SECTION)
-            .py(space::GROUP)
+            .pt(space::PANEL)
+            .pb(INSET)
             .gap(space::GROUP)
             .items_center()
             .justify_between()
             .flex_wrap()
-            .border_edges(zgx::scene::Insets {
-                top: 1.,
-                ..Default::default()
-            })
-            .border_color(rgb(c.border))
-            .bg(rgb(c.sidebar))
             .child(counts)
             .child(buttons)
     }

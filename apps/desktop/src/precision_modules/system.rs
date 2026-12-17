@@ -1,5 +1,17 @@
 use super::*;
 
+fn tool_glyph(program: &str) -> &'static str {
+    let basename = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    match basename.to_ascii_lowercase().as_str() {
+        "cleanmgr.exe" | "dfrgui.exe" | "diskmgmt.msc" => "hard-drive",
+        "rstrui.exe" => "undo-2",
+        "regedit.exe" => "blocks",
+        "taskmgr.exe" | "perfmon.exe" | "resmon.exe" => "activity",
+        "cmd.exe" | "powershell.exe" => "terminal",
+        _ => "wrench",
+    }
+}
+
 pub(crate) fn windows_tools_list(
     offset: Signal<f32>,
     tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>,
@@ -13,12 +25,25 @@ pub(crate) fn windows_tools_list(
     };
     let c = colors();
     let mut cards = Vec::new();
-    for tool in tools.iter().filter(|tool| {
-        search.is_empty()
-            || tool.spec.name.to_lowercase().contains(search)
-            || tool.spec.id.to_lowercase().contains(search)
-            || tool.spec.program.to_lowercase().contains(search)
-    }) {
+    // Pin the common maintenance utilities in the design's order without
+    // disturbing catalog order within the remaining or custom entries.
+    let mut visible: Vec<_> = tools
+        .iter()
+        .filter(|tool| {
+            search.is_empty()
+                || tool.spec.name.to_lowercase().contains(search)
+                || tool.spec.id.to_lowercase().contains(search)
+                || tool.spec.program.to_lowercase().contains(search)
+        })
+        .collect();
+    visible.sort_by_key(|tool| match tool.spec.id.as_str() {
+        "disk-cleanup" => 0,
+        "system-restore" => 1,
+        "resource-monitor" => 2,
+        "registry-editor" => 3,
+        _ => 4,
+    });
+    for tool in visible {
         let spec = &tool.spec;
         let launch_spec = WindowsToolLaunchSpec::for_tool(spec.id.clone());
         let needs_confirmation = resolve_windows_tool_launch(spec, &launch_spec)
@@ -35,7 +60,10 @@ pub(crate) fn windows_tools_list(
         } else {
             "tools.launch"
         };
-        let launch = action(tr(language, launch_caption))
+        let launch = icon_action("arrow-up-right", tr(language, launch_caption), false)
+            .max_w_percent(100.)
+            .px(space::GROUP)
+            .accessible_label(format!("{} · {}", tr(language, launch_caption), spec.name))
             .disabled(!tool.available || exec.is_none())
             .on_click(move || {
                 let Some(exec) = exec_for_click.clone() else {
@@ -114,13 +142,9 @@ pub(crate) fn windows_tools_list(
                 c.caution_soft,
             )
         } else {
-            active_badge(copy(language, "Unelevated", "Ohne Erhöhung"), true)
+            active_badge(copy(language, "Standard", "Standard"), true)
         };
-        let mut top = cluster().justify_between().child(
-            title(spec.name.clone())
-                .font_weight(600)
-                .text_size(scaled_font(14.)),
-        );
+        let mut top = cluster().child(title(spec.name.clone()));
         if spec.origin == WindowsToolOrigin::Custom {
             top = top.child(badge(
                 copy(language, "Custom", "Benutzerdefiniert"),
@@ -150,16 +174,15 @@ pub(crate) fn windows_tools_list(
                 .unwrap_or_default();
             note(first.trim().to_owned())
         };
-        let mut information = column()
-            .gap(space::TIGHT)
-            .grow()
-            .child(top.child(elevation))
-            .child(summary);
+        let mut information = identity().child(top).child(summary);
         if !tool.available || spec.origin == WindowsToolOrigin::Custom {
             information = information
                 .child(note(tool.availability_detail.clone()).text_color(rgb(c.caution)));
         }
         let mut details = column()
+            .w_full()
+            .px(space::PAGE)
+            .py(space::PANEL)
             .gap(space::RELATED)
             .child(mono(spec.program.clone(), 11., c.secondary))
             .child(note(help));
@@ -177,6 +200,7 @@ pub(crate) fn windows_tools_list(
             .unwrap_or(&spec.program)
             .to_owned();
         let label = format!("Details · {}", spec.name);
+        let tile = glyph_tile(tool_glyph(&spec.program), cards.len(), 46.);
         cards.push(component(move |cx| {
             let opened = cx.state(false);
             let toggle = opened.clone();
@@ -191,7 +215,8 @@ pub(crate) fn windows_tools_list(
                 .rounded(space::TIGHT)
                 .min_w(0.)
                 .border(0.)
-                .bg(rgb(c.surface))
+                .bg(rgb(c.sidebar))
+                .max_w_percent(100.)
                 .hover(move |s| s.bg(rgb(c.hover)))
                 .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
                 .accessible_label(label)
@@ -199,7 +224,7 @@ pub(crate) fn windows_tools_list(
                 .on_click(move || {
                     toggle.update(|value| *value = !*value);
                 })
-                .child(mono(name, 11., c.secondary).text_wrap(false).truncate())
+                .child(note(name).text_size(scaled_font(14.)).min_w(0.).truncate())
                 .child(switch(
                     move || chevron.get(),
                     move |open, _| {
@@ -214,22 +239,14 @@ pub(crate) fn windows_tools_list(
                         )
                     },
                 ));
-            card()
-                .min_w(0.)
-                .min_h(120.)
-                .p(space::PANEL)
-                .gap(space::RELATED)
-                .child(information)
-                .child(line())
+            column()
+                .w_full()
                 .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
-                        .gap(space::RELATED)
-                        .child(disclosure)
-                        .child(launch),
+                    record()
+                        .child(record_identity(tile, information))
+                        .child(table_cell(210.).child(disclosure))
+                        .child(table_cell(STATUS_WIDTH).child(elevation))
+                        .child(table_cell(LAUNCH_WIDTH).child(launch)),
                 )
                 .child(details.reactive_style(move || {
                     if opened.get() {
@@ -240,21 +257,32 @@ pub(crate) fn windows_tools_list(
                 }))
         }));
     }
-    let count = cards.len();
     let mut body = stack();
     if let Some(error) = tools_error {
         body = body
             .child(note(trf(language, "tools.load-error", &[&error])).text_color(rgb(c.caution)));
     }
-    if cards.is_empty() {
-        body = body.child(records(cards, search, language));
-    } else {
-        body = body.child(grid(2).children_vec(cards));
-    }
+    let header = table_header(
+        [
+            copy(language, "Utility", "Dienstprogramm"),
+            copy(language, "Executable", "Programmdatei"),
+            copy(language, "Access", "Zugriff"),
+        ],
+        210.,
+        true,
+    );
+    body = body.child(table(header,cards,search,language))
+        .child(notice("shield-alert",c.caution,copy(language,
+            "Tools marked for confirmation can change your system. A recorded launch does not mean the task completed.",
+            "Bestätigungspflichtige Tools können Ihr System verändern. Ein protokollierter Start ist kein Abschlussnachweis.")));
     page(
         copy(language, "Windows Tools", "Windows-Tools"),
-        trf(language, "tools.shown-note", &[&count.to_string()]),
-        None,
+        copy(
+            language,
+            "Open a Windows utility and check whether it needs administrator access.",
+            "Windows-Dienstprogramme öffnen und erforderliche Administratorrechte prüfen.",
+        ),
+        Some(refresh(&exec, language)),
         offset,
         body,
     )
@@ -278,12 +306,100 @@ fn state(language: &str, value: &str, protected: bool) -> View {
     }
 }
 
-fn autorun_entry(label: String, detail: String, command: String, controls: View) -> View {
-    let mut identity = identity().child(cluster().child(title(label)).child(note(detail)));
+fn autorun_entry(
+    index: usize,
+    glyph: &str,
+    label: String,
+    detail: String,
+    command: String,
+    controls: View,
+) -> View {
+    let mut info = identity().child(title(label));
     if !command.is_empty() {
-        identity = identity.child(mono(command, 11., colors().secondary));
+        info = info.child(note(command));
     }
-    item().child(identity).child(controls)
+    record()
+        .child(record_identity(glyph_tile(glyph, index, 46.), info))
+        .child(table_cell(170.).child(note(detail).text_size(scaled_font(14.)).max_w_percent(100.)))
+        .child(table_cell(STATUS_WIDTH).child(controls.max_w_percent(100.)))
+}
+
+fn startup_glyph(name: &str) -> &'static str {
+    let name = name.to_lowercase();
+    if ["docker", "podman", "container"]
+        .iter()
+        .any(|term| name.contains(term))
+    {
+        "container"
+    } else if ["steam", "xbox", "game"]
+        .iter()
+        .any(|term| name.contains(term))
+    {
+        "gamepad-2"
+    } else {
+        "rocket"
+    }
+}
+
+// A successful rescan, not a pending click, sets the enabled state.
+fn startup_switch(enabled: bool, name: &str, language: &str) -> View {
+    let c = colors();
+    let caption = tr(
+        language,
+        if enabled {
+            "autoruns.enabled"
+        } else {
+            "autoruns.disabled"
+        },
+    );
+    let change = tr(
+        language,
+        if enabled {
+            "autoruns.disable"
+        } else {
+            "autoruns.enable"
+        },
+    );
+    let track = row()
+        .size(40., 24.)
+        .rounded(12.)
+        .shrink_0()
+        .p(space::TIGHT)
+        .items_center()
+        .bg(rgb(if enabled { c.accent } else { c.strong }));
+    let track = if enabled {
+        track.justify_end()
+    } else {
+        track.justify_start()
+    };
+    button()
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .gap(space::GROUP)
+        .py(space::RELATED)
+        .px(space::TIGHT)
+        .rounded(6.)
+        .border(0.)
+        .bg(rgb(c.sidebar))
+        .hover(move |s| s.bg(rgb(c.hover)))
+        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
+        .role(zgx::semantics::Role::CheckBox)
+        .checked_when(move || enabled)
+        .accessible_label(format!("{name} · {caption} · {change}"))
+        .child(
+            track.child(div().size(16., 16.).rounded(8.).bg(rgb(if enabled {
+                c.on_accent()
+            } else {
+                c.primary
+            }))),
+        )
+        .child(
+            title(caption)
+                .text_size(scaled_font(14.))
+                .font_weight(400)
+                .min_w(0.),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -299,13 +415,7 @@ pub(crate) fn autoruns_list(
 ) -> View {
     let c = colors();
     let current = tab.with_untracked(|index| *index).min(2);
-    let mut tabs = cluster()
-        .gap(space::TIGHT)
-        .bg(rgb(c.surface))
-        .border_1()
-        .border_color(rgb(c.border))
-        .rounded(space::RELATED)
-        .p(space::TIGHT);
+    let mut tabs = tabs();
     let sections = [
         copy(language, "Startup", "Autostart").to_owned(),
         tr(language, "autoruns.services"),
@@ -346,26 +456,9 @@ pub(crate) fn autoruns_list(
                 .take(200)
             {
                 let enabled = entry.enabled;
-                let mut controls = cluster().child(active_badge(
-                    tr(
-                        language,
-                        if enabled {
-                            "autoruns.enabled"
-                        } else {
-                            "autoruns.disabled"
-                        },
-                    ),
-                    enabled,
-                ));
+                let mut controls = startup_switch(enabled, &entry.name, language);
                 if let Some(worker) = exec.clone().filter(|_| entry.registry_view.is_some()) {
-                    let change = tr(
-                        language,
-                        if enabled {
-                            "autoruns.disable"
-                        } else {
-                            "autoruns.enable"
-                        },
-                    );
+                    let revision = worker.data.with_untracked(|data| data.revision);
                     let pending = trf(
                         language,
                         if enabled {
@@ -376,16 +469,28 @@ pub(crate) fn autoruns_list(
                         &[&entry.name],
                     );
                     let target = entry.clone();
-                    controls = controls.child(action(change).on_click(move || {
+                    controls = controls.on_click(move || {
+                        if worker.running.with_untracked(|busy| *busy)
+                            || worker.data.with_untracked(|data| data.revision != revision)
+                        {
+                            return;
+                        }
                         let target = target.clone();
                         spawn_autoruns_operation(&worker, pending.clone(), move || {
                             execute_startup_state_toggle(&target, !enabled)
                         });
-                    }));
+                    });
+                } else {
+                    controls = controls.disabled(true);
                 }
                 rows.push(autorun_entry(
+                    rows.len(),
+                    startup_glyph(&entry.name),
                     entry.name.clone(),
-                    entry.publisher.clone().unwrap_or_default(),
+                    entry
+                        .publisher
+                        .clone()
+                        .unwrap_or_else(|| tr(language, "autoruns.publisher-unknown")),
                     entry.command.clone(),
                     controls,
                 ));
@@ -449,6 +554,8 @@ pub(crate) fn autoruns_list(
                     }));
                 }
                 rows.push(autorun_entry(
+                    rows.len(),
+                    "container",
                     entry.display_name.clone(),
                     format!(
                         "{} · {} · {}",
@@ -514,8 +621,13 @@ pub(crate) fn autoruns_list(
                     }));
                 }
                 rows.push(autorun_entry(
+                    rows.len(),
+                    "clock",
                     entry.task_name.clone(),
-                    entry.author.clone().unwrap_or_default(),
+                    entry
+                        .author
+                        .clone()
+                        .unwrap_or_else(|| tr(language, "autoruns.publisher-unknown")),
                     entry.task_path.clone(),
                     controls,
                 ));
@@ -523,22 +635,65 @@ pub(crate) fn autoruns_list(
         }
     }
     let limit = if current == 0 { 200 } else { 100 };
-    let summary = format!(
-        "{} · {} {} ({limit} {})",
-        copy(
+    let headers = match current {
+        0 => [
+            copy(language, "Startup item", "Autostart-Eintrag"),
+            copy(language, "Publisher", "Herausgeber"),
+            "Status",
+        ],
+        1 => [
+            copy(language, "Service", "Dienst"),
+            copy(language, "Publisher / Mode", "Herausgeber / Modus"),
+            "Status",
+        ],
+        _ => [
+            copy(language, "Scheduled task", "Geplante Aufgabe"),
+            copy(language, "Author", "Autor"),
+            "Status",
+        ],
+    };
+    let hint = match current {
+        0 => copy(
             language,
-            "Startup entries, services and scheduled tasks",
-            "Autostart, Dienste und geplante Aufgaben"
+            "Disabling a startup item does not uninstall the application.",
+            "Das Deaktivieren eines Autostarts deinstalliert die App nicht.",
         ),
-        rows.len(),
-        copy(language, "shown", "sichtbar"),
-        copy(language, "max", "max.")
-    );
+        1 => copy(
+            language,
+            "Changing a start type does not stop a running service.",
+            "Ändern des Starttyps beendet einen laufenden Dienst nicht.",
+        ),
+        _ => copy(
+            language,
+            "Protected tasks are read-only.",
+            "Geschützte Aufgaben können nur gelesen werden.",
+        ),
+    };
+    let shown = rows.len();
+    let mut body = stack()
+        .child(tabs)
+        .child(table(
+            table_header(headers, 170., false),
+            rows,
+            search,
+            language,
+        ))
+        .child(notice("info", c.muted, hint));
+    if shown == limit {
+        body = body.child(note(format!(
+            "{} {limit}",
+            copy(language, "Showing up to", "Anzeige bis")
+        )));
+    }
     page(
         copy(language, "Autoruns", "Autostart"),
-        summary,
-        Some(tabs),
+        copy(
+            language,
+            "Control which programs launch at sign-in or run in the background.",
+            "Festlegen, welche Programme bei der Anmeldung starten oder im Hintergrund laufen.",
+        ),
+        Some(refresh(&exec, language)),
         offset,
-        records(rows, search, language),
+        body,
     )
 }

@@ -5,8 +5,10 @@ mod fixture_tree;
 mod help_content;
 mod leftovers;
 mod list_export;
+mod motion;
 mod picker;
 mod precision;
+mod precision_cleanup;
 mod precision_modules;
 mod programs;
 mod support;
@@ -778,6 +780,7 @@ struct DesktopExec {
     export_visible_columns: Signal<bool>,
     focused_program: Signal<Option<String>>,
     review: leftovers::ReviewUi,
+    cleanup: precision_cleanup::CleanupUi,
     pool: BackgroundPool,
     tasks: TaskSpawner,
     data: Signal<DesktopData>,
@@ -792,6 +795,8 @@ struct DesktopExec {
 /// visible status text happens to be identical to the previous one.
 #[derive(Clone)]
 struct SettingsUiState {
+    surface: Signal<precision::Pattern>,
+    reduce_motion: Signal<bool>,
     dialogs: zgx_desktop::FileDialogs,
     tasks: TaskSpawner,
     revision: Signal<u64>,
@@ -876,6 +881,22 @@ fn spawn_desktop_operation(
     operation: impl FnOnce() -> Result<String, String> + Send + 'static,
     on_success: impl FnOnce(&DesktopExec) + 'static,
 ) {
+    spawn_desktop_report(
+        exec,
+        in_progress,
+        move || operation().map(|message| (message, ())),
+        move |exec, ()| on_success(exec),
+    );
+}
+
+// Deliver typed receipts through the same generation-checked task as the
+// status line. UI code never infers a completed operation from status text.
+fn spawn_desktop_report<R: Send + 'static>(
+    exec: &DesktopExec,
+    in_progress: String,
+    operation: impl FnOnce() -> Result<(String, R), String> + Send + 'static,
+    on_success: impl FnOnce(&DesktopExec, R) + 'static,
+) {
     if exec.running.with_untracked(|running| *running) {
         let language = wcleaner_core::settings::load_settings().language;
         exec.status.set(wcleaner_core::resources::tr(
@@ -905,9 +926,9 @@ fn spawn_desktop_operation(
                 }
                 exec.cancel_state.borrow_mut().take();
                 let operation_completion_status = match outcome {
-                    Ok(Ok(message)) => {
+                    Ok(Ok((message, report))) => {
                         exec.status.set(message.clone());
-                        on_success(&exec);
+                        on_success(&exec, report);
                         message
                     }
                     Ok(Err(error)) => {
@@ -1638,6 +1659,33 @@ fn execute_desktop_targets(
     operation_prefix: &str,
     fingerprint_seed: &str,
 ) -> Result<String, String> {
+    let (_, _, report) = run_desktop_targets(
+        module,
+        targets,
+        account_scope,
+        operation_prefix,
+        fingerprint_seed,
+    )?;
+    Ok(format!(
+        "{} item(s) cleaned and quarantined with journaled recovery",
+        report.completed_items
+    ))
+}
+
+fn run_desktop_targets(
+    module: wcleaner_core::Module,
+    targets: Vec<wcleaner_core::CleanupTarget>,
+    account_scope: AccountScope,
+    operation_prefix: &str,
+    fingerprint_seed: &str,
+) -> Result<
+    (
+        wcleaner_storage::Store,
+        wcleaner_core::OperationPlan,
+        wcleaner_engine::ExecutionReport,
+    ),
+    String,
+> {
     if targets.is_empty() {
         return Err("no eligible targets; nothing was executed".to_string());
     }
@@ -1682,6 +1730,16 @@ fn execute_desktop_targets(
         now,
     )
     .map_err(|error| error.to_string())?;
+    if plan.module == wcleaner_core::Module::JunkFiles
+        && (report.cancelled || report.pending_restart || report.failed_items > 0)
+    {
+        return Err(format!(
+            "Cleanup stopped. {} of {} targets processed; {} failed. Check Operation History.",
+            report.completed_items,
+            plan.targets.len(),
+            report.failed_items
+        ));
+    }
     if report.cancelled {
         return Err("operation was cancelled; targets were not mutated".to_string());
     }
@@ -1692,27 +1750,38 @@ fn execute_desktop_targets(
             report.completed_items + report.failed_items
         ));
     }
-    Ok(format!(
-        "{} item(s) cleaned and quarantined with journaled recovery",
-        report.completed_items
-    ))
+    Ok((store, plan, report))
 }
 
-/// Execute the eligible automatic junk targets captured at scan time. The
-/// targets are exactly the scanner-derived automatic set - never widened -
-/// and every file is quarantined before deletion through the shared backup
-/// pipeline.
+/// Only reviewed files from the automatic set may reach the existing worker.
+/// Reconcile the journal off-thread: a completed item can already be absent.
 fn execute_junk_cleanup(
     targets: Vec<wcleaner_core::CleanupTarget>,
     seed: String,
-) -> Result<String, String> {
-    execute_desktop_targets(
+) -> Result<(String, precision_cleanup::Receipt), String> {
+    let (store, plan, report) = run_desktop_targets(
         wcleaner_core::Module::JunkFiles,
         targets,
         AccountScope::CurrentUser,
         "desktop-junk-cleanup",
         &seed,
-    )
+    )?;
+    if report.operation_id != plan.id || report.completed_items != plan.targets.len() {
+        return Err("Cleanup was not fully verified. Check Operation History.".into());
+    }
+    let records = store
+        .all_operation_items(&plan.id)
+        .map_err(|error| format!("Cannot verify cleanup. Check Operation History: {error}"))?;
+    let receipt = precision_cleanup::Receipt::from_records(&plan.id, &plan.targets, records)
+        .ok_or("Cannot verify cleanup results. Check Operation History before retrying.")?;
+    Ok((
+        format!(
+            "Cleanup recorded: {} processed, {} already absent",
+            receipt.sizes.len(),
+            receipt.absent
+        ),
+        receipt,
+    ))
 }
 
 /// Restore one backup row or its operation remainder through the shared
@@ -2783,7 +2852,7 @@ const UI_FONT_FAMILIES: [wcleaner_core::settings::UiFontFamily; 6] = [
 fn zgx_font_family(family: wcleaner_core::settings::UiFontFamily) -> zgx::text_layout::FontFamily {
     use wcleaner_core::settings::UiFontFamily;
     match family {
-        UiFontFamily::System => zgx::text_layout::FontFamily::SansSerif,
+        UiFontFamily::System => zgx::text_layout::FontFamily::from("Inter"),
         UiFontFamily::Serif => zgx::text_layout::FontFamily::Serif,
         UiFontFamily::Monospace => zgx::text_layout::FontFamily::Monospace,
         UiFontFamily::SegoeUi => zgx::text_layout::FontFamily::from("Segoe UI"),
@@ -2796,28 +2865,37 @@ fn zgx_font_theme_name(
     theme: wcleaner_core::settings::Theme,
     family: wcleaner_core::settings::UiFontFamily,
 ) -> String {
-    let appearance = if matches!(
-        theme,
-        wcleaner_core::settings::Theme::Dark | wcleaner_core::settings::Theme::HighContrast
-    ) {
-        "dark"
-    } else {
-        "light"
+    use wcleaner_core::settings::Theme;
+    let appearance = match theme {
+        Theme::Dark => "dark",
+        Theme::HighContrast => "contrast",
+        Theme::Light | Theme::System => "light",
     };
     format!("wcleaner-{appearance}-{}", family.as_str())
 }
 
 fn register_font_themes(themes: &zgx::theme::Themes) {
+    use wcleaner_core::settings::Theme;
+    use zgx::theme::{ThemeKind, tok};
     for family in UI_FONT_FAMILIES {
         for (appearance, base, kind) in [
-            ("light", zgx::theme::LIGHT, zgx::theme::ThemeKind::Light),
-            ("dark", zgx::theme::DARK, zgx::theme::ThemeKind::Dark),
+            (Theme::Light, zgx::theme::LIGHT, ThemeKind::Light),
+            (Theme::Dark, zgx::theme::DARK, ThemeKind::Dark),
+            (Theme::HighContrast, zgx::theme::DARK, ThemeKind::Dark),
         ] {
-            themes.register(
-                zgx::theme::Theme::new(format!("wcleaner-{appearance}-{}", family.as_str()), kind)
-                    .extending(base)
-                    .with(zgx::theme::tok::FONT_SANS, zgx_font_family(family)),
-            );
+            let c = precision::palette(appearance);
+            let theme = zgx::theme::Theme::new(zgx_font_theme_name(appearance, family), kind)
+                .extending(base)
+                .with(tok::ACCENT, rgb(c.accent))
+                .with(tok::FONT_SANS, zgx_font_family(family));
+            let theme = if c.contrast() {
+                theme
+            } else {
+                theme
+                    .with(tok::SCROLLBAR_THUMB, rgb(c.strong))
+                    .with(tok::SCROLLBAR_THUMB_ACTIVE, rgb(c.muted))
+            };
+            themes.register(theme);
         }
     }
 }
@@ -2926,9 +3004,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    Application::new()
+    // The export's three OFL variable faces travel with the portable EXE.
+    // Never load code, scripts or font paths from the user's Pen document.
+    let mut desktop = Application::new();
+    for bytes in [
+        &include_bytes!("precision/fonts/Inter.ttf")[..],
+        &include_bytes!("precision/fonts/Geist.ttf")[..],
+        &include_bytes!("precision/fonts/GeistMono.ttf")[..],
+    ] {
+        desktop = desktop.font(zgx_desktop::FontData::new(Arc::<[u8]>::from(bytes))?);
+    }
+    desktop
         .window(WindowOptions {
             title: "WCleaner".into(),
+            titlebar: zgx_desktop::Titlebar::Inset,
+            caption_height: Some(f64::from(precision::space::CAPTION_HEIGHT)),
 
             width: 1440.,
             height: 900.,
@@ -2953,7 +3043,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ui_settings = fixture::live(wcleaner_core::settings::load_settings);
             let hidden_modules: Rc<Vec<String>> = Rc::new(ui_settings.hidden_modules.clone());
             set_font_scale(ui_settings.font_scale);
-            let pattern = cx.ui.signal(precision::Pattern::default());
+            let pattern = cx.ui.signal(ui_settings.disk_surface);
             let theme_signal = cx.ui.signal(ui_settings.theme);
             let font_family_signal = cx.ui.signal(ui_settings.font_family);
             // Live OS light/dark tracking: a background thread watches the
@@ -3080,6 +3170,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inspector_scroll = cx.ui.signal(0.0_f32);
             let search_handle = precision::ViewRef::default();
             let autoruns_tab = cx.ui.signal(0usize);
+            let extensions_tab = cx.ui.signal(0usize);
+            let hunter_selected = cx.ui.signal(None::<String>);
             let programs_route = (!synthetic && !hidden_modules.iter().any(|m| m == "programs"))
                 .then(|| (module.clone(), query.clone()));
             let hunter_offset = cx.ui.signal(0.0_f32);
@@ -3105,6 +3197,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     export_visible_columns: cx.ui.signal(false),
                     focused_program: focused_program.clone(),
                     review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.)),
+                    cleanup: precision_cleanup::CleanupUi::new(
+                        cx.ui.signal(0_u64),
+                        cx.ui.signal(0_f32),
+                        cx.ui.signal(Vec::<bool>::new()),
+                        module.clone(),
+                        query.clone(),
+                        !hidden_modules.iter().any(|id| id == "history"),
+                    ),
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
                     data: desktop_data.clone(),
@@ -3128,6 +3228,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 armed_delete: cx.ui.signal(None::<String>),
             };
             let settings_ui = SettingsUiState {
+                surface: pattern.clone(),
+                reduce_motion: cx.ui.signal(ui_settings.reduce_motion),
                 dialogs: cx.dialogs.clone(),
                 tasks: cx.tasks.clone(),
                 revision: cx.ui.signal(0_u64),
@@ -3151,28 +3253,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cancel_state.clone(),
                     );
 
-                    let refresh_pool = pool.clone();
-
-                    let refresh_tasks = cx.tasks.clone();
-
-                    let refresh_data = desktop_data.clone();
-
-                    let refresh_status = inventory_status.clone();
-
-                    let refresh_running = scan_running.clone();
-
-                    let refresh_cancel_state = cancel_state.clone();
-
-                    let refresh_inventory_view = inventory_view_state.clone();
-
                     let cancel_button_state = cancel_state.clone();
 
                     let cancel_status = inventory_status.clone();
 
                     let cancel_running = scan_running.clone();
 
-                    let label = tr(&language, "action.refresh");
-                    let caption = precision::phrase(&language, "Refresh", "Aktualisieren");
                     let stop = tr(&language, "action.cancel-scan");
                     let watch_theme = theme_signal.clone();
                     let watch_system = system_dark_signal.clone();
@@ -3209,36 +3295,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         ));
                                     });
                             }
-                            let pool = refresh_pool.clone();
-                            let tasks = refresh_tasks.clone();
-                            let data = refresh_data.clone();
-                            let status = refresh_status.clone();
-                            let running = refresh_running.clone();
-                            let inventory = refresh_inventory_view.clone();
-                            let cancel = refresh_cancel_state.clone();
-                            precision::control(&label, false)
-                                .shortcut("F5")
-                                .bg(rgb(c.elevated))
-                                .border_color(rgb(c.border))
-                                .text_color(rgb(c.primary))
-                                .disabled(working)
-                                .px(space::RELATED)
-                                .child(precision::icon("refresh-cw", c.primary, 14.))
-                                .child(text(caption).text_size(scaled_font(12.)).when_container(
-                                    zgx::container_query::Query::new().max_w(scaled_font(800.)),
-                                    |s| s.hidden(),
-                                ))
-                                .on_click(move || {
-                                    start_desktop_inventory_load(
-                                        &pool,
-                                        &tasks,
-                                        data.clone(),
-                                        status.clone(),
-                                        running.clone(),
-                                        inventory.clone(),
-                                        cancel.clone(),
-                                    );
-                                })
+                            // Per-module refresh actions and F5 share one pipeline.
+                            // Only a running cancellation belongs in the title bar.
+                            div().hidden()
                         },
                     )
                 }
@@ -3260,6 +3319,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_settings_status = settings_status.clone();
             let tuple_settings_status = content_settings_status.clone();
             let tuple_settings_revision = settings_ui.revision.clone();
+            let motion_setting = settings_ui.reduce_motion.clone();
 
             let diagnostics = support::Review {
                 state: cx.ui.signal(support::State::Idle),
@@ -3462,6 +3522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let uninstall_status = inventory_status.clone();
             let uninstall_language = language.clone();
             let shortcut_scan_running = scan_running.clone();
+            let shortcut_cleanup = exec_context.clone();
             let shortcut_cancel = cancel_state.clone();
             let shortcut_inventory_view = inventory_view_state.clone();
             let shortcut_data = desktop_data.clone();
@@ -3476,10 +3537,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let pattern_key = pattern.clone();
             let program_key = focused_program.clone();
             let tab_key = autoruns_tab.clone();
+            let extensions_key = extensions_tab.clone();
+            let hunter_key = hunter_selected.clone();
             let export_key = exec_context.clone();
             let review_is_open = {
                 let exec = exec_context.clone();
-                move || exec.as_ref().is_some_and(|exec| exec.review.is_open())
+                move || {
+                    exec.as_ref()
+                        .is_some_and(|exec| exec.review.is_open() || exec.cleanup.is_open())
+                }
             };
             let key_help = help_open.clone();
             let shell = precision::Shell {
@@ -3497,6 +3563,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 elevated: fixture::live(wcleaner_windows::current_process_is_elevated),
             };
             let guard = {
+                let cleanup_exec = exec_context.clone();
                 let armed = armed_uninstall.clone();
                 let route = module.clone();
                 let filter = query.clone();
@@ -3515,6 +3582,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     focused.with(|_| ());
                     help.with(|_| ());
                     armed.set(None);
+                    if let Some(exec) = &cleanup_exec {
+                        exec.cleanup.invalidate();
+                    }
                     trace.set(None);
                 }
             };
@@ -3574,6 +3644,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 } else if action.downcast_ref::<RefreshInventoryAction>().is_some() {
                     if let Some((pool, tasks)) = shortcut_handles.as_ref() {
+                        if !shortcut_scan_running.with_untracked(|busy| *busy)
+                            && let Some(exec) = &shortcut_cleanup
+                        {
+                            exec.cleanup.clear_receipt();
+                        }
                         start_desktop_inventory_load(
                             pool,
                             tasks,
@@ -3613,7 +3688,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         scope.retain(root_keys);
                         scope.retain(root_listener);
                         scope.retain(scope.runtime().effect(guard));
-                        precision::precision_shell(
+                        let motion =
+                            motion::Motion::new(scope, &shell, motion_setting, scan_running);
+                        let route = motion.route.clone();
+                        let desktop = precision::precision_shell(
                             shell,
                             refresh_control,
                             zgx::compose::switch_keeping_focus(
@@ -3634,7 +3712,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 tuple_settings_status.get(),
                                                 tuple_settings_revision.get(),
                                             ),
-                                            review_revision.get(),
+                                            (
+                                                review_revision.get(),
+                                                export_key
+                                                    .as_ref()
+                                                    .map(|e| e.cleanup.revision.get()),
+                                            ),
                                             help_open_key.get(),
                                             tuple_diag_state.get(),
                                             (
@@ -3651,7 +3734,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             content_trace_ui_key.armed_delete.get(),
                                             content_armed_key.get(),
                                             program_key.get(),
-                                            tab_key.get(),
+                                            (tab_key.get(), extensions_key.get(), hunter_key.get()),
                                             export_key.as_ref().is_some_and(|exec| {
                                                 exec.export_visible_columns.get()
                                             }),
@@ -3689,14 +3772,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     } else {
                                         None
                                     };
-                                    if help_shown && review.is_none() {
-                                        return help_content::help_panel(
+                                    let help_drawer = if help_shown && review.is_none() {
+                                        Some(help_content::help_panel(
                                             module_help_ids(&selected),
+                                            &selected,
                                             help_open_panel.clone(),
                                             help_scroll_panel.clone(),
                                             &language,
-                                        );
-                                    }
+                                        ))
+                                    } else {
+                                        None
+                                    };
                                     let page = match selected {
                                         DesktopModule::Programs => {
                                             programs::inventory_list_filtered(
@@ -3726,6 +3812,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             &language,
                                             hunter_offset.clone(),
                                             programs_route.clone(),
+                                            hunter_selected.clone(),
                                         ),
 
                                         DesktopModule::WindowsApps => windows_apps_list(
@@ -3742,6 +3829,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             &search,
                                             &language,
                                             history_offset.clone(),
+                                            content_exec.clone(),
                                         ),
 
                                         DesktopModule::BrowserExtensions => {
@@ -3752,6 +3840,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 content_armed.clone(),
                                                 &language,
                                                 extensions_offset.clone(),
+                                                extensions_tab.clone(),
                                             )
                                         }
 
@@ -3773,13 +3862,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             backup_offset.clone(),
                                         ),
 
-                                        DesktopModule::JunkFiles => junk_files_list(
-                                            data.junk_inventory.clone(),
-                                            &search,
-                                            content_exec.clone(),
-                                            content_armed.clone(),
+                                        DesktopModule::JunkFiles => precision_cleanup::page(
+                                            cx,
+                                            content_exec.as_ref(),
                                             &language,
-                                            junk_offset.clone(),
+                                            || {
+                                                junk_files_list(
+                                                    data.junk_inventory.clone(),
+                                                    &search,
+                                                    content_exec.clone(),
+                                                    content_armed.clone(),
+                                                    &language,
+                                                    junk_offset.clone(),
+                                                )
+                                            },
                                         ),
 
                                         DesktopModule::Tools => windows_tools_list(
@@ -3835,13 +3931,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             pattern.clone(),
                                         ),
                                     };
-                                    let page = if status.is_empty() {
+                                    let receipt_visible = selected == DesktopModule::JunkFiles
+                                        && content_exec
+                                            .as_ref()
+                                            .is_some_and(|exec| exec.cleanup.shows_status(&status));
+                                    let page = if status.is_empty() || receipt_visible {
                                         page
                                     } else {
                                         with_update_advisory(page, std::slice::from_ref(&status))
                                     };
                                     let mut page = with_update_advisory(page, &startup_advisories);
-                                    if let Some(portal) = review {
+                                    if let Some(portal) = review.or(help_drawer) {
                                         page = page.child(portal);
                                     }
                                     page
@@ -3851,8 +3951,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .min_w(0.)
                             .min_h(0.)
                             .flex_basis(0.)
-                            .overflow_hidden(),
-                        )
+                            .overflow_hidden()
+                            .reactive_style(move || motion::fade(route.get())),
+                        );
+                        provide(motion, desktop)
                     })),
             );
 
@@ -4261,10 +4363,12 @@ fn spawn_settings_import_dialog(
                     });
                 match result {
                     Ok(settings) => {
-                        // Theme and font family can be applied safely
+                        // Motion, theme and font family can be applied safely
                         // in-process; the rest remain honestly labelled as
                         // next-launch preferences.
                         theme_signal.set(settings.theme);
+                        revision_ui.surface.set(settings.disk_surface);
+                        revision_ui.reduce_motion.set(settings.reduce_motion);
                         font_family_signal.set(settings.font_family);
                         bump_settings_revision(&revision_ui);
                         status.set(wcleaner_core::resources::tr(

@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 import sys
 
@@ -9,12 +10,24 @@ SKIP_PATHS = {Path("installer") / "bin"}
 SKIP_SUFFIXES = {".wixpdb", ".msi", ".wixlib"}
 ALLOWED = {9, 10, 13}
 failures = []
+# Only these three embedded, OFL-licensed variable fonts are binary source
+# assets. Pin their contents rather than letting arbitrary .ttf files through.
+FONTS = ROOT / "apps" / "desktop" / "src" / "precision" / "fonts"
+BINARY_FONTS = {
+    FONTS / "Geist.ttf": "ac48de7ef1faa0a8dc131ac40077267c8ff1d23b18bc8aba0271136ca7578bae",
+    FONTS / "GeistMono.ttf": "003373de8dfc4f967b6e1321cdcd738c4b559a8cebaa87248fc98f7880481109",
+    FONTS / "Inter.ttf": "7fb57c83195f6c0de253b29b4b9bcc34f9d7642489effdda037bfa1a177695e4",
+}
+for path, digest in BINARY_FONTS.items():
+    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        failures.append(f"{path.relative_to(ROOT)}: missing or changed embedded font")
+
 for path in ROOT.rglob("*"):
     if not path.is_file() or SKIP_PARTS.intersection(path.parts):
         continue
     if any(path.relative_to(ROOT).is_relative_to(skip) for skip in SKIP_PATHS):
         continue
-    if path.suffix.lower() in SKIP_SUFFIXES:
+    if path in BINARY_FONTS or path.suffix.lower() in SKIP_SUFFIXES:
         continue
     try:
         data = path.read_bytes()

@@ -54,6 +54,26 @@ cargo run -p wcleaner-desktop
 
 Destructive integration tests must remain opt-in and run only on resettable Windows VMs or disposable volumes. Never test real uninstall, registry mutation, startup mutation, free-space cleaning, or permanent deletion on a development machine.
 
+## Desktop walkthrough
+
+Run `cargo run -p wcleaner-desktop -- --fixture-rows=10000` for an isolated,
+read-only Programs list. Omit the flag to use real Windows inventory.
+
+- **Ctrl+K** focuses search. **F1** opens offline, contextual help with its own
+  search. **Esc** dismisses it. **F5** or **Ctrl+R** refreshes inventory.
+- Programs selection forms a review queue, not blanket consent to uninstall
+  applications. Inspect leftover files and registry entries before authorizing
+  changes. The Junk Files review lists the exact selected paths; its result
+  distinguishes files moved to quarantine from files already absent. Quarantine
+  size is not a claim of physical disk space recovered.
+- **Settings → Disk surface** previews the chart using sample sizes. **Reduce
+  motion** skips transitions without hiding information. Windows' own reduced
+  motion preference and high contrast take precedence.
+
+The native desktop embeds the Sweep mark, Geist, Geist Mono, Inter and Lucide
+artwork. See [asset notices](apps/desktop/src/precision/LICENSE-sweep). No
+browser, web fonts, or Pen runtime is needed.
+
 ## Roadmap
 
 Start with M0 in [PLAN.md](PLAN.md). Live scope and dependencies are tracked in [GitHub issues](https://github.com/suryavamsi6/wcleaner/issues); [backlog.tsv](backlog.tsv) is the stable planning snapshot. Laravel is optional and must not be introduced unless the signed static catalog/publishing decision in WC-57 requires dynamic service state.

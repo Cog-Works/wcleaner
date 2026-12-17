@@ -7,7 +7,7 @@ use wcleaner_core::resources::tr;
 use wcleaner_exporters::list::{column_value, format_size};
 
 use super::precision::{
-    action, bottom_edge, caption, colors, control, hero, icon, mono, phrase, space,
+    action, bottom_edge, caption, colors, control, heading, icon, mono, phrase, rule, space,
 };
 use wcleaner_core::{
     InstallEntry,
@@ -18,9 +18,7 @@ use wcleaner_core::{
         project_inventory, save_inventory_view_state, visual_inventory_rows,
     },
 };
-use zgx::{
-    compose::prelude::*, container_query::Query, reactive::Signal, scene::Insets, semantics::Role,
-};
+use zgx::{compose::prelude::*, container_query::Query, reactive::Signal, semantics::Role};
 mod inspector;
 mod table;
 mod toolbar;
@@ -221,21 +219,7 @@ impl Programs {
         let status = self.status.clone();
         view.on_click(move || mutate_view_state(&state, &status, persist, |s| mutate(s)))
     }
-    fn review(&self, entry: Option<&InstallEntry>, title: &str, primary: bool) -> View {
-        let c = colors();
-        let mut view = control(title, primary);
-        if primary {
-            view = view.child(icon("scan-search", c.on_accent(), 14.));
-        } else {
-            view = view.px(space::RELATED).min_h(scaled_font(28.).max(28.));
-        }
-        let mut label = text(title.to_owned())
-            .text_size(scaled_font(if primary { 12. } else { 11. }))
-            .truncate();
-        if title.contains("(F2)") {
-            label = label.when_container(Query::new().max_w(scaled_font(660.)), |s| s.hidden());
-        }
-        view = view.child(label);
+    fn review(&self, entry: Option<&InstallEntry>, title: &str, view: View) -> View {
         let Some((entry, exec)) = entry.cloned().zip(self.exec.clone()) else {
             return view.disabled(true);
         };
@@ -377,7 +361,7 @@ fn unique_snapshot(entries: &[InstallEntry], expected: &InstallEntry) -> bool {
         && current.next().is_none()
 }
 
-fn scope_label(scope: &wcleaner_core::AccountScope, lang: &str) -> &'static str {
+pub(super) fn scope_label(scope: &wcleaner_core::AccountScope, lang: &str) -> &'static str {
     use wcleaner_core::AccountScope::*;
     match scope {
         CurrentUser => phrase(lang, "User", "Benutzer"),
@@ -402,23 +386,31 @@ fn date_label(value: &str) -> String {
     }
 }
 
-fn program_color(name: &str) -> u32 {
+// Display-only tiles: never open untrusted DisplayIcon paths. A stable
+// hash keeps each application's tint consistent after sorting or filtering.
+fn tile_colors(name: &str) -> (u32, u32) {
     let c = colors();
     if c.contrast() {
-        return c.accent;
+        return (c.primary, c.active);
     }
-    // Stable local initials, not untrusted DisplayIcon executable paths.
-    let (cyan, violet) = if c.canvas == 0x0b0e14 {
-        (0x12ace0, 0x7975ff)
-    } else {
-        (0x01698c, 0x5543af)
-    };
-    let choices = [c.caution, cyan, c.accent, c.safe, c.danger, violet];
-    // FNV-1a is stable on x86 and x64 and does not need a per-row RNG.
-    let hash = name.bytes().fold(0x811c_9dc5u32, |hash, byte| {
-        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    const SWATCHES: [(u32, u32); 6] = [
+        (0xf5ca7c, 0x3c3123),
+        (0xff9488, 0x412726),
+        (0xccd0dd, 0x30323a),
+        (0xb1a1ff, 0x312d4d),
+        (0x8dafff, 0x232f48),
+        (0x81c3fa, 0x21334b),
+    ];
+    let key = name.split_whitespace().next().unwrap_or_default();
+    let hash = key.bytes().fold(0x811c_9dc5u32, |hash, byte| {
+        (hash ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
     });
-    choices[hash as usize % choices.len()]
+    let (light, dark) = SWATCHES[(hash >> 24) as usize % SWATCHES.len()];
+    if c.canvas > 0xdddddd {
+        (dark, light)
+    } else {
+        (light, dark)
+    }
 }
 
 fn initials(name: &str) -> String {
@@ -428,6 +420,11 @@ fn initials(name: &str) -> String {
     let Some(first) = words.next() else {
         return "?".into();
     };
+    // Preserve acronyms such as OBS rather than appending a generic
+    // suffix's initial ("Studio", "Desktop", etc.) to the first letter.
+    if first.chars().count() > 1 && first.chars().all(|c| c.is_ascii_uppercase()) {
+        return first.chars().take(2).collect();
+    }
     first
         .chars()
         .take(1)
@@ -442,50 +439,47 @@ fn initials(name: &str) -> String {
         .collect()
 }
 
+// A non-secret paint identity, never used to authorize an operation.
+// Zero is reserved for a closed inspector or review dialog.
+pub(super) fn motion_key(stable_id: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    stable_id.hash(&mut hash);
+    hash.finish().max(1)
+}
+
 fn monogram(name: &str, large: bool) -> View {
-    let tint = program_color(name);
-    let size = if large { 40. } else { 28. };
+    let (ink, fill) = tile_colors(name);
+    let size = if large { 46. } else { 38. };
     div()
         .size(size, size)
         .shrink_0()
-        .rounded(if large { 8. } else { 6. })
-        .border(1.)
-        .border_color(rgba(tint << 8 | 0x55))
-        .bg(rgba(tint << 8 | 0x1c))
+        .rounded(if large { 12. } else { 10. })
+        .bg(rgb(fill))
         .items_center()
         .justify_center()
+        .pointer_events(false)
         .accessible_hidden()
         .child(
             text(initials(name))
-                .text_color(rgb(tint))
+                .text_color(rgb(ink))
                 .font_weight(600)
-                .text_size(if large { 14. } else { 11. }),
+                .text_size(if large { 18. } else { 14. }),
         )
 }
 
-fn field(heading: &str, value: impl Into<String>) -> View {
-    let c = colors();
+fn field(label: &str, value: impl Into<String>) -> View {
     column()
         .w_full()
         .min_w(0.)
         .gap(space::TIGHT)
         .shrink_0()
-        .child(caption(heading))
+        .child(caption(label).text_size(scaled_font(11.)).font_weight(600))
         .child(
-            column()
+            mono(value_or_dash(value.into()), 12., colors().secondary)
+                .line_height(scaled_font(18.))
                 .w_full()
-                .min_w(0.)
-                .bg(rgb(c.canvas))
-                .border(1.)
-                .border_color(rgb(c.border))
-                .rounded(6.)
-                .p(space::RELATED)
-                .child(
-                    mono(value_or_dash(value.into()), 11., c.secondary)
-                        .line_height(scaled_font(16.))
-                        .w_full()
-                        .text_wrap(true),
-                ),
+                .text_wrap(true),
         )
 }
 
@@ -528,9 +522,11 @@ pub(super) fn inventory_list_filtered(
     };
     let id = ctx.focused.get();
     let detail = detail_candidate(&projection, id.as_deref());
-    let total = visible_rows(&projection)
+    let (total, measured) = visible_rows(&projection)
         .filter_map(|r| r.entry.size_bytes)
-        .fold(0u64, u64::saturating_add);
+        .fold((0u64, 0usize), |(bytes, count), size| {
+            (bytes.saturating_add(size), count + 1)
+        });
     let empty = inventory_empty_state_message(
         inventory_error.as_deref(),
         projection.total_entries,
@@ -538,14 +534,8 @@ pub(super) fn inventory_list_filtered(
         search,
         &state,
     );
-    let toolbar = ctx.toolbar(
-        &projection,
-        detail,
-        &state,
-        group_input,
-        merge_summary,
-        total,
-    );
+    let title = ctx.page_header(&projection, detail, &state, total, measured);
+    let toolbar = ctx.toolbar(&state, group_input, merge_summary);
     let mut center = column()
         .min_w(0.)
         .min_h(0.)
@@ -553,6 +543,7 @@ pub(super) fn inventory_list_filtered(
         .flex_basis(0.)
         .container()
         .overflow_hidden()
+        .gap(space::PANEL)
         .child(toolbar);
     if let Some(active) = detail
         && let Some(key) = ctx.armed.with_untracked(Clone::clone)
@@ -606,21 +597,32 @@ pub(super) fn inventory_list_filtered(
         }
         center = center.child(ctx.table(&projection, detail, &state, offset));
     }
-    let mut page = row()
+    center = center.child(ctx.selection_actions(&projection, &state, detail));
+    let mut split = row()
         .w_full()
         .min_w(0.)
         .min_h(0.)
-        .shrink_0()
+        .grow()
+        .flex_basis(0.)
+        .gap(space::PAGE)
+        .when_container(narrow(), |s| s.flex_col().gap(space::PANEL))
         .overflow_hidden()
         .child(center);
     if let Some(selected) = detail {
-        page = page.child(ctx.inspector(
-            selected,
-            total,
-            comment_input.for_entry(&selected.entry),
-            &projection,
-        ));
+        split =
+            split.child(ctx.inspector(selected, total, comment_input.for_entry(&selected.entry)));
+    } else {
+        split = split.child(crate::motion::inspector(div().hidden(), 0));
     }
+    if !ctx.exec.as_ref().is_some_and(|exec| exec.review.is_open()) {
+        split = split.child(crate::motion::review(div().hidden(), 0));
+    }
+    let page = column()
+        .w_full()
+        .min_w(0.)
+        .shrink_0()
+        .child(title)
+        .child(split);
     // The table and inspector each scroll independently. In a short window
     // or at very large text sizes, the workspace itself also needs to be
     // scrollable; otherwise a wrapped toolbar can collapse the list to zero.
@@ -628,19 +630,24 @@ pub(super) fn inventory_list_filtered(
     component(move |cx| {
         let viewport = cx.state(None::<Signal<(f32, f32)>>);
         let on_mount = viewport.clone();
-        let page = page
-            .reactive_style(move || {
-                let (width, height) = viewport
-                    .with(|signal| signal.as_ref().map(Signal::get))
-                    .unwrap_or((0., 0.));
-                let min = if width <= STACK_WIDTH {
-                    scaled_font(556.)
-                } else {
-                    scaled_font(312.)
-                };
-                Styles::new().h(height.max(min))
-            })
-            .when_container(narrow(), |s| s.flex_col());
+        let page = page.reactive_style(move || {
+            let (width, height) = viewport
+                .with(|signal| signal.as_ref().map(Signal::get))
+                .unwrap_or((0., 0.));
+            let (x, y, gap, min) = if width <= stack_width() {
+                (space::GROUP, space::GROUP, space::GROUP, scaled_font(632.))
+            } else if width <= 1052. {
+                (
+                    space::SECTION,
+                    space::SECTION,
+                    space::PANEL,
+                    scaled_font(400.),
+                )
+            } else {
+                (space::GUTTER, space::LARGE, space::PAGE, scaled_font(400.))
+            };
+            Styles::new().h(height.max(min)).px(x).py(y).gap(gap)
+        });
         scroll(cx.state(0.))
             .id("programs-workspace")
             .w_full()
@@ -649,6 +656,7 @@ pub(super) fn inventory_list_filtered(
             .min_h(0.)
             .container()
             .scrollbar(true)
+            .scrollbar_style(crate::precision::rail())
             .on_mount(move |node| {
                 on_mount.mutate(|slot| {
                     *slot = node.observe_size();
@@ -659,10 +667,12 @@ pub(super) fn inventory_list_filtered(
     })
 }
 
-const STACK_WIDTH: f32 = 748.;
+fn stack_width() -> f32 {
+    scaled_font(748.).clamp(748., 1120.)
+}
 
 fn narrow() -> Query {
-    Query::new().max_w(STACK_WIDTH)
+    Query::new().max_w(stack_width())
 }
 
 #[cfg(test)]
@@ -684,7 +694,7 @@ mod tests {
         assert!(!unique_snapshot(&[changed], &one));
     }
 
-    fn entry(id: &str) -> InstallEntry {
+    pub(super) fn entry(id: &str) -> InstallEntry {
         InstallEntry {
             stable_id: id.to_owned(),
             display_name: id.to_owned(),
@@ -784,6 +794,7 @@ mod tests {
     fn initials_are_bounded_and_unicode_safe() {
         assert_eq!(initials("Visual Studio Code"), "VS");
         assert_eq!(initials("7-Zip"), "7Z");
+        assert_eq!(initials("OBS Studio"), "OB");
         assert_eq!(initials(""), "?");
         assert_eq!(initials("Ångström"), "ÅN");
     }

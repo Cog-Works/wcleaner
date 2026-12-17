@@ -57,6 +57,37 @@ impl UiFontFamily {
     }
 }
 
+/// Decorative texture of the storage map. This is deliberately separate
+/// from search patterns, cleanup categories and file selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiskPattern {
+    Bayer8,
+    Bayer4,
+    Stipple,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskSurface {
+    pub mode: DiskPattern,
+    pub intensity: u8,
+}
+
+impl DiskSurface {
+    pub const INITIAL: Self = Self {
+        mode: DiskPattern::Bayer8,
+        intensity: 72,
+    };
+}
+
+impl Default for DiskSurface {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiSettings {
@@ -64,6 +95,13 @@ pub struct UiSettings {
 
     #[serde(default)]
     pub theme: Theme,
+
+    /// Disable decorative motion in addition to system accessibility settings.
+    #[serde(default)]
+    pub reduce_motion: bool,
+
+    #[serde(default)]
+    pub disk_surface: DiskSurface,
 
     /// Font scaling factor clamped to 0.75..=2.0; values outside the range are
     /// a validation error on import rather than silently clamped.
@@ -152,6 +190,8 @@ impl Default for UiSettings {
             // New installations start on the Precision dark canvas. Existing
             // persisted choices and the legacy serde fallback are unchanged.
             theme: Theme::Dark,
+            reduce_motion: false,
+            disk_surface: DiskSurface::default(),
             font_scale: 1.0,
             font_family: UiFontFamily::System,
             language: default_language(),
@@ -191,6 +231,9 @@ impl UiSettings {
                 "unsupported settings schema version {}",
                 self.schema_version
             ));
+        }
+        if self.disk_surface.intensity > 100 {
+            return Err("disk surface intensity must be 0..=100".into());
         }
         if !(0.75..=2.0).contains(&self.font_scale) || !self.font_scale.is_finite() {
             return Err(format!(
@@ -340,14 +383,54 @@ mod tests {
     fn round_trip_preserves_fields() {
         let settings = UiSettings {
             theme: Theme::Dark,
+            reduce_motion: true,
             font_scale: 1.5,
             start_module: "junk-files".into(),
             ..UiSettings::default()
         };
         let parsed = parse_settings(&serialize_settings(&settings).unwrap()).unwrap();
         assert_eq!(parsed.theme, Theme::Dark);
+        assert!(parsed.reduce_motion);
         assert_eq!(parsed.font_scale, 1.5);
         assert_eq!(parsed.start_module, "junk-files");
+    }
+
+    #[test]
+    fn motion_follows_system_by_default_and_accepts_legacy_settings() {
+        assert!(!UiSettings::default().reduce_motion);
+        assert!(
+            !parse_settings(r#"{"schema_version":1}"#)
+                .unwrap()
+                .reduce_motion
+        );
+        assert!(parse_settings(r#"{"schema_version":1,"reduce_motion":1}"#).is_err());
+    }
+
+    #[test]
+    fn disk_surface_migrates_legacy_settings_and_rejects_unknown_or_out_of_range_values() {
+        let mut value = parse_settings(r#"{"schema_version":1}"#).unwrap();
+        assert_eq!(value.disk_surface, DiskSurface::INITIAL);
+        for intensity in [0, 72, 100] {
+            value.disk_surface = DiskSurface {
+                mode: DiskPattern::Stipple,
+                intensity,
+            };
+            let document = serialize_settings(&value).unwrap();
+            assert_eq!(
+                parse_settings(&document).unwrap().disk_surface,
+                value.disk_surface
+            );
+        }
+        value.disk_surface.intensity = 101;
+        assert!(value.validate().is_err());
+        assert!(parse_settings(&serialize_settings(&value).unwrap()).is_err());
+        assert!(
+            parse_settings(
+                r#"{"schema_version":1,"disk_surface":{"mode":"other","intensity":30}}"#
+            )
+            .is_err()
+        );
+        assert!(parse_settings(r#"{"schema_version":1,"disk_surface":{"mode":"off","intensity":0,"approval":true}}"#).is_err());
     }
 
     #[test]

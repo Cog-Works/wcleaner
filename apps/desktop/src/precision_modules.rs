@@ -1,25 +1,26 @@
 //! Native Precision module surfaces. Discovery and operations remain in the host.
 //!
 //! Spacing follows the content tree: 4 between a name and its metadata, 8 inside
-//! a control cluster, 12 between peer cells, 16 between grouped surfaces and
-//! 20 at the boundary of a page. Borders and hairlines are strokes, not gaps.
+//! a control cluster, 16 between peer cells, 24 between grouped surfaces and
+//! a 32 × 36 page inset. Borders and hairlines are strokes, not gaps.
 use super::*;
-use crate::precision::{
-    action, colors, control, dither, icon, mono, phrase as copy, primary, rule as line, space,
-};
+use crate::precision::{action, colors, control, icon, mono, phrase as copy, rule as line, space};
 use wcleaner_core::resources::trf;
 use zgx::container_query::Query;
 
 mod apps;
 mod archive;
 mod clean;
+mod privacy;
 mod settings;
 mod system;
 mod trace;
 
 pub(super) use apps::{browser_extensions_list, hunter_windows_list, windows_apps_list};
 pub(super) use archive::{backup_list, operation_history_list};
-pub(super) use clean::{browser_privacy_list, junk_files_list};
+pub(super) use clean::junk_files_list;
+pub(crate) use clean::{cleanup_footer, file_icon, junk_header_tools, junk_selection, sector_card};
+pub(super) use privacy::browser_privacy_list;
 pub(super) use settings::settings_view;
 pub(super) use system::{autoruns_list, windows_tools_list};
 pub(super) use trace::trace_logs_list;
@@ -31,7 +32,7 @@ fn narrow(width: f64) -> Query {
 fn title(label: impl Into<String>) -> View {
     text(label)
         .text_wrap(true)
-        .text_size(scaled_font(13.))
+        .text_size(scaled_font(16.))
         .font_weight(500)
         .text_color(rgb(colors().primary))
 }
@@ -39,27 +40,88 @@ fn title(label: impl Into<String>) -> View {
 fn note(label: impl Into<String>) -> View {
     text(label)
         .text_wrap(true)
-        .text_size(scaled_font(12.))
+        .text_size(scaled_font(13.))
         .text_color(rgb(colors().secondary))
 }
 
-fn page(
+fn headline(label: impl Into<String>, size: f64) -> View {
+    crate::precision::heading(label, size).text_wrap(true)
+}
+
+pub(crate) fn icon_action(name: &str, label: impl Into<String>, accent: bool) -> View {
+    let c = colors();
+    let label = label.into();
+    let foreground = if accent { c.on_accent() } else { c.primary };
+    control(&label, accent)
+        .child(icon(name, foreground, 17.))
+        .child(
+            text(label)
+                .text_wrap(true)
+                .text_size(scaled_font(14.))
+                .font_weight(600),
+        )
+}
+
+/// The same asynchronous scan path as F5, including the host's busy guard.
+/// Passing an empty short label requests the compact, still named toolbar button.
+pub(crate) fn refresh_control(exec: &Option<Rc<DesktopExec>>, language: &str, label: &str) -> View {
+    let name = tr(language, "action.refresh");
+    let button = if label.is_empty() {
+        control(&name, false)
+            .px(space::RELATED)
+            .child(icon("refresh-cw", colors().primary, 17.))
+    } else {
+        icon_action("refresh-cw", label, false)
+    }
+    .shortcut("F5");
+    let Some(worker) = exec.clone() else {
+        return button
+            .disabled(true)
+            .tooltip(tr(language, "action.refresh-unavailable"));
+    };
+    let running = worker.running.clone();
+    let button = button
+        .disabled_when(move || running.get())
+        .on_click(move || {
+            if worker.running.with_untracked(|busy| *busy) {
+                return;
+            }
+            worker.cleanup.clear_receipt();
+            start_desktop_inventory_load(
+                &worker.pool,
+                &worker.tasks,
+                worker.data.clone(),
+                worker.status.clone(),
+                worker.running.clone(),
+                worker.inventory_view.clone(),
+                worker.cancel_state.clone(),
+            )
+        });
+    if label.is_empty() {
+        button.tooltip(name)
+    } else {
+        button
+    }
+}
+
+fn refresh(exec: &Option<Rc<DesktopExec>>, language: &str) -> View {
+    refresh_control(exec, language, copy(language, "Refresh", "Aktualisieren"))
+}
+
+pub(crate) fn page(
     heading: impl Into<String>,
     summary: impl Into<String>,
     tools: Option<View>,
     offset: Signal<f32>,
     content: View,
 ) -> View {
-    let c = colors();
     let mut header = row()
         .id("module-header")
         .w_full()
-        .min_h(68.)
+        .min_h(66.)
         .items_center()
-        .px(space::SECTION)
-        .py(space::GROUP)
         .gap(space::GROUP)
-        .when_container(narrow(824.), |s| {
+        .when_container(narrow(856.), |s| {
             s.flex_col().items_start().gap(space::RELATED)
         })
         .child(
@@ -67,20 +129,15 @@ fn page(
                 .min_w(0.)
                 .grow()
                 .gap(space::TIGHT)
-                .when_container(narrow(824.), |s| s.w_full())
-                .child(
-                    text(heading)
-                        .text_size(scaled_font(16.))
-                        .font_weight(600)
-                        .text_color(rgb(c.primary)),
-                )
-                .child(note(summary)),
+                .when_container(narrow(856.), |s| s.w_full())
+                .child(crate::motion::route_label(headline(heading, 32.)))
+                .child(note(summary).text_size(scaled_font(14.))),
         );
     if let Some(tools) = tools {
         header = header.child(tools);
     }
-    // Scroll the whole page (not just its last list) so the actions, labels
-    // and diagnostic messages stay reachable even at 200% text size.
+    // Scroll the whole page so actions and diagnostics stay reachable even
+    // with enlarged type. Only the major outer gutter collapses on narrow views.
     column()
         .w_full()
         .h_full()
@@ -93,109 +150,418 @@ fn page(
                 .w_full()
                 .h_full()
                 .scrollbar(true)
+                .scrollbar_style(crate::precision::rail())
                 .child(
-                    column()
-                        .w_full()
+                    stack()
                         .shrink_0()
+                        .px(space::GUTTER)
+                        .py(space::LARGE)
+                        .when_container(narrow(824.), |s| s.p(space::PANEL).gap(space::PANEL))
                         .child(header)
-                        .child(line())
-                        .child(column().w_full().p(space::SECTION).child(content)),
+                        .child(content),
                 ),
         )
 }
 
 fn stack() -> View {
-    column().w_full().gap(space::PANEL)
+    column().w_full().gap(space::PAGE)
 }
 
 fn card() -> View {
     let c = colors();
     column()
         .w_full()
-        .rounded(space::GROUP)
+        .rounded(space::PANEL)
         .border_1()
         .border_color(rgb(c.border))
         .bg(rgb(c.surface))
         .overflow_hidden()
 }
 
-fn grid(cols: u16) -> View {
-    let grid = div().w_full().grid().grid_cols(cols).gap(space::GROUP);
-    let grid = if cols > 2 {
-        grid.when_container(narrow(1000.), |s| s.grid_cols(2))
-    } else {
-        grid
-    };
-    grid.when_container(narrow(688.), |s| s.grid_cols(1))
-}
-
-fn item() -> View {
-    row()
-        .w_full()
-        .min_h(60.)
-        .items_center()
-        .gap(space::GROUP)
-        .px(space::PANEL)
-        .py(space::GROUP)
-        .when_container(narrow(744.), |s| {
-            s.flex_col().items_start().gap(space::RELATED)
-        })
-}
-
 fn identity() -> View {
-    column()
-        .grow()
-        .min_w(0.)
-        .gap(space::TIGHT)
-        .when_container(narrow(744.), |s| s.w_full())
+    column().grow().min_w(0.).gap(space::RELATED)
 }
 
 fn cluster() -> View {
-    row()
-        .items_center()
-        .flex_wrap()
-        .gap(space::RELATED)
-        .when_container(narrow(744.), |s| s.w_full())
+    row().items_center().flex_wrap().gap(space::RELATED)
 }
 
 fn badge(label: impl Into<String>, fg: u32, bg: u32) -> View {
     row()
         .items_center()
+        .min_h(26.)
+        .gap(space::TIGHT)
         .px(space::RELATED)
         .py(space::TIGHT)
         .bg(rgb(bg))
-        .rounded(space::TIGHT)
-        .child(mono(label, 10., fg))
+        .rounded(6.)
+        .child(
+            note(label)
+                .text_size(scaled_font(12.))
+                .font_weight(500)
+                .text_color(rgb(fg)),
+        )
+}
+
+fn seal(label: impl Into<String>, glyph: &str, fg: u32, bg: u32) -> View {
+    row()
+        .items_center()
+        .min_h(26.)
+        .gap(space::TIGHT)
+        .px(space::RELATED)
+        .py(space::TIGHT)
+        .bg(rgb(bg))
+        .rounded(6.)
+        .child(icon(glyph, fg, 14.))
+        .child(
+            note(label)
+                .text_size(scaled_font(12.))
+                .font_weight(500)
+                .text_color(rgb(fg)),
+        )
 }
 
 fn active_badge(label: impl Into<String>, enabled: bool) -> View {
     let c = colors();
     if enabled {
-        badge(label, c.safe, c.safe_soft)
+        seal(label, "circle-check", c.safe, c.safe_soft)
     } else {
         badge(label, c.secondary, c.elevated)
     }
+}
+
+fn count_badge(count: usize) -> View {
+    let c = colors();
+    badge(count.to_string(), c.secondary, c.elevated)
 }
 
 fn choice(label: impl Into<String>, selected: bool) -> View {
     let c = colors();
     button()
         .px(space::GROUP)
-        .py(space::RELATED)
-        .rounded(space::RELATED)
-        .border_1()
-        .bg(rgb(if selected { c.accent_soft } else { c.elevated }))
-        .border_color(rgb(if selected { c.accent } else { c.border }))
+        .py(space::TIGHT)
+        .min_h(30.)
+        .rounded(6.)
+        .border(if c.contrast() && selected { 1. } else { 0. })
+        .bg(rgb(if selected { c.selected } else { c.sidebar }))
+        .border_color(rgb(c.primary))
         .items_center()
         .justify_center()
         .selected_when(move || selected)
+        .hover(move |s| s.bg(rgb(if selected { c.selected } else { c.hover })))
+        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .child(
             text(label)
                 .text_wrap(true)
-                .text_size(scaled_font(12.))
+                .text_size(scaled_font(13.))
                 .font_weight(500)
                 .text_color(rgb(if selected { c.primary } else { c.secondary })),
         )
+}
+
+fn tabs() -> View {
+    let c = colors();
+    cluster()
+        .gap(space::TIGHT)
+        .bg(rgb(c.sidebar))
+        .border_1()
+        .border_color(rgb(c.border))
+        .rounded(9.)
+        .p(space::TIGHT)
+        .align_self(zgx::scene::Align::Start)
+}
+
+fn notice(glyph: &str, ink: u32, label: impl Into<String>) -> View {
+    row()
+        .w_full()
+        .items_center()
+        .gap(space::RELATED)
+        .px(space::TIGHT)
+        .py(space::RELATED)
+        .child(icon(glyph, ink, 17.))
+        .child(note(label).grow().min_w(0.))
+}
+
+// The four shades also index the corresponding sectors in the sweep.
+fn swatch(index: usize) -> (u32, u32) {
+    let c = colors();
+    let (ink, shade) = [
+        (c.accent, 0x3b2722),
+        (c.peach, 0x382d26),
+        (c.lavender, 0x2e283f),
+        (c.blue, 0x222d45),
+    ][index % 4];
+    (
+        ink,
+        if c.canvas == 0x101115 {
+            shade
+        } else {
+            c.elevated
+        },
+    )
+}
+
+fn glyph_tile(glyph: &str, index: usize, edge: f32) -> View {
+    let (ink, shade) = swatch(index);
+    row()
+        .size(edge, edge)
+        .shrink_0()
+        .rounded(10.)
+        .items_center()
+        .justify_center()
+        .bg(rgb(shade))
+        .child(icon(glyph, ink, edge * 0.5))
+}
+
+fn legend(label: impl Into<String>, ink: u32) -> View {
+    row()
+        .items_center()
+        .gap(space::RELATED)
+        .child(div().size(10., 10.).shrink_0().rounded(2.).bg(rgb(ink)))
+        .child(note(label))
+}
+
+/// Weights share only the area left after gaps. Zero values never claim a
+/// colored segment; an empty/unknown total is not presented as usage.
+fn distribution(items: &[(u64, u32)]) -> View {
+    let mut bar = row().w_full().h(14.).gap(space::TIGHT).accessible_hidden();
+    for &(value, ink) in items {
+        if value > 0 {
+            bar = bar.child(
+                div()
+                    .flex_basis(0.)
+                    .flex_grow(value as f32)
+                    .h_full()
+                    .rounded(3.)
+                    .bg(rgb(ink)),
+            );
+        }
+    }
+    bar
+}
+
+const TABLE_FOLD: f64 = 944.;
+const STATUS_WIDTH: f64 = 148.;
+const LAUNCH_WIDTH: f64 = 132.;
+
+fn table_cell(width: f64) -> View {
+    column()
+        .items_start()
+        .w(scaled_font(width))
+        .min_w(0.)
+        .when_container(narrow(TABLE_FOLD), |s| s.w_full())
+}
+
+fn table_header(labels: [&str; 3], middle: f64, launch: bool) -> View {
+    let c = colors();
+    let mut header = row()
+        .w_full()
+        .min_h(48.)
+        .px(space::PAGE)
+        .py(space::RELATED)
+        .items_center()
+        .gap(space::PANEL)
+        .bg(rgb(c.elevated))
+        .when_container(narrow(TABLE_FOLD), |s| s.hidden())
+        .child(
+            note(labels[0])
+                .font_weight(500)
+                .grow()
+                .flex_basis(0.)
+                .min_w(0.),
+        )
+        .child(table_cell(middle).child(note(labels[1]).font_weight(500)))
+        .child(table_cell(STATUS_WIDTH).child(note(labels[2]).font_weight(500)));
+    if launch {
+        header = header.child(table_cell(LAUNCH_WIDTH));
+    }
+    header
+}
+
+fn record() -> View {
+    row()
+        .w_full()
+        .min_h(108.)
+        .bg(rgb(colors().sidebar))
+        .items_center()
+        .gap(space::PANEL)
+        .px(space::PAGE)
+        .py(space::PANEL)
+        .when_container(narrow(TABLE_FOLD), |s| {
+            s.flex_col()
+                .items_start()
+                .gap(space::RELATED)
+                .p(space::PANEL)
+        })
+}
+
+fn record_identity(tile: View, info: View) -> View {
+    row()
+        .items_center()
+        .gap(space::PANEL)
+        .grow()
+        .min_w(0.)
+        .flex_basis(0.)
+        .when_container(narrow(TABLE_FOLD), |s| {
+            s.w_full().flex_basis(zgx::layout::Length::Auto)
+        })
+        .child(tile)
+        .child(info)
+}
+
+fn table(header: View, rows: Vec<View>, search: &str, language: &str) -> View {
+    if rows.is_empty() {
+        return records(rows, search, language);
+    }
+    let mut panel = card().child(header);
+    for (i, entry) in rows.into_iter().enumerate() {
+        if i != 0 {
+            panel = panel.child(line());
+        }
+        panel = panel.child(entry);
+    }
+    panel
+}
+
+/// Keep the graphic and its hit targets in one coordinate system. Quantize
+/// resize to the layout unit; selecting an item never remounts the dial.
+pub(crate) fn instrument(max_diameter: f32, render: impl Fn(f32) -> View + 'static) -> View {
+    component(move |cx| {
+        let viewport = cx.state(None::<Signal<(f32, f32)>>);
+        let slot = viewport.clone();
+        column()
+            .w_full()
+            .items_center()
+            .min_w(0.)
+            .shrink_0()
+            .on_mount(move |node| {
+                slot.mutate(|size| {
+                    *size = node.observe_size();
+                    true
+                });
+            })
+            .child(switch(
+                move || {
+                    let width = viewport
+                        .with(|size| size.as_ref().map(Signal::get))
+                        .map(|size| size.0)
+                        .filter(|width| *width > 0.)
+                        .unwrap_or(max_diameter);
+                    (width.min(max_diameter) / space::UNIT).floor().max(1.) as usize
+                },
+                move |units, _| render(units as f32 * space::UNIT),
+            ))
+    })
+}
+
+pub(crate) fn split() -> View {
+    row()
+        .w_full()
+        .min_w(0.)
+        .gap(space::PAGE)
+        .items_start()
+        .when_container(narrow(1072.), |s| s.flex_col().gap(space::PANEL))
+}
+
+pub(crate) fn split_body() -> View {
+    column()
+        .min_w(0.)
+        .grow()
+        .flex_basis(0.)
+        .when_container(narrow(1072.), |s| {
+            s.w_full().flex_basis(zgx::layout::Length::Auto)
+        })
+}
+
+// Anchor dates and event markers to the same card top; UTC is the only
+// timezone the journal can prove without historical offset information.
+fn event(epoch: u64, index: usize, count: usize, card: View, language: &str) -> View {
+    let c = colors();
+    let stamp = utc(epoch);
+    let (date, clock) = stamp.split_once(' ').unwrap_or((&stamp, ""));
+    let date = column()
+        .w(scaled_font(184.))
+        .pt(space::PAGE)
+        .gap(space::RELATED)
+        .when_container(narrow(952.), |s| s.flex_row().flex_wrap().w_full().pt(0.))
+        .child(title(journal_date(date, language)).text_size(scaled_font(15.)))
+        .child(note(clock.to_owned()).text_color(rgb(c.muted)));
+    let mut rail = column()
+        .w(20.)
+        .items_center()
+        .gap(space::TIGHT)
+        .shrink_0()
+        .when_container(narrow(952.), |s| s.hidden())
+        .child(
+            div()
+                .w(1.)
+                .h(25.)
+                .bg(rgb(if index == 0 { c.canvas } else { c.border })),
+        )
+        .child(
+            row()
+                .size(16., 16.)
+                .rounded(8.)
+                .items_center()
+                .justify_center()
+                .bg(rgb(c.accent_soft))
+                .child(div().size(8., 8.).rounded(4.).bg(rgb(c.accent))),
+        );
+    if index + 1 < count {
+        rail = rail.child(div().w(1.).grow().bg(rgb(c.border)));
+    }
+    row()
+        .w_full()
+        .gap(space::PAGE)
+        .when_container(narrow(952.), |s| s.flex_col().gap(space::RELATED))
+        .child(date)
+        .child(rail.accessible_hidden())
+        .child(
+            column()
+                .grow()
+                .min_w(0.)
+                .flex_basis(0.)
+                .pb(space::SECTION)
+                .when_container(narrow(952.), |s| {
+                    s.w_full().flex_basis(zgx::layout::Length::Auto)
+                })
+                .child(card),
+        )
+}
+
+fn timeline(
+    title: &str,
+    key: View,
+    events: Vec<View>,
+    search: &str,
+    language: &str,
+    policy: &str,
+) -> View {
+    let c = colors();
+    let mut body = stack().child(
+        cluster()
+            .w_full()
+            .min_h(40.)
+            .gap(space::GROUP)
+            .child(headline(title, 21.))
+            .child(count_badge(events.len()))
+            .child(div().grow())
+            .child(key),
+    );
+    if events.is_empty() {
+        body = body.child(records(events, search, language));
+    } else {
+        body = body.child(column().w_full().children_vec(events));
+    }
+    body.child(
+        column()
+            .w_full()
+            .gap(space::RELATED)
+            .pl(10. * space::PAGE + space::GROUP)
+            .when_container(narrow(952.), |s| s.pl(0.))
+            .child(line())
+            .child(notice("info", c.secondary, policy)),
+    )
 }
 
 // Keep the visual and accessible names for irreversible actions explicit.
@@ -321,6 +687,41 @@ fn records(rows: Vec<View>, search: &str, language: &str) -> View {
     list
 }
 
+fn journal_date(date: &str, language: &str) -> String {
+    let mut parts = date.split('-');
+    let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return date.to_owned();
+    };
+    let month_names = [
+        ("Jan", "Jan."),
+        ("Feb", "Feb."),
+        ("Mar", "März"),
+        ("Apr", "Apr."),
+        ("May", "Mai"),
+        ("Jun", "Juni"),
+        ("Jul", "Juli"),
+        ("Aug", "Aug."),
+        ("Sep", "Sept."),
+        ("Oct", "Okt."),
+        ("Nov", "Nov."),
+        ("Dec", "Dez."),
+    ];
+    let Some((en, de)) = month
+        .parse::<usize>()
+        .ok()
+        .and_then(|m| m.checked_sub(1))
+        .and_then(|m| month_names.get(m))
+    else {
+        return date.to_owned();
+    };
+    let day = day.trim_start_matches('0');
+    if language.split('-').next() == Some("de") {
+        format!("{day}. {de} {year}")
+    } else {
+        format!("{en} {day}, {year}")
+    }
+}
+
 // UTC rather than the machine's current offset: historical DST is not known
 // here. Split into Gregorian 400-year cycles, starting from 1 March 0000.
 fn utc(seconds: u64) -> String {
@@ -351,7 +752,7 @@ fn utc(seconds: u64) -> String {
     )
 }
 
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
@@ -404,6 +805,9 @@ mod tests {
     #[test]
     fn timestamps_are_utc_or_explicitly_unknown() {
         assert_eq!(utc(0), "—");
+        assert_eq!(journal_date("2026-12-01", "en"), "Dec 1, 2026");
+        assert_eq!(journal_date("2026-12-01", "de-DE"), "1. Dez. 2026");
+        assert_eq!(journal_date("—", "en"), "—");
         assert_eq!(utc(1), "1970-01-01 00:00 UTC");
         assert_eq!(utc(951_782_400), "2000-02-29 00:00 UTC");
         assert_eq!(utc(253_402_300_799), "9999-12-31 23:59 UTC");

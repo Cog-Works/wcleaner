@@ -2,23 +2,13 @@ use super::*;
 
 fn check(label: String, checked: bool, partial: bool) -> View {
     let c = colors();
-    let mark = if checked || partial {
-        c.accent
-    } else {
-        c.secondary
-    };
+    let active = checked || partial;
     let mut face = div()
-        .size(14., 14.)
-        .rounded(2.)
+        .size(19., 19.)
+        .rounded(5.)
         .border(1.)
-        .border_color(rgb(mark))
-        .bg(rgb(if checked || partial {
-            c.accent
-        } else if c.canvas > 0xdddddd || c.contrast() {
-            c.canvas
-        } else {
-            c.primary
-        }))
+        .border_color(rgb(if active { c.accent } else { c.strong }))
+        .bg(if active { rgb(c.accent) } else { rgba(0) })
         .items_center()
         .justify_center()
         .pointer_events(false);
@@ -28,7 +18,7 @@ fn check(label: String, checked: bool, partial: bool) -> View {
         face = face.child(div().w(8.).h(2.).bg(rgb(c.on_accent())));
     }
     button()
-        .size(20., 28.)
+        .size(20., 36.)
         .p(0.)
         .shrink_0()
         .items_center()
@@ -53,17 +43,17 @@ struct CellSpec {
 }
 fn layout(visible: &[InventoryColumn]) -> Vec<CellSpec> {
     use InventoryColumn::*;
-    let mut need = scaled_font(312.).max(312.);
+    let mut need = scaled_font(274.).max(274.);
     visible
         .iter()
         .copied()
         .map(|col| {
             let width = match col {
                 Name => 0.,
-                Size => 76.,
-                Version => 92.,
-                InstallationDate => 104.,
-                AccountScope => 112.,
+                Size => 85.,
+                Version => 86.,
+                InstallationDate => 102.,
+                AccountScope => 70.,
                 Type => 80.,
                 _ => 152.,
             };
@@ -90,20 +80,7 @@ impl CellSpec {
                 .when_container(Query::new().max_w(self.threshold), |s| s.hidden())
         }
     }
-    fn align(&self, cell: View) -> View {
-        if self.col == InventoryColumn::Size {
-            cell.justify_end()
-        } else {
-            cell.justify_start()
-        }
-    }
 }
-fn action_slot(view: View) -> View {
-    view.w(scaled_font(76.).max(76.))
-        .shrink_0()
-        .when_container(Query::new().max_w(scaled_font(380.)), |s| s.hidden())
-}
-
 fn line() -> View {
     let c = colors();
     row()
@@ -112,9 +89,9 @@ fn line() -> View {
         .min_w(0.)
         .items_center()
         .gap(space::GROUP)
-        .px(space::GROUP)
+        .px(space::PANEL)
         .border_edges(bottom_edge())
-        .border_color(rgb(c.border))
+        .border_color(rgb(c.soft))
         .overflow_hidden()
 }
 
@@ -124,7 +101,7 @@ fn row_title(item: &InventoryRow, details: bool, language: &str) -> View {
         text(item.entry.display_name.clone())
             .min_w(0.)
             .truncate()
-            .text_size(scaled_font(13.))
+            .text_size(scaled_font(14.))
             .text_color(rgb(c.primary))
             .font_weight(500),
     );
@@ -161,51 +138,35 @@ fn row_title(item: &InventoryRow, details: bool, language: &str) -> View {
             text(value_or_dash(
                 item.entry.publisher.clone().unwrap_or_default(),
             ))
-            .text_size(scaled_font(11.))
+            .text_size(scaled_font(13.))
             .text_color(rgb(c.muted))
             .truncate(),
         );
     }
-    row()
-        .min_w(0.)
-        .items_center()
-        .gap(space::RELATED)
-        .child(monogram(&item.entry.display_name, false))
-        .child(labels)
+    row().min_w(0.).items_center().child(labels)
 }
 fn value(col: InventoryColumn, item: &InventoryRow, language: &str) -> View {
     let c = colors();
     if col == InventoryColumn::Name {
         return row_title(item, true, language);
     }
-    if col == InventoryColumn::AccountScope {
-        return row().items_center().child(
-            mono(
-                scope_label(&item.entry.account_scope, language),
-                10.,
-                c.secondary,
-            )
-            .rounded(4.)
-            .px(space::TIGHT)
-            .border(1.)
-            .border_color(rgb(c.strong))
-            .bg(rgb(c.elevated))
+    let label = match col {
+        InventoryColumn::AccountScope => {
+            scope_label(&item.entry.account_scope, language).to_owned()
+        }
+        InventoryColumn::InstallationDate => {
+            date_label(item.install_date.as_deref().unwrap_or_default())
+        }
+        _ => column_value(col, item),
+    };
+    let size = col == InventoryColumn::Size;
+    row().items_center().child(
+        text(value_or_dash(label))
+            .text_size(scaled_font(13.))
+            .font_weight(if size { 500 } else { 400 })
+            .text_color(rgb(if size { c.primary } else { c.secondary }))
             .truncate(),
-        );
-    }
-    let value = if col == InventoryColumn::InstallationDate {
-        date_label(item.install_date.as_deref().unwrap_or_default())
-    } else {
-        column_value(col, item)
-    };
-    let color = match col {
-        InventoryColumn::Size => c.primary,
-        InventoryColumn::InstallationDate => c.muted,
-        _ => c.secondary,
-    };
-    row()
-        .items_center()
-        .child(mono(value_or_dash(value), 12., color).truncate())
+    )
 }
 
 impl Programs {
@@ -229,19 +190,25 @@ impl Programs {
             .accessible_label(label.clone())
             .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
             .hover(move |s| s.bg(rgb(c.hover)))
-            .child(caption(label).font_weight(600).truncate());
+            .child(
+                text(label)
+                    .text_size(scaled_font(12.))
+                    .text_color(rgb(c.secondary))
+                    .font_weight(500)
+                    .truncate(),
+            );
         if col == state.sort_column {
             button = button.child(icon(
                 if state.sort_direction == InventorySortDirection::Descending {
-                    "chevron-down"
+                    "arrow-down"
                 } else {
-                    "chevron-up"
+                    "arrow-up"
                 },
                 c.secondary,
                 12.,
             ));
         }
-        self.change(spec.fit(spec.align(button)), true, move |s| {
+        self.change(spec.fit(button), true, move |s| {
             if s.sort_column == col {
                 s.sort_direction = match s.sort_direction {
                     InventorySortDirection::Ascending => InventorySortDirection::Descending,
@@ -284,7 +251,7 @@ impl Programs {
             }
         });
         let mut head = line()
-            .h(scaled_font(40.).max(40.))
+            .h(scaled_font(46.).max(46.))
             .shrink_0()
             .bg(rgb(c.elevated))
             .child(master);
@@ -294,13 +261,6 @@ impl Programs {
             }
         } else {
             head = head.child(caption(self.t("Program", "Programm")).grow());
-        }
-        if state.view_mode != InventoryViewMode::Icons {
-            head = head.child(action_slot(
-                row()
-                    .justify_end()
-                    .child(caption(self.t("Action", "Aktion")).font_weight(600)),
-            ));
         }
         head
     }
@@ -359,32 +319,48 @@ impl Programs {
             .gap(space::GROUP);
         if mode == InventoryViewMode::Details {
             for spec in specs {
-                cells = cells.child(spec.fit(spec.align(value(spec.col, item, &self.language))));
+                cells = cells.child(spec.fit(value(spec.col, item, &self.language)));
             }
         } else {
             cells = cells
                 .child(row_title(item, false, &self.language).grow().flex_basis(0.))
                 .child(
-                    mono(
-                        value_or_dash(item.entry.version.clone().unwrap_or_default()),
-                        11.,
-                        c.secondary,
-                    )
+                    text(value_or_dash(
+                        item.entry.version.clone().unwrap_or_default(),
+                    ))
+                    .text_size(scaled_font(13.))
+                    .text_color(rgb(c.secondary))
                     .max_w(132.)
                     .truncate()
                     .when_container(Query::new().max_w(scaled_font(540.)), |s| s.hidden()),
                 );
         }
+        // The tile retains the per-row shortcut without a duplicate action
+        // column. The remaining cells focus this record; only the checkbox
+        // changes selection. These three targets must stay independent.
+        let label = self.t("Leftovers", "Reste");
+        let tile = button()
+            .size(38., 38.)
+            .shrink_0()
+            .p(0.)
+            .bg(rgba(0))
+            .rounded(10.)
+            .border(0.)
+            .accessible_label(label)
+            .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
+            .hover(move |s| s.outline(1., rgb(c.accent)))
+            .child(monogram(&item.entry.display_name, false));
+        let tile = self.review(Some(&item.entry), label, tile).tooltip(format!(
+            "{}: {}",
+            self.t("Review leftovers", "Reste prüfen"),
+            item.entry.display_name
+        ));
         line()
-            .bg(rgb(if focused { c.active } else { c.surface }))
+            .bg(rgb(if focused { c.active } else { c.sidebar }))
             .hover(move |s| s.bg(rgb(if focused { c.active } else { c.hover })))
             .child(self.item_check(item))
+            .child(tile)
             .child(cells)
-            .child(action_slot(self.review(
-                Some(&item.entry),
-                self.t("Leftovers", "Reste"),
-                false,
-            )))
     }
 
     fn icon_card(&self, item: &InventoryRow, focused: bool) -> View {
@@ -431,11 +407,13 @@ impl Programs {
         let items = visual_inventory_rows(projection, mode);
         let count = items.len();
         let h = match mode {
-            InventoryViewMode::Details => 56.,
-            InventoryViewMode::List => 40.,
-            InventoryViewMode::Icons => 96.,
+            InventoryViewMode::Details => 83.,
+            InventoryViewMode::List => 52.,
+            InventoryViewMode::Icons => 112.,
         };
-        let height = (scaled_font(h).max(h as f32) / space::UNIT).ceil() * space::UNIT;
+        // The one-point rule is part of the row pitch, not a layout gap.
+        // The virtual list must use the identical pitch at every text scale.
+        let height = scaled_font(h).max(h as f32).ceil();
         let focused = detail.map(|r| r.entry.stable_id.clone());
         let ctx = self.clone();
         let c = colors();
@@ -469,30 +447,21 @@ impl Programs {
         .flex_basis(0.)
         .keyboard_navigation(true)
         .scrollbar(true)
+        .scrollbar_style(crate::precision::rail())
         .id("inventory-list");
         column()
             .w_full()
+            .container()
             .grow()
             .flex_basis(0.)
             .min_h(0.)
-            .px(space::SECTION)
-            .pt(space::GROUP)
-            .pb(space::PANEL)
-            .child(
-                column()
-                    .w_full()
-                    .container()
-                    .grow()
-                    .flex_basis(0.)
-                    .min_h(0.)
-                    .max_h(count as f32 * height + scaled_font(40.).max(40.) + 2.)
-                    .rounded(12.)
-                    .border(1.)
-                    .border_color(rgb(c.border))
-                    .bg(rgb(c.surface))
-                    .overflow_hidden()
-                    .child(header)
-                    .child(list),
-            )
+            .max_h(count as f32 * height + scaled_font(46.).max(46.) + 2.)
+            .rounded(13.)
+            .border(1.)
+            .border_color(rgb(c.border))
+            .bg(rgb(c.surface))
+            .overflow_hidden()
+            .child(header)
+            .child(list)
     }
 }

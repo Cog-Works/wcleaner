@@ -75,43 +75,84 @@ fn uninstall_action(
         )
 }
 
-fn metric(heading: &str, value: String) -> View {
+// The ring only depicts the known sizes in the *visible* projection. It
+// never claims that this space can be recovered by an uninstall.
+fn disk_share(size: Option<u64>, total: u64) -> Option<f64> {
+    size.filter(|_| total != 0)
+        .map(|bytes| (bytes as f64 / total as f64).min(1.))
+}
+
+fn footprint_ring(share: Option<f64>, description: &str) -> View {
     let c = colors();
-    column()
-        .min_w(0.)
-        .grow()
-        .flex_basis(0.)
-        .p(space::RELATED)
-        .gap(space::TIGHT)
-        .border(1.)
-        .border_color(rgb(c.border))
-        .rounded(8.)
-        .min_h(76.)
-        .child(caption(heading).text_wrap(true))
-        .child(
-            mono(value, 14., c.primary)
-                .font_weight(600)
-                .w_full()
-                .text_wrap(true),
+    let percent = share.map_or_else(|| "—".to_owned(), |f| format!("{:.0}%", 100. * f));
+    // All geometry and colors are local numeric values, never app-supplied
+    // SVG, shell icons or URLs. Keep the label selectable by screen readers.
+    let track = if c.contrast() { c.secondary } else { c.strong };
+    let ring = share.filter(|share| *share > 0.).map_or_else(String::new, |fraction| {
+        let circumference = 2. * std::f64::consts::PI * 38.5;
+        let arc = fraction * circumference;
+        format!(
+            r##"<circle cx="43" cy="43" r="38.5" stroke="#{:06x}" stroke-dasharray="{arc:.3} {circumference:.3}" transform="rotate(-90 43 43)"/>"##, c.accent
         )
+    });
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 86 86" fill="none" stroke-width="7"><circle cx="43" cy="43" r="38.5" stroke="#{track:06x}"/>{ring}</svg>"##
+    );
+    let glyph = SvgData::new(xml.into_bytes()).expect("built-in footprint chart");
+    let side = scaled_font(64.).max(86.);
+    row()
+        .size(side, side)
+        .shrink_0()
+        .relative()
+        .items_center()
+        .justify_center()
+        .child(
+            svg("", std::sync::Arc::new(glyph))
+                .absolute()
+                .left(0.)
+                .top(0.)
+                .size(side, side)
+                .accessible_hidden()
+                .pointer_events(false),
+        )
+        .child(heading(&percent, 17.).accessible_label(format!("{description}: {percent}")))
+        .tooltip(format!("{description}: {percent}"))
 }
 
 fn ownership_note(item: &InventoryRow, lang: &str) -> View {
     let c = colors();
     let e = &item.entry;
-    let evidence = if e.kind == wcleaner_core::InstallKind::Msi && e.product_id.is_some() {
-        phrase(lang, "MSI product ID recorded", "MSI-Produkt-ID erfasst")
-    } else if e.registry_key.is_some() {
-        phrase(
-            lang,
-            "Uninstall registry entry",
-            "Deinstallationseintrag in der Registry",
+    // Registration is evidence to review, not a signature verification.
+    let (evidence, known) = if e.kind == wcleaner_core::InstallKind::Msi
+        && e.product_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        (
+            phrase(lang, "MSI product ID recorded", "MSI-Produkt-ID erfasst"),
+            true,
+        )
+    } else if e
+        .registry_key
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        (
+            phrase(
+                lang,
+                "Uninstall registry entry",
+                "Deinstallationseintrag in der Registry",
+            ),
+            true,
         )
     } else {
-        phrase(
-            lang,
-            "Limited registration details",
-            "Wenige Registrierungsdaten",
+        (
+            phrase(
+                lang,
+                "Limited registration details",
+                "Wenige Registrierungsdaten",
+            ),
+            false,
         )
     };
     let message = format!(
@@ -120,29 +161,25 @@ fn ownership_note(item: &InventoryRow, lang: &str) -> View {
     );
     column()
         .w_full()
-        .gap(space::TIGHT)
-        .child(caption(phrase(
-            lang,
-            "Ownership evidence",
-            "Zuordnungsmerkmale",
-        )))
+        .gap(space::RELATED)
+        .child(caption(phrase(lang, "Ownership evidence", "Zuordnungsmerkmale")).text_wrap(true))
         .child(
             row()
                 .w_full()
-                .p(space::GROUP)
                 .gap(space::RELATED)
                 .items_center()
-                .rounded(8.)
-                .border(1.)
-                .border_color(rgb(c.border))
-                .bg(rgb(c.surface))
-                .child(icon("shield-check", c.safe, 16.))
+                .child(if known {
+                    icon("shield-check", c.safe, 17.)
+                } else {
+                    icon("shield-alert", c.caution, 17.)
+                })
                 .child(
                     text(message)
                         .min_w(0.)
                         .grow()
                         .flex_basis(0.)
-                        .text_size(scaled_font(12.))
+                        .text_size(scaled_font(13.))
+                        .line_height(scaled_font(20.))
                         .text_wrap(true)
                         .text_color(rgb(c.secondary)),
                 ),
@@ -153,24 +190,16 @@ impl Programs {
     fn hero_panel(&self, item: &InventoryRow, total: u64) -> View {
         let e = &item.entry;
         let c = colors();
-        let ink = program_color(&e.display_name);
-        let share = e
-            .size_bytes
-            .filter(|_| total > 0)
-            .map(|bytes| (100. * bytes as f64 / total as f64).clamp(0., 100.));
         let scope = scope_label(&e.account_scope, &self.language);
         let scope = match &e.registry_view {
-            Some(wcleaner_core::RegistryView::X64) => format!("{scope} · Win64"),
-            Some(wcleaner_core::RegistryView::X86) => format!("{scope} · Win32"),
+            Some(wcleaner_core::RegistryView::X64) => format!("{scope}  ·  Win64"),
+            Some(wcleaner_core::RegistryView::X86) => format!("{scope}  ·  Win32"),
             None => scope.to_owned(),
         };
-        let disk = share.map_or_else(
-            || "—".to_owned(),
-            |percent| format!("{percent:.0}% {}", self.t("of indexed apps", "der Apps")),
-        );
         let head = row()
             .items_center()
             .w_full()
+            .min_h(48.)
             .gap(space::GROUP)
             .child(monogram(&e.display_name, true))
             .child(
@@ -181,83 +210,61 @@ impl Programs {
                     .gap(space::TIGHT)
                     .child(
                         text(e.display_name.clone())
-                            .text_size(scaled_font(14.))
+                            .text_size(scaled_font(17.))
                             .font_weight(600)
                             .text_color(rgb(c.primary))
-                            .text_wrap(true),
+                            .text_wrap(true)
+                            .w_full(),
                     )
                     .child(
                         text(value_or_dash(e.publisher.clone().unwrap_or_default()))
-                            .text_size(scaled_font(12.))
+                            .text_size(scaled_font(13.))
                             .text_color(rgb(c.muted))
-                            .text_wrap(true),
+                            .text_wrap(true)
+                            .w_full(),
                     ),
             );
-        let bar = column()
-            .w_full()
+        let account = column()
+            .min_w(0.)
+            .grow()
             .gap(space::TIGHT)
             .child(
-                row()
+                heading(value_or_dash(format_size(e.size_bytes)), 23.)
                     .w_full()
-                    .gap(space::TIGHT)
-                    .flex_wrap()
-                    .justify_between()
-                    .child(mono(self.t("DISK SHARE", "ANTEIL"), 10., c.muted))
-                    .child(mono(disk, 10., c.muted)),
+                    .text_wrap(true),
             )
             .child(
-                div()
+                text(scope)
+                    .text_size(scaled_font(13.))
+                    .text_color(rgb(c.secondary))
                     .w_full()
-                    .h(8.)
-                    .rounded(4.)
-                    .border(1.)
-                    .border_color(rgb(c.border))
-                    .bg(rgb(c.canvas))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w_percent(share.unwrap_or(0.) as f32)
-                            .rounded(4.)
-                            .bg(rgb(ink))
-                            .relative()
-                            .child(crate::precision::dither(c.primary)),
-                    ),
+                    .text_wrap(true),
             );
-        let footprint = metric(
-            self.t("Footprint", "Größe"),
-            value_or_dash(format_size(e.size_bytes)),
+        let ring = footprint_ring(
+            disk_share(e.size_bytes, total),
+            self.t(
+                "Share of visible program sizes",
+                "Anteil der sichtbaren Programmgrößen",
+            ),
         );
-        let account = metric(self.t("Account scope", "Kontobereich"), scope);
-        let stats = if scaled_font(12.) > 14. {
-            column()
-                .w_full()
-                .gap(space::RELATED)
-                .child(footprint.flex_basis(zgx::layout::Length::Auto))
-                .child(account.flex_basis(zgx::layout::Length::Auto))
-        } else {
-            row()
-                .w_full()
-                .gap(space::RELATED)
-                .child(footprint)
-                .child(account)
-        };
-        let label = self.t("Review Leftovers", "Reste prüfen");
+        let stats = row()
+            .items_center()
+            .w_full()
+            .gap(space::PANEL)
+            .when_container(Query::new().max_w(scaled_font(208.)), |s| {
+                s.flex_col().items_start()
+            })
+            .child(ring)
+            .child(account);
         column()
-            .relative()
             .w_full()
             .shrink_0()
-            .p(space::PANEL)
-            .pt(space::PAGE + space::TIGHT)
-            .gap(space::GROUP)
-            .border_edges(bottom_edge())
-            .border_color(rgb(c.border))
-            .overflow_hidden()
-            .child(hero(ink))
+            .gap(space::PANEL)
             .child(head)
-            .child(bar.my(space::TIGHT))
+            .child(rule())
             .child(stats)
-            .child(self.review(Some(e), label, true).w_full())
+            .child(ownership_note(item, &self.language))
+            .child(rule())
     }
 
     fn note_editor(&self, item: &InventoryRow, comment: Signal<String>) -> View {
@@ -273,13 +280,9 @@ impl Programs {
             body = body.child(
                 text(item.comment.clone())
                     .w_full()
-                    .p(space::RELATED)
-                    .rounded(8.)
                     .text_wrap(true)
-                    .bg(rgb(c.surface))
-                    .border(1.)
-                    .border_color(rgb(c.border))
-                    .text_size(scaled_font(12.))
+                    .text_size(scaled_font(13.))
+                    .line_height(scaled_font(20.))
                     .text_color(rgb(c.secondary)),
             );
         }
@@ -287,7 +290,9 @@ impl Programs {
             self.t("Add or replace note", "Notiz bearbeiten"),
             comment.clone(),
         )
-        .w_full()
+        .min_w(0.)
+        .flex_basis(0.)
+        .grow()
         .bg(rgb(c.canvas))
         .text_size(scaled_font(12.))
         .rounded(6.)
@@ -297,13 +302,35 @@ impl Programs {
         .text_color(rgb(c.primary))
         .placeholder(self.t("Add or replace note", "Notiz bearbeiten"))
         .placeholder_color(rgb(c.muted));
-        let save = action(tr(&self.language, "programs.set-comment")).on_click(move || {
-            let value = comment.with_untracked(Clone::clone);
-            if try_mutate_view_state(&state, &status, |s| s.set_comment(&id, &value).map(|_| ())) {
-                comment.set(String::new());
-            }
-        });
-        body.child(editor).child(row().child(save))
+        let title = tr(&self.language, "programs.set-comment");
+        let save = control(&title, false)
+            .px(space::RELATED)
+            .min_h(scaled_font(28.).max(36.))
+            .shrink_0()
+            .child(icon("check", c.primary, 16.))
+            .child(
+                text(self.t("Save", "Speichern"))
+                    .text_size(scaled_font(13.))
+                    .font_weight(500)
+                    .when_container(Query::new().max_w(scaled_font(288.)), |s| s.hidden()),
+            )
+            .on_click(move || {
+                let value = comment.with_untracked(Clone::clone);
+                if try_mutate_view_state(&state, &status, |s| {
+                    s.set_comment(&id, &value).map(|_| ())
+                }) {
+                    comment.set(String::new());
+                }
+            })
+            .tooltip(title);
+        body.child(
+            row()
+                .w_full()
+                .gap(space::RELATED)
+                .items_center()
+                .child(editor)
+                .child(save),
+        )
     }
 
     pub(super) fn inspector(
@@ -311,16 +338,17 @@ impl Programs {
         item: &InventoryRow,
         total: u64,
         comment: Signal<String>,
-        projection: &InventoryProjection,
     ) -> View {
         let c = colors();
         let lang = &self.language;
         let e = &item.entry;
         let mut info = column()
             .w_full()
-            .p(space::PANEL)
+            .min_w(0.)
+            .container()
+            .p(space::SECTION)
             .gap(space::SECTION)
-            .child(ownership_note(item, lang))
+            .child(self.hero_panel(item, total))
             .child(field(
                 self.t("Install location", "Installationsort"),
                 e.install_location.as_deref().unwrap_or_default(),
@@ -330,34 +358,18 @@ impl Programs {
                 e.registry_key.as_deref().unwrap_or_default(),
             ))
             .child(field(
-                self.t("Vendor uninstall command", "Deinstallationsbefehl"),
+                self.t("Vendor uninstaller", "Deinstallationsbefehl"),
                 e.uninstall_command.as_deref().unwrap_or_default(),
             ));
-        // A selection is a review queue, not consent to run the next uninstaller.
-        let queue = visible_rows(projection)
-            .filter(|r| r.selected)
-            .collect::<Vec<_>>();
-        if queue.len() > 1 {
-            let selected = queue.iter().position(|r| r.entry.stable_id == e.stable_id);
-            let next = queue[selected.map_or(0, |i| (i + 1) % queue.len())]
-                .entry
-                .stable_id
-                .clone();
-            let ctx = self.clone();
-            info = info.child(
-                action(format!(
-                    "{} ({})",
-                    self.t("Next selected", "Nächste Auswahl"),
-                    queue.len()
-                ))
-                .on_click(move || ctx.focus(&next)),
-            );
-        }
-        let mut actions = row().w_full().gap(space::RELATED).flex_wrap();
+        // A selection remains a review queue, never consent to run a
+        // vendor command. The user confirms one visible app at a time.
         if let Some(exec) = self.exec.clone() {
             let status = self.status.clone();
             let entry = e.clone();
-            actions = actions
+            let actions = row()
+                .w_full()
+                .gap(space::RELATED)
+                .flex_wrap()
                 .child(
                     action(tr(lang, "programs.catalog"))
                         .disabled(exec.running.get())
@@ -366,8 +378,9 @@ impl Programs {
                         }),
                 )
                 .child(uninstall_action(item, exec, self.armed.clone(), lang));
+            info = info.child(actions);
         }
-        info = info.child(self.note_editor(item, comment)).child(actions);
+        info = info.child(self.note_editor(item, comment));
         let installed = item.install_date.as_deref().map(date_label);
         for (label, value) in [
             ("programs.version", e.version.as_deref()),
@@ -392,30 +405,32 @@ impl Programs {
         scroll(self.inspector_scroll.clone())
             .id("program-inspector")
             .scrollbar(true)
-            .w(320.)
+            .scrollbar_style(crate::precision::rail())
+            .w(356.)
             .shrink_0()
             .h_full()
             .min_h(0.)
             .min_w(0.)
-            .bg(rgb(c.sidebar))
-            .border_edges(Insets {
-                left: 1.,
-                ..Default::default()
-            })
+            .bg(rgb(c.surface))
+            .border(1.)
+            .rounded(16.)
             .border_color(rgb(c.border))
             .when_container(Query::new().max_w(1052.), |s| s.w(264.))
-            .when_container(narrow(), |s| {
-                s.w_full().h_percent(38.).border_edges(Insets {
-                    top: 1.,
-                    ..Default::default()
-                })
-            })
-            .child(
-                column()
-                    .w_full()
-                    .min_w(0.)
-                    .child(self.hero_panel(item, total))
-                    .child(info),
-            )
+            .when_container(narrow(), |s| s.w_full().h_percent(38.))
+            .child(crate::motion::inspector(info, motion_key(&e.stable_id)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_share_is_bounded_and_does_not_make_up_unknown_values() {
+        assert_eq!(disk_share(None, 128), None);
+        assert_eq!(disk_share(Some(0), 0), None);
+        assert_eq!(disk_share(Some(0), 256), Some(0.));
+        assert_eq!(disk_share(Some(64), 256), Some(0.25));
+        assert_eq!(disk_share(Some(1024), 512), Some(1.));
     }
 }

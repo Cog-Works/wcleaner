@@ -39,7 +39,8 @@ pub(crate) fn trace_logs_list(
         .iter()
         .take(200)
         .cloned()
-        .map(|entry| {
+        .enumerate()
+        .map(|(index, entry)| {
             let log_id = entry.log_id.clone();
             let mut action_row = row().gap(space::RELATED).flex_wrap().items_center();
             let mut export_row = row().gap(space::RELATED).flex_wrap().items_center();
@@ -209,30 +210,106 @@ pub(crate) fn trace_logs_list(
                     &entry.blocked_records.to_string(),
                 ],
             );
-            let caption = entry.display_name.clone();
-            let heading = item()
-                .child(identity().child(title(entry.display_name)).child(mono(
-                    detail,
-                    11.,
-                    c.secondary,
-                )))
-                .child(mono(utc(entry.created_epoch_seconds), 11., c.secondary));
+            let caption = format!("{} · {detail}", entry.display_name);
+            let name = match &entry.version {
+                Some(v) if !v.trim().is_empty() && !entry.display_name.contains(v) => {
+                    format!("{}   {v}", entry.display_name)
+                }
+                _ => entry.display_name,
+            };
+            let heading = column()
+                .w_full()
+                .min_h(168.)
+                .justify_center()
+                .px(space::PAGE)
+                .py(space::SECTION)
+                .gap(space::PANEL)
+                .child(
+                    cluster()
+                        .w_full()
+                        .min_h(32.)
+                        .child(headline(name, 19.).grow().min_w(0.).max_w_percent(100.))
+                        .child(title(format!(
+                            "{} {}",
+                            entry.record_count,
+                            copy(language, "records", "Einträge")
+                        ))),
+                )
+                .child(
+                    cluster()
+                        .w_full()
+                        .gap(space::PANEL)
+                        .child(
+                            note(format!(
+                                "{} {}",
+                                entry.automatic_records,
+                                copy(language, "automatic", "automatisch")
+                            ))
+                            .text_size(scaled_font(14.)),
+                        )
+                        .child(
+                            note(format!(
+                                "{} {}",
+                                entry.review_records,
+                                copy(language, "review", "prüfen")
+                            ))
+                            .text_size(scaled_font(14.)),
+                        )
+                        .child(
+                            note(format!(
+                                "{} {}",
+                                entry.blocked_records,
+                                copy(language, "blocked", "blockiert")
+                            ))
+                            .text_size(scaled_font(14.)),
+                        ),
+                )
+                .child(distribution(&[
+                    (entry.automatic_records as u64, c.accent),
+                    (entry.review_records as u64, c.lavender),
+                    (entry.blocked_records as u64, c.muted),
+                ]));
             let controls = column()
                 .w_full()
                 .px(space::PANEL)
                 .pb(space::PANEL)
                 .gap(space::RELATED)
+                .child(note(detail))
                 .child(action_row)
                 .child(export_row)
                 .child(cluster().child(uninstall));
-            disclosure(caption, heading, expanded, controls)
+            event(
+                entry.created_epoch_seconds,
+                index,
+                filtered.len().min(200),
+                card().child(disclosure(caption, heading, expanded, controls)),
+                language,
+            )
         })
         .collect::<Vec<_>>();
 
-    let summary = trf(
+    let policy = trf(
         language,
         "traces.counts-note",
         &[&rows.len().to_string(), &filtered.len().to_string()],
+    );
+    let refresh_button = refresh(&exec, language);
+    let key = cluster()
+        .gap(space::PANEL)
+        .child(legend(copy(language, "Automatic", "Automatisch"), c.accent))
+        .child(legend(copy(language, "Review", "Prüfen"), c.lavender))
+        .child(legend(copy(language, "Blocked", "Blockiert"), c.muted));
+    let captures = timeline(
+        copy(
+            language,
+            "Installation captures",
+            "Installationsaufzeichnungen",
+        ),
+        key,
+        rows,
+        search,
+        language,
+        &policy,
     );
     let mut content = stack();
     if let Some(error) = load_error {
@@ -263,35 +340,55 @@ pub(crate) fn trace_logs_list(
     }
     let management = card().child(disclosure(
         tools_title.clone(),
-        item().child(title(tools_title)),
+        cluster()
+            .w_full()
+            .p(space::PANEL)
+            .child(icon("scan-line", c.accent, 20.))
+            .child(title(tools_title)),
         active,
         operations,
     ));
     if active {
-        content = content
-            .child(management)
-            .child(records(rows, search, language));
+        content = content.child(management).child(captures);
     } else {
-        content = content
-            .child(records(rows, search, language))
-            .child(management);
+        content = content.child(captures).child(management);
     }
-    let heading = copy(
+    let heading = copy(language, "Trace Logs", "Installationsprotokolle").to_owned();
+    let summary = copy(
         language,
-        "Installation Trace Logs",
-        "Installationsprotokolle",
+        "Compare files and registry keys recorded during an installation.",
+        "Bei einer Installation protokollierte Dateien und Registrierungsschlüssel vergleichen.",
     )
     .to_owned();
     if let Some(trace) = trace_ui {
-        page(heading, summary, None, trace.list_scroll, content)
+        page(
+            heading,
+            summary,
+            Some(refresh_button),
+            trace.list_scroll,
+            content,
+        )
     } else {
-        component(move |cx| page(heading, summary, None, cx.state(0.), content))
+        component(move |cx| {
+            page(
+                heading,
+                summary,
+                Some(refresh_button),
+                cx.state(0.),
+                content,
+            )
+        })
     }
 }
 
 // Never put interactive controls inside an interactive summary. The action
 // group is a sibling; destructive controls stay visible when armed.
-fn disclosure(caption: String, heading: View, initially_open: bool, panel: View) -> View {
+pub(super) fn disclosure(
+    caption: String,
+    heading: View,
+    initially_open: bool,
+    panel: View,
+) -> View {
     component(move |cx| {
         let c = colors();
         let shown = cx.state(initially_open);
@@ -501,6 +598,7 @@ fn trace_detail_panel(trace: &TraceUi) -> Option<View> {
                 .w_full()
                 .h(260.)
                 .scrollbar(true)
+                .scrollbar_style(crate::precision::rail())
                 .child(detail_lines),
         );
     }
