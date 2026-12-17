@@ -11,6 +11,7 @@ fn setting(heading: impl Into<String>, body: View) -> View {
 }
 
 fn save(
+    ui: &SettingsUiState,
     status: &Signal<String>,
     success: impl Into<String>,
     change: impl FnOnce(&mut UiSettings),
@@ -22,6 +23,7 @@ fn save(
     change(&mut settings);
     match save_settings(&settings) {
         Ok(()) => {
+            bump_settings_revision(ui);
             status.set(success.into());
             true
         }
@@ -173,43 +175,49 @@ fn pattern_settings(language: &str, pattern: Signal<Pattern>) -> View {
         .child(intensity)
 }
 
+/// Keep Precision's controls and hierarchical grouping; use the desktop host's
+/// dialog handlers and shared validation for every persisted change.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settings_view(
     status: Signal<String>,
     status_text: &str,
     theme_signal: Signal<Theme>,
+    font_family_signal: Signal<wcleaner_core::settings::UiFontFamily>,
+    settings_ui: SettingsUiState,
     language: &str,
-    diagnostics: View,
-    offset: Signal<f32>,
+    panels: SettingsPanels,
     pattern: Signal<Pattern>,
 ) -> View {
     let current = load_settings();
     let mut themes = cluster();
-    for (theme, key) in [
-        (Theme::Dark, "theme.dark"),
-        (Theme::Light, "theme.light"),
-        (Theme::HighContrast, "theme.high-contrast"),
-        (Theme::System, "theme.system"),
+    for theme in [
+        Theme::Dark,
+        Theme::Light,
+        Theme::HighContrast,
+        Theme::System,
     ] {
-        let label = tr(language, key);
+        let label = localized_theme_label(theme, language);
         let pending = trf(language, "settings.theme-set", &[&label]);
         let status = status.clone();
+        let ui = settings_ui.clone();
         let theme_signal = theme_signal.clone();
         themes = themes.child(
-            choice(label, theme == current.theme)
+            choice(&label, theme == current.theme)
+                .accessible_label(trf(language, "settings.theme-option", &[&label]))
                 .grow()
                 .on_click(move || {
-                    if save(&status, pending.clone(), |s| s.theme = theme) {
+                    if save(&ui, &status, pending.clone(), |s| s.theme = theme) {
                         theme_signal.set(theme);
                     }
                 }),
         );
     }
-    let pending_launch = copy(
-        language,
-        "Saved · takes effect on next launch.",
-        "Gespeichert · gilt beim nächsten Start.",
-    );
+
+    // Preserve the drag control for fine adjustment and expose the presets as
+    // individually named buttons to keyboard and screen-reader users.
     let scale_status = status.clone();
+    let scale_ui = settings_ui.clone();
+    let scale_set = tr(language, "settings.font-scale-set");
     let scale = value_control(
         tr(language, "settings.font-scale"),
         (current.font_scale * 100.) as f32,
@@ -218,22 +226,56 @@ pub(crate) fn settings_view(
         language,
         move |percent| {
             save(
+                &scale_ui,
                 &scale_status,
-                format!("{percent}% · {pending_launch}"),
+                scale_set.replacen("{}", &percent.to_string(), 1),
                 |s| s.font_scale = f64::from(percent) / 100.0,
             );
         },
     );
+    let mut presets = cluster();
+    for percent in [75, 100, 125, 150, 200] {
+        let status = status.clone();
+        let ui = settings_ui.clone();
+        let factor = f64::from(percent) / 100.;
+        let label = format!("{percent}%");
+        let pending = trf(language, "settings.font-scale-set", &[&percent.to_string()]);
+        presets = presets.child(
+            choice(&label, current.font_scale == factor)
+                .accessible_label(trf(language, "settings.font-scale-option", &[&label]))
+                .on_click(move || {
+                    save(&ui, &status, pending.clone(), |s| s.font_scale = factor);
+                }),
+        );
+    }
+    let mut fonts = cluster();
+    for family in UI_FONT_FAMILIES {
+        let ui = settings_ui.clone();
+        let status = status.clone();
+        let family_signal = font_family_signal.clone();
+        let label = localized_font_family_label(family, language);
+        let pending = trf(language, "settings.font-family-set", &[&label]);
+        fonts = fonts.child(
+            choice(&label, family == current.font_family)
+                .accessible_label(trf(language, "settings.font-family-option", &[&label]))
+                .on_click(move || {
+                    if save(&ui, &status, pending.clone(), |s| s.font_family = family) {
+                        family_signal.set(family);
+                    }
+                }),
+        );
+    }
     let mut languages = cluster();
     for (tag, label) in [("en", "English"), ("de", "Deutsch")] {
+        let ui = settings_ui.clone();
         let status = status.clone();
+        let pending = trf(language, "settings.language-set", &[label]);
         languages = languages.child(
             choice(label, current.language.split('-').next() == Some(tag))
+                .accessible_label(trf(language, "settings.language-option", &[label]))
                 .grow()
                 .on_click(move || {
-                    save(&status, format!("{label} · {pending_launch}"), |s| {
-                        s.language = tag.into()
-                    });
+                    save(&ui, &status, pending.clone(), |s| s.language = tag.into());
                 }),
         );
     }
@@ -243,142 +285,142 @@ pub(crate) fn settings_view(
         let hidden = current.hidden_modules.iter().any(|value| value == id);
         let chosen = current.start_module == id;
         let name = crate::precision::module_label(language, id);
+        let accessible = localized_module_label(id, language);
         let start_status = status.clone();
-        let started = format!("{name} · {pending_launch}");
-        starts = starts.child(choice(&name, chosen).disabled(hidden).on_click(move || {
-            save(&start_status, started.clone(), |s| {
-                s.start_module = id.into()
-            });
-        }));
+        let started = trf(language, "settings.start-module-set", &[&accessible]);
+        let start_ui = settings_ui.clone();
+        starts = starts.child(
+            choice(&name, chosen)
+                .accessible_label(trf(
+                    language,
+                    "settings.start-module-option",
+                    &[&accessible],
+                ))
+                .disabled(hidden)
+                .on_click(move || {
+                    save(&start_ui, &start_status, started.clone(), |s| {
+                        s.start_module = id.into()
+                    });
+                }),
+        );
         let label = if hidden {
             trf(language, "settings.hidden-suffix", &[&name])
         } else {
-            name.clone()
+            name
         };
-        let state = if hidden {
-            copy(language, "Visible", "Sichtbar")
+        let key = if hidden {
+            "settings.show-module-option"
         } else {
-            copy(language, "Hidden", "Ausgeblendet")
+            "settings.hide-module-option"
         };
+        let pending = trf(language, "settings.visibility-updated", &[&accessible]);
         let status = status.clone();
-        visibility =
-            visibility.child(choice(label, !hidden).disabled(chosen).on_click(move || {
-                save(
-                    &status,
-                    format!("{name}: {state} · {pending_launch}"),
-                    |s| {
-                        // Apply the displayed intent rather than blindly toggling a
-                        // setting another desktop/CLI session may have just changed.
+        let ui = settings_ui.clone();
+        visibility = visibility.child(
+            choice(label, !hidden)
+                .accessible_label(trf(language, key, &[&accessible]))
+                .on_click(move || {
+                    // Apply only the displayed intent. The shared schema rejects
+                    // hiding the start module without ever writing the document.
+                    save(&ui, &status, pending.clone(), |s| {
                         if hidden {
                             s.hidden_modules.retain(|value| value != id);
                         } else if !s.hidden_modules.iter().any(|value| value == id) {
                             s.hidden_modules.push(id.into());
                         }
-                    },
-                );
-            }));
+                    });
+                }),
+        );
     }
     let compact = current.picker_compact;
     let picker_status = status.clone();
-    let changed = format!(
-        "{} · {}",
-        tr(
-            language,
-            if compact {
-                "picker.normal-label"
-            } else {
-                "picker.compact-label"
-            }
-        ),
-        tr(language, "picker.appearance-updated")
-    );
-    let picker = action(tr(
+    let picker_ui = settings_ui.clone();
+    let changed = tr(language, "picker.appearance-updated");
+    let picker_label = tr(
         language,
         if compact {
             "picker.compact-label"
         } else {
             "picker.normal-label"
         },
-    ))
-    .on_click(move || {
-        save(&picker_status, changed.clone(), |s| {
-            s.picker_compact = !compact
+    );
+    let picker = action(&picker_label)
+        .accessible_label(trf(
+            language,
+            "settings.picker-density-option",
+            &[&picker_label],
+        ))
+        .on_click(move || {
+            save(&picker_ui, &picker_status, changed.clone(), |s| {
+                s.picker_compact = !compact
+            });
         });
-    });
+    let tray = current.minimize_to_tray;
+    let tray_status = status.clone();
+    let tray_ui = settings_ui.clone();
+    let changed = tr(language, "settings.tray-return-updated");
+    let tray_label = tr(
+        language,
+        if tray {
+            "settings.tray-return-enabled"
+        } else {
+            "settings.tray-return-disabled"
+        },
+    );
+    let tray_picker = action(&tray_label)
+        .accessible_label(trf(language, "settings.tray-return-option", &[&tray_label]))
+        .on_click(move || {
+            save(&tray_ui, &tray_status, changed.clone(), |s| {
+                s.minimize_to_tray = !tray
+            });
+        });
+
+    let export_ui = settings_ui.clone();
+    let import_ui = settings_ui.clone();
+    let export_language = language.to_owned();
+    let import_language = language.to_owned();
     let export_status = status.clone();
-    let import_status = status.clone();
     let io_rows = vec![
-        action(tr(language, "settings.export")).on_click({
-            let exported_template = wcleaner_core::resources::tr(language, "settings.exported");
-            let export_error_template =
-                wcleaner_core::resources::tr(language, "settings.export-error");
-            move || {
-                let settings = wcleaner_core::settings::load_settings();
-                let result =
-                    wcleaner_core::settings::serialize_settings(&settings).and_then(|document| {
-                        wcleaner_core::settings::settings_path()
-                            .map(|path| path.with_extension("export.json"))
-                            .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
-                            .and_then(|path| {
-                                std::fs::write(&path, document)
-                                    .map(|_| path.display().to_string())
-                                    .map_err(|error| error.to_string())
-                            })
-                    });
-                match result {
-                    Ok(path) => export_status.set(exported_template.replacen("{}", &path, 1)),
-                    Err(error) => export_status.set(export_error_template.replacen(
-                        "{}",
-                        &error.to_string(),
-                        1,
-                    )),
-                };
-            }
+        action(tr(language, "settings.export")).on_click(move || {
+            spawn_settings_export_dialog(
+                export_ui.clone(),
+                export_status.clone(),
+                export_language.clone(),
+            );
         }),
-        action(tr(language, "settings.import")).on_click({
-            let import_refused_template =
-                wcleaner_core::resources::tr(language, "settings.import-refused");
-            move || {
-                // Imports are validated through the exact schema as the CLI:
-                // unknown fields (including anything resembling consent) are
-                // hard errors and leave existing settings untouched.
-                let result = wcleaner_core::settings::settings_path()
-                    .map(|path| path.with_extension("export.json"))
-                    .ok_or_else(|| "LOCALAPPDATA unavailable".to_string())
-                    .and_then(|path| {
-                        std::fs::read_to_string(&path).map_err(|error| error.to_string())
-                    })
-                    .and_then(|document| wcleaner_core::settings::parse_settings(&document))
-                    .and_then(|settings| wcleaner_core::settings::save_settings(&settings));
-                match result {
-                    Ok(()) => {
-                        let language = wcleaner_core::settings::load_settings().language;
-                        import_status.set(wcleaner_core::resources::tr(
-                            &language,
-                            "settings.import-success",
-                        ))
-                    }
-                    Err(error) => import_status.set(import_refused_template.replacen(
-                        "{}",
-                        &error.to_string(),
-                        1,
-                    )),
-                };
-            }
+        action(tr(language, "settings.import")).on_click(move || {
+            spawn_settings_import_dialog(
+                import_ui.clone(),
+                status.clone(),
+                theme_signal.clone(),
+                font_family_signal.clone(),
+                import_language.clone(),
+            );
         }),
     ];
 
     let mut content = stack().max_w(632.);
     if !status_text.is_empty() {
-        content = content.child(note(status_text.to_owned()).text_color(rgb(colors().primary)));
+        content = content.child(
+            note(status_text.to_owned())
+                .role(zgx::semantics::Role::Status)
+                .text_color(rgb(colors().primary)),
+        );
     }
     content = content
         .child(setting(
             copy(language, "Appearance Theme", "Farbschema"),
             themes,
         ))
-        .child(card().p(space::PANEL).child(scale))
+        .child(
+            card()
+                .p(space::PANEL)
+                .gap(space::RELATED)
+                .child(scale)
+                .child(presets),
+        )
         .child(pattern_settings(language, pattern))
+        .child(setting(tr(language, "settings.font-family"), fonts))
         .child(setting(tr(language, "settings.language"), languages))
         .child(setting(tr(language, "settings.start-module"), starts))
         .child(setting(
@@ -395,23 +437,33 @@ pub(crate) fn settings_view(
         ))
         .child(setting(
             tr(language, "picker.title"),
-            cluster().child(picker),
+            cluster().child(picker).child(tray_picker),
         ))
         .child(setting(
             tr(language, "settings.import-export"),
             cluster().children_vec(io_rows),
         ))
         .child(note(tr(language, "settings.note")))
-        .child(setting(tr(language, "diagnostics.heading"), diagnostics));
+        .child(card().p(space::PANEL).child(panels.updates))
+        .child(setting(
+            tr(language, "diagnostics.heading"),
+            panels.diagnostics,
+        ));
     page(
         tr(language, "nav.settings"),
-        copy(
+        trf(
             language,
-            "Validated UI preferences shared with wcleaner-cli.",
-            "Geprüfte Einstellungen für Desktop und wcleaner-cli.",
+            "settings.current-summary",
+            &[
+                &localized_theme_label(current.theme, language),
+                &format!("{:.0}", current.font_scale * 100.),
+                &localized_font_family_label(current.font_family, language),
+                &localized_module_label(&current.start_module, language),
+                &current.language,
+            ],
         ),
         None,
-        offset,
+        settings_ui.scroll,
         content,
     )
 }

@@ -262,6 +262,114 @@ pub(super) fn is_current(exec: &DesktopExec, entry: &InstallEntry) -> bool {
         })
 }
 
+// F2 and Ctrl+U must operate on the same visible identity as the inspector.
+// Do not use persisted selections or a previously highlighted invisible row.
+pub(super) fn current_detail(exec: &DesktopExec, query: &Signal<String>) -> Option<InstallEntry> {
+    let search = query.with_untracked(|s| s.to_lowercase());
+    let entry = exec.data.with_untracked(|data| {
+        let state = exec.inventory_view.with_untracked(Clone::clone);
+        let projection = project_inventory(
+            &state,
+            &data.entries,
+            &data.entries_metadata,
+            &search,
+            now_epoch_seconds(),
+        );
+        let focused = exec.focused_program.with_untracked(Clone::clone);
+        detail_candidate(&projection, focused.as_deref()).map(|row| row.entry.clone())
+    });
+    entry.filter(|entry| is_current(exec, entry))
+}
+
+pub(super) fn uninstall_shortcut(event: &zgx::input::InputEvent) -> bool {
+    matches!(
+        event,
+        zgx::input::InputEvent::KeyDown {
+            key: zgx::input::Key::Character(letter),
+            modifiers, repeat: false
+        } if modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.meta
+            && letter.eq_ignore_ascii_case("u")
+    )
+}
+
+fn vendor_key(entry: &InstallEntry) -> String {
+    format!(
+        "vendor:{}",
+        wcleaner_core::install_entry_identity_hash(entry)
+    )
+}
+
+fn has_vendor_command(entry: &InstallEntry) -> bool {
+    entry
+        .uninstall_command
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+pub(super) fn uninstall_detail(
+    exec: &Rc<DesktopExec>,
+    query: &Signal<String>,
+    armed: &Signal<Option<String>>,
+    language: &str,
+) {
+    let Some(entry) = current_detail(exec, query)
+        .filter(|entry| has_vendor_command(entry) && crate::fixture::current().is_none())
+    else {
+        armed.set(None);
+        exec.status
+            .set(tr(language, "programs.uninstall-no-target"));
+        return;
+    };
+    let key = vendor_key(&entry);
+    if armed.with_untracked(|current| current.as_ref() == Some(&key)) {
+        execute_confirmed_vendor_uninstall(exec, &entry, armed, language);
+    } else {
+        // Never store a confirmation prompt as a persistent operation status.
+        // Render it from the current arm so Cancel and navigation remove it.
+        exec.status.set(String::new());
+        armed.set(Some(key));
+    }
+}
+
+// Click and keyboard confirmation share the very same authorization guard.
+// Consume the arm before dispatch, retain the original roots for leftovers.
+fn execute_confirmed_vendor_uninstall(
+    exec: &Rc<DesktopExec>,
+    entry: &InstallEntry,
+    armed: &Signal<Option<String>>,
+    language: &str,
+) {
+    let key = vendor_key(entry);
+    let confirmed = armed.with_untracked(|current| current.as_ref() == Some(&key));
+    armed.set(None);
+    if !confirmed
+        || crate::fixture::current().is_some()
+        || !is_current(exec, entry)
+        || !has_vendor_command(entry)
+    {
+        return;
+    }
+    let in_progress = wcleaner_core::resources::trf(
+        language,
+        "programs.running-vendor-uninstall",
+        &[&entry.display_name],
+    );
+    let operation = entry.clone();
+    let review_entry = entry.clone();
+    let review_armed = armed.clone();
+    spawn_desktop_operation(
+        exec,
+        in_progress,
+        move || execute_vendor_uninstall_entry(&operation),
+        move |exec| {
+            exec.running.set(false);
+            if !exec.review.is_open() {
+                exec.open_review(review_entry, &review_armed);
+            }
+        },
+    );
+}
+
 fn unique_snapshot(entries: &[InstallEntry], expected: &InstallEntry) -> bool {
     let mut current = entries.iter().filter(|e| e.stable_id == expected.stable_id);
     !expected.stable_id.trim().is_empty()
@@ -446,6 +554,29 @@ pub(super) fn inventory_list_filtered(
         .container()
         .overflow_hidden()
         .child(toolbar);
+    if let Some(active) = detail
+        && let Some(key) = ctx.armed.with_untracked(Clone::clone)
+        && key == vendor_key(&active.entry)
+        && ctx
+            .exec
+            .as_ref()
+            .is_some_and(|exec| is_current(exec, &active.entry))
+    {
+        center = center.child(
+            text(wcleaner_core::resources::trf(
+                language,
+                "programs.uninstall-armed",
+                &[&active.entry.display_name],
+            ))
+            .w_full()
+            .px(space::SECTION)
+            .py(space::RELATED)
+            .bg(rgb(c.danger_soft))
+            .text_color(rgb(c.primary))
+            .text_size(scaled_font(12.))
+            .text_wrap(true),
+        );
+    }
     if let Some(message) = empty {
         center = center.child(
             column()
@@ -594,6 +725,44 @@ mod tests {
         );
         assert_eq!(detail_candidate(&all, None).unwrap().entry.stable_id, "one");
     }
+    #[test]
+    fn uninstall_keyboard_activation_requires_fresh_ctrl_u() {
+        use zgx::input::{InputEvent, Key, Modifiers};
+        let event = |letter: &str, control, shift, repeat| InputEvent::KeyDown {
+            key: Key::Character(letter.to_owned()),
+            modifiers: Modifiers {
+                control,
+                shift,
+                ..Default::default()
+            },
+            repeat,
+        };
+        assert!(uninstall_shortcut(&event("u", true, false, false)));
+        assert!(!uninstall_shortcut(&event("u", true, false, true)));
+        assert!(!uninstall_shortcut(&event("u", false, false, false)));
+        assert!(!uninstall_shortcut(&event("U", true, true, false)));
+        assert!(!uninstall_shortcut(&event("i", true, false, false)));
+    }
+
+    #[test]
+    fn uninstall_arm_cannot_cross_an_identity_change() {
+        let one = entry("one");
+        assert!(!has_vendor_command(&one));
+        let valid = InstallEntry {
+            uninstall_command: Some("fixture-only".to_owned()),
+            ..one.clone()
+        };
+        assert!(has_vendor_command(&valid));
+        assert_ne!(vendor_key(&one), vendor_key(&valid));
+        assert_ne!(
+            vendor_key(&valid),
+            vendor_key(&InstallEntry {
+                version: Some("2".to_owned()),
+                ..valid.clone()
+            })
+        );
+    }
+
     #[test]
     fn fresh_layout_preserves_saved_choices() {
         let fresh = initial_state(InventoryViewState::default());

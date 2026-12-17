@@ -17,6 +17,7 @@ thiserror.workspace = true
 wcleaner-storage.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+wcleaner-windows.workspace = true
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]

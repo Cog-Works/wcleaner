@@ -301,27 +301,11 @@ impl DesktopExec {
             self.dispatch(command);
             return true;
         }
-        if matches!(command, Command::Open) {
-            let search = query.with_untracked(|s| s.to_lowercase());
-            let entry = self.data.with_untracked(|data| {
-                let view_state = self.inventory_view.with_untracked(Clone::clone);
-                let projection = wcleaner_core::inventory_view::project_inventory(
-                    &view_state,
-                    data.entries.as_slice(),
-                    data.entries_metadata.as_ref(),
-                    &search,
-                    now(),
-                );
-                let focused = self.focused_program.with_untracked(Clone::clone);
-                // A retained row from a failed refresh is not a live target.
-                // Share the inspector's visible focus and identity checks.
-                super::programs::detail_candidate(&projection, focused.as_deref())
-                    .map(|row| row.entry.clone())
-            });
-            if let Some(entry) = entry.filter(|e| super::programs::is_current(self, e)) {
-                self.open_review(entry, armed);
-                return true;
-            }
+        if matches!(command, Command::Open)
+            && let Some(entry) = super::programs::current_detail(self, query)
+        {
+            self.open_review(entry, armed);
+            return true;
         }
         false
     }

@@ -4,12 +4,56 @@ import io
 import unittest
 import xml.etree.ElementTree as ET
 
-from check_installer_authoring import NS, WXS, validate_wxs
+from check_installer_authoring import (
+    LIFECYCLE_TEST,
+    NS,
+    WXS,
+    validate_lifecycle_harness,
+    validate_wxs,
+)
 
 
 class InstallerAuthoringTests(unittest.TestCase):
     def test_committed_package(self):
         validate_wxs(WXS)
+
+    def test_committed_lifecycle_harness(self):
+        validate_lifecycle_harness(LIFECYCLE_TEST.read_text(encoding="utf-8"))
+
+    def test_rejects_lifecycle_harness_without_disposable_guard(self):
+        text = LIFECYCLE_TEST.read_text(encoding="utf-8")
+        text = text.replace("-ConfirmDisposableVM", "-ConfirmUnsafeHost")
+        with self.assertRaisesRegex(ValueError, "ConfirmDisposableVM"):
+            validate_lifecycle_harness(text)
+
+    def test_rejects_lifecycle_preflight_creation_ownership(self):
+        text = LIFECYCLE_TEST.read_text(encoding="utf-8")
+        text = text.replace(
+            "if (Test-Path $sentinelPath)",
+            "if ($sentinelCreated -and (Test-Path $sentinelPath))",
+            1,
+        )
+        with self.assertRaisesRegex(ValueError, "preflight"):
+            validate_lifecycle_harness(text)
+
+    def test_rejects_lifecycle_cleanup_without_creation_ownership(self):
+        text = LIFECYCLE_TEST.read_text(encoding="utf-8")
+        text = text.replace(
+            "if ($settingsCreated -and (Test-Path $settingsPath))",
+            "if (Test-Path $settingsPath)",
+        )
+        with self.assertRaisesRegex(ValueError, "settings"):
+            validate_lifecycle_harness(text)
+
+    def test_rejects_lifecycle_steps_out_of_order(self):
+        text = LIFECYCLE_TEST.read_text(encoding="utf-8")
+        settings_step = "Invoke-Step 'create valid synthetic settings'"
+        install_step = "Invoke-Step 'install older MSI'"
+        text = text.replace(settings_step, "@@SETTINGS_STEP@@", 1)
+        text = text.replace(install_step, settings_step, 1)
+        text = text.replace("@@SETTINGS_STEP@@", install_step, 1)
+        with self.assertRaisesRegex(ValueError, "out of order"):
+            validate_lifecycle_harness(text)
 
     def test_rejects_unsafe_or_unserviceable_package(self):
         for path, field, value in [

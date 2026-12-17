@@ -45,6 +45,32 @@ pub fn help_panel(
         ),
         ("Ctrl+1…0", t("Switch modules", "Module wechseln")),
         (
+            "Ctrl+R",
+            t("Refresh inventories", "Inventare aktualisieren"),
+        ),
+        (
+            "Alt+O / Alt+X",
+            t("Settings / close app", "Einstellungen / App schließen"),
+        ),
+        (
+            "Ctrl+Alt+T",
+            t("Open Trace Logs", "Installationsprotokolle öffnen"),
+        ),
+        (
+            "Ctrl+L",
+            t(
+                "Open monitored installation",
+                "Überwachte Installation öffnen",
+            ),
+        ),
+        (
+            "Ctrl+U",
+            t(
+                "Arm the focused program's uninstall. Press again to confirm.",
+                "Deinstallation des fokussierten Programms vormerken. Zum Bestätigen erneut drücken.",
+            ),
+        ),
+        (
             "F2",
             t(
                 "Review leftovers for the focused program",

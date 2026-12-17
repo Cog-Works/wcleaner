@@ -10,6 +10,7 @@ mod precision;
 mod precision_modules;
 mod programs;
 mod support;
+mod updates;
 
 use precision::space;
 use precision_modules::*;
@@ -25,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-use wcleaner_core::resources::tr;
+use wcleaner_core::resources::{tr, trf};
 use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView};
 
 use zgx::background::BackgroundPool;
@@ -66,9 +67,10 @@ enum DesktopModule {
     Settings,
 }
 
-/// Keyboard-shortcut actions: Ctrl+1..Ctrl+0 switch modules, F5 refreshes
-/// inventories. Actions bubble from the root keymap; unhandled keystrokes
-/// fall through to focus navigation unchanged.
+/// Keyboard-shortcut actions: Ctrl+1..Ctrl+0 and the reference module
+/// accelerators switch modules, F5/Ctrl+R refreshes inventories. Actions
+/// bubble from the root keymap; unhandled keystrokes fall through to focus
+/// navigation unchanged.
 struct SwitchModuleAction(DesktopModule);
 
 struct RefreshInventoryAction;
@@ -76,6 +78,10 @@ struct RefreshInventoryAction;
 struct ToggleHelpAction;
 
 struct FocusSearchAction;
+
+struct CloseApplicationAction;
+
+struct InstallProgramsAction;
 
 #[derive(Clone, Default)]
 
@@ -779,6 +785,17 @@ struct DesktopExec {
     status: Signal<String>,
     running: Signal<bool>,
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+}
+
+/// Shared settings-surface services. `revision` is bumped after every
+/// validated write so the reactive settings view rebuilds even when the
+/// visible status text happens to be identical to the previous one.
+#[derive(Clone)]
+struct SettingsUiState {
+    dialogs: zgx_desktop::FileDialogs,
+    tasks: TaskSpawner,
+    revision: Signal<u64>,
+    scroll: Signal<f32>,
 }
 
 #[derive(Clone)]
@@ -2754,6 +2771,57 @@ fn resolve_live_theme(
     }
 }
 
+const UI_FONT_FAMILIES: [wcleaner_core::settings::UiFontFamily; 6] = [
+    wcleaner_core::settings::UiFontFamily::System,
+    wcleaner_core::settings::UiFontFamily::Serif,
+    wcleaner_core::settings::UiFontFamily::Monospace,
+    wcleaner_core::settings::UiFontFamily::SegoeUi,
+    wcleaner_core::settings::UiFontFamily::Georgia,
+    wcleaner_core::settings::UiFontFamily::Consolas,
+];
+
+fn zgx_font_family(family: wcleaner_core::settings::UiFontFamily) -> zgx::text_layout::FontFamily {
+    use wcleaner_core::settings::UiFontFamily;
+    match family {
+        UiFontFamily::System => zgx::text_layout::FontFamily::SansSerif,
+        UiFontFamily::Serif => zgx::text_layout::FontFamily::Serif,
+        UiFontFamily::Monospace => zgx::text_layout::FontFamily::Monospace,
+        UiFontFamily::SegoeUi => zgx::text_layout::FontFamily::from("Segoe UI"),
+        UiFontFamily::Georgia => zgx::text_layout::FontFamily::from("Georgia"),
+        UiFontFamily::Consolas => zgx::text_layout::FontFamily::from("Consolas"),
+    }
+}
+
+fn zgx_font_theme_name(
+    theme: wcleaner_core::settings::Theme,
+    family: wcleaner_core::settings::UiFontFamily,
+) -> String {
+    let appearance = if matches!(
+        theme,
+        wcleaner_core::settings::Theme::Dark | wcleaner_core::settings::Theme::HighContrast
+    ) {
+        "dark"
+    } else {
+        "light"
+    };
+    format!("wcleaner-{appearance}-{}", family.as_str())
+}
+
+fn register_font_themes(themes: &zgx::theme::Themes) {
+    for family in UI_FONT_FAMILIES {
+        for (appearance, base, kind) in [
+            ("light", zgx::theme::LIGHT, zgx::theme::ThemeKind::Light),
+            ("dark", zgx::theme::DARK, zgx::theme::ThemeKind::Dark),
+        ] {
+            themes.register(
+                zgx::theme::Theme::new(format!("wcleaner-{appearance}-{}", family.as_str()), kind)
+                    .extending(base)
+                    .with(zgx::theme::tok::FONT_SANS, zgx_font_family(family)),
+            );
+        }
+    }
+}
+
 fn desktop_module_from_id(id: &str) -> DesktopModule {
     match id {
         "hunter" => DesktopModule::Hunter,
@@ -2790,7 +2858,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     if fixture::current().is_none() && std::env::args().any(|arg| arg == "--picker") {
-        let compact = wcleaner_core::settings::load_settings().picker_compact;
+        let picker_settings = wcleaner_core::settings::load_settings();
+        let compact = picker_settings.picker_compact;
         Application::new()
             .window(WindowOptions {
                 title: "WCleaner Picker".into(),
@@ -2801,42 +2870,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             })
             .run(move |cx| {
-                // zgx has no tray API, so the narrow Windows adapter owns the
-                // notification-area icon for the lifetime of exactly this
-                // picker window. Clicking it restores the picker; Escape still
-                // closes without selecting a target. Startup failure is logged
-                // as validation evidence but never disables the picker itself.
-                match wcleaner_windows::PickerTrayReturn::start() {
-                    Ok(tray_return) => {
-                        picker::append_picker_log(serde_json::json!({
-                            "action": "tray_return_ready",
-                            "owner_hwnd": tray_return.owner_hwnd_for_validation(),
-                            "icon_id": tray_return.icon_id_for_validation(),
-                            // Keep the standard resolution fields present on
-                            // lifecycle entries too: validation harnesses scan
-                            // the whole JSONL log without schema-dependent
-                            // filtering.
-                            "resolution": "tray_return",
-                            "target_kind": Option::<String>::None,
-                            "title": Option::<String>::None,
-                            "process_path": Option::<String>::None,
-                            "matched": Option::<String>::None,
-                            "ambiguous": false,
-                        }));
-                        cx.on_closed(move || drop(tray_return));
+                // zgx has no general tray API. When the validated preference
+                // is enabled, the narrow Windows adapter owns one
+                // notification-area return icon for the lifetime of exactly
+                // this picker window. Clicking it restores the picker; Escape
+                // still closes without selecting a target. Startup failure is
+                // logged as validation evidence but never disables the picker.
+                if picker_settings.minimize_to_tray {
+                    match wcleaner_windows::PickerTrayReturn::start() {
+                        Ok(tray_return) => {
+                            picker::append_picker_log(serde_json::json!({
+                                "action": "tray_return_ready",
+                                "owner_hwnd": tray_return.owner_hwnd_for_validation(),
+                                "icon_id": tray_return.icon_id_for_validation(),
+                                // Keep the standard resolution fields present on
+                                // lifecycle entries too: validation harnesses scan
+                                // the whole JSONL log without schema-dependent
+                                // filtering.
+                                "resolution": "tray_return",
+                                "target_kind": Option::<String>::None,
+                                "title": Option::<String>::None,
+                                "process_path": Option::<String>::None,
+                                "matched": Option::<String>::None,
+                                "ambiguous": false,
+                            }));
+                            cx.on_closed(move || drop(tray_return));
+                        }
+                        Err(error) => {
+                            picker::append_picker_log(serde_json::json!({
+                                "action": "tray_return_unavailable",
+                                "detail": error,
+                                "resolution": "tray_return",
+                                "target_kind": Option::<String>::None,
+                                "title": Option::<String>::None,
+                                "process_path": Option::<String>::None,
+                                "matched": Option::<String>::None,
+                                "ambiguous": false,
+                            }));
+                        }
                     }
-                    Err(error) => {
-                        picker::append_picker_log(serde_json::json!({
-                            "action": "tray_return_unavailable",
-                            "detail": error,
-                            "resolution": "tray_return",
-                            "target_kind": Option::<String>::None,
-                            "title": Option::<String>::None,
-                            "process_path": Option::<String>::None,
-                            "matched": Option::<String>::None,
-                            "ambiguous": false,
-                        }));
-                    }
+                } else {
+                    picker::append_picker_log(serde_json::json!({
+                        "action": "tray_return_disabled",
+                        "detail": "minimize_to_tray preference is disabled",
+                        "resolution": "tray_return",
+                        "target_kind": Option::<String>::None,
+                        "title": Option::<String>::None,
+                        "process_path": Option::<String>::None,
+                        "matched": Option::<String>::None,
+                        "ambiguous": false,
+                    }));
                 }
                 cx.render(picker::picker_component(cx.window.clone()));
             })?;
@@ -2872,6 +2955,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             set_font_scale(ui_settings.font_scale);
             let pattern = cx.ui.signal(precision::Pattern::default());
             let theme_signal = cx.ui.signal(ui_settings.theme);
+            let font_family_signal = cx.ui.signal(ui_settings.font_family);
             // Live OS light/dark tracking: a background thread watches the
             // personalization key; a UI poller applies changes to the signal
             // so reactive palette closures re-resolve while following system.
@@ -2896,34 +2980,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
-            // Body controls inherit the platform palette. The Precision high
-            // contrast surfaces are black, so they also need dark-mode glyphs.
-            fn zgx_theme_name(theme: wcleaner_core::settings::Theme) -> &'static str {
-                match theme {
-                    wcleaner_core::settings::Theme::Light => zgx::theme::LIGHT,
-                    _ => zgx::theme::DARK,
-                }
-            }
-            precision::configure(
-                resolve_live_theme(ui_settings.theme, system_dark_signal.get()),
-                pattern.get(),
-            );
-            let _ = cx.ui.theme().set(zgx_theme_name(resolve_live_theme(
-                ui_settings.theme,
-                system_dark_signal.get(),
-            )));
+            // Precision's high-contrast canvas is black, so it needs the dark
+            // glyph theme as well. Keep the selected font when following the OS.
+            let initial_theme = resolve_live_theme(ui_settings.theme, system_dark_signal.get());
+            precision::configure(initial_theme, pattern.get());
+            register_font_themes(cx.ui.theme());
+            let initial_zgx_theme = zgx_font_theme_name(initial_theme, ui_settings.font_family);
+            let _ = cx.ui.theme().set(&initial_zgx_theme);
             {
                 let theme_watch = theme_signal.clone();
                 let dark_watch = system_dark_signal.clone();
+                let font_watch = font_family_signal.clone();
                 let themes = cx.ui.theme().clone();
                 cx.tasks.spawn(async move {
                     let mut applied = String::new();
                     loop {
                         zgx::timer::sleep(std::time::Duration::from_millis(500)).await;
                         let resolved = resolve_live_theme(theme_watch.get(), dark_watch.get());
-                        let name = zgx_theme_name(resolved);
-                        if name != applied && themes.set(name).is_ok() {
-                            applied = name.to_string();
+                        let name = zgx_font_theme_name(resolved, font_watch.get());
+                        if name != applied && themes.set(&name).is_ok() {
+                            applied = name;
                         }
                     }
                 });
@@ -2938,8 +3014,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .skip_while(|arg| arg != "--autoruns-search")
                 .nth(1);
             // Validation hook: WCDESKTOP_START_MODULE overrides the start
-            // module so harnesses can open surfaces that have no keyboard
-            // shortcut (settings is beyond the ctrl+digit range).
+            // module so harnesses can open a chosen surface directly instead
+            // of depending on keyboard focus or accelerator delivery.
             let start_module_override = std::env::var("WCDESKTOP_START_MODULE").ok();
             let initial_module = match start_module_override.as_deref() {
                 Some(id) => desktop_module_from_id(id),
@@ -2970,8 +3046,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let update_advisory = fixture::live(wcleaner_windows::read_update_recovery_notice)
                 .map(|notice| tr(&language, notice.message_key()));
+            let update_available_advisory = fixture::live(startup_available_update_version)
+                .map(|version| trf(&language, "status.update-available", &[&version]));
+            let expand_updates = !ui_settings.update_manifest_url.is_empty()
+                || update_advisory.is_some()
+                || update_available_advisory.is_some();
+            let mut startup_advisories = Vec::new();
+            if let Some(advisory) = update_advisory {
+                startup_advisories.push(advisory);
+            }
+            if let Some(advisory) = update_available_advisory {
+                startup_advisories.push(advisory);
+            }
+            let startup_advisories = Rc::new(startup_advisories);
             let inventory_status = cx.ui.signal(tr(&language, "status.inventory-loading"));
             let settings_status = cx.ui.signal(String::new());
+            let update_ui = updates::UpdateUi {
+                state: cx.ui.signal(updates::UpdateState::Idle),
+                config_status: cx.ui.signal(String::new()),
+                expanded: cx.ui.signal(expand_updates),
+                manifest_url: cx.ui.signal(ui_settings.update_manifest_url.clone()),
+                signer_thumbprint: cx.ui.signal(ui_settings.update_signer_thumbprint.clone()),
+                update_key_id: cx.ui.signal(ui_settings.update_key_id.clone()),
+                update_verifying_key: cx.ui.signal(ui_settings.update_verifying_key.clone()),
+            };
 
             let scan_running = cx.ui.signal(false);
 
@@ -2992,7 +3090,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let backup_offset = cx.ui.signal(0.0_f32);
             let junk_offset = cx.ui.signal(0.0_f32);
             let autoruns_offset = cx.ui.signal(0.0_f32);
-            let settings_offset = cx.ui.signal(0.0_f32);
             let inventory_group_input = cx.ui.signal(String::new());
             let inventory_comment_input = programs::NoteDraft::new(cx.ui.signal(String::new()));
 
@@ -3029,6 +3126,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 detail_scroll: cx.ui.signal(0.0_f32),
                 list_scroll: cx.ui.signal(0.0_f32),
                 armed_delete: cx.ui.signal(None::<String>),
+            };
+            let settings_ui = SettingsUiState {
+                dialogs: cx.dialogs.clone(),
+                tasks: cx.tasks.clone(),
+                revision: cx.ui.signal(0_u64),
+                scroll: cx.ui.signal(0.0_f32),
             };
             let mut shortcut_handles: Option<(BackgroundPool, TaskSpawner)> = None;
             let refresh_control = match pool_result {
@@ -3156,12 +3259,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_status = inventory_status.clone();
             let content_settings_status = settings_status.clone();
             let tuple_settings_status = content_settings_status.clone();
+            let tuple_settings_revision = settings_ui.revision.clone();
 
             let diagnostics = support::Review {
                 state: cx.ui.signal(support::State::Idle),
                 scroll: cx.ui.signal(0.0f32),
             };
             let tuple_diag_state = diagnostics.state.clone();
+
+            let content_update_ui = update_ui.clone();
+            let tuple_update_state = update_ui.state.clone();
+            let tuple_update_expanded = update_ui.expanded.clone();
+            let tuple_update_config_status = update_ui.config_status.clone();
 
             let content_offset = offset.clone();
 
@@ -3175,6 +3284,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let content_trace_ui = trace_ui.clone();
 
+            let content_settings_ui = settings_ui.clone();
+
             let content_inventory_view = inventory_view_state.clone();
 
             let content_inventory_group_input = inventory_group_input.clone();
@@ -3186,21 +3297,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Preserve the established Ctrl+digit bindings across sidebar regrouping; F5 refreshes inventories through the exact same pipeline
             // as the Refresh button. Unhandled keystrokes bubble unchanged.
+            let module_visible = |module_kind: &DesktopModule| {
+                !synthetic
+                    && !hidden_modules
+                        .iter()
+                        .any(|hidden| desktop_module_from_id(hidden) == *module_kind)
+            };
             let modules_in_order = [
                 DesktopModule::Programs,
                 DesktopModule::Hunter,
                 DesktopModule::WindowsApps,
+                DesktopModule::OperationHistory,
                 DesktopModule::BrowserExtensions,
                 DesktopModule::BrowserCleaner,
                 DesktopModule::Backups,
                 DesktopModule::JunkFiles,
                 DesktopModule::Tools,
                 DesktopModule::Autoruns,
-                DesktopModule::TraceLogs,
-                DesktopModule::Settings,
-            ];
+            ]
+            .into_iter()
+            .filter(|module_kind| module_visible(module_kind))
+            .collect::<Vec<_>>();
             let control = zgx::input::Modifiers {
                 control: true,
+                ..Default::default()
+            };
+            let alt = zgx::input::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            let control_alt = zgx::input::Modifiers {
+                control: true,
+                alt: true,
                 ..Default::default()
             };
             let digit_keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
@@ -3235,15 +3363,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         zgx::actions::Action::new(ToggleHelpAction),
                     )
                     .expect("single-stroke F1 binding"),
+                )
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("r".into()),
+                            control,
+                        )],
+                        zgx::actions::Action::new(RefreshInventoryAction),
+                    )
+                    .expect("single-stroke Ctrl+R binding"),
+                )
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("l".into()),
+                            control,
+                        )],
+                        zgx::actions::Action::new(InstallProgramsAction),
+                    )
+                    .expect("single-stroke Ctrl+L binding"),
+                )
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("x".into()),
+                            alt,
+                        )],
+                        zgx::actions::Action::new(CloseApplicationAction),
+                    )
+                    .expect("single-stroke Alt+X binding"),
                 );
-            for (index, module_kind) in modules_in_order.iter().enumerate() {
-                if synthetic
-                    || hidden_modules
-                        .iter()
-                        .any(|id| desktop_module_from_id(id) == *module_kind)
-                {
+            // A ZGX action discards the physical key's repeat flag. Handle
+            // Ctrl+U as a raw key below; a held key must never confirm.
+            let uninstall_available = module_visible(&DesktopModule::Programs);
+            let install_available = module_visible(&DesktopModule::TraceLogs);
+            if module_visible(&DesktopModule::TraceLogs) {
+                keymap = keymap.bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("t".into()),
+                            control_alt,
+                        )],
+                        zgx::actions::Action::new(SwitchModuleAction(DesktopModule::TraceLogs)),
+                    )
+                    .expect("single-stroke Ctrl+Alt+T binding"),
+                );
+            }
+            for (key, module_kind) in [
+                ("u", DesktopModule::Programs),
+                ("h", DesktopModule::Hunter),
+                ("w", DesktopModule::WindowsApps),
+                ("r", DesktopModule::BrowserExtensions),
+                ("a", DesktopModule::Autoruns),
+                ("j", DesktopModule::JunkFiles),
+                ("t", DesktopModule::Tools),
+                ("b", DesktopModule::Backups),
+                ("o", DesktopModule::Settings),
+            ] {
+                if !module_visible(&module_kind) {
                     continue;
                 }
+                keymap = keymap.bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character(key.into()),
+                            alt,
+                        )],
+                        zgx::actions::Action::new(SwitchModuleAction(module_kind)),
+                    )
+                    .expect("single-stroke Alt module binding"),
+                );
+            }
+            for (index, module_kind) in modules_in_order.iter().enumerate() {
                 let Some(digit) = digit_keys.get(index) else {
                     break;
                 };
@@ -3258,7 +3450,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .expect("single-stroke module binding"),
                 );
             }
+            let shortcut_window = cx.window.clone();
             let shortcut_module = module.clone();
+            let install_module = module.clone();
+            let install_exec = exec_context.clone();
+            let install_trace_ui = trace_ui.clone();
+            let uninstall_module = module.clone();
+            let uninstall_exec = exec_context.clone();
+            let uninstall_query = query.clone();
+            let uninstall_armed = armed_uninstall.clone();
+            let uninstall_status = inventory_status.clone();
+            let uninstall_language = language.clone();
             let shortcut_scan_running = scan_running.clone();
             let shortcut_cancel = cancel_state.clone();
             let shortcut_inventory_view = inventory_view_state.clone();
@@ -3328,6 +3530,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if event.phase == EventPhase::Capture || review_is_open() {
                     return;
                 }
+                if uninstall_available && programs::uninstall_shortcut(&event.event) {
+                    if uninstall_module.with_untracked(|m| *m != DesktopModule::Programs)
+                        || help_open_action.with_untracked(|open| *open)
+                    {
+                        uninstall_armed.set(None);
+                        uninstall_status
+                            .set(tr(&uninstall_language, "programs.uninstall-wrong-module"));
+                    } else if let Some(exec) = &uninstall_exec {
+                        programs::uninstall_detail(
+                            exec,
+                            &uninstall_query,
+                            &uninstall_armed,
+                            &uninstall_language,
+                        );
+                    }
+                    event.prevent_default();
+                    event.stop_propagation();
+                    return;
+                }
                 let InputEvent::Action(action) = &event.event else {
                     return;
                 };
@@ -3340,6 +3561,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     help_open_action.set(false);
                     if let Some(search) = search_handle.borrow().clone() {
                         search.focus();
+                    }
+                } else if action.downcast_ref::<CloseApplicationAction>().is_some() {
+                    shortcut_window.request_close();
+                } else if action.downcast_ref::<InstallProgramsAction>().is_some()
+                    && install_available
+                {
+                    help_open_action.set(false);
+                    install_module.set(DesktopModule::TraceLogs);
+                    if let Some(exec) = &install_exec {
+                        spawn_trace_installer_dialog(exec.clone(), install_trace_ui.clone());
                     }
                 } else if action.downcast_ref::<RefreshInventoryAction>().is_some() {
                     if let Some((pool, tasks)) = shortcut_handles.as_ref() {
@@ -3399,10 +3630,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             content_query.get().to_lowercase(),
                                             content_data.get(),
                                             content_status.get(),
-                                            tuple_settings_status.get(),
+                                            (
+                                                tuple_settings_status.get(),
+                                                tuple_settings_revision.get(),
+                                            ),
                                             review_revision.get(),
                                             help_open_key.get(),
                                             tuple_diag_state.get(),
+                                            (
+                                                tuple_update_state.get(),
+                                                tuple_update_expanded.get(),
+                                                tuple_update_config_status.get(),
+                                            ),
                                         ),
                                         inventory_view_for_key.get(),
                                         (theme_key.get(), system_dark_key.get(), pattern_key.get()),
@@ -3425,10 +3664,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         search,
                                         data,
                                         status,
-                                        settings_status_text,
+                                        (settings_status_text, _),
                                         _,
                                         help_shown,
                                         diag_state,
+                                        (update_state, _, _),
                                     ),
                                     _,
                                     (live_theme, live_system_dark, live_pattern),
@@ -3577,20 +3817,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             content_settings_status.clone(),
                                             &settings_status_text,
                                             theme_signal.clone(),
+                                            font_family_signal.clone(),
+                                            content_settings_ui.clone(),
                                             &language,
-                                            diagnostics.panel(
-                                                &diag_state,
-                                                content_exec.as_deref(),
-                                                &language,
-                                            ),
-                                            settings_offset.clone(),
+                                            SettingsPanels {
+                                                diagnostics: diagnostics.panel(
+                                                    &diag_state,
+                                                    content_exec.as_deref(),
+                                                    &language,
+                                                ),
+                                                updates: content_update_ui.panel(
+                                                    &update_state,
+                                                    content_exec.as_deref(),
+                                                    &language,
+                                                ),
+                                            },
                                             pattern.clone(),
                                         ),
                                     };
-                                    let status = (!status.is_empty()).then_some(status.as_str());
-                                    let page = with_update_advisory(page, status);
-                                    let mut page =
-                                        with_update_advisory(page, update_advisory.as_deref());
+                                    let page = if status.is_empty() {
+                                        page
+                                    } else {
+                                        with_update_advisory(page, std::slice::from_ref(&status))
+                                    };
+                                    let mut page = with_update_advisory(page, &startup_advisories);
                                     if let Some(portal) = review {
                                         page = page.child(portal);
                                     }
@@ -3887,6 +4137,168 @@ struct TraceListContext {
     armed_uninstall: Signal<Option<String>>,
 }
 
+fn bump_settings_revision(settings_ui: &SettingsUiState) {
+    let next = settings_ui
+        .revision
+        .with_untracked(|revision| revision.wrapping_add(1));
+    settings_ui.revision.set(next);
+}
+
+fn localized_theme_label(theme: wcleaner_core::settings::Theme, language: &str) -> String {
+    let key = match theme {
+        wcleaner_core::settings::Theme::Light => "theme.light",
+        wcleaner_core::settings::Theme::Dark => "theme.dark",
+        wcleaner_core::settings::Theme::HighContrast => "theme.high-contrast",
+        wcleaner_core::settings::Theme::System => "theme.system",
+    };
+    tr(language, key)
+}
+
+fn localized_font_family_label(
+    family: wcleaner_core::settings::UiFontFamily,
+    language: &str,
+) -> String {
+    use wcleaner_core::settings::UiFontFamily;
+    let key = match family {
+        UiFontFamily::System => "font.system",
+        UiFontFamily::Serif => "font.serif",
+        UiFontFamily::Monospace => "font.monospace",
+        UiFontFamily::SegoeUi => "font.segoe-ui",
+        UiFontFamily::Georgia => "font.georgia",
+        UiFontFamily::Consolas => "font.consolas",
+    };
+    tr(language, key)
+}
+
+fn localized_module_label(module_id: &str, language: &str) -> String {
+    let key = match module_id {
+        "programs" => "nav.programs",
+        "hunter" => "nav.hunter",
+        "autoruns" => "nav.autoruns",
+        "windows-apps" => "nav.windows-apps",
+        "browser-extensions" => "nav.browser-extensions",
+        "browser-cleaner" => "nav.browser-cleaner",
+        "junk-files" => "nav.junk-files",
+        "backups" => "nav.backups",
+        "trace-logs" => "nav.trace-logs",
+        "windows-tools" => "nav.windows-tools",
+        "history" => "nav.operation-history",
+        _ => return module_id.to_string(),
+    };
+    tr(language, key)
+}
+
+fn spawn_settings_export_dialog(
+    settings_ui: SettingsUiState,
+    status: Signal<String>,
+    language: String,
+) {
+    let dialogs = settings_ui.dialogs.clone();
+    settings_ui.tasks.spawn(async move {
+        let options = zgx_desktop::FileDialogOptions::new(tr(&language, "settings.export"))
+            .file_name("wcleaner-settings.json")
+            .filter(zgx_desktop::FileFilter::new(
+                tr(&language, "settings.file-type"),
+                ["json"],
+            ));
+        match dialogs.save_file(options).await {
+            Ok(Some(path)) => {
+                let result = wcleaner_core::settings::serialize_settings(
+                    &wcleaner_core::settings::load_settings(),
+                )
+                .and_then(|document| {
+                    std::fs::write(&path, document).map_err(|error| error.to_string())
+                });
+                match result {
+                    Ok(()) => {
+                        status.set(wcleaner_core::resources::trf(
+                            &language,
+                            "settings.exported",
+                            &[&path.display().to_string()],
+                        ));
+                    }
+                    Err(error) => {
+                        status.set(wcleaner_core::resources::trf(
+                            &language,
+                            "settings.export-error",
+                            &[&error],
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                status.set(wcleaner_core::resources::trf(
+                    &language,
+                    "settings.dialog-unavailable",
+                    &[&error.to_string()],
+                ));
+            }
+        }
+    });
+}
+
+fn spawn_settings_import_dialog(
+    settings_ui: SettingsUiState,
+    status: Signal<String>,
+    theme_signal: Signal<wcleaner_core::settings::Theme>,
+    font_family_signal: Signal<wcleaner_core::settings::UiFontFamily>,
+    language: String,
+) {
+    let dialogs = settings_ui.dialogs.clone();
+    let revision_ui = settings_ui.clone();
+    settings_ui.tasks.spawn(async move {
+        let options = zgx_desktop::FileDialogOptions::new(tr(&language, "settings.import")).filter(
+            zgx_desktop::FileFilter::new(tr(&language, "settings.file-type"), ["json"]),
+        );
+        match dialogs.open_file(options).await {
+            Ok(Some(path)) => {
+                let result = std::fs::read_to_string(&path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|document| wcleaner_core::settings::parse_settings(&document))
+                    .and_then(|settings| {
+                        wcleaner_core::settings::save_settings(&settings).map(|()| settings)
+                    });
+                match result {
+                    Ok(settings) => {
+                        // Theme and font family can be applied safely
+                        // in-process; the rest remain honestly labelled as
+                        // next-launch preferences.
+                        theme_signal.set(settings.theme);
+                        font_family_signal.set(settings.font_family);
+                        bump_settings_revision(&revision_ui);
+                        status.set(wcleaner_core::resources::tr(
+                            &settings.language,
+                            "settings.import-success",
+                        ));
+                    }
+                    Err(error) => {
+                        status.set(wcleaner_core::resources::trf(
+                            &language,
+                            "settings.import-refused",
+                            &[&error],
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                status.set(wcleaner_core::resources::trf(
+                    &language,
+                    "settings.dialog-unavailable",
+                    &[&error.to_string()],
+                ));
+            }
+        }
+    });
+}
+
+/// Independent review and product-update panels hosted inside Settings.
+struct SettingsPanels {
+    diagnostics: View,
+    updates: View,
+}
+
 /// Index module ids whose topics are relevant to each desktop module. The
 /// help index tags topics by task area rather than shell module, so one
 /// shell module often draws on several task areas.
@@ -3907,14 +4319,57 @@ fn module_help_ids(module: &DesktopModule) -> &'static [&'static str] {
     }
 }
 
-fn with_update_advisory(page: View, advisory: Option<&str>) -> View {
-    let Some(advisory) = advisory else {
+/// Project the newest valid signed-check cache into a startup update prompt.
+/// This is deliberately display-only: even a correctly shaped local cache is
+/// never a download or install decision, and it is hidden when the operator
+/// disables checks or changes any trust pin it was produced with.
+fn startup_available_update_version() -> Option<String> {
+    let settings = wcleaner_core::settings::load_settings();
+    if !settings.update_checks_enabled
+        || settings.update_manifest_url.is_empty()
+        || settings.update_signer_thumbprint.is_empty()
+        || settings.update_key_id.is_empty()
+        || settings.update_verifying_key.is_empty()
+    {
+        return None;
+    }
+    let cache = wcleaner_core::update::load_update_check_cache()?;
+    // The cache is a point-in-time result for the exact binary that performed
+    // the check. After an upgrade, downgrade, or rollback it must never tell
+    // the operator that the already-running version is still newly available.
+    if cache.current_version != env!("CARGO_PKG_VERSION")
+        || cache.outcome != wcleaner_core::update::UpdateCheckCacheOutcome::UpdateAvailable
+        || !cache.matches_pins(
+            &settings.update_manifest_url,
+            &settings.update_signer_thumbprint,
+            &settings.update_key_id,
+            &settings.update_verifying_key,
+        )
+    {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    // A scheduled check is daily. Keep an interrupted/offline machine's last
+    // result visible for a bounded week, but do not present indefinitely stale
+    // or clock-skewed state as current update knowledge.
+    if cache.checked_epoch_seconds > now.saturating_add(3_600)
+        || now.saturating_sub(cache.checked_epoch_seconds) > 7 * 24 * 3_600
+    {
+        return None;
+    }
+    cache.version
+}
+
+fn with_update_advisory(page: View, advisories: &[String]) -> View {
+    if advisories.is_empty() {
         return page;
-    };
-    column()
-        .w_full()
-        .h_full()
-        .child(
+    }
+    let mut banner = column().w_full();
+    for advisory in advisories {
+        banner = banner.child(
             row()
                 .w_full()
                 .px(space::SECTION)
@@ -3929,7 +4384,12 @@ fn with_update_advisory(page: View, advisory: Option<&str>) -> View {
                         .text_wrap(true)
                         .text_size(scaled_font(12.)),
                 ),
-        )
+        );
+    }
+    column()
+        .w_full()
+        .h_full()
+        .child(banner)
         .child(column().grow().flex_basis(0.).overflow_hidden().child(page))
 }
 

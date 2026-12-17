@@ -4418,6 +4418,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
@@ -4497,6 +4498,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wcleaner-core",
  "wcleaner-storage",
+ "wcleaner-windows",
  "windows-sys 0.61.2",
 ]
 

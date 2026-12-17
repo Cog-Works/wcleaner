@@ -83,6 +83,7 @@ def main():
         "genuine unsigned x64 WiX compile validation",
         "read-only MSI database-shape validation",
         "pinned-signer contract",
+        "guarded disposable-VM lifecycle harness",
         "Production signing and resettable install evidence remain absent",
         "## Release approval rule",
         "Protected fixture loss is zero",

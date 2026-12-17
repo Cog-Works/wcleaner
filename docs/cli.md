@@ -22,6 +22,10 @@ Explicit gaps:
 - `/update /silent` now implements the reference compatibility form through the same signed staged-update trust chain as the explicit product commands; the invocation itself is one-shot destructive consent, unsigned manifests remain refused, missing pinned settings fail closed with machine-readable `blocked_by_state` exit 5, and no-update outcomes are machine-readable without mutation. `/mu`, `/tu`, `/wa`, and `/be` are deliberately safer than the reference syntax: `/mu`/`/wa`/`/be` are scan/plan-only unless the explicit WCleaner `--execute` extension is supplied, and `/tu` missing `--approve` exits 3 instead of uninstalling implicitly. `/be` batch execution groups multiple extensions from one Firefox profile into a typed atomic batch target rather than requiring one-at-a-time removal.
 - The public-manual field comparison and missing-Excel evidence are in [cli-field-coverage.md](cli-field-coverage.md). Exact "all details/properties" parity remains unproven because the manual does not publish an export column schema and no licensed reference export sample exists.
 
+## UI settings portability
+
+`settings show` prints the effective validated UI settings document. `settings export <path>` writes that document as schema-versioned JSON for backup or transfer. `settings import <path>` reads and validates the complete schema before writing `%LOCALAPPDATA%\WCleaner\settings.json`; malformed JSON, wrong schema versions, unknown fields, invalid module layouts, malformed update settings, and consent-shaped unknown fields are rejected before the existing settings file is touched. The settings schema intentionally has no approval fingerprint, cleanup-scope, or operation-consent field, so imported preferences can never grant prior consent for a destructive operation.
+
 ## Picker launch
 
 `wcleaner-cli picker` launches `wcleaner-desktop.exe --picker` from the same installation directory and returns machine-readable JSON with the desktop path and child process id. Because the picker UI must remain unelevated, the command refuses to inherit an elevated CLI token: a High Mandatory Level probe on Windows Server 2022 x64 exited 5 before execution with machine-readable `blocked_by_state` stderr. A missing desktop executable also exits 5 before elevation/execution and regression coverage proves no partial output. Positive medium-integrity interactive launch remains a manual desktop-validation boundary on this elevated GPU-less VM; the command performs no mutation and does not use the elevated worker.
@@ -127,6 +131,7 @@ Design decisions:
 - Registration refuses to overwrite foreign keys not owned by WCleaner (exit 4); unregistration likewise refuses foreign keys, so third-party verbs can never be deleted or replaced.
 - WCleaner-owned verb keys are also shape-checked before mutation. Only the exact registered shape — `MUIVerb`/`Icon` plus one `command` subkey with only a default command value — may be updated or removed. Unexpected foreign values or subkeys inside the WCleaner verb cause registration/removal to refuse rather than recursively deleting or overwriting foreign shell data.
 - Both mutations verify post-state and are idempotent for WCleaner-owned keys (path updates re-write cleanly).
+- A direct full MSI uninstall invokes the installed CLI as `shell-integration unregister --approve` in the uninstalling user's context before payload files are removed. Major-upgrade removal is explicitly excluded so opt-in verbs survive a successful upgrade and continue to match the same installation path. The action is non-vital so a foreign-shape refusal cannot roll back product removal; the lifecycle harness treats surviving verbs as evidence failure. This covers only the uninstalling user's HKCU hive. Opt-in registrations in other user profiles remain a documented multi-profile gap, not silently claimed away.
 
 Live evidence (Windows Server 2022 x64, before the exact-shape hardening): status reported absent before; `register` without `--approve` exited 3; `register --approve` wrote both forced-scan class verbs with post-write verification; reg.exe independently confirmed `MUIVerb`="Analyze with WCleaner" and the exact command line including the `%1` placeholder; invoking the registered command pattern against a fixture directory resolved `target_kind: exact-path` as a read-only scan; a planted foreign key (pointing at notepad) caused both register and unregister to refuse with exit 4 while the foreign key survived untouched; `unregister --approve` removed both verb keys verified absent afterwards — exact reversal with no residue. The newer monitored-installer exefile verb uses the same registration implementation and is unit-tested for exact target classes and quoted command construction, but its registry write/removal has not yet been reverified on a resettable VM.
 
@@ -299,34 +304,57 @@ targeted because resolution only ever substitutes the current user.
 ## Free-space privacy wipe (WC-65 slice)
 
 `wipe free-space --drive C: --confirm-irreversible [--passes 1-3]
-[--max-fill-mb <cap>] [--min-free-mb <margin>] [--allow-removable] [--progress]` overwrites
-currently unallocated volume space by allocating and zero-filling a temporary
-file, then removing it. Safeguards and honest semantics:
+[--max-fill-mb <cap>] [--min-free-mb <margin>] [--allow-removable] [--scan-only]
+[--progress]` overwrites currently unallocated volume space by allocating and
+zero-filling a temporary file, then removing it. `--scan-only` is the
+non-destructive review companion: it probes only the explicitly selected volume,
+reports media type, free/total bytes, machine account scope, pass count, caps,
+margin, workspace, blocking reasons, proposed changes, and honest limitations,
+and creates neither a history database nor a worker operation. It cannot be
+combined with `--confirm-irreversible` or `--progress` (exit 4). Safeguards
+and honest semantics:
 
-- Fixed volumes only by default; network/CD/unknown volumes are refused
-  (exit 5), removable media require explicit `--allow-removable`.
-- A configurable minimum free-space margin (default 1024 MiB) is never
-  crossed; the run refuses to start unless free space exceeds twice the
-  margin. `--confirm-irreversible` is required (exit 3 otherwise).
+- Fixed volumes only by default; network/CD/RAM-disk/unknown volumes are
+  refused (exit 5), removable media require explicit `--allow-removable`.
+  Substituted or otherwise redirected DOS-device aliases are not treated as
+  volume roots; select the backing fixed or removable volume explicitly.
+- A configurable minimum free-space margin (default 1024 MiB) is enforced for
+  every write decision; the run refuses to start unless free space is at least
+  twice the margin. Concurrent system writes can still change actual free
+  space. `--confirm-irreversible` is required (exit 3 otherwise).
 - A kernel-named mutex keyed to the normalized volume root admits only one
   live wipe per volume across processes/sessions; concurrent runs are refused
   before workspace recovery or mutation, and crash/power-loss release is exact
   without stale lock-file ownership guessing.
-- Cancellation stops between chunks and the fill file is always removed —
-  including error and cancellation paths (exit 6). Fill files abandoned by
-  hard interruption are recovered on the next invocation (only files matching
-  this tool's own naming are removed).
+- Cancellation stops between chunks (exit 6). Successful passes flush the
+  fill file to the filesystem before removal. A pass is not reported complete
+  or cancelled until the fill file it exclusively created has been removed;
+  cleanup failure is reported as an operational failure rather than hidden.
+  The workspace must be a real directory rather than a link/reparse point and
+  is held open without delete sharing while in use to resist replacement; fill
+  files are created exclusively without write/delete sharing, and a
+  pre-existing object at the fill path is never removed because creation
+  failed. Fill files abandoned by hard interruption are recovered on the next
+  invocation only when they match this tool's strict canonical
+  `WipeFill-<pid>-<pass>.tmp` shape and are plain files. Ambiguous entries are
+  skipped and reported rather than guessed. Final output includes
+  `workspace_removed` and `workspace_cleanup_error`;
+  preservation of ambiguous or foreign workspace entries is explicit rather
+  than hidden.
 - Output states the honest limitations: no physical erasure guarantee on
   SSD/flash/copy-on-write/wear-leveled media; snapshots, shadow copies,
   backups, and journaling may retain copies; live files are never deleted —
   only unallocated space is overwritten.
 - `--progress` opts into newline-delimited JSON events on stdout:
   `wipe_started`, `pass_started`, `pass_progress`, `pass_finished` or
-  `pass_failed`, and one final `result` event containing the normal result
-  object. The first chunk always emits progress and later progress is
-  throttled; `estimated_free_bytes` is an estimate because concurrent system
+  `pass_failed`, `wipe_finished` or `wipe_failed`, and one final `result` event
+  containing the normal result object. The first chunk always emits progress
+  and later progress is throttled; the CLI forwards only newline-complete
+  events. `estimated_free_bytes` is an estimate because concurrent system
   writes can change volume free space. Without `--progress`, stdout remains
-  the single final JSON document.
+  the single final JSON document. In both output modes the result carries the
+  worker's `wipe_failure` detail when a pass cannot complete, and failed items
+  remain a non-zero operational outcome rather than success.
 
 Live evidence (Windows Server 2022 x64): earlier C: fixed-volume validation
 covered exit 3 without `--confirm-irreversible`, exit 4 for a nonexistent
@@ -367,12 +395,25 @@ negative-control file hash remained unchanged. A separate disposable fixed
 512 MiB NTFS run reached the real full-volume margin rather than the test cap:
 it wrote 514,498,560 bytes, stopped with `margin-reached`, completed the
 journaled operation, and left no fill workspace. Disposable media and mount
-state were removed after validation.
+state were removed after validation. Separate disposable-volume evidence showed
+that a VSS shadow copy retained a deleted control file byte-for-byte after free
+space was overwritten, directly validating the honest snapshot limitation.
 
-Remaining WC-65 boundaries: physical removable media, SSD/TRIM,
-shadow-copy/snapshot interaction, hard power loss, and cancellation inside a
-single very large chunk/write syscall remain unvalidated; overwriting
-unallocated space is not an absolute erasure claim.
+The worker now creates the operation progress state exclusively and holds that
+file handle rather than reopening a replaceable path for every event;
+pre-existing state is left intact and fails closed. The
+guarded disposable-volume acceptance harness in
+`validation/wipe/disposable_volume_safety_test.py` covers scan-only review,
+missing confirmation, exact capped passes, live-control preservation, strict
+stale-fill recovery, ambiguous-workspace-entry preservation, and
+redirected-workspace refusal when run manually on a label-verified disposable
+Windows volume. It is not a host test and must never be pointed at production
+data.
+
+Remaining WC-65 boundaries: physical removable media, SSD/TRIM behavior, true
+machine power loss, and cancellation inside a single very large chunk/write
+syscall remain unvalidated; overwriting unallocated space is not an absolute
+erasure claim.
 
 ## Trace library management
 
@@ -681,8 +722,10 @@ MSI/WiX outputs are removed before compilation so stale artifacts cannot pass
 validation, and a failed production MSI signing attempt removes the unsigned
 MSI rather than leaving it as a misleading output. The built MSI is then
 inspected read-only for product version, stable UpgradeCode,
-the deferred SYSTEM `update complete` custom action, and exactly the three
-expected non-empty payload file rows before the MSI itself is signed.
+the deferred SYSTEM `update complete` custom action, the deferred user-context
+`shell-integration unregister --approve` removal action, correct uninstall-only
+sequencing before payload file removal, and exactly the three expected
+non-empty payload file rows before the MSI itself is signed.
 Payload executables are validated as x64 PE images before packaging, and the
 pinned certificate is rejected when it lacks a private key or is outside its
 validity period. The generated `installer\bin` staging directory is recreated
@@ -697,24 +740,38 @@ runs mutation negative controls for unsafe downgrade, ownership, repair,
 registry, payload, and broad-removal authoring changes. CI also installs the
 pinned WiX tool and builds an unsigned smoke MSI without installing or
 publishing it; that is compile evidence only, not resettable-VM
-install/upgrade/remove qualification.
+install/upgrade/remove qualification. `validation/installer/msi_lifecycle_test.ps1`
+is the guarded disposable-VM harness for the missing real install, upgrade,
+repair, removal, registration, backup-retention, and orphan-process evidence.
+It requires `-ConfirmDisposableVM`, refuses non-pristine existing
+installations, validates settings plus a product-generated registry-hive
+backup by exact content and manifest/payload hashes across the lifecycle,
+round-trips non-default settings through the installed CLI after install,
+upgrade, and repair, registers the real current-user Explorer verbs and
+requires them to remain correct across upgrade/repair and be absent after
+direct uninstall, verifies Start Menu shortcut shell registration while
+installed, and is intentionally not run in CI.
 
 ## Update trust chain
 
-`update check`, `update download`, `update apply`, `update recover`, and
-`update schedule` implement the self-update workflow with a fail-closed trust
-chain. The reference `/update /silent` compatibility form uses the same trust
-chain end to end: it requires `update_manifest_url`, signer thumbprint,
-pinned verifying key, and key id in validated settings; verifies the signed
-manifest; stages exact size/SHA-256 bytes; verifies Authenticode signer trust
-immediately before launch; writes the rollback snapshot/journal; and launches
-the installer in silent mode. The explicit `/update /silent` invocation is
-one-shot destructive consent and does not enable future unattended updates.
+`update check`, `update download`, `update apply`, `update recover`,
+`update complete`, and `update schedule` implement the self-update workflow
+with a fail-closed trust chain. The reference `/update /silent` compatibility
+form uses the same trust chain end to end: it requires `update_manifest_url`,
+signer thumbprint, pinned verifying key, and key id in validated settings;
+verifies the signed manifest; stages exact size/SHA-256 bytes; verifies
+Authenticode signer trust immediately before launch; writes the rollback
+snapshot/journal; and launches the installer in silent mode. The explicit
+`/update /silent` invocation is one-shot destructive consent and does not
+enable future unattended updates.
 A no-update result is `already_current` or `no_suitable_package` without
 mutation. Missing pinned settings or unsigned/untrusted metadata fail closed;
-offline use remains unaffected. Successful launch still requires the normal
-installer-invoked completion and restart recovery evidence before the update
-can be considered complete:
+offline use remains unaffected. Regression coverage proves loopback transport
+failure is returned as a bounded operational error without partial stdout in
+both the manual check and pinned-settings `/update /silent` paths, and that
+offline inventory listing still succeeds afterward. Successful launch still
+requires the normal installer-invoked completion and restart recovery evidence
+before the update can be considered complete:
 
 - Update manifests are ed25519-signed wrappers over the exact manifest bytes.
   Bare unsigned manifests are rejected by default; unattended scheduled checks
@@ -777,12 +834,37 @@ can be considered complete:
 - `update schedule enable` registers a daily Task Scheduler entry that runs
   `update run-scheduled`, which reads manifest URL, signer thumbprint, and
   pinned key material from validated settings rather than the command line.
-  The executable path is quoted with the Windows command-line parsing contract
-  so production installs beneath `C:\Program Files` are not split at the first
-  space; regression coverage also pins quote and trailing-backslash escaping.
-  Checks are disabled by default; enabling is the explicit consent record. If
-  task registration fails after settings were staged, the prior settings are
-  restored so a missing task is never represented as enabled consent.
+  Enabling requires the complete signed-manifest trust configuration:
+  `--update-key-id` and `--update-verifying-key` must be supplied unless
+  matching values already exist in validated settings. The executable path is
+  quoted with the Windows command-line parsing contract so production installs
+  beneath `C:\Program Files` are not split at the first space; regression
+  coverage also pins quote and trailing-backslash escaping. Checks are disabled
+  by default; enabling is the explicit consent record. If task registration
+  fails after settings were staged, the prior settings are restored so a
+  missing task is never represented as enabled consent.
+- Completed manual and scheduled checks write a small schema-versioned,
+  informational `%LOCALAPPDATA%\WCleaner\update-check.json` result. It carries
+  only the outcome/version metadata plus SHA-256 fingerprints of the exact
+  manifest source and pinned verifying key. It is not update authority: the
+  desktop hides malformed, stale-schema, stale-clock, disabled, pin-mismatched,
+  or different-running-version state. Every download/apply re-fetches and
+  re-verifies the signed manifest and package. Cache persistence failure is
+  reported in optional
+  `update_notice_cache_written` / `update_notice_cache_warning` JSON fields and
+  never changes the check outcome. A scheduled check therefore can surface an
+  available update in the desktop without downloading or installing anything.
+- The desktop Settings surface exposes validated update configuration, an
+  explicit `Check now`, daily-check enable/disable controls, download/staging
+  review, and separately confirmed install/rollback handoffs. It delegates
+  those operations to the sibling CLI through fixed argv vectors, never shell
+  command lines. Downloading remains inert. Install and rollback still inherit
+  the platform privilege, UAC, restart, signed-installer, and resettable-VM
+  evidence boundaries below; in particular this slice does not implement a
+  typed elevated update operation or UAC broker, so machine-protected journal
+  and installer handoffs can refuse access from the intentionally unelevated
+  desktop. The desktop prompt is workflow integration, not proof that those
+  platform acceptance criteria are complete.
 - Offline use is never affected: every failure is reported, never fatal.
 
 Live evidence (Windows Server 2022 x64): correct-key signed manifests verify

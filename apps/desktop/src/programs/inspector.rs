@@ -7,10 +7,8 @@ fn uninstall_action(
     language: &str,
 ) -> View {
     let entry = inventory_row.entry.clone();
-    let stable_id = format!(
-        "vendor:{}",
-        wcleaner_core::install_entry_identity_hash(&entry)
-    );
+    let stable_id = vendor_key(&entry);
+    let operation_language = language.to_owned();
     let armed_now =
         armed_uninstall.with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
     let armed_state = armed_uninstall.clone();
@@ -23,11 +21,7 @@ fn uninstall_action(
         },
     );
     let c = colors();
-    let disabled = exec.running.get()
-        || entry
-            .uninstall_command
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty());
+    let disabled = exec.running.get() || !has_vendor_command(&entry);
     let title = entry.display_name.clone();
     let approve = action(label)
         .disabled(disabled)
@@ -39,38 +33,13 @@ fn uninstall_action(
                 armed_state.set(None);
                 return;
             }
-            let row_id_click = stable_id.clone();
-            let is_armed =
-                armed_state.with_untracked(|armed| armed.as_deref() == Some(row_id_click.as_str()));
-            // A second click delivered to the *old* button in the same
+            // A second click delivered to the old button in the same
             // frame can only arm the confirmation, never execute it.
             if !armed_now {
-                armed_state.set(Some(row_id_click));
+                armed_state.set(Some(stable_id.clone()));
                 return;
             }
-            if !is_armed {
-                return;
-            }
-            armed_state.set(None);
-            let entry_operation = entry.clone();
-            // Keep the original scan roots even if the vendor removes its
-            // inventory registration.
-            let review_entry = entry_operation.clone();
-            let review_armed = armed_state.clone();
-            spawn_desktop_operation(
-                &exec,
-                format!(
-                    "Running vendor uninstaller for {}...",
-                    entry_operation.display_name
-                ),
-                move || execute_vendor_uninstall_entry(&entry_operation),
-                move |exec| {
-                    exec.running.set(false);
-                    if !exec.review.is_open() {
-                        exec.open_review(review_entry, &review_armed);
-                    }
-                },
-            );
+            execute_confirmed_vendor_uninstall(&exec, &entry, &armed_state, &operation_language);
         });
     if !armed_now {
         return approve;
@@ -414,10 +383,10 @@ impl Programs {
         }
         let mut flags = vec![format!("{:?}", e.kind)];
         if e.system_component {
-            flags.push(self.t("System", "System").into());
+            flags.push(tr(lang, "programs.badge-system"));
         }
         if e.hidden {
-            flags.push(self.t("Hidden", "Versteckt").into());
+            flags.push(tr(lang, "programs.badge-hidden"));
         }
         info = info.child(field(&tr(lang, "column.type"), flags.join(" · ")));
         scroll(self.inspector_scroll.clone())

@@ -13,6 +13,7 @@ import subprocess, ctypes, time, os, json
 from ctypes import wintypes
 
 EXE = r'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe'
+SETTINGS_ROOT = r'C:\WC20Lab\picker-settings-trayreturn'
 LOG = r'C:\WC20Lab\pickerlog-trayreturn.jsonl'
 
 u = ctypes.windll.user32
@@ -83,6 +84,9 @@ def click(x, y):
 
 
 os.makedirs(r'C:\WC20Lab', exist_ok=True)
+os.makedirs(os.path.join(SETTINGS_ROOT, 'WCleaner'), exist_ok=True)
+with open(os.path.join(SETTINGS_ROOT, 'WCleaner', 'settings.json'), 'w', encoding='utf-8') as settings:
+    json.dump({'schema_version': 1, 'minimize_to_tray': True}, settings)
 if os.path.exists(LOG):
     os.remove(LOG)
 
@@ -93,6 +97,7 @@ picker_hwnd = None
 try:
     env = dict(os.environ)
     env['WCPICKER_LOG'] = LOG
+    env['LOCALAPPDATA'] = SETTINGS_ROOT
     picker = subprocess.Popen([EXE, '--picker'], env=env)
 
     metadata = wait_for_tray_metadata()

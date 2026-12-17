@@ -10,6 +10,7 @@ import subprocess, ctypes, time, os, json
 from ctypes import wintypes
 
 EXE = r'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe'
+SETTINGS_ROOT = r'C:\WC20Lab\picker-settings-escape'
 LOG = r'C:\WC20Lab\pickerlog-escape.jsonl'
 
 u = ctypes.windll.user32
@@ -67,6 +68,9 @@ def tray_icon_query(owner_hwnd, icon_id):
 
 
 os.makedirs(r'C:\WC20Lab', exist_ok=True)
+os.makedirs(os.path.join(SETTINGS_ROOT, 'WCleaner'), exist_ok=True)
+with open(os.path.join(SETTINGS_ROOT, 'WCleaner', 'settings.json'), 'w', encoding='utf-8') as settings:
+    json.dump({'schema_version': 1, 'minimize_to_tray': True}, settings)
 if os.path.exists(LOG):
     os.remove(LOG)
 
@@ -76,6 +80,7 @@ failures = []
 try:
     env = dict(os.environ)
     env['WCPICKER_LOG'] = LOG
+    env['LOCALAPPDATA'] = SETTINGS_ROOT
     picker = subprocess.Popen([EXE, '--picker'], env=env)
     metadata = wait_tray_metadata()
     if metadata is None:

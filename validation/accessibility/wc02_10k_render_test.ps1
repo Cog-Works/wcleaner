@@ -48,7 +48,7 @@ function Capture-Window {
     # capturing; otherwise this attempt is not evidence at all.
     $SWP_NOMOVE = 0x0002; $SWP_NOSIZE = 0x0001; $SWP_SHOWWINDOW = 0x0040
     $HWND_TOPMOST = [System.IntPtr]::new(-1)
-    [void][WcWin32]::SetWindowPos($Hwnd, $HWND_TOPMOST, 0, 0, 0, 0, $SWP_NOMOVE -bor $SWP_NOSIZE -bor $SWP_SHOWWINDOW)
+    [void][WcWin32]::SetWindowPos($Hwnd, $HWND_TOPMOST, 0, 0, 0, 0, ($SWP_NOMOVE -bor $SWP_NOSIZE -bor $SWP_SHOWWINDOW))
     Start-Sleep -Milliseconds 120
     $center = New-Object WcWin32+POINT
     $center.X = [int]($rect.Left + $width / 2)
@@ -78,25 +78,30 @@ function Capture-Window {
 
     $contentPct = 0.0
     $navPct = 0.0
-    if ($histogram.ContainsKey('F4F6F8')) { $contentPct = 100.0 * $histogram['F4F6F8'] / $total }
-    if ($histogram.ContainsKey('101820')) { $navPct = 100.0 * $histogram['101820'] / $total }
+    # Default Precision inventory canvas and table surface, not the sidebar.
+    foreach ($color in @('0B0E14', '141923')) {
+        if ($histogram.ContainsKey($color)) { $contentPct += 100.0 * $histogram[$color] / $total }
+    }
+    if ($histogram.ContainsKey('0F131B')) { $navPct = 100.0 * $histogram['0F131B'] / $total }
 
-    # Row glyphs are sparse and anti-aliased. Measure dark ink only in the
-    # lower content region so the ever-present dark navigation rail cannot
-    # satisfy this check. An unloaded/empty inventory leaves this crop blank.
-    $x0 = [int]($width * 0.21)
-    $y0 = [int]($height * 0.68)
+    # Measure light row glyphs in the middle of the dark table only.
+    # Exclude the always-visible rail, inspector, toolbar, and bottom tray:
+    # an unloaded/empty inventory must not pass on their text or borders.
+    $x0 = [int]($width * 0.24)
+    $x1 = [int]($width * 0.55)
+    $y0 = [int]($height * 0.50)
+    $y1 = [int]($height * 0.75)
     $inkTotal = 0
-    $inkDark = 0
-    for ($x = $x0; $x -lt ($width - 5); $x += 3) {
-        for ($y = $y0; $y -lt ($height - 5); $y += 3) {
+    $inkLight = 0
+    for ($x = $x0; $x -lt $x1; $x += 3) {
+        for ($y = $y0; $y -lt $y1; $y += 3) {
             $color = $bitmap.GetPixel($x, $y)
             $inkTotal++
-            if ($color.R -lt 100 -and $color.G -lt 110 -and $color.B -lt 120) { $inkDark++ }
+            if ($color.R -ge 100 -and $color.G -ge 110 -and $color.B -ge 120) { $inkLight++ }
         }
     }
     $inkPct = 0.0
-    if ($inkTotal -gt 0) { $inkPct = 100.0 * $inkDark / $inkTotal }
+    if ($inkTotal -gt 0) { $inkPct = 100.0 * $inkLight / $inkTotal }
 
     $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
     $graphics.Dispose()
@@ -272,7 +277,7 @@ try {
     if (-not $sizeMatch.Success) { $failures += 'virtual accessibility set size missing from smoke output' }
     if (-not $boundsMatch.Success) { $failures += 'inventory bounds missing from smoke output' }
     if (-not $visibleRows) {
-        $failures += "painted lower-content row ink was absent or too weak (best $($bestMetrics.InkPct.ToString('0.000'))%)"
+        $failures += "painted central-table row ink was absent or too weak (best $($bestMetrics.InkPct.ToString('0.000'))%)"
     }
     if ($visibleRows -and -not $persistentRows) {
         $failures += 'rows were visible in a transient frame but not in the settle-delay capture: rendering does not persist'
@@ -299,7 +304,7 @@ try {
 
     Write-Output "capture: $CapturePath"
     $dpiLabel = Confirm-Wc02WindowDpi $bestMetrics.DpiSample $ExpectedDpi
-    Write-Output ("window: {0}x{1}; {2}; palette content-bg {3}% nav-bg {4}%; lower-content dark ink {5}%" -f
+    Write-Output ("window: {0}x{1}; {2}; palette content-bg {3}% nav-bg {4}%; central-table light ink {5}%" -f
         $bestMetrics.Width, $bestMetrics.Height, $dpiLabel,
         $bestMetrics.ContentPct.ToString('0.00'), $bestMetrics.NavPct.ToString('0.00'),
         $bestMetrics.InkPct.ToString('0.000'))

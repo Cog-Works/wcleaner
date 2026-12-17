@@ -38,7 +38,7 @@ fn coverage(default_state: &str, overrides: &[(&str, &str)]) -> Value {
     Value::Object(coverage)
 }
 
-fn matrix(platform_ids: &[&str]) -> Value {
+fn matrix_with_suites(platform_ids: &[&str], suites: Vec<Value>) -> Value {
     let platforms = platform_ids
         .iter()
         .map(|platform_id| {
@@ -71,18 +71,38 @@ fn matrix(platform_ids: &[&str]) -> Value {
             "label": dimension.replace('-', " "),
         })).collect::<Vec<_>>(),
         "platforms": platforms,
-        "suites": [
-            {
-                "id": "wc27-standard-uninstall",
-                "title": "Standard uninstall MVP",
-                "wc": "WC-27",
-                "github_issue": 26,
-                "destructive": true,
-                "requires_performance_metrics": true,
-                "rollback_expectation": "required",
-            }
-        ],
+        "suites": suites,
     })
+}
+
+fn matrix(platform_ids: &[&str]) -> Value {
+    matrix_with_suites(
+        platform_ids,
+        vec![json!({
+            "id": "wc27-standard-uninstall",
+            "title": "Standard uninstall MVP",
+            "wc": "WC-27",
+            "github_issue": 26,
+            "destructive": true,
+            "requires_performance_metrics": true,
+            "rollback_expectation": "required",
+        })],
+    )
+}
+
+fn installer_matrix(platform_ids: &[&str]) -> Value {
+    matrix_with_suites(
+        platform_ids,
+        vec![json!({
+            "id": "wc73-installer-self-removal",
+            "title": "Signed installer and self-removal",
+            "wc": "WC-73",
+            "github_issue": 55,
+            "destructive": true,
+            "requires_performance_metrics": true,
+            "rollback_expectation": "not-applicable",
+        })],
+    )
 }
 
 fn passing_record() -> Value {
@@ -151,6 +171,92 @@ fn passing_record() -> Value {
         "tested_revision": "0123456789abcdef0123456789abcdef01234567",
         "notes": "Synthetic end-to-end fixture proving the evaluator contract; not machine qualification evidence.",
     })
+}
+
+fn installer_lifecycle() -> Value {
+    let step_names = [
+        "validate inputs and MSI database authoring",
+        "preflight clean disposable state",
+        "create synthetic backup-retention sentinel",
+        "create valid synthetic settings",
+        "install older MSI",
+        "verify older installation",
+        "register shell integration",
+        "create real registry-hive backup",
+        "upgrade to newer MSI",
+        "verify upgraded installation and retention",
+        "repair newer installation",
+        "verify repaired installation",
+        "uninstall newer MSI",
+        "verify removal, retention, and no orphan process",
+    ];
+    let steps = step_names
+        .iter()
+        .map(|name| json!({"name": name, "status": "pass", "details": ""}))
+        .collect::<Vec<_>>();
+    let signature = json!({
+        "status": "Valid",
+        "status_message": "Signature verified.",
+        "signer_thumbprint": "a".repeat(40),
+        "signer_subject": "CN=WCleaner Test Certificate",
+    });
+    json!({
+        "schema": 3,
+        "generated_utc": "2026-12-16T00:00:00.0000000Z",
+        "duration_ms": 120000,
+        "os": "Microsoft Windows NT 6.1.7601.0",
+        "os_build": 7601,
+        "architecture": "x64",
+        "plan_only": false,
+        "older_msi": {
+            "path": r"C:\lab\wcleaner-0.2.0.msi",
+            "version": "0.2.0",
+            "sha256": "a".repeat(64),
+            "signature": signature,
+        },
+        "newer_msi": {
+            "path": r"C:\lab\wcleaner-0.2.1.msi",
+            "version": "0.2.1",
+            "sha256": "b".repeat(64),
+            "signature": signature,
+        },
+        "install_dir": r"C:\Program Files\WCleaner",
+        "sentinel_path": r"C:\ProgramData\WCleaner\BackupVault\sentinel.txt",
+        "sentinel_sha256": "c".repeat(64),
+        "settings_sha256": "d".repeat(64),
+        "settings_roundtrip_after_install": true,
+        "settings_roundtrip_after_upgrade": true,
+        "settings_roundtrip_after_repair": true,
+        "shell_integration_key_paths": [
+            r"HKCU\Software\Classes\*\shell\WCleaner.ForcedScan",
+            r"HKCU\Software\Classes\Directory\shell\WCleaner.ForcedScan",
+            r"HKCU\Software\Classes\exefile\shell\WCleaner.MonitorInstaller",
+        ],
+        "shell_integration_registration_verified": true,
+        "shell_integration_upgrade_preserved": true,
+        "shell_integration_repair_preserved": true,
+        "shell_integration_absent_after_uninstall": true,
+        "hive_backup_id": "0123456789abcdef",
+        "hive_backup_manifest_sha256": "e".repeat(64),
+        "hive_backup_artifact_count": 1,
+        "steps": steps,
+        "failures": [],
+        "cleanup": [],
+    })
+}
+
+fn installer_record() -> Value {
+    let mut record = passing_record();
+    record["evidence_id"] = json!("synthetic-installer-pass");
+    record["suite_id"] = json!("wc73-installer-self-removal");
+    record
+        .as_object_mut()
+        .expect("record object")
+        .remove("standard_uninstall");
+    record["installer_lifecycle"] = installer_lifecycle();
+    record["notes"] =
+        json!("Synthetic installer lifecycle fixture; not machine qualification evidence.");
+    record
 }
 
 fn evidence_set(records: Vec<Value>) -> Value {
@@ -912,4 +1018,202 @@ fn reference_is_a_comparator_not_the_source_of_truth() {
     let report = std::fs::read_to_string(markdown).unwrap();
     assert!(report.contains("| Moderate | Revo Pro 5.5.6 | 0 | 1 | 900 | 1 | 1 / 2 | 1 / 1 |"));
     assert!(report.contains("| Moderate | WCleaner | 0 | 0 | 700 | 0 | 1 / 1 | 0 / 1 |"));
+}
+
+fn reject_bad_installer_evidence(record: Value, expected_error: &str) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (output, report_path) = evaluate_fixture(
+        temp.path(),
+        &installer_matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+        &["--no-gate"],
+    );
+    let stderr = utf8(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "accepted invalid WC-73: {expected_error}"
+    );
+    assert!(
+        stderr.contains(expected_error),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(!Path::new(&report_path).exists());
+}
+
+#[test]
+fn evaluate_accepts_complete_installer_lifecycle_evidence() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let markdown = temp.path().join("installer.md");
+    let (output, report_path) = evaluate_fixture(
+        temp.path(),
+        &installer_matrix(&["windows-7-x64"]),
+        &evidence_set(vec![installer_record()]),
+        &[
+            "--release-revision",
+            REVISION_A,
+            "--output-markdown",
+            markdown.to_str().expect("UTF-8 markdown path"),
+        ],
+    );
+    assert!(output.status.success(), "{}", utf8(&output.stderr));
+    let report = read_json(Path::new(&report_path));
+    assert_eq!(report["gates"]["acceptance_ready"], true);
+    assert_eq!(report["cells"][0]["result"], "pass");
+    assert_eq!(
+        report["cells"][0]["installer_lifecycle"]["older_msi"]["version"],
+        "0.2.0"
+    );
+    assert_eq!(
+        report["cells"][0]["installer_lifecycle"]["newer_msi"]["version"],
+        "0.2.1"
+    );
+    let markdown = std::fs::read_to_string(markdown).expect("read markdown");
+    assert!(markdown.contains("Installer lifecycle comparison"));
+    assert!(markdown.contains("| 0.2.0 | 0.2.1 | 120000 | 14/14 | SHA-256 recorded | 3 round-trips, SHA-256 recorded | 1 artifact(s), manifest SHA-256 recorded | 3 verbs registered, preserved, absent after uninstall |"));
+}
+
+#[test]
+fn installer_pass_requires_typed_signed_lifecycle_evidence() {
+    let mut record = installer_record();
+    record
+        .as_object_mut()
+        .expect("record object")
+        .remove("installer_lifecycle");
+    reject_bad_installer_evidence(
+        record,
+        "requires signed install, upgrade, repair, removal, and retention",
+    );
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["plan_only"] = json!(true);
+    reject_bad_installer_evidence(record, "plan-only harness run");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["newer_msi"]["signature"]["status"] = json!("NotSigned");
+    reject_bad_installer_evidence(record, "valid signature with signer identity");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["os_build"] = json!(20348);
+    reject_bad_installer_evidence(record, "must match the evidence record");
+}
+
+#[test]
+fn installer_lifecycle_rejects_missing_or_failed_execution_steps() {
+    let mut record = installer_record();
+    let steps = record["installer_lifecycle"]["steps"]
+        .as_array_mut()
+        .expect("steps array");
+    let uninstall_index = steps
+        .iter()
+        .position(|step| step["name"] == "uninstall newer MSI")
+        .expect("uninstall step fixture");
+    steps.remove(uninstall_index);
+    reject_bad_installer_evidence(record, "`uninstall newer MSI` is missing or out of order");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["steps"]
+        .as_array_mut()
+        .expect("steps array")
+        .swap(4, 5);
+    reject_bad_installer_evidence(
+        record,
+        "`verify older installation` is missing or out of order",
+    );
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["steps"][4]["status"] = json!("fail");
+    reject_bad_installer_evidence(record, "steps must be named and pass");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["failures"] = json!(["upgrade failed"]);
+    reject_bad_installer_evidence(record, "cannot contain harness failures");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["cleanup"] = json!(["cleanup uninstall failed"]);
+    reject_bad_installer_evidence(record, "cannot contain failed cleanup");
+}
+
+#[test]
+fn installer_lifecycle_requires_structured_retention_evidence() {
+    let mut record = installer_record();
+    record["installer_lifecycle"]["schema"] = json!(2);
+    reject_bad_installer_evidence(record, "must use schema 3");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["settings_sha256"] = json!("not-a-sha256");
+    reject_bad_installer_evidence(record, "sentinel, settings, and hive manifest hashes");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["hive_backup_manifest_sha256"] = json!("not-a-sha256");
+    reject_bad_installer_evidence(record, "sentinel, settings, and hive manifest hashes");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["hive_backup_id"] = json!("short");
+    reject_bad_installer_evidence(record, "16-hex hive backup ID");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["hive_backup_artifact_count"] = json!(0);
+    reject_bad_installer_evidence(record, "positive artifact count");
+}
+
+#[test]
+fn installer_lifecycle_requires_settings_roundtrip_and_shell_self_removal() {
+    let mut record = installer_record();
+    record["installer_lifecycle"]["settings_roundtrip_after_upgrade"] = json!(false);
+    reject_bad_installer_evidence(record, "settings evidence must round-trip");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["shell_integration_key_paths"]
+        .as_array_mut()
+        .expect("shell key path array")
+        .pop();
+    reject_bad_installer_evidence(record, "exactly the three registered HKCU verb keys");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["shell_integration_key_paths"][1] =
+        json!(r"HKCU\Software\Classes\*\shell\OtherVerb");
+    reject_bad_installer_evidence(record, "exactly the three registered HKCU verb keys");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["shell_integration_registration_verified"] = json!(false);
+    reject_bad_installer_evidence(record, "verify registration, upgrade/repair preservation");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["shell_integration_absent_after_uninstall"] = json!(false);
+    reject_bad_installer_evidence(record, "absence after uninstall");
+}
+
+#[test]
+fn installer_lifecycle_requires_distinct_signed_package_versions() {
+    let mut record = installer_record();
+    record["installer_lifecycle"]["older_msi"]["version"] = json!("0.2.1");
+    reject_bad_installer_evidence(record, "ascending version order");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["older_msi"]["sha256"] = json!("not-a-sha256");
+    reject_bad_installer_evidence(record, "SHA-256");
+
+    let mut record = installer_record();
+    record["installer_lifecycle"]["newer_msi"]["signature"]["signer_thumbprint"] =
+        json!("bad-thumbprint");
+    reject_bad_installer_evidence(record, "signer identity evidence");
+}
+
+#[test]
+fn installer_lifecycle_is_only_valid_for_the_installer_suite() {
+    let mut record = passing_record();
+    record["installer_lifecycle"] = installer_lifecycle();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (output, _) = evaluate_fixture(
+        temp.path(),
+        &matrix(&["windows-7-x64"]),
+        &evidence_set(vec![record]),
+        &["--no-gate"],
+    );
+    let stderr = utf8(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("installer_lifecycle is only valid for WC-73"),
+        "unexpected stderr: {stderr}"
+    );
 }

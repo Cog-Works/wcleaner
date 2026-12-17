@@ -131,11 +131,15 @@ fn row_title(item: &InventoryRow, details: bool, language: &str) -> View {
     if item.is_new || item.is_update {
         name = name.child(
             mono(
-                if item.is_new {
-                    phrase(language, "NEW", "NEU")
-                } else {
-                    "UPDATE"
-                },
+                tr(
+                    language,
+                    if item.is_new {
+                        "programs.badge-new"
+                    } else {
+                        "programs.badge-update"
+                    },
+                )
+                .to_uppercase(),
                 9.,
                 c.accent,
             )
@@ -302,12 +306,14 @@ impl Programs {
     }
 
     fn item_check(&self, item: &InventoryRow) -> View {
-        let select = self.t("Select", "Auswählen");
-        let deselect = self.t("Deselect", "Abwählen");
-        let label = format!(
-            "{} {}",
-            if item.selected { deselect } else { select },
-            item.entry.display_name
+        let label = wcleaner_core::resources::trf(
+            &self.language,
+            if item.selected {
+                "programs.deselect-entry"
+            } else {
+                "programs.select-entry"
+            },
+            &[&item.entry.display_name],
         );
         let id = item.entry.stable_id.clone();
         self.change(check(label, item.selected, false), false, move |s| {

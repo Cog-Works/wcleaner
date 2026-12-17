@@ -1,8 +1,9 @@
 //! Validated user-interface settings shared by the CLI and desktop app.
-//! Settings are strictly cosmetic and navigational: the schema deliberately
-//! contains no approval, consent, fingerprint, or cleanup-scope fields, so an
-//! imported preferences file can never grant prior consent or widen the scope
-//! of any destructive operation. Unknown fields, out-of-range values, and
+//! Settings cover cosmetic/navigational preferences and signed update-check
+//! configuration. The schema deliberately contains no destructive-operation
+//! approval, approval fingerprint, or cleanup-scope field: update settings can
+//! consent only to read-only signed manifest checks, never to download,
+//! install, rollback, or cleanup. Unknown fields, out-of-range values, and
 //! malformed documents are hard errors - a corrupt settings file falls back to
 //! defaults rather than guessing.
 
@@ -17,9 +18,43 @@ pub enum Theme {
     Light,
     Dark,
     HighContrast,
-    /// Follow the operating system's light/dark application preference,
-    /// resolved once at startup from the Windows personalization key.
+    /// Follow the operating system's light/dark application preference. The
+    /// desktop shell watches the Windows personalization key while it runs.
     System,
+}
+
+/// User-selectable interface font families. Named families are ordinary
+/// presentation choices only; unavailable families fall back through the
+/// platform font database rather than executing or loading anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiFontFamily {
+    /// The platform's default sans-serif interface font.
+    #[default]
+    System,
+    /// The platform's serif family.
+    Serif,
+    /// The platform's monospace family.
+    Monospace,
+    /// Segoe UI, the standard Windows interface family.
+    SegoeUi,
+    /// Georgia, a widely available serif Windows family.
+    Georgia,
+    /// Consolas, a widely available monospace Windows family.
+    Consolas,
+}
+
+impl UiFontFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiFontFamily::System => "system",
+            UiFontFamily::Serif => "serif",
+            UiFontFamily::Monospace => "monospace",
+            UiFontFamily::SegoeUi => "segoe-ui",
+            UiFontFamily::Georgia => "georgia",
+            UiFontFamily::Consolas => "consolas",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +69,11 @@ pub struct UiSettings {
     /// a validation error on import rather than silently clamped.
     #[serde(default = "default_font_scale")]
     pub font_scale: f64,
+
+    /// Interface font family. The desktop applies this cosmetically through
+    /// zgx theme tokens; it never changes workflow authority or consent.
+    #[serde(default)]
+    pub font_family: UiFontFamily,
 
     /// BCP-47-ish language tag for UI resources; only ASCII alphanumeric and
     /// hyphen, 2..=16 chars. Resources for unknown tags fall back to English.
@@ -50,9 +90,10 @@ pub struct UiSettings {
     #[serde(default)]
     pub picker_compact: bool,
 
-    /// Persisted for forward compatibility with a tray-capable shell. zgx has
-    /// no tray API today, so this flag is intentionally unwired: it never
-    /// changes behavior, and it can never reduce or bypass a destructive
+    /// Whether the floating hunter picker exposes its narrow notification-area
+    /// return icon. zgx has no general tray API; the Windows adapter owns only
+    /// that picker restoration surface. This cosmetic preference never changes
+    /// target resolution and can never reduce or bypass a destructive
     /// operation's required approval.
     #[serde(default)]
     pub minimize_to_tray: bool,
@@ -112,6 +153,7 @@ impl Default for UiSettings {
             // persisted choices and the legacy serde fallback are unchanged.
             theme: Theme::Dark,
             font_scale: 1.0,
+            font_family: UiFontFamily::System,
             language: default_language(),
             start_module: default_start_module(),
             minimize_to_tray: false,

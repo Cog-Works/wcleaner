@@ -45,8 +45,12 @@ review has its own scope, exclusions, selection, itemized summary, expiring
 approval and separate apply action. Declined, ambiguous and protected items
 must stay unavailable. Restoring leftovers does not reinstall an app.
 
-`Ctrl+K` focuses the filter, `F1` shows embedded help, `F5` refreshes, and
-`F2` opens the same visible record as the inspector. The review modal traps
+`Ctrl+K` focuses the filter, `F1` shows embedded help, and `F5` or `Ctrl+R`
+refreshes. `Alt+O` opens Settings (including product updates and diagnostics),
+`Ctrl+Alt+T` opens Trace Logs, and `Ctrl+L` opens the monitored-install dialog.
+`F2` opens leftover review for the same visible record as the inspector.
+In Programs, `Ctrl+U` first arms that specific app's vendor uninstall; a second
+distinct activation confirms it. Held-key repeats are ignored. The review modal traps
 focus and blocks navigation and refresh. Use `F3` for registry/files,
 `F4` for scope, `F6` for intensity, `F7` to toggle a row, `F8` to mark
 eligible items, `F9` to clear, `F10` for summary and `Esc` to back out.

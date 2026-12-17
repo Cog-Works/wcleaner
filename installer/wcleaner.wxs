@@ -20,7 +20,12 @@
     <CustomAction Id="CompleteUpdateJournal" FileRef="CliFile"
                   ExeCommand="update complete" Execute="deferred"
                   Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="UninstallShellIntegration" FileRef="CliFile"
+                  ExeCommand="shell-integration unregister --approve"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
+      <Custom Action="UninstallShellIntegration" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="CompleteUpdateJournal" Before="InstallFinalize" Condition="NOT REMOVE" />
     </InstallExecuteSequence>
 
