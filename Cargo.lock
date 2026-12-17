@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-backup"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4281,7 +4281,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-browser"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4292,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-capture"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "clap",
  "fs2",
@@ -4307,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-capture-benchmark"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "clap",
  "serde",
@@ -4321,7 +4321,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-catalog"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "flate2",
  "fs2",
@@ -4338,7 +4338,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-catalog-benchmark"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "clap",
  "fs2",
@@ -4356,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-catalog-matching"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "serde",
  "wcleaner-catalog",
@@ -4367,7 +4367,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-catalog-pipeline"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "clap",
  "serde",
@@ -4383,7 +4383,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-catalog-transport"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "clap",
  "serde",
@@ -4399,7 +4399,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-cleanup"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4413,7 +4413,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-cli"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -4451,7 +4451,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-core"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "ring",
  "serde",
@@ -4462,7 +4462,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-desktop"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "find-msvc-tools",
  "serde_json",
@@ -4489,7 +4489,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-diagnostics"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "clap",
  "regex",
@@ -4506,7 +4506,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-elevated-worker"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "anyhow",
  "find-msvc-tools",
@@ -4527,7 +4527,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-engine"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4550,7 +4550,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-exporters"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "roxmltree",
  "serde",
@@ -4562,7 +4562,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-fixtures"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4573,7 +4573,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-help"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4582,7 +4582,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-junk"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "tempfile",
  "wcleaner-core",
@@ -4592,7 +4592,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-licensing"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4600,7 +4600,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-parity-audit"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "clap",
  "serde",
@@ -4614,7 +4614,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-qualification"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -4626,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-scanner"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "same-file",
  "serde",
@@ -4638,7 +4638,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-storage"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4650,7 +4650,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-trace-library"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "base64",
  "clap",
@@ -4667,7 +4667,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-tracing"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4677,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "wcleaner-windows"
-version = "0.2.0"
+version = "1.2.3"
 dependencies = [
  "roxmltree",
  "serde",

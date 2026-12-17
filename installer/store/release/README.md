@@ -6,7 +6,7 @@ MSIX for a Partner Center draft and a BUILD.json receipt. The separate
 **WCleaner Store-identity MSIX candidate (lab only)** workflow and its
 1.2.1.0 payload remain lab-only.
 
-- Application version: 0.2.0. Store package version: 1.2.2.0.
+- Application version: 1.2.3. Store package version: 1.2.3.0.
 - The three base-scale PNGs in Assets were resized from the 256px frame of
   the committed Windows executable icon (installer/WCleaner.ico). The
   Partner Center listing/box art is separate.

@@ -1,7 +1,19 @@
 name: WCleaner Store package (protected main)
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Existing lightweight release tag on the exact reviewed main tip
+        required: true
+        type: string
+      certify:
+        description: Request held Store certification after protected reviewer approval
+        required: true
+        type: boolean
+        default: false
       source_sha:
         description: Exact reviewed main SHA to package (40 lowercase hex characters)
         required: true
@@ -14,13 +26,16 @@ jobs:
   package:
     if: >-
       github.repository == 'suryavamsi6/wcleaner' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' && github.ref_protected
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected) ||
+       (github.event_name == 'push' && github.ref_type == 'tag'))
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     runs-on: windows-2025
     timeout-minutes: 60
     env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
       PRODUCT_SOURCE_SHA: ${{ github.sha }}
-      PRODUCT_REQUESTED_SHA: ${{ inputs.source_sha }}
+      PRODUCT_REQUESTED_SHA: ${{ github.event_name == 'push' && github.sha || inputs.source_sha }}
       PRODUCT_SOURCE_LANE: protected-main
       CARGO_TARGET_DIR: target
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -Ctarget-feature=+crt-static
@@ -37,6 +52,7 @@ jobs:
           test "$PRODUCT_REQUESTED_SHA" = "$PRODUCT_SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$PRODUCT_SOURCE_SHA"
           test -z "$(git status --porcelain)"
+          python -B scripts/release/check_release_tag.py
           git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/desktop/Cargo.toml
           git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/cli/Cargo.toml
           python -B scripts/release/test_store_candidate.py
@@ -71,9 +87,52 @@ jobs:
           python -B scripts/release/store_candidate.py verify . $file --channel store
           if ($LASTEXITCODE) { throw 'Store package verification failed' }
           "version=$version" >> $env:GITHUB_OUTPUT
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: WCleaner-Store-${{ steps.pack.outputs.version }}-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: store-output/
           if-no-files-found: error
           retention-days: 14
+
+
+  certify-held:
+    needs: package
+    if: >-
+      inputs.certify && github.repository == 'suryavamsi6/wcleaner' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected
+    environment: windows-store
+    concurrency:
+      group: wcleaner-store-held-certification
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/release/check_release_tag.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact }}
+          path: store-approved
+      - name: Require configured reviewer and main-only environment gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/suryavamsi6/wcleaner/environments/windows-store |
+            jq -e '.deployment_branch_policy.custom_branch_policies == true and any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length) > 0)'
+          gh api repos/suryavamsi6/wcleaner/environments/windows-store/deployment-branch-policies |
+            jq -e '.total_count == 1 and .branch_policies[0].name == "main" and (.branch_policies[0].type // "branch") == "branch"'
+      - name: Request certification without publishing
+        env:
+          STORE_PUBLISHED_SUBMISSION_ID: ${{ vars.STORE_PUBLISHED_SUBMISSION_ID }}
+          STORE_TENANT_ID: ${{ vars.STORE_TENANT_ID }}
+          STORE_CLIENT_ID: ${{ vars.STORE_CLIENT_ID }}
+          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
+        run: python3 -B scripts/release/store_promote.py store-approved

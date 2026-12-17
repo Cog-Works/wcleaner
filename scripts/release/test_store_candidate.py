@@ -22,13 +22,13 @@ class StorePackageTests(TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.source = Path(temp.name).resolve()
-        self.target = self.source / "WCleaner-1.2.2.0-x64.msix"
+        self.target = self.source / "WCleaner-1.2.3.0-x64.msix"
         self.git("init", "-b", "main", "-q")
         self.git("config", "core.autocrlf", "false")
         hooks = self.source / "unused-hooks"
         hooks.mkdir()
         self.git("config", "core.hooksPath", str(hooks))
-        (self.source / "Cargo.toml").write_text('[workspace.package]\nversion = "0.2.0"\n')
+        (self.source / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
         (self.source / pack.LAB_MANIFEST.parent).mkdir(parents=True)
         shutil.copyfile(pack.ROOT / pack.LAB_MANIFEST, self.source / pack.LAB_MANIFEST)
         shutil.copytree(pack.ROOT / pack.STORE, self.source / pack.STORE)
@@ -84,7 +84,7 @@ class StorePackageTests(TestCase):
 
     def test_known_release_produces_verified_provenance_and_brand(self):
         files, _ = pack.payload(self.source, "store")
-        self.assertEqual(self.invoke("version"), "1.2.2.0")
+        self.assertEqual(self.invoke("version"), "1.2.3.0")
         directory = self.source / "store-payload"
         self.invoke("stage", directory)
         self.assertEqual(sorted(str(p.relative_to(directory).as_posix())
@@ -100,7 +100,7 @@ class StorePackageTests(TestCase):
         self.assertEqual(receipt["source_ref"], "refs/heads/main")
         self.assertEqual(receipt["source_lane"], "protected-main")
         self.assertEqual(receipt["package_kind"], "store-draft")
-        self.assertEqual(receipt["package_version"], "1.2.2.0")
+        self.assertEqual(receipt["package_version"], "1.2.3.0")
         self.assertEqual(receipt["package_identity"], "CogWorks.WCleaner")
         self.assertEqual(receipt["workflow_run_id"], "123")
         self.assertEqual(receipt["sha256"], hashlib.sha256(self.target.read_bytes()).hexdigest())
