@@ -162,63 +162,110 @@ const BANDS: [[f32; 4]; 8] = [
     [191., 10., 4., 1.],
 ];
 
-pub(super) fn tracks(diameter: f32, sectors: &[Sector], mask: &[bool], pattern: Pattern) -> Canvas {
-    let mut out = Canvas::new();
-    let center = Point::new(diameter * 0.5, diameter * 0.5);
-    let s = diameter / 448.;
-    let mut ordinal = 0;
-    for sector in sectors {
-        let span = sector.end - sector.start;
-        // Subpixel sectors contribute to the exact total but can't be drawn.
-        if span * 191. * s < 0.5 {
-            continue;
+#[derive(Clone, Copy)]
+pub(super) struct Block {
+    // Path coordinates: angle zero points right; sector zero points up.
+    pub angle: f32,
+    pub sweep: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Ink {
+    pub radius: f32,
+    pub width: f32,
+    pub color: u32,
+    pub alpha: u32,
+    stipple: bool,
+}
+
+impl Ink {
+    pub fn stroke(self, out: &mut Canvas, center: Point, scale: f32, blocks: &[Block]) {
+        let radius = self.radius * scale;
+        let mut path = Path::builder();
+        for &Block { angle, sweep } in blocks {
+            let (sin, cos) = angle.sin_cos();
+            path.move_to(center.x + radius * cos, center.y + radius * sin)
+                .arc(center, radius, angle, sweep);
         }
-        let color = sector_color(
-            sector.index,
-            mask.get(sector.index).copied().unwrap_or(false),
+        out.stroke(
+            path.build().expect("bounded file sectors"),
+            rgba((self.color << 8) | self.alpha),
+            Stroke {
+                width: self.width * scale,
+                dash: if self.stipple {
+                    vec![1.5 * scale, 2. * scale]
+                } else {
+                    Vec::new()
+                },
+                ..Stroke::default()
+            },
         );
+    }
+}
+
+pub(super) fn drawable(sector: &Sector, diameter: f32) -> bool {
+    (sector.end - sector.start) * 191. * (diameter / 448.) >= 0.5
+}
+
+/// Walk the same visible clay-like tiles for interactive charts and receipts.
+/// The texture ordinal advances even if the caller doesn't paint a group:
+/// removing one slice cannot change the Bayer pattern of any other slice.
+pub(super) fn for_each_track(
+    diameter: f32,
+    sectors: &[Sector],
+    pattern: Pattern,
+    selected: impl Fn(usize) -> bool,
+    mut track: impl FnMut(&Sector, Ink, &[Block]),
+) {
+    let mut ordinal = 0;
+    for sector in sectors.iter().filter(|sector| drawable(sector, diameter)) {
+        let span = sector.end - sector.start;
+        let color = sector_color(sector.index, selected(sector.index));
         let gap = 0.026_f32.min(span * 0.25);
         for (j, [r, width, block, opacity]) in BANDS.iter().copied().enumerate() {
             let blocks = (((span - gap) * r / block).round() as usize).max(1);
             let step = (span - gap) / blocks as f32;
             let sweep = step - if blocks == 1 { 0. } else { 1.6 / r };
-            let radius = s * r;
-            let mut groups = [Path::builder(), Path::builder()];
-            let mut used = [false; 2];
+            let mut groups = [Vec::new(), Vec::new()];
             for k in 0..blocks {
                 let angle = sector.start + gap * 0.5 + step * k as f32 - FRAC_PI_2;
                 let dim = usize::from(
                     (2..7).contains(&j) && (k * 37 + j * 19 + sector.index * 11) % 17 < 5,
                 );
-                let (sin, cos) = angle.sin_cos();
-                groups[dim]
-                    .move_to(center.x + radius * cos, center.y + radius * sin)
-                    .arc(center, radius, angle, sweep);
-                used[dim] = true;
+                groups[dim].push(Block { angle, sweep });
             }
-            for (dim, path) in groups.into_iter().enumerate() {
-                if !used[dim] {
+            for (dim, blocks) in groups.into_iter().enumerate() {
+                if blocks.is_empty() {
                     continue;
                 }
                 let a = alpha(pattern, ordinal, if dim == 0 { opacity } else { 0.28 });
                 ordinal += 1;
-                let dash = if pattern.mode == PatternMode::Stipple {
-                    vec![1.5 * s, 2. * s]
-                } else {
-                    vec![]
-                };
-                out.stroke(
-                    path.build().expect("bounded file sectors"),
-                    rgba((color << 8) | a),
-                    Stroke {
-                        width: width * s,
-                        dash,
-                        ..Stroke::default()
+                track(
+                    sector,
+                    Ink {
+                        radius: r,
+                        width,
+                        color,
+                        alpha: a,
+                        stipple: pattern.mode == PatternMode::Stipple,
                     },
+                    &blocks,
                 );
             }
         }
     }
+}
+
+pub(super) fn tracks(diameter: f32, sectors: &[Sector], mask: &[bool], pattern: Pattern) -> Canvas {
+    let mut out = Canvas::new();
+    let center = Point::new(diameter * 0.5, diameter * 0.5);
+    for_each_track(
+        diameter,
+        sectors,
+        pattern,
+        |index| mask.get(index) == Some(&true),
+        |_, ink, blocks| ink.stroke(&mut out, center, diameter / 448., blocks),
+    );
     out
 }
 

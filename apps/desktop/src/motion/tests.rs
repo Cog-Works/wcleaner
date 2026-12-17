@@ -292,7 +292,7 @@ fn remounting_the_same_target_does_not_restart_a_pulse() {
 }
 
 #[test]
-fn receipt_fade_ends_without_scheduling_a_reader() {
+fn receipt_dust_ends_without_scheduling_a_reader() {
     let mut rig = Rig::new();
     let tree = rig.mount(component(move |cx| {
         let motion = Motion::bind(
@@ -305,16 +305,286 @@ fn receipt_fade_ends_without_scheduling_a_reader() {
         );
         provide(
             motion,
-            reclaimed_platter(448., vec![10, 15, 20], 45, "Processed"),
+            receipt_platter(
+                448.,
+                Rc::new(vec![10, 15, 20]),
+                Rc::new(vec![
+                    ReceiptTile::Removed,
+                    ReceiptTile::Unchanged,
+                    ReceiptTile::Inactive,
+                ]),
+                10,
+                "Moved",
+                false,
+                DustTicket::new(true),
+            ),
         )
     }));
     assert!(rig.frames.wants_frame());
     rig.at(450);
     assert!(rig.frames.wants_frame());
-    rig.at(910);
+    rig.at(u64::from(DUST_MS) + 10);
     assert!(
         !rig.frames.wants_frame(),
-        "receipt must settle even if more work is running"
+        "receipt must settle even if inventory refresh is still running"
     );
     tree.unmount();
+}
+
+#[test]
+fn dust_uses_one_clock_across_remounts_and_never_replays_after_reduction() {
+    use zgx::compose::switch;
+
+    let mut rig = Rig::new();
+    let key = rig.ui.signal(0_u8);
+    let quiet = rig.ui.signal(false);
+    let progress = Rc::new(Cell::new(-1.));
+    let output = progress.clone();
+    let reframe = key.clone();
+    let reduce = quiet.clone();
+    rig.mount(component(move |cx| {
+        let motion = Motion::bind(
+            cx,
+            cx.state(0u8),
+            cx.state(Theme::Dark),
+            cx.state(false),
+            reduce,
+            cx.state(false),
+        );
+        let ticket = DustTicket::new(true);
+        provide(
+            motion,
+            switch(
+                move || reframe.get(),
+                move |_, _| {
+                    let ticket = ticket.clone();
+                    let output = output.clone();
+                    component(move |cx| {
+                        let (p, mount) = dust_phase(cx, ticket, true);
+                        cx.retain(cx.runtime().effect(move || output.set(p.get())));
+                        div().size(448., 448.).on_mount(mount)
+                    })
+                },
+            ),
+        )
+    }));
+    assert_eq!(progress.get(), 0.);
+    assert!(rig.frames.wants_frame());
+    rig.at(510);
+    let before = progress.get();
+    assert!(before > 0.3 && before < 0.4);
+    key.set(1);
+    rig.settle();
+    assert_eq!(
+        progress.get(),
+        before,
+        "a layout/refresh remount cannot replay dust"
+    );
+    rig.at(890);
+    assert!(progress.get() > before);
+    quiet.set(true);
+    rig.settle();
+    assert_eq!(progress.get(), 1.);
+    assert!(!rig.frames.wants_frame());
+    quiet.set(false);
+    key.set(2);
+    rig.settle();
+    assert_eq!(progress.get(), 1.);
+    assert!(!rig.frames.wants_frame());
+}
+
+#[test]
+fn dust_never_starts_later_for_receipt_first_mounted_below_the_fold() {
+    use zgx::compose::switch;
+    let mut rig = Rig::new();
+    let reveal = rig.ui.signal(false);
+    let show = reveal.clone();
+    let phase_seen = Rc::new(Cell::new(-1.));
+    let output = phase_seen.clone();
+    rig.mount(component(move |cx| {
+        let motion = Motion::bind(
+            cx,
+            cx.state(0u8),
+            cx.state(Theme::Light),
+            cx.state(false),
+            cx.state(false),
+            cx.state(false),
+        );
+        let ticket = DustTicket::new(true);
+        let top = cx.state(0.);
+        provide(
+            motion,
+            scroll(top).size(448., 448.).child(switch(
+                move || show.get(),
+                move |is_visible, _| {
+                    let ticket = ticket.clone();
+                    let output = output.clone();
+                    component(move |cx| {
+                        let (phase, mount) = dust_phase(cx, ticket, true);
+                        cx.retain(cx.runtime().effect(move || output.set(phase.get())));
+                        let dial = div().size(448., 448.).shrink_0().on_mount(mount);
+                        if is_visible {
+                            dial
+                        } else {
+                            column()
+                                .shrink_0()
+                                .child(div().h(550.).shrink_0())
+                                .child(dial)
+                        }
+                    })
+                },
+            )),
+        )
+    }));
+    assert_eq!(phase_seen.get(), 1.);
+    assert!(!rig.frames.wants_frame());
+    reveal.set(true);
+    rig.settle();
+    assert_eq!(phase_seen.get(), 1.);
+    assert!(!rig.frames.wants_frame());
+}
+
+#[test]
+fn reduced_motion_and_high_contrast_skip_even_the_first_frame_of_dust() {
+    for (setting, theme, prefs) in [
+        (true, Theme::Dark, SystemPreferences::default()),
+        (false, Theme::HighContrast, SystemPreferences::default()),
+        (
+            false,
+            Theme::Dark,
+            SystemPreferences {
+                reduced_motion: true,
+                ..Default::default()
+            },
+        ),
+        (
+            false,
+            Theme::Dark,
+            SystemPreferences {
+                increased_contrast: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut rig = Rig::new();
+        Themes::of(&rig.ui.runtime).set_system_preferences(prefs);
+        let seen = Rc::new(Cell::new(-1.));
+        let output = seen.clone();
+        rig.mount(component(move |cx| {
+            let motion = Motion::bind(
+                cx,
+                cx.state(()),
+                cx.state(theme),
+                cx.state(false),
+                cx.state(setting),
+                cx.state(false),
+            );
+            provide(
+                motion,
+                component(move |cx| {
+                    let (p, mount) = dust_phase(cx, DustTicket::new(true), true);
+                    cx.retain(cx.runtime().effect(move || output.set(p.get())));
+                    div().size(300., 300.).on_mount(mount)
+                }),
+            )
+        }));
+        assert_eq!(seen.get(), 1.);
+        assert!(!rig.frames.wants_frame());
+    }
+}
+
+#[test]
+fn hiding_the_window_settles_running_dust_without_resuming_on_restore() {
+    let mut rig = Rig::new();
+    let output = Rc::new(Cell::new(-1.));
+    let capture = output.clone();
+    rig.mount(component(move |cx| {
+        let motion = Motion::bind(
+            cx,
+            cx.state(()),
+            cx.state(Theme::Dark),
+            cx.state(false),
+            cx.state(false),
+            cx.state(false),
+        );
+        provide(
+            motion,
+            component(move |cx| {
+                let (phase, mount) = dust_phase(cx, DustTicket::new(true), true);
+                cx.retain(cx.runtime().effect(move || capture.set(phase.get())));
+                div().size(230., 230.).on_mount(mount)
+            }),
+        )
+    }));
+    assert!(rig.frames.wants_frame());
+    rig.at(320);
+    assert!(output.get() < 1.);
+    rig.ui.set_presented(false);
+    rig.settle();
+    assert_eq!(output.get(), 1.);
+    assert!(!rig.frames.wants_frame());
+    rig.ui.set_presented(true);
+    rig.settle();
+    assert_eq!(output.get(), 1.);
+    assert!(!rig.frames.wants_frame());
+}
+
+#[test]
+fn measured_platter_starts_after_its_first_post_layout_swap() {
+    let mut rig = Rig::new();
+    let delivered = rig.ui.signal(false);
+    let show = delivered.clone();
+    let tree = rig.mount(component(move |cx| {
+        let motion = Motion::bind(
+            cx,
+            cx.state(()),
+            cx.state(Theme::Dark),
+            cx.state(false),
+            cx.state(false),
+            cx.state(false),
+        );
+        let content = zgx::compose::switch(
+            move || show.get(),
+            move |delivered, _| {
+                if !delivered {
+                    return div().h(40.);
+                }
+                let ticket = DustTicket::new(true);
+                crate::precision_modules::instrument(448., move |diameter| {
+                    receipt_platter(
+                        diameter,
+                        Rc::new(vec![24, 32]),
+                        Rc::new(vec![ReceiptTile::Removed, ReceiptTile::Unchanged]),
+                        24,
+                        "Moved",
+                        false,
+                        ticket.clone(),
+                    )
+                })
+            },
+        );
+        provide(
+            motion,
+            scroll(cx.state(0.))
+                .size(448., 448.)
+                .child(column().w_full().shrink_0().p(24.).child(content)),
+        )
+    }));
+    assert!(!rig.frames.wants_frame(), "pending job does not animate");
+    delivered.set(true);
+    rig.settle();
+    let rect = rig
+        .ui
+        .scene
+        .borrow()
+        .bounds(tree.find("receipt-platter").unwrap());
+    assert!(rect.width < 448. && rect.width > 100.);
+    assert!(
+        rig.frames.wants_frame(),
+        "the provisional mount must not consume fresh dust"
+    );
+    rig.at(450);
+    assert!(rig.frames.wants_frame());
+    rig.at(u64::from(DUST_MS) + 20);
+    assert!(!rig.frames.wants_frame());
 }

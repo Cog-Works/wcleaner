@@ -1,10 +1,11 @@
 //! A native, retained chart. The optional callback only requests the same row
 //! selection as the list; this module has no cleanup/approval dependencies.
+mod dust;
 mod face;
 mod finish;
 pub(crate) use face::sector_color;
 
-use super::{Driver, Motion};
+use super::{Driver, DustTicket, Motion, dust_phase};
 use crate::{
     precision::{PatternMode, colors, icon, pattern, space},
     scaled_font,
@@ -331,25 +332,94 @@ pub(crate) fn reticle(diameter: f32, identity: u64) -> View {
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReceiptTile {
+    /// Not eligible for a release, and never colored as selected.
+    #[default]
+    Inactive,
+    /// Originally selected; preserve its paint when no move is proven.
+    Unchanged,
+    /// Matched, verified recovery evidence for this exact index.
+    Removed,
+}
+
+pub(crate) fn receipt_platter(
+    diameter: f32,
+    sizes: Rc<Vec<u64>>,
+    tiles: Rc<Vec<ReceiptTile>>,
+    bytes: u64,
+    label: &str,
+    all_clear: bool,
+    ticket: DustTicket,
+) -> View {
+    let c = colors();
+    let mut surface = pattern();
+    if c.contrast() {
+        surface.mode = PatternMode::Off;
+    }
+    let chart = dust::Scene::new(
+        diameter,
+        &sectors(&sizes),
+        &tiles,
+        surface,
+        !c.contrast() && ticket.may_animate(),
+    );
+    let label = label.to_owned();
+    component(move |cx| {
+        let (phase, ready) = dust_phase(cx, ticket, !chart.waves.is_empty());
+        let mut area = div()
+            .id("receipt-platter")
+            .size(diameter, diameter)
+            .relative()
+            .shrink_0()
+            .items_center()
+            .justify_center()
+            .on_mount(ready)
+            .child(layer(
+                canvas(move |(w, h)| face::bezel(w.min(h), c)),
+                diameter,
+            ))
+            .child(layer(canvas(move |_| chart.settled.clone()), diameter));
+        for (wave, track) in chart.waves {
+            let phase = phase.clone();
+            let (bounds, painted) = track.snapshot(diameter);
+            area = area.child(
+                canvas(move |_| painted.clone())
+                    .absolute()
+                    .top(bounds.y)
+                    .left(bounds.x)
+                    .size(bounds.width, bounds.height)
+                    .pointer_events(false)
+                    .accessible_hidden()
+                    .reactive_style(move || {
+                        Styles::new().opacity(dust::opacity(wave, phase.get()))
+                    }),
+            );
+        }
+        if !chart.particles.is_empty() {
+            area = area.child(layer(
+                canvas(move |(w, h)| dust::fragments(w.min(h), &chart.particles, phase.get()))
+                    .id("receipt-dust"),
+                diameter,
+            ));
+        }
+        // Counts, labels, hub finish and primary actions never animate.
+        let verified_bytes = cx.state(u128::from(bytes));
+        area.child(reading(
+            diameter,
+            verified_bytes,
+            label,
+            all_clear,
+            None,
+            cx,
+        ))
+    })
+}
+
 pub(crate) fn platter(
     diameter: f32,
     sizes: Vec<u64>,
     selected: Signal<Vec<bool>>,
-    label: &str,
-    toggle: Option<Rc<dyn Fn(usize)>>,
-) -> View {
-    disk(diameter, sizes, Some(selected), None, label, toggle)
-}
-
-pub(crate) fn reclaimed_platter(diameter: f32, sizes: Vec<u64>, bytes: u64, label: &str) -> View {
-    disk(diameter, sizes, None, Some(bytes), label, None)
-}
-
-fn disk(
-    diameter: f32,
-    sizes: Vec<u64>,
-    mask: Option<Signal<Vec<bool>>>,
-    receipt: Option<u64>,
     label: &str,
     toggle: Option<Rc<dyn Fn(usize)>>,
 ) -> View {
@@ -360,18 +430,14 @@ fn disk(
     }
     let label = label.to_owned();
     let geometry = Rc::new(sectors(&sizes));
-    let count = sizes.len();
     component(move |cx| {
-        let mask = mask.unwrap_or_else(|| cx.state(Vec::new()));
-        let bytes = cx.state(u128::from(receipt.unwrap_or_default()));
-        if receipt.is_none() {
-            let changed = bytes.clone();
-            let segments = geometry.clone();
-            let selected = mask.clone();
-            cx.retain(cx.runtime().effect(move || {
-                changed.set(selected.with(|values| selected_bytes(&segments, values)));
-            }));
-        }
+        let bytes = cx.state(0u128);
+        let changed = bytes.clone();
+        let segments = geometry.clone();
+        let mask = selected.clone();
+        cx.retain(cx.runtime().effect(move || {
+            changed.set(mask.with(|values| selected_bytes(&segments, values)));
+        }));
         let tracks = geometry.clone();
         let mut area = div()
             .size(diameter, diameter)
@@ -385,28 +451,10 @@ fn disk(
             ))
             .child(layer(
                 canvas(move |(w, h)| {
-                    mask.with(|values| face::tracks(w.min(h), &tracks, values, surface))
+                    selected.with(|values| face::tracks(w.min(h), &tracks, values, surface))
                 }),
                 diameter,
             ));
-        // Pen's complete state has a cleared ring and green caption. Only
-        // confirmed receipt data can reach this branch. Never count toward
-        // a presumed outcome or animate the actual selection in place.
-        let motion = cx.try_service::<Motion>();
-        if receipt.is_some()
-            && let Some(driver) = motion.as_ref().and_then(|m| m.driver.as_ref())
-        {
-            let phase = driver.transition(cx, 900, true, || Some(()));
-            let completed = geometry.clone();
-            let all = vec![true; count];
-            area = area.child(
-                layer(
-                    canvas(move |(w, h)| face::tracks(w.min(h), &completed, &all, surface)),
-                    diameter,
-                )
-                .reactive_style(move || Styles::new().opacity(1. - phase.get())),
-            );
-        }
         let interactive = toggle.is_some();
         if let Some(toggle) = toggle {
             let hover = cx.state(None::<usize>);
@@ -420,14 +468,15 @@ fn disk(
             ));
             area = listen(area, geometry.clone(), hover, toggle);
         }
-        if !geometry.is_empty() && !c.contrast() && receipt.is_none() {
+        if !geometry.is_empty() && !c.contrast() {
             area = area.child(reader(diameter, interactive));
         }
+        let motion = cx.try_service::<Motion>();
         area.child(reading(
             diameter,
             bytes,
             label,
-            receipt.is_some(),
+            false,
             motion.as_ref().and_then(|motion| motion.driver.as_ref()),
             cx,
         ))

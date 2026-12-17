@@ -5,9 +5,10 @@ mod failure;
 mod receipt;
 pub(super) use failure::failure_detail;
 pub(super) use receipt::Receipt;
+use receipt::{Outcome, Totals};
 
 use super::{
-    DesktopExec, DesktopModule, JunkInventory, execute_junk_cleanup, scaled_font,
+    DesktopData, DesktopExec, DesktopModule, JunkInventory, execute_junk_cleanup, scaled_font,
     spawn_desktop_report,
 };
 use crate::{
@@ -105,15 +106,59 @@ impl Review {
 struct State {
     selection_scope: Option<Scope>,
     review: Option<Rc<Review>>,
+    pending: Option<Rc<Review>>,
     receipt: Option<Rc<Completion>>,
 }
 
 struct Completion {
     scope: Scope,
     receipt: Receipt,
+    totals: Totals,
+    ticket: motion::DustTicket,
+    sizes: Rc<Vec<u64>>,
+    tiles: Rc<Vec<motion::ReceiptTile>>,
     status: String,
     protected: usize,
     partial: bool,
+}
+
+impl Completion {
+    fn new(review: &Review, receipt: Receipt, status: String) -> Option<Self> {
+        if receipt.outcomes.len() != review.rows.len() {
+            return None;
+        }
+        let totals = receipt.totals()?;
+        let eligible = junk_selection(&review.scan, &review.scope.query);
+        let sizes = review
+            .scan
+            .rows
+            .iter()
+            .zip(&eligible)
+            .map(|(file, allowed)| if *allowed { file.reclaimable_bytes } else { 0 })
+            .collect::<Vec<_>>();
+        let mut tiles = vec![motion::ReceiptTile::Inactive; sizes.len()];
+        for (&index, outcome) in review.rows.iter().zip(&receipt.outcomes) {
+            if !eligible.get(index).copied().unwrap_or(false) {
+                return None;
+            }
+            tiles[index] = match outcome {
+                Outcome::Vault(_) | Outcome::RecycleBin(_) => motion::ReceiptTile::Removed,
+                Outcome::Failed | Outcome::NotCompleted => motion::ReceiptTile::Unchanged,
+                Outcome::Absent => motion::ReceiptTile::Inactive,
+            };
+        }
+        Some(Self {
+            scope: review.scope.clone(),
+            ticket: motion::DustTicket::new(!receipt.interrupted && totals.moved > 0),
+            receipt,
+            totals,
+            sizes: Rc::new(sizes),
+            tiles: Rc::new(tiles),
+            status,
+            protected: review.scan.protected_documents_excluded,
+            partial: review.scan.truncated || review.scan.issue_count > 0,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -168,25 +213,45 @@ impl CleanupUi {
 
     /// The receipt already presents this exact completion message in detail.
     /// Never hide a later refresh, warning or error, even on the same page.
-    pub(super) fn shows_status(&self, message: &str) -> bool {
+    pub(super) fn shows_status(&self, message: &str, language: &str) -> bool {
         self.on_junk_page()
-            && self
-                .state
-                .borrow()
-                .receipt
-                .as_ref()
-                .is_some_and(|done| done.status == message && self.search() == done.scope.query)
+            && self.state.borrow().receipt.as_ref().is_some_and(|done| {
+                if self.search() != done.scope.query {
+                    return false;
+                }
+                let Some(after) = message.strip_prefix(done.status.as_str()) else {
+                    return false;
+                };
+                // The automatic inventory refresh can remount the page. Don't
+                // shift the chart to display a duplicate status, but show any
+                // different warning or diagnosis as soon as it arrives.
+                after.is_empty()
+                    || after.strip_prefix("; ").is_some_and(|refresh| {
+                        refresh
+                            == wcleaner_core::resources::tr(language, "status.inventory-loading")
+                            || refresh.starts_with("Inventory refreshed incrementally: ")
+                    })
+            })
     }
 
-    pub(super) fn invalidate(&self) {
+    pub(super) fn invalidate(&self, data: &DesktopData) {
         let changed = {
             let mut state = self.state.borrow_mut();
             let cleared = state.review.take().is_some();
-            let discard = !self.on_junk_page()
+            let away = !self.on_junk_page();
+            let query = self.search();
+            if state.pending.as_ref().is_some_and(|job| {
+                away || query != job.scope.query
+                    || data.revision != job.scope.revision
+                    || !Rc::ptr_eq(&data.junk_inventory, &job.scan)
+            }) {
+                state.pending = None;
+            }
+            let discard = away
                 || state
                     .receipt
                     .as_ref()
-                    .is_some_and(|done| self.search() != done.scope.query);
+                    .is_some_and(|done| query != done.scope.query);
             cleared | (discard && state.receipt.take().is_some())
         };
         if changed {
@@ -195,9 +260,25 @@ impl CleanupUi {
     }
 
     pub(crate) fn clear_receipt(&self) {
-        if self.state.borrow_mut().receipt.take().is_some() {
+        let removed = {
+            let mut state = self.state.borrow_mut();
+            // Dropping presentation does not alter the journal or abort a
+            // verified backup. A late callback may not restart the effect.
+            state.pending = None;
+            state.receipt.take().is_some()
+        };
+        if removed {
             self.redraw();
         }
+    }
+
+    fn take_pending(&self, job: &Rc<Review>) -> bool {
+        let mut state = self.state.borrow_mut();
+        if !state.pending.as_ref().is_some_and(|j| Rc::ptr_eq(j, job)) {
+            return false;
+        }
+        state.pending = None;
+        true
     }
 
     fn take_review(&self, review: &Rc<Review>) -> bool {
@@ -217,6 +298,7 @@ impl CleanupUi {
         if !self.take_review(&review) || !review.is_current(exec) {
             return;
         }
+        self.state.borrow_mut().pending = Some(review.clone());
         let targets = review.targets();
         let count = targets.len().to_string();
         // Bind the job to the exact checked subset, not all automatic targets.
@@ -228,21 +310,22 @@ impl CleanupUi {
             move || execute_junk_cleanup(targets, seed),
             move |exec, receipt| {
                 let ui = &exec.cleanup;
-                if !ui.on_junk_page()
+                if !ui.take_pending(&review)
+                    || !ui.on_junk_page()
                     || Scope::current(exec) != review.scope
-                    || receipt.sizes.len().checked_add(receipt.absent) != Some(review.rows.len())
-                    || receipt.recycled > receipt.sizes.len()
+                    || !exec
+                        .data
+                        .with_untracked(|data| Rc::ptr_eq(&data.junk_inventory, &review.scan))
                 {
                     return;
                 }
+                let Some(done) =
+                    Completion::new(&review, receipt, exec.status.with_untracked(Clone::clone))
+                else {
+                    return;
+                };
                 ui.offset.set(0.);
-                ui.state.borrow_mut().receipt = Some(Rc::new(Completion {
-                    scope: review.scope.clone(),
-                    receipt,
-                    status: exec.status.with_untracked(Clone::clone),
-                    protected: review.scan.protected_documents_excluded,
-                    partial: review.scan.truncated || review.scan.issue_count > 0,
-                }));
+                ui.state.borrow_mut().receipt = Some(Rc::new(done));
                 ui.redraw();
             },
         );
@@ -555,11 +638,21 @@ fn dialog(cx: &Context, exec: &Rc<DesktopExec>, plan: Rc<Review>, language: &str
 fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View {
     let c = colors();
     let receipt = &done.receipt;
-    let moved = receipt.sizes.len();
+    let Totals {
+        moved,
+        recycled,
+        absent: missing,
+        failed,
+        not_completed,
+        bytes,
+    } = done.totals;
     let protected = done.protected;
-    let missing = receipt.absent;
-    let bytes = receipt.sizes.iter().sum::<u64>();
-    let complete = !done.partial && missing == 0 && moved > 0;
+    let complete = !done.partial
+        && !receipt.interrupted
+        && missing == 0
+        && failed == 0
+        && not_completed == 0
+        && moved > 0;
     let (glyph, tone, title, id) = if complete {
         (
             "circle-check",
@@ -575,23 +668,18 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
             "cleanup-receipt",
         )
     };
-    let processed = copy(language, "Processed", "Verarbeitet").to_owned();
-    let sizes = receipt.sizes.clone();
+    let report_label = copy(language, "Moved", "Verschoben").to_owned();
+    let (sizes, tiles, ticket) = (done.sizes.clone(), done.tiles.clone(), done.ticket.clone());
     let plot = ui::instrument(448., move |diameter| {
-        if complete {
-            motion::reclaimed_platter(diameter, sizes.clone(), bytes, &processed)
-        } else {
-            // A partial scan or an already-absent target must never be
-            // represented by the all-clear animation.
-            column()
-                .size(diameter, diameter)
-                .items_center()
-                .justify_center()
-                .gap(space::RELATED)
-                .child(icon(glyph, tone, 32.))
-                .child(heading(size(bytes), 32.).text_wrap(true))
-                .child(label(processed.clone(), 15., c.secondary))
-        }
+        motion::receipt_platter(
+            diameter,
+            sizes.clone(),
+            tiles.clone(),
+            bytes,
+            &report_label,
+            complete,
+            ticket.clone(),
+        )
     });
     let row_count = |glyph: &str, name: &str, count: usize| {
         row()
@@ -608,13 +696,13 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
         .child(row_count(
             "archive-restore",
             copy(language, "Backup vault", "Sicherungsspeicher"),
-            moved - receipt.recycled,
+            moved - recycled,
         ))
         .child(rule())
         .child(row_count(
             "trash-2",
             copy(language, "Recycle Bin", "Papierkorb"),
-            receipt.recycled,
+            recycled,
         ));
     let count = if moved == 1 {
         copy(language, "1 file moved", "1 Datei verschoben").to_owned()
@@ -681,6 +769,16 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
             14.,
             c.caution,
         ));
+    }
+    if failed + not_completed > 0 || receipt.interrupted {
+        let rest = copy(
+            language, &format!("{failed} failed · {not_completed} not completed. Check Operation History."),
+            &format!("{failed} fehlgeschlagen · {not_completed} nicht abgeschlossen. Prüfen Sie den Vorgangsverlauf."),
+        ).to_owned();
+        details = details.child(label(rest, 14., c.caution).text_wrap(true));
+        if let Some(warning) = &receipt.warning {
+            details = details.child(label(warning, 14., c.caution).text_wrap(true));
+        }
     }
     let excluded = copy(
         language,
@@ -793,13 +891,22 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
             .min_h(46.)
             .on_click(move || state.clear_receipt())
     };
-    ui::page(
-        copy(language, "Junk Files", "Junk-Dateien"),
+    let subtitle = if failed > 0 || not_completed > 0 || receipt.interrupted {
+        copy(
+            language,
+            "Cleanup incomplete. Review the recorded results.",
+            "Bereinigung unvollständig. Prüfen Sie die protokollierten Ergebnisse.",
+        )
+    } else {
         copy(
             language,
             "Review temporary files before cleaning your drive.",
             "Prüfen Sie temporäre Dateien vor der Bereinigung.",
-        ),
+        )
+    };
+    ui::page(
+        copy(language, "Junk Files", "Junk-Dateien"),
+        subtitle,
         Some(ui::junk_header_tools(&Some(exec.clone()), language)),
         exec.cleanup.offset.clone(),
         column()
@@ -910,25 +1017,36 @@ mod tests {
             runtime.signal("Tmp".to_owned()),
             true,
         );
-        ui.state.borrow_mut().receipt = Some(Rc::new(Completion {
-            scope: Scope {
+        let data = DesktopData {
+            revision: scope().revision,
+            junk_inventory: scan(),
+            ..DesktopData::empty()
+        };
+        let review = Review::selected(
+            Scope {
                 query: "tmp".into(),
                 ..scope()
             },
-            status: "1 item processed".into(),
-            protected: 0,
-            partial: false,
-            receipt: Receipt {
-                sizes: vec![42],
-                ..Default::default()
+            data.junk_inventory.clone(),
+            &[true, false, false, false, false],
+        )
+        .unwrap();
+        let done = Completion::new(
+            &review,
+            Receipt {
+                outcomes: vec![Outcome::Vault(42)],
+                ..Receipt::default()
             },
-        }));
+            "1 item processed".into(),
+        )
+        .unwrap();
+        ui.state.borrow_mut().receipt = Some(Rc::new(done));
         ui.query.set("tMP".into());
-        ui.invalidate();
-        assert!(ui.shows_status("1 item processed"));
-        assert!(!ui.shows_status("1 item processed; refresh failed"));
+        ui.invalidate(&data);
+        assert!(ui.shows_status("1 item processed", "en"));
+        assert!(!ui.shows_status("1 item processed; refresh failed", "en"));
         ui.query.set("different".into());
-        ui.invalidate();
+        ui.invalidate(&data);
         assert!(ui.state.borrow().receipt.is_none());
     }
 
@@ -948,12 +1066,88 @@ mod tests {
         let old = Rc::new(Review::selected(scope(), scan.clone(), &mask).unwrap());
         let fresh = Rc::new(Review::selected(scope(), scan, &mask).unwrap());
         ui.state.borrow_mut().review = Some(old.clone());
-        ui.invalidate();
+        ui.invalidate(&DesktopData::empty());
         assert!(!ui.take_review(&old));
         ui.state.borrow_mut().review = Some(fresh.clone());
         assert!(!ui.take_review(&old));
         assert!(ui.is_open());
         assert!(ui.take_review(&fresh));
         assert!(!ui.take_review(&fresh));
+    }
+
+    #[test]
+    fn dust_keeps_original_nonselected_and_failed_sectors() {
+        let review = Review::selected(scope(), scan(), &[true, false, true, false, false]).unwrap();
+        let title = "reported".into();
+        let bad = Receipt {
+            outcomes: vec![Outcome::Vault(10)],
+            ..Receipt::default()
+        };
+        assert!(Completion::new(&review, bad, title).is_none());
+        let done = Completion::new(
+            &review,
+            Receipt {
+                outcomes: vec![Outcome::Vault(9), Outcome::Failed],
+                ..Receipt::default()
+            },
+            "reported partial".into(),
+        )
+        .unwrap();
+        assert_eq!(*done.sizes, vec![10, 10, 10, 0, 0]);
+        assert!(matches!(done.tiles[0], motion::ReceiptTile::Removed));
+        assert!(matches!(done.tiles[1], motion::ReceiptTile::Inactive));
+        assert!(matches!(done.tiles[2], motion::ReceiptTile::Unchanged));
+        assert_eq!(done.totals.moved, 1);
+        assert_eq!(done.totals.bytes, 9); // outcome, not the old preview amount
+        assert_eq!(done.totals.failed, 1);
+    }
+
+    #[test]
+    fn cancelled_and_retired_actions_cannot_publish_a_receipt_on_return() {
+        let runtime = zgx::reactive::Runtime::new();
+        let scan = scan();
+        let data = DesktopData {
+            revision: scope().revision,
+            junk_inventory: scan.clone(),
+            ..DesktopData::empty()
+        };
+        let route = runtime.signal(DesktopModule::JunkFiles);
+        let query = runtime.signal(String::new());
+        let ui = CleanupUi::new(
+            runtime.signal(0),
+            runtime.signal(0.),
+            runtime.signal(vec![true, false, false, false, false]),
+            route.clone(),
+            query.clone(),
+            true,
+        );
+        let make = || {
+            Rc::new(
+                Review::selected(scope(), scan.clone(), &[true, false, false, false, false])
+                    .unwrap(),
+            )
+        };
+        let a = make();
+        ui.state.borrow_mut().pending = Some(a.clone());
+        ui.clear_receipt();
+        assert!(!ui.take_pending(&a));
+        let b = make();
+        ui.state.borrow_mut().pending = Some(b.clone());
+        route.set(DesktopModule::Programs);
+        ui.invalidate(&data);
+        route.set(DesktopModule::JunkFiles);
+        ui.invalidate(&data);
+        assert!(!ui.take_pending(&b));
+        let c = make();
+        ui.state.borrow_mut().pending = Some(c.clone());
+        query.set("other".into());
+        ui.invalidate(&data);
+        query.set(String::new());
+        ui.invalidate(&data);
+        assert!(!ui.take_pending(&c));
+        let d = make();
+        ui.state.borrow_mut().pending = Some(d.clone());
+        assert!(ui.take_pending(&d));
+        assert!(!ui.take_pending(&d));
     }
 }

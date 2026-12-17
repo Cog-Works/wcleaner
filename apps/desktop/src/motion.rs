@@ -2,13 +2,13 @@
 //! paint properties, never the route selector or virtualized inventory.
 //! Accept, cancel, focus and hit targets don't wait for a transition.
 mod instrument;
-pub(crate) use instrument::{platter, reclaimed_platter, reticle, sector_color};
+pub(crate) use instrument::{ReceiptTile, platter, receipt_platter, reticle, sector_color};
 
 use crate::precision::Shell;
 use std::{cell::Cell, rc::Rc, time::Instant};
 use wcleaner_core::settings::Theme;
 use zgx::{
-    compose::{TaskRunner, TaskToken, prelude::*},
+    compose::{NodeHandle, TaskRunner, TaskToken, prelude::*},
     frame::FrameClock,
     reactive::Signal,
     theme::Themes,
@@ -130,6 +130,7 @@ pub(crate) struct Motion {
     focus_target: Panel,
     review: Panel,
     help: Signal<f32>,
+    help_open: Signal<bool>,
 }
 
 impl Motion {
@@ -171,6 +172,7 @@ impl Motion {
         }));
         let driver = Driver::from(cx, quiet);
         let entered = Rc::new(Cell::new(zgx::clock::now()));
+        let help_open = open.clone();
         let (route, help) = match &driver {
             Some(driver) => {
                 let start = entered.clone();
@@ -196,9 +198,144 @@ impl Motion {
             focus_target: Panel::new(cx, driver.as_ref(), 360),
             review: Panel::new(cx, driver.as_ref(), 250),
             help,
+            help_open,
             driver,
         }
     }
+}
+
+const DUST_MS: u32 = 1420;
+
+/// Presentation-only permission for one just-delivered journal receipt. A
+/// chart can be remounted by a refresh or resize without resetting its clock.
+#[derive(Clone)]
+pub(crate) struct DustTicket(Rc<DustLifetime>);
+
+struct DustLifetime {
+    issued: Instant,
+    start: Cell<Option<Instant>>,
+    settled: Cell<bool>,
+}
+
+impl DustTicket {
+    pub(crate) fn new(animate: bool) -> Self {
+        Self(Rc::new(DustLifetime {
+            issued: zgx::clock::now(),
+            start: Cell::new(None),
+            settled: Cell::new(!animate),
+        }))
+    }
+
+    pub(crate) fn may_animate(&self) -> bool {
+        !self.0.settled.get()
+    }
+
+    fn settle(&self) {
+        self.0.settled.set(true);
+    }
+
+    fn running_since(&self, now: Instant) -> Option<Instant> {
+        if !self.may_animate() {
+            return None;
+        }
+        if let Some(start) = self.0.start.get() {
+            return Some(start);
+        }
+        // Offscreen delivery cannot start a surprise animation much later.
+        if now.saturating_duration_since(self.0.issued).as_millis() > 420 {
+            self.settle();
+            return None;
+        }
+        self.0.start.set(Some(now));
+        Some(now)
+    }
+}
+
+fn dust_elapsed(start: Instant, now: Instant) -> f32 {
+    (now.saturating_duration_since(start).as_secs_f32() * 1000. / DUST_MS as f32).clamp(0., 1.)
+}
+
+/// Only the artwork subscribes to this signal. Layout, count, approval and
+/// focus need not wait for the decorative effect or poll frame time.
+fn dust_phase(
+    cx: &mut Context,
+    ticket: DustTicket,
+    has_tiles: bool,
+) -> (Signal<f32>, impl FnOnce(NodeHandle) + 'static) {
+    let progress = cx.state(1.);
+    let output = progress.clone();
+    let runtime = cx.runtime();
+    let motion = cx.try_service::<Motion>();
+    let start = move |node: NodeHandle| {
+        let Some(motion) = motion else {
+            ticket.settle();
+            return;
+        };
+        let Some(driver) = motion.driver.clone().filter(|_| has_tiles) else {
+            ticket.settle();
+            return;
+        };
+        if !ticket.may_animate() {
+            return;
+        }
+        let (Some(visible), Some(shown)) = (node.observe_visibility(), node.observe_shown()) else {
+            ticket.settle();
+            return;
+        };
+        let mounted = node.clone();
+        node.after_layout(move || {
+            // A measured instrument can mount its final diameter during the
+            // first layout notification, before visibility for that new node
+            // has been published. Never consume the ticket on provisional bounds.
+            let ready = mounted.clone();
+            mounted.after_layout(move || {
+                if !ready.is_mounted() {
+                    return;
+                }
+                let mut task = None;
+                ready.retain(runtime.effect(move || {
+                    if !ticket.may_animate()
+                        || driver.quiet.get()
+                        || motion.help_open.get()
+                        || !shown.get()
+                        || !visible.get()
+                    {
+                        ticket.settle();
+                        output.set(1.);
+                        drop(task.take());
+                        return;
+                    }
+                    if task.is_some() {
+                        return;
+                    }
+                    let now = zgx::clock::now();
+                    let Some(start) = ticket.running_since(now) else {
+                        return;
+                    };
+                    let initial = dust_elapsed(start, now);
+                    output.set(initial);
+                    if initial >= 1. {
+                        ticket.settle();
+                        return;
+                    }
+                    let output = output.clone();
+                    let ticket = ticket.clone();
+                    let clock = driver.clock.clone();
+                    task = Some(driver.runner.spawn(Box::pin(async move {
+                        while ticket.may_animate() {
+                            let frame = clock.next().max_rate(60.).await;
+                            let phase = dust_elapsed(start, frame.time);
+                            output.set(phase);
+                            if phase >= 1. {
+                                ticket.settle();
+                            }
+                        }
+                    })));
+                }));
+            });
+        });
+    };
+    (progress, start)
 }
 
 pub(crate) fn fade(progress: f32) -> Styles {

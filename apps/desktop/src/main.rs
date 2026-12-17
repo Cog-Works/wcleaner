@@ -923,6 +923,12 @@ fn spawn_desktop_report<R: Send + 'static>(
                 if !is_current {
                     return;
                 }
+                if completion_generation.load(Ordering::Acquire) {
+                    // A cancelled observation must not display a late success
+                    // effect. Still show the actual journal-derived status:
+                    // a file operation already writing its backup may finish.
+                    exec.cleanup.clear_receipt();
+                }
                 exec.cancel_state.borrow_mut().take();
                 let operation_completion_status = match outcome {
                     Ok(Ok((message, report))) => {
@@ -1665,6 +1671,16 @@ fn execute_desktop_targets(
         operation_prefix,
         fingerprint_seed,
     )?;
+    if report.cancelled {
+        return Err("operation was cancelled; targets were not mutated".to_string());
+    }
+    if report.failed_items > 0 {
+        return Err(format!(
+            "operation completed with {} failed item(s) of {} - unaffected items completed and are journaled for recovery",
+            report.failed_items,
+            report.completed_items + report.failed_items
+        ));
+    }
     Ok(format!(
         "{} item(s) cleaned and quarantined with journaled recovery",
         report.completed_items
@@ -1729,31 +1745,6 @@ fn run_desktop_targets(
         now,
     )
     .map_err(|error| error.to_string())?;
-    if plan.module == wcleaner_core::Module::JunkFiles
-        && (report.cancelled || report.pending_restart || report.failed_items > 0)
-    {
-        let detail = store
-            .all_operation_items(&plan.id)
-            .ok()
-            .and_then(|items| precision_cleanup::failure_detail(&plan.id, &items))
-            .unwrap_or_else(|| "Check Operation History before retrying.".into());
-        return Err(format!(
-            "Cleanup incomplete. {} of {} processed; {} failed. {detail}",
-            report.completed_items,
-            plan.targets.len(),
-            report.failed_items
-        ));
-    }
-    if report.cancelled {
-        return Err("operation was cancelled; targets were not mutated".to_string());
-    }
-    if report.failed_items > 0 {
-        return Err(format!(
-            "operation completed with {} failed item(s) of {} - unaffected items completed and are journaled for recovery",
-            report.failed_items,
-            report.completed_items + report.failed_items
-        ));
-    }
     Ok((store, plan, report))
 }
 
@@ -1770,22 +1761,57 @@ fn execute_junk_cleanup(
         "desktop-junk-cleanup",
         &seed,
     )?;
-    if report.operation_id != plan.id || report.completed_items != plan.targets.len() {
-        return Err("Cleanup was not fully verified. Check Operation History.".into());
+    let unverified = "Cannot verify cleanup results. Check Operation History before retrying.";
+    if report.operation_id != plan.id {
+        return Err(unverified.into());
     }
     let records = store
         .all_operation_items(&plan.id)
         .map_err(|error| format!("Cannot verify cleanup. Check Operation History: {error}"))?;
-    let receipt = precision_cleanup::Receipt::from_records(&plan.id, &plan.targets, records)
-        .ok_or("Cannot verify cleanup results. Check Operation History before retrying.")?;
-    Ok((
+    let mut receipt = precision_cleanup::Receipt::from_records(&plan.id, &plan.targets, &records)
+        .ok_or(unverified)?;
+    let totals = receipt.totals().ok_or(unverified)?;
+    if totals.moved.checked_add(totals.absent) != Some(report.completed_items)
+        || totals.failed != report.failed_items
+        || (totals.not_completed > 0
+            && !report.cancelled
+            && !report.pending_restart
+            && report.failed_items == 0)
+    {
+        return Err(unverified.into());
+    }
+    receipt.interrupted = report.cancelled
+        || report.pending_restart
+        || records
+            .iter()
+            .any(|item| matches!(item.state.as_str(), "interrupted" | "pending_restart"));
+    if totals.failed > 0 {
+        receipt.warning = precision_cleanup::failure_detail(&plan.id, &records);
+    }
+    let status = if totals.failed > 0 || totals.not_completed > 0 || receipt.interrupted {
+        let detail = receipt
+            .warning
+            .as_deref()
+            .unwrap_or("Check Operation History before retrying.");
         format!(
-            "Cleanup recorded: {} processed, {} already absent",
-            receipt.sizes.len(),
-            receipt.absent
-        ),
-        receipt,
-    ))
+            "Cleanup incomplete. {} of {} moved; {} failed; {} already absent. {detail}",
+            totals.moved,
+            plan.targets.len(),
+            totals.failed,
+            totals.absent
+        )
+    } else {
+        format!(
+            "Cleanup recorded: {} moved, {} already absent",
+            totals.moved, totals.absent
+        )
+    };
+    // No positive movement evidence means no animated failure receipt. A
+    // legitimate already-absent-only completion still has a static report.
+    if totals.moved == 0 && (totals.failed > 0 || totals.not_completed > 0 || receipt.interrupted) {
+        return Err(status);
+    }
+    Ok((status, receipt))
 }
 
 /// Restore one backup row or its operation remainder through the shared
@@ -3258,6 +3284,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
 
                     let cancel_button_state = cancel_state.clone();
+                    let cancel_cleanup = exec_context.as_ref().map(|exec| exec.cleanup.clone());
 
                     let cancel_status = inventory_status.clone();
 
@@ -3280,6 +3307,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let state = cancel_button_state.clone();
                                 let running = cancel_running.clone();
                                 let status = cancel_status.clone();
+                                let cleanup = cancel_cleanup.clone();
                                 return precision::action(stop.clone())
                                     .text_color(rgb(c.danger))
                                     .on_click(move || {
@@ -3290,6 +3318,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             token.store(true, Ordering::Release);
                                         } else {
                                             return;
+                                        }
+                                        if let Some(cleanup) = &cleanup {
+                                            cleanup.clear_receipt();
                                         }
                                         running.set(false);
                                         status.set(tr(
@@ -3581,14 +3612,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // filters, inspections, navigation or inventory revisions.
                     route.with(|_| ());
                     filter.with(|_| ());
-                    rows.with(|_| ());
                     state.with(|_| ());
                     focused.with(|_| ());
                     help.with(|_| ());
                     armed.set(None);
-                    if let Some(exec) = &cleanup_exec {
-                        exec.cleanup.invalidate();
-                    }
+                    rows.with(|data| {
+                        if let Some(exec) = &cleanup_exec {
+                            exec.cleanup.invalidate(data);
+                        }
+                    });
                     trace.set(None);
                 }
             };
@@ -3936,9 +3968,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         ),
                                     };
                                     let receipt_visible = selected == DesktopModule::JunkFiles
-                                        && content_exec
-                                            .as_ref()
-                                            .is_some_and(|exec| exec.cleanup.shows_status(&status));
+                                        && content_exec.as_ref().is_some_and(|exec| {
+                                            exec.cleanup.shows_status(&status, &language)
+                                        });
                                     let feedback = (!status.is_empty() && !receipt_visible)
                                         .then_some(status.as_str());
                                     let mut page = precision::work_area(

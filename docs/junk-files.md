@@ -31,3 +31,18 @@ Expand the Junk Files entry in Operation History to see the failure detail.
 The zgx shell uses the same shared preview policy for its Junk files page. Its two-click cleanup action receives only the filtered automatic file targets, and the displayed eligible byte total is the automatic total rather than every visible review row. Guided GUI controls for custom include/exclude patterns, age limits, and drive/folder selection remain incomplete.
 
 Interrupted cleanup/restart recovery, standard-user UAC prompt/denial behavior, and reference-tool ruleset parity remain unverified. Windows system roots remain review-only under the ownership policy even when a preset scans them. Do not run destructive validation outside resettable Windows VMs or disposable volumes with synthetic data.
+
+## Cleanup receipt on the desktop
+
+After a confirmed job returns, the desktop checks every item against the
+approved operation and the recorded result. Only sectors whose files were
+verified as moved to the backup vault or Recycle Bin can crumble. Locked or
+failed files remain in the ring, unchecked items remain unchanged, and
+already-absent files do not count as moved. The receipt distinguishes partial
+results from complete cleanup. Its byte total is the size of moved files, not
+a claim of disk space reclaimed.
+
+The effect is optional visual feedback, not part of approval or execution.
+Reduce motion, Windows reduced-motion and high contrast show the final result
+immediately. Filters, navigation away, cancellation, and a new scan cannot
+replay old results.
