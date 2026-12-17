@@ -450,23 +450,98 @@ fn label(s: impl Into<String>, points: f64, ink: u32) -> View {
 }
 
 fn dialog(cx: &Context, exec: &Rc<DesktopExec>, plan: Rc<Review>, language: &str) -> View {
+    let ui = exec.cleanup.clone();
+    let approval = plan.clone();
+    let worker = exec.clone();
+    let lang = language.to_owned();
+    review_panel(
+        cx,
+        &plan,
+        language,
+        ui.offset.clone(),
+        {
+            let plan = plan.clone();
+            move || {
+                ui.take_review(&plan);
+            }
+        },
+        move || worker.cleanup.begin(&worker, approval.clone(), &lang),
+    )
+}
+
+fn compact() -> Query {
+    Query::new().max_w(scaled_font(544.))
+}
+
+/// ZGX only sends page keys to an unfocused scroll region by default. A
+/// keyboard user must be able to inspect every path in a trapped modal.
+fn review_scroll(offset: Signal<f32>) -> View {
+    use zgx::input::Key;
+    let host = crate::precision::ViewRef::default();
+    let mounted = host.clone();
+    scroll(offset.clone())
+        .overscroll_contain()
+        .on_mount(move |node| *mounted.borrow_mut() = Some(node))
+        .on_event(move |event| {
+            let InputEvent::KeyDown { key, modifiers, .. } = &event.event else {
+                return;
+            };
+            if modifiers.control || modifiers.meta || modifiers.alt || event.default_prevented() {
+                return;
+            }
+            let handle = host.borrow();
+            let Some(node) = handle.as_ref() else { return };
+            let Some((current, limit)) = node.scroll_extent() else {
+                return;
+            };
+            let page = node.window_bounds().map_or(72., |r| r.height * 0.875);
+            let target = match key {
+                Key::ArrowDown => current + 40.,
+                Key::ArrowUp => current - 40.,
+                Key::PageDown => current + page,
+                Key::PageUp => current - page,
+                Key::Home => 0.,
+                Key::End => limit,
+                _ => return,
+            };
+            offset.set(target.clamp(0., limit));
+            event.prevent_default();
+            event.stop_propagation();
+        })
+}
+
+/// Keep the immutable file snapshot in its own focusable scroll region.
+/// The same consent buttons stay mounted across resize, text scaling and
+/// sidebar changes; only their flex direction and the summary placement vary.
+fn review_panel(
+    cx: &Context,
+    plan: &Review,
+    language: &str,
+    offset: Signal<f32>,
+    dismiss: impl Fn() + Clone + 'static,
+    approve: impl Fn() + 'static,
+) -> View {
     let c = colors();
     let title = copy(language, "Review cleanup", "Bereinigung prüfen");
-    let dismiss = || {
-        let ui = exec.cleanup.clone();
-        let plan = plan.clone();
-        move || {
-            ui.take_review(&plan);
-        }
-    };
+    let count = plan.rows.len();
+    let wide = Query::new()
+        .min_w(scaled_font(732.).max(732.))
+        .min_h(scaled_font(392.).max(392.));
     let close = copy(language, "Close", "Schließen");
     let header = row()
         .w_full()
         .min_h(40.)
+        .shrink_0()
         .items_center()
         .gap(space::GROUP)
         .child(icon("trash-2", c.accent, 25.))
-        .child(heading(title, 25.).text_wrap(true).grow().min_w(0.))
+        .child(
+            heading(title, 24.)
+                .text_wrap(true)
+                .grow()
+                .min_w(0.)
+                .when_container(compact(), |s| s.text_size(scaled_font(20.))),
+        )
         .child(
             button()
                 .id("cleanup-close")
@@ -482,63 +557,13 @@ fn dialog(cx: &Context, exec: &Rc<DesktopExec>, plan: Rc<Review>, language: &str
                 .hover(move |s| s.bg(rgb(c.hover)))
                 .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
                 .child(icon("x", c.secondary, 20.))
-                .on_click(dismiss())
+                .on_click(dismiss.clone())
                 .tooltip(close),
         );
-    let intro = copy(
-        language,
-        "These files move to the backup vault or Recycle Bin. They may still use disk space.",
-        "Diese Dateien werden gesichert oder in den Papierkorb verschoben. Sie können weiter Speicherplatz belegen.",
-    );
-    let mut rows = column()
-        .w_full()
-        .shrink_0()
-        .gap(space::SECTION)
-        .child(label(intro, 14., c.secondary).w_full());
-    if plan.scan.truncated || plan.scan.issue_count > 0 {
-        rows = rows.child(label(
-            copy(
-                language,
-                "Partial scan. Only the listed files are included.",
-                "Unvollständiger Scan. Nur die aufgeführten Dateien sind enthalten.",
-            ),
-            13.,
-            c.caution,
-        ));
-    }
-    let mut list = column().w_full().child(rule());
-    for &index in &plan.rows {
-        let file = &plan.scan.rows[index];
-        let (directory, name) = file
-            .path
-            .rsplit_once(['/', '\\'])
-            .unwrap_or(("", &file.path));
-        list = list
-            .child(
-                row()
-                    .min_h(76.)
-                    .py(space::RELATED)
-                    .w_full()
-                    .items_center()
-                    .gap(space::GROUP)
-                    .child(ui::file_icon(index))
-                    .child(
-                        column()
-                            .grow()
-                            .min_w(0.)
-                            .gap(space::TIGHT)
-                            .child(label(name, 15., c.primary).font_weight(500))
-                            .child(label(directory, 13., c.muted)),
-                    )
-                    .child(label(size(file.reclaimable_bytes), 14., c.primary).shrink_0())
-                    .tooltip(file.path.clone()),
-            )
-            .child(rule());
-    }
-    rows = rows.child(list).child(
+
+    let excluded = || {
         row()
             .w_full()
-            .items_center()
             .gap(space::RELATED)
             .child(icon("shield-check", c.safe, 17.))
             .child(
@@ -552,59 +577,187 @@ fn dialog(cx: &Context, exec: &Rc<DesktopExec>, plan: Rc<Review>, language: &str
                     c.secondary,
                 )
                 .grow()
+                .flex_basis(0.)
                 .min_w(0.),
-            ),
-    );
-    let count = plan.rows.len();
-    let confirm = if count == 1 {
-        copy(language, "Clean 1 file", "1 Datei bereinigen").to_owned()
-    } else {
-        copy(
-            language,
-            &format!("Clean {count} files"),
-            &format!("{count} Dateien bereinigen"),
-        )
-        .to_owned()
+            )
     };
-    let total = format!("{} {}", size(plan.bytes), copy(language, "total", "gesamt"));
-    let approve = plan.clone();
-    let worker = exec.clone();
-    let lang = language.to_owned();
-    let footer = row()
+    let consequence = || {
+        label(
+            copy(
+                language,
+                "Files move to the backup vault or Recycle Bin and may still use disk space.",
+                "Dateien kommen in den Sicherungsspeicher oder Papierkorb und können weiter Platz belegen.",
+            ),
+            14.,
+            c.secondary,
+        )
         .w_full()
-        .items_center()
-        .flex_wrap()
-        .gap(space::GROUP)
-        .child(heading(total, 18.).grow().text_wrap(true))
+    };
+    let mut intro = column()
+        .w_full()
+        .gap(space::RELATED)
+        .child(consequence().when_container(wide, |s| s.hidden()))
+        .child(excluded().when_container(wide, |s| s.hidden()));
+    if plan.scan.truncated || plan.scan.issue_count > 0 {
+        intro = intro.child(label(
+            copy(
+                language,
+                "Partial scan. Only the listed files are included.",
+                "Unvollständiger Scan. Nur die aufgeführten Dateien sind enthalten.",
+            ),
+            13.,
+            c.caution,
+        ));
+    } else {
+        intro = intro.when_container(wide, |s| s.hidden());
+    }
+    let mut list = column().w_full().shrink_0();
+    for &index in &plan.rows {
+        let file = &plan.scan.rows[index];
+        let (directory, name) = file
+            .path
+            .rsplit_once(['/', '\\'])
+            .unwrap_or(("", &file.path));
+        list = list
+            .child(
+                row()
+                    .min_h(72.)
+                    .shrink_0()
+                    .py(space::RELATED)
+                    .w_full()
+                    .items_center()
+                    .gap(space::GROUP)
+                    .child(ui::file_icon(index).when_container(compact(), |s| s.hidden()))
+                    .child(
+                        column()
+                            .grow()
+                            .flex_basis(0.)
+                            .min_w(0.)
+                            .gap(space::TIGHT)
+                            .child(label(name, 15., c.primary).w_full().font_weight(500))
+                            .child(label(directory, 13., c.muted).w_full()),
+                    )
+                    .child(label(size(file.reclaimable_bytes), 14., c.primary).shrink_0())
+                    .tooltip(file.path.clone()),
+            )
+            .child(rule());
+    }
+
+    let files = review_scroll(offset)
+        .id("cleanup-review-files")
+        .focusable(true)
+        .accessible_label(copy(language, "Selected files", "Ausgewählte Dateien"))
+        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
+        .min_h(0.)
+        .min_w(0.)
+        .grow()
+        .flex_basis(0.)
+        .scrollbar(true)
+        .scrollbar_style(crate::precision::rail())
         .child(
-            action(copy(language, "Cancel", "Abbrechen"))
-                .id("cleanup-cancel")
-                .min_h(44.)
-                .on_click(dismiss()),
+            column()
+                .w_full()
+                .shrink_0()
+                .px(space::RELATED)
+                .child(intro.pb(space::PANEL))
+                .child(rule())
+                .child(list),
+        );
+    let noun = if count == 1 {
+        copy(language, "file", "Datei")
+    } else {
+        copy(language, "files", "Dateien")
+    };
+    let confirm = copy(
+        language,
+        &format!("Clean {count} {noun}"),
+        &format!("{count} {noun} bereinigen"),
+    )
+    .to_owned();
+    let total = size(plan.bytes);
+    let summary = column()
+        .min_w(0.)
+        .gap(space::TIGHT)
+        .child(label(format!("{count} {noun}"), 14., c.secondary).font_weight(500))
+        .child(
+            heading(total, 22.)
+                .text_wrap(true)
+                .when_container(compact(), |s| s.text_size(scaled_font(15.))),
+        )
+        .when_container(wide, |s| s.w_full());
+    let cancel = action(copy(language, "Cancel", "Abbrechen"))
+        .id("cleanup-cancel")
+        .min_h(44.)
+        .px(space::GROUP)
+        .shrink_0()
+        .when_container(wide, |s| s.w_full())
+        .on_click(dismiss.clone());
+    let clean = control(&confirm, true)
+        .id("cleanup-confirm")
+        .min_h(44.)
+        .px(space::GROUP)
+        .shrink_0()
+        .when_container(wide, |s| s.w_full())
+        .child(icon("trash-2", c.on_accent(), 17.).when_container(compact(), |s| s.hidden()))
+        .child(
+            text(confirm)
+                .text_size(scaled_font(14.))
+                .font_weight(600)
+                .when_container(compact(), |s| s.hidden()),
         )
         .child(
-            ui::icon_action("trash-2", confirm, true)
-                .id("cleanup-confirm")
-                .min_h(44.)
-                .max_w_percent(100.)
-                .on_event(|cx| {
-                    if matches!(&cx.event, InputEvent::KeyDown { repeat: true, .. }) {
-                        cx.prevent_default();
-                        cx.stop_propagation();
-                    }
-                })
-                .on_click(move || worker.cleanup.begin(&worker, approve.clone(), &lang)),
-        );
-    // The Pen panel fits four files at 740 × 572. Collapse the unused
-    // rows for a shorter list; longer lists keep the whole plan scrollable.
-    let panel_height = 268. + 76. * count.min(4) as f64;
+            text(copy(language, "Clean", "Bereinigen"))
+                .text_size(scaled_font(14.))
+                .font_weight(600)
+                .hidden()
+                .when_container(compact(), |s| s.flex()),
+        )
+        .on_event(|cx| {
+            if matches!(&cx.event, InputEvent::KeyDown { repeat: true, .. }) {
+                cx.prevent_default();
+                cx.stop_propagation();
+            }
+        })
+        .on_click(approve);
+    let actions = row()
+        .id("cleanup-review-actions")
+        .shrink_0()
+        .gap(space::RELATED)
+        .items_center()
+        .when_container(wide, |s| s.flex_col().w_full())
+        .child(cancel)
+        .child(clean);
+    let rail = row()
+        .id("cleanup-review-summary")
+        .items_center()
+        .shrink_0()
+        .gap(space::RELATED)
+        .bg(rgb(c.surface))
+        .rounded(space::GROUP)
+        .p(space::GROUP)
+        .when_container(wide, |s| {
+            s.flex_col()
+                .w(scaled_font(276.).max(276.))
+                .p(space::SECTION)
+                .gap(space::PANEL)
+                .items_start()
+        })
+        .child(summary)
+        .child(rule().hidden().when_container(wide, |s| s.flex()))
+        .child(consequence().hidden().when_container(wide, |s| s.flex()))
+        .child(excluded().hidden().when_container(wide, |s| s.flex()))
+        .child(div().grow().flex_basis(0.))
+        .child(actions);
+    let width = scaled_font(952.).clamp(952., 1568.);
     let panel = modal(title, cx.state(true))
         .id("cleanup-review")
         .dismiss_on_backdrop(false)
         .autofocus(false)
-        .on_dismiss(dismiss())
-        .w(740.)
-        .h(scaled_font(panel_height))
+        .on_dismiss(dismiss)
+        .w(width)
+        .h(scaled_font(
+            460. + 72. * count.saturating_sub(4).min(3) as f64,
+        ))
         .max_w_percent(94.)
         .max_h_percent(94.)
         .p(0.)
@@ -615,24 +768,26 @@ fn dialog(cx: &Context, exec: &Rc<DesktopExec>, plan: Rc<Review>, language: &str
         .border(1.)
         .border_color(rgb(c.border))
         .child(
-            scroll(exec.cleanup.offset.clone())
+            column()
                 .w_full()
                 .h_full()
-                .scrollbar(true)
-                .scrollbar_style(crate::precision::rail())
+                .container()
+                .p(space::PANEL)
+                .gap(space::GROUP)
+                .child(header)
                 .child(
                     column()
                         .w_full()
-                        .shrink_0()
-                        .p(space::LARGE)
-                        .pb(space::PAGE)
-                        .gap(space::SECTION)
-                        .child(header)
-                        .child(rows)
-                        .child(footer),
+                        .min_h(0.)
+                        .grow()
+                        .flex_basis(0.)
+                        .gap(space::PANEL)
+                        .when_container(wide, |s| s.flex_row())
+                        .child(files)
+                        .child(rail),
                 ),
         );
-    motion::dialog(crate::precision::clear_caption(cx, panel, 740.))
+    motion::dialog(crate::precision::clear_caption(cx, panel, width))
 }
 
 fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View {
@@ -670,7 +825,7 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
     };
     let report_label = copy(language, "Moved", "Verschoben").to_owned();
     let (sizes, tiles, ticket) = (done.sizes.clone(), done.tiles.clone(), done.ticket.clone());
-    let plot = ui::instrument(448., move |diameter| {
+    let plot = ui::instrument(656., move |diameter| {
         motion::receipt_platter(
             diameter,
             sizes.clone(),
@@ -909,15 +1064,11 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
         subtitle,
         Some(ui::junk_header_tools(&Some(exec.clone()), language)),
         exec.cleanup.offset.clone(),
-        column()
-            .w_full()
-            .gap(space::PAGE)
-            .child(
-                ui::split()
-                    .child(ui::sector_card(plot, legend))
-                    .child(details),
-            )
-            .child(ui::cleanup_footer(body, actions)),
+        ui::sweep_workspace(
+            ui::sector_card(plot, legend),
+            details,
+            ui::cleanup_footer(body, actions),
+        ),
     )
 }
 
@@ -957,6 +1108,98 @@ mod tests {
             revision: 7,
             query: String::new(),
         }
+    }
+
+    #[test]
+    fn long_review_keeps_consent_outside_the_scroller_across_resizes() {
+        use std::cell::Cell;
+        use zgx::{
+            input::{Key, Modifiers},
+            widgets::Ui,
+        };
+
+        let mut scan = scan();
+        let data = Rc::make_mut(&mut scan);
+        let sample = data.rows[0].clone();
+        data.rows.clear();
+        data.automatic_targets.clear();
+        for i in 0..199 {
+            let path = format!(r"C:\Temp\cache-{i}.tmp");
+            data.rows.push(wcleaner_scanner::FileCandidate {
+                path: path.clone(),
+                ..sample.clone()
+            });
+            data.automatic_targets.push(CleanupTarget::File { path });
+        }
+        let plan = Review::selected(scope(), scan, &[true; 199]).unwrap();
+        let mut ui = Ui::new(1114., 768.);
+        let viewport = ui.signal((1114., 768.));
+        let offset = ui.signal(0.);
+        let scroll = offset.clone();
+        let approved = Rc::new(Cell::new(false));
+        let clicked = approved.clone();
+        let tree = ui.mount(provide(
+            crate::precision::Viewport(viewport.clone()),
+            component(move |cx| {
+                review_panel(cx, &plan, "en", scroll, || {}, move || clicked.set(true))
+            }),
+        ));
+        let settle = |ui: &Ui| {
+            for _ in 0..4 {
+                ui.prepare_frame();
+                ui.scene.borrow_mut().flush();
+            }
+        };
+        let key = |ui: &mut Ui, key, repeat| {
+            ui.dispatch(InputEvent::KeyDown {
+                key,
+                repeat,
+                modifiers: Modifiers::default(),
+            });
+            settle(ui);
+        };
+        let rect = |ui: &Ui, name: &str| {
+            let id = tree.find(name).unwrap();
+            let scene = ui.scene.borrow();
+            let visible = scene.visible_bounds(id).unwrap();
+            let full = scene.bounds(id);
+            assert!((visible.width - full.width).abs() < 1.);
+            assert!((visible.height - full.height).abs() < 1.);
+            visible
+        };
+        settle(&ui);
+        key(&mut ui, Key::Enter, false);
+        assert!(!approved.get());
+        let confirm = tree.find("cleanup-confirm").unwrap();
+        let files = tree.find("cleanup-review-files").unwrap();
+        ui.input.focus(&ui.scene, Some(files));
+        for (w, h) in [(1114., 768.), (640., 480.), (3440., 1440.)] {
+            ui.scene.borrow_mut().resize(w, h);
+            viewport.set((w, h));
+            settle(&ui);
+            assert_eq!(ui.input.focused(), Some(files));
+            let list = rect(&ui, "cleanup-review-files");
+            let action = rect(&ui, "cleanup-confirm");
+            let cancel = rect(&ui, "cleanup-cancel");
+            assert!(action.width > 72. && action.height >= 40. && cancel.height >= 40.);
+            if w < 800. {
+                assert!(action.y >= list.y + list.height);
+                assert!(action.x >= cancel.x + cancel.width);
+            } else {
+                assert!(action.x >= list.x + list.width);
+            }
+            key(&mut ui, Key::End, false);
+            assert!(offset.get() > h);
+            assert_eq!(action, rect(&ui, "cleanup-confirm"));
+            key(&mut ui, Key::Home, false);
+            assert_eq!(offset.get(), 0.);
+            assert!(!approved.get());
+        }
+        ui.input.focus(&ui.scene, Some(confirm));
+        key(&mut ui, Key::Enter, true);
+        assert!(!approved.get());
+        key(&mut ui, Key::Enter, false);
+        assert!(approved.get());
     }
 
     #[test]

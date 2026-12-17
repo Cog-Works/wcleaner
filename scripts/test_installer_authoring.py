@@ -97,6 +97,9 @@ class InstallerAuthoringTests(unittest.TestCase):
         for path, field, value in [
             ("Package", "UpgradeCode", "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB"),
             ("MediaTemplate", "EmbedCab", "no"),
+            ("Icon", "SourceFile", "not-our-icon.ico"),
+            ("Property[@Id='ARPPRODUCTICON']", "Value", "other.ico"),
+            ("Shortcut", "Icon", "not-our-icon.ico"),
             ("MajorUpgrade", "AllowDowngrades", "yes"),
             ("MajorUpgrade", "AllowSameVersionUpgrades", "yes"),
             ("StandardDirectory[@Id='ProgramFiles64Folder']", "Id", "ProgramFilesFolder"),

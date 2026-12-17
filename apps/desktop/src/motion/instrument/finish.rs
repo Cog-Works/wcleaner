@@ -30,7 +30,7 @@ pub(super) fn reader() -> Arc<ImageData> {
                 }
                 let ring = smooth((radius - 0.28) / 0.02) * (1. - smooth((radius - 0.435) / 0.015));
                 let ca = ((x * 0.95f32.cos() - y * 0.95f32.sin()) / radius).clamp(0., 1.);
-                let alpha = ring * (0.2 * ca.powi(38) + 0.1 * ca.powi(400));
+                let alpha = ring * (0.27 * ca.powi(38) + 0.13 * ca.powi(400));
                 [255, 237, 219, (255. * alpha).round() as u8]
             })
         })

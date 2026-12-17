@@ -6,11 +6,19 @@ download or dependency on a design editor.
 
 ## Layout
 
-- At 1440 × 900 logical points: a 48-point app bar, 240-point grouped
-  navigation, a flexible workspace and, in Programs, a 320-point inspector.
-  Navigation collapses to icons on narrow windows. The Programs inspector
-  moves below the table at narrow content widths; the workspace can scroll
-  when a large system font would otherwise squeeze out every inventory row.
+- At 1440 × 900 logical points: a 64-point app bar, 236-point grouped
+  navigation and a flexible workspace. Programs and Junk Files use the
+  available width next to navigation, while text-heavy pages and notices
+  retain a reading-width limit. Navigation collapses to icons on narrow
+  windows.
+- Programs shares extra room between the name, metadata and a bounded
+  inspector. As the window shrinks, trailing columns fold away before the
+  inspector moves below the table. A short workspace scrolls so enlarged
+  text can't obscure the list. Resizing does not change saved columns.
+- On ultrawide displays Junk Files groups the chart, scan results and
+  actions in three panes. Narrower windows place the actions below the
+  results and eventually stack the chart as well. During confirmation, only
+  the list of paths scrolls; the decision controls stay in a separate rail.
 - `apps/desktop/src/precision.rs` owns all app-level spacing, surfaces, ink,
   borders, actions and type helpers. Use `space::TIGHT` (4) for a label and
   its value, `RELATED` (8) for peer controls, `GROUP` (12) between groups,

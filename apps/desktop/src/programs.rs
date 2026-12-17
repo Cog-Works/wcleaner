@@ -19,6 +19,10 @@ use wcleaner_core::{
     },
 };
 use zgx::{compose::prelude::*, container_query::Query, reactive::Signal, semantics::Role};
+#[cfg(any(windows, test))]
+mod icons;
+#[cfg(windows)]
+pub(super) use icons::ProgramIcons;
 mod inspector;
 mod table;
 mod toolbar;
@@ -201,6 +205,21 @@ struct Programs {
 }
 
 impl Programs {
+    fn program_icon(&self, item: &InventoryRow, large: bool) -> View {
+        #[cfg(windows)]
+        if let Some(exec) = self.exec.as_deref()
+            && let Some(icons) = &exec.program_icons
+            && let Some(raw) = item.display_icon.as_deref()
+            && !raw.is_empty()
+            && raw.len() <= 960
+            && crate::fixture::current().is_none()
+        {
+            let revision = exec.data.with_untracked(|data| data.revision);
+            return icons.tile(revision, raw, &item.entry.display_name, large);
+        }
+        monogram(&item.entry.display_name, large)
+    }
+
     fn t<'a>(&self, en: &'a str, de: &'a str) -> &'a str {
         phrase(&self.language, en, de)
     }
@@ -386,8 +405,8 @@ fn date_label(value: &str) -> String {
     }
 }
 
-// Display-only tiles: never open untrusted DisplayIcon paths. A stable
-// hash keeps each application's tint consistent after sorting or filtering.
+// Loading and unavailable tiles: hash the display name, not the registry
+// path, to keep each fallback consistent after sorting or filtering.
 fn tile_colors(name: &str) -> (u32, u32) {
     let c = colors();
     if c.contrast() {

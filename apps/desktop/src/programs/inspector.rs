@@ -23,7 +23,15 @@ fn uninstall_action(
     let c = colors();
     let disabled = exec.running.get() || !has_vendor_command(&entry);
     let title = entry.display_name.clone();
-    let approve = action(label)
+    let approve = control(&label, false)
+        .max_w_percent(100.)
+        .child(
+            text(label)
+                .min_w(0.)
+                .text_wrap(true)
+                .text_size(scaled_font(14.))
+                .font_weight(600),
+        )
         .disabled(disabled)
         .text_color(rgb(c.danger))
         .border_color(rgb(if armed_now { c.danger } else { c.border }))
@@ -201,7 +209,7 @@ impl Programs {
             .w_full()
             .min_h(48.)
             .gap(space::GROUP)
-            .child(monogram(&e.display_name, true))
+            .child(self.program_icon(item, true))
             .child(
                 column()
                     .min_w(0.)
@@ -348,7 +356,30 @@ impl Programs {
             .container()
             .p(space::SECTION)
             .gap(space::SECTION)
-            .child(self.hero_panel(item, total))
+            .child(self.hero_panel(item, total));
+        // A selection remains a review queue, never consent to run a
+        // vendor command. The user confirms one visible app at a time.
+        if let Some(exec) = self.exec.clone() {
+            let status = self.status.clone();
+            let entry = e.clone();
+            let actions = row()
+                .w_full()
+                .gap(space::RELATED)
+                .flex_wrap()
+                .when_container(Query::new().max_w(scaled_font(220.)), |s| {
+                    s.flex_col().items_stretch()
+                })
+                .child(
+                    action(tr(lang, "programs.catalog"))
+                        .disabled(exec.running.get())
+                        .on_click(move || {
+                            crate::fixture::live(|| status.set(match_catalog_entry(&entry)));
+                        }),
+                )
+                .child(uninstall_action(item, exec, self.armed.clone(), lang));
+            info = info.child(actions);
+        }
+        info = info
             .child(field(
                 self.t("Install location", "Installationsort"),
                 e.install_location.as_deref().unwrap_or_default(),
@@ -360,27 +391,8 @@ impl Programs {
             .child(field(
                 self.t("Vendor uninstaller", "Deinstallationsbefehl"),
                 e.uninstall_command.as_deref().unwrap_or_default(),
-            ));
-        // A selection remains a review queue, never consent to run a
-        // vendor command. The user confirms one visible app at a time.
-        if let Some(exec) = self.exec.clone() {
-            let status = self.status.clone();
-            let entry = e.clone();
-            let actions = row()
-                .w_full()
-                .gap(space::RELATED)
-                .flex_wrap()
-                .child(
-                    action(tr(lang, "programs.catalog"))
-                        .disabled(exec.running.get())
-                        .on_click(move || {
-                            crate::fixture::live(|| status.set(match_catalog_entry(&entry)));
-                        }),
-                )
-                .child(uninstall_action(item, exec, self.armed.clone(), lang));
-            info = info.child(actions);
-        }
-        info = info.child(self.note_editor(item, comment));
+            ))
+            .child(self.note_editor(item, comment));
         let installed = item.install_date.as_deref().map(date_label);
         for (label, value) in [
             ("programs.version", e.version.as_deref()),
@@ -406,17 +418,22 @@ impl Programs {
             .id("program-inspector")
             .scrollbar(true)
             .scrollbar_style(crate::precision::rail())
-            .w(356.)
+            // Give long paths and actions room without letting the inspector
+            // consume the virtual list on small displays.
+            .w_percent(28.)
+            .min_w(336.)
+            .max_w(720.)
             .shrink_0()
             .h_full()
             .min_h(0.)
-            .min_w(0.)
             .bg(rgb(c.surface))
             .border(1.)
             .rounded(16.)
             .border_color(rgb(c.border))
-            .when_container(Query::new().max_w(1052.), |s| s.w(264.))
-            .when_container(narrow(), |s| s.w_full().h_percent(38.))
+            .when_container(Query::new().max_w(1052.), |s| s.min_w(0.).w(264.))
+            .when_container(narrow(), |s| {
+                s.min_w(0.).max_w_percent(100.).w_full().h_percent(38.)
+            })
             .child(crate::motion::inspector(info, motion_key(&e.stable_id)))
     }
 }

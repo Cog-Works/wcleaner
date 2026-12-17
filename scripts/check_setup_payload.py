@@ -1,6 +1,7 @@
 """Audit the actual embedded CAB. Never install the MSI or invoke its actions."""
 
 import hashlib
+import struct
 from pathlib import Path
 import subprocess
 import tempfile
@@ -43,6 +44,44 @@ def verify_binary(pe, subsystem):
     return sorted(imports)
 
 
+def verify_brand_icon(pe):
+    """Follow the real PE resource tree; a loose .ico is not sufficient."""
+    resource_rva, _ = pe.data_directory(2)
+    if not resource_rva:
+        raise ValueError(f"{pe.path}: missing Windows resources")
+    root = pe.rva_to_offset(resource_rva)
+
+    def lookup(table, wanted=None):
+        named, numbered = struct.unpack_from("<HH", pe.data, table + 12)
+        for index in range(named + numbered):
+            key, offset = struct.unpack_from("<II", pe.data, table + 16 + 8 * index)
+            if wanted is None or key == wanted:
+                return root + (offset & 0x7fffffff)
+        raise ValueError(f"{pe.path}: missing icon resource {wanted}")
+
+    def resource(kind, identifier):
+        leaf = lookup(lookup(lookup(root, kind), identifier))
+        rva, size = struct.unpack_from("<II", pe.data, leaf)
+        start = pe.rva_to_offset(rva)
+        return pe.data[start:start + size]
+
+    group = resource(14, 101)  # RT_GROUP_ICON, WCleaner Sweep
+    reserved, kind, count = struct.unpack_from("<HHH", group)
+    if reserved or kind != 1 or len(group) != 6 + 14 * count:
+        raise ValueError(f"{pe.path}: invalid icon group")
+    sizes = set()
+    for index in range(count):
+        pos = 6 + 14 * index
+        width, height = group[pos:pos + 2]
+        size, identifier = struct.unpack_from("<IH", group, pos + 8)
+        if width != height or not size or len(resource(3, identifier)) != size:  # RT_ICON
+            raise ValueError(f"{pe.path}: invalid icon image")
+        sizes.add(width or 256)
+    if not {16, 20, 24, 32, 40, 48, 64, 128, 256}.issubset(sizes):
+        raise ValueError(f"{pe.path}: incomplete icon sizes: {sorted(sizes)}")
+    return sorted(sizes)
+
+
 def verify_files(extracted, staged):
     if {f.name for f in extracted.iterdir()} != set(PAYLOADS):
         raise ValueError("unexpected or missing embedded installer payload")
@@ -52,6 +91,7 @@ def verify_files(extracted, staged):
         if digest != hashlib.sha256((staged / name).read_bytes()).hexdigest():
             raise ValueError(f"{name}: embedded bytes differ from the staged executable")
         imports = verify_binary(pe, subsystem)
+        print(f"{name}: verified Windows icon sizes {verify_brand_icon(pe)}")
         print(f"{name}: SHA256={digest}, subsystem={subsystem}, DLLs={', '.join(imports)}")
 
 

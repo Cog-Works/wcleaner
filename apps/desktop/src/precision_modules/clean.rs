@@ -132,6 +132,7 @@ pub(crate) fn sector_card(plot: View, legend: View) -> View {
     card()
         .w(496.)
         .max_w_percent(100.)
+        .when_container(panoramic(), |s| s.w_percent(32.).min_w(496.).max_w(704.))
         .min_w(0.)
         .shrink_0()
         .min_h(556.)
@@ -141,8 +142,43 @@ pub(crate) fn sector_card(plot: View, legend: View) -> View {
         .px(space::SECTION)
         .bg(rgb(colors().sidebar))
         .when_container(narrow(1072.), |s| s.w_full().min_h(0.).px(space::GROUP))
-        .child(plot)
+        .child(
+            plot.max_w(448.)
+                .when_container(panoramic(), |s| s.max_w(656.))
+                .when_container(Query::new().max_h(784.), |s| s.max_w(300.))
+                .when_container(Query::new().max_h(684.), |s| s.max_w(248.)),
+        )
         .child(legend)
+}
+
+fn panoramic() -> Query {
+    Query::new().min_w(scaled_font(2048.).max(2048.))
+}
+
+/// On a wide display use the third pane for selection and actions, not
+/// whitespace between filenames and sizes. The same controls return below
+/// the results when larger type or a smaller viewport needs that width.
+pub(crate) fn sweep_workspace(platter: View, details: View, actions: View) -> View {
+    let medium = Query::new()
+        .min_w(scaled_font(864.).max(864.))
+        .max_w(scaled_font(1072.));
+    let short = Query::new().max_h(784.);
+    stack()
+        .id("sweep-workspace")
+        .when_container(short, |s| s.gap(space::PANEL))
+        .when_container(panoramic(), |s| s.flex_row().items_start())
+        .child(
+            split()
+                .when_container(medium, |s| s.flex_row())
+                .when_container(panoramic(), |s| s.grow().flex_basis(0.))
+                .child(
+                    platter
+                        .when_container(medium, |s| s.w_percent(40.))
+                        .when_container(short, |s| s.min_h(0.)),
+                )
+                .child(details.when_container(medium, |s| s.grow().flex_basis(0.))),
+        )
+        .child(actions)
 }
 
 pub(crate) fn cleanup_footer(body: View, actions: View) -> View {
@@ -153,9 +189,25 @@ pub(crate) fn cleanup_footer(body: View, actions: View) -> View {
         .px(space::PAGE)
         .py(space::PANEL)
         .gap(space::PANEL)
-        .when_container(narrow(920.), |s| s.flex_col().items_start().p(space::PANEL))
-        .child(body.when_container(narrow(920.), |s| s.w_full()))
-        .child(actions.when_container(narrow(920.), |s| s.w_full()))
+        .when_container(narrow(864.), |s| s.flex_col().items_start().p(space::PANEL))
+        .when_container(panoramic(), |s| {
+            s.flex_col()
+                .items_start()
+                .shrink_0()
+                .w_percent(20.)
+                .min_w(scaled_font(320.).max(320.))
+                .max_w(scaled_font(428.).max(428.))
+                .p(space::SECTION)
+        })
+        .child(
+            body.when_container(narrow(864.), |s| s.w_full())
+                .when_container(panoramic(), |s| s.w_full()),
+        )
+        .child(
+            actions
+                .when_container(narrow(864.), |s| s.w_full())
+                .when_container(panoramic(), |s| s.w_full()),
+        )
 }
 
 fn file_row(
@@ -212,6 +264,17 @@ fn file_row(
                 .min_w(0.)
                 .child(title(name).text_size(scaled_font(15.)).truncate())
                 .child(note(detail).text_color(rgb(if allowed { c.muted } else { c.caution }))),
+        )
+        .child(
+            note(
+                file.path
+                    .rsplit_once(['/', '\\'])
+                    .map_or("", |(parent, _)| parent)
+                    .to_owned(),
+            )
+            .hidden()
+            .when_container(panoramic(), |s| s.flex().grow().flex_basis(0.).min_w(0.))
+            .truncate(),
         )
         .child(title(bytes).text_size(scaled_font(14.)).shrink_0());
     let path = file.path.clone();
@@ -370,6 +433,11 @@ pub(super) fn file_results(rows: Vec<View>, language: &str, search: &str) -> Vie
             .id("cleanup-results")
             .w_full()
             .h(440.)
+            .when_container(Query::new().max_h(784.), |s| s.h(300.))
+            .when_container(Query::new().max_h(684.), |s| s.h(232.))
+            .when_container(panoramic().min_h(920.), |s| s.h(656.))
+            .when_container(panoramic().min_h(1176.), |s| s.h(912.))
+            .when_container(panoramic().min_h(1344.), |s| s.h(1072.))
             .scrollbar(true)
             .scrollbar_style(crate::precision::rail())
             .child(column().w_full().shrink_0().children_vec(rows))
@@ -423,7 +491,7 @@ pub(crate) fn junk_files_list(
         }
         let dial = selected.clone();
         let caption = copy(language, "Reclaimable", "Freigebbar").to_owned();
-        let chart = instrument(448., move |diameter| {
+        let chart = instrument(656., move |diameter| {
             crate::motion::platter(
                 diameter,
                 sizes.clone(),
@@ -526,6 +594,7 @@ pub(crate) fn junk_files_list(
                 ),
             cluster()
                 .gap(space::PANEL)
+                .when_container(panoramic(), |s| s.flex_col().items_stretch())
                 .child(
                     action(copy(language, "Clear selection", "Auswahl löschen"))
                         .id("junk-clear")
@@ -552,9 +621,7 @@ pub(crate) fn junk_files_list(
             ),
             Some(junk_header_tools(&exec, language)),
             offset,
-            stack()
-                .child(split().child(platter).child(files))
-                .child(controls),
+            sweep_workspace(platter, files, controls),
         )
     })
 }

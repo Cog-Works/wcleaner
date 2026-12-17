@@ -643,10 +643,11 @@ fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Sign
         .child(foot)
 }
 
-/// Pane chrome spans the space beside the rail. Only reading content (the
-/// module and the text inside each notice) is centered on ultrawide displays.
+/// Keep notices and prose at reading width. Multi-pane workspaces distribute
+/// the entire client area among the list, inspector and action surfaces.
 pub(crate) fn work_area(
     cx: &Context,
+    module: &DesktopModule,
     page: View,
     advisories: &[String],
     status: Option<&str>,
@@ -701,9 +702,12 @@ pub(crate) fn work_area(
         }
         area = area.child(notices);
     }
+    let body = match module {
+        DesktopModule::Programs | DesktopModule::JunkFiles => column().w_full().min_w(0.),
+        _ => reading_column(),
+    };
     area.child(
-        reading_column()
-            .grow()
+        body.grow()
             .flex_basis(0.)
             .min_h(0.)
             .overflow_hidden()
@@ -779,11 +783,18 @@ mod tests {
     use zgx::widgets::Ui;
 
     #[test]
-    fn feedback_fills_the_pane_while_module_rows_stay_centered() {
-        for (width, height) in [(3440., 1440.), (1440., 900.), (640., 480.)] {
+    fn feedback_fills_the_pane_and_only_reading_pages_are_width_limited() {
+        for (width, height, module) in [
+            (3440., 1440., DesktopModule::JunkFiles),
+            (3440., 1440., DesktopModule::Programs),
+            (3440., 1440., DesktopModule::Settings),
+            (1440., 900., DesktopModule::Programs),
+            (640., 480., DesktopModule::JunkFiles),
+        ] {
+            let prose = module == DesktopModule::Settings;
             let mut ui = Ui::new(width, height);
             let shell = Shell {
-                module: ui.signal(DesktopModule::JunkFiles),
+                module: ui.signal(module.clone()),
                 query: ui.signal(String::new()),
                 data: ui.signal(DesktopData::empty()),
                 language: "en".into(),
@@ -800,9 +811,10 @@ mod tests {
             let show = visible.clone();
             let route = switch_keeping_focus(
                 move || show.get(),
-                |show, cx| {
+                move |show, cx| {
                     work_area(
                         cx,
+                        &module,
                         div().id("test-module").w_full().h_full(),
                         &[],
                         show.then_some("Cleanup stopped. Check Operation History."),
@@ -831,7 +843,14 @@ mod tests {
             assert_eq!(strip.y, header.y + header.height);
             assert!(strip.height > 0. && body.height > 0.);
             assert_eq!(body.y, strip.y + strip.height);
-            assert_eq!(body.width, (width - rail.width).min(1920.));
+            assert_eq!(
+                body.width,
+                if prose {
+                    strip.width.min(1920.)
+                } else {
+                    strip.width
+                }
+            );
             assert_eq!(body.x, strip.x + (strip.width - body.width) / 2.);
 
             visible.set(false);

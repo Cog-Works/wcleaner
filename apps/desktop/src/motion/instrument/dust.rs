@@ -9,15 +9,18 @@ use crate::precision::Pattern;
 use std::f32::consts::FRAC_PI_2;
 use zgx::{compose::prelude::*, scene::Rect};
 
-const WAVES: usize = 10;
-const PARTICLES: usize = 256;
+// A handful of cached masks for the crumble front, plus a fixed budget
+// shared across all moved sectors (not per file or per refresh).
+const WAVES: usize = 16;
+const PARTICLES: usize = 768;
+const GRAINS_PER_TILE: usize = 3;
 
 fn release(wave: usize) -> f32 {
-    0.035 + (wave as f32 + 0.5) / WAVES as f32 * 0.52
+    0.014 + (wave as f32 + 0.5) / WAVES as f32 * 0.48
 }
 
 pub(super) fn opacity(wave: usize, phase: f32) -> f32 {
-    1. - smooth((phase - release(wave)) / 0.15)
+    1. - smooth((phase - release(wave)) / 0.16)
 }
 
 /// Immutable colored masks occupy just the damaged part of the ring. The
@@ -109,26 +112,58 @@ pub(super) struct Particle {
 }
 
 impl Particle {
+    fn from_tile(
+        random: &mut Random,
+        sector: &Sector,
+        ink: Ink,
+        block: Block,
+        wave: usize,
+    ) -> Option<Self> {
+        let radius = ink.radius + ink.width * 0.66 * (random.unit() - 0.5);
+        // Keep even the largest flecks inside narrow arcs, without piling
+        // oversize grains onto the border of an untouched slice.
+        let room = (sector.end - sector.start) * radius;
+        let side = (1.65 + 2.65 * random.unit()).min((room - 2.5) * 0.64);
+        if side < 0.8 {
+            return None;
+        }
+        Some(Self {
+            start: sector.start - FRAC_PI_2,
+            end: sector.end - FRAC_PI_2,
+            angle: block.angle + block.sweep * (0.13 + 0.74 * random.unit()),
+            radius,
+            depart: release(wave) + 0.015 + 0.07 * random.unit(),
+            life: 0.31 + 0.115 * random.unit(),
+            // Spend a fraction of the remaining radial runway. Clamping
+            // equal throws at the rim would form a conspicuous solid line.
+            outward: (220. - radius) * (0.48 + 0.52 * random.unit()),
+            tangential: 18. + 54. * random.unit(),
+            side,
+            rgb: ink.color,
+            peak: (114. + 0.55 * ink.alpha as f32) * (0.74 + 0.26 * random.unit()),
+        })
+    }
+
     fn sample(self, phase: f32) -> Option<(Rect, u32)> {
         let age = (phase - self.depart) / self.life;
         if age <= 0. || age >= 1. {
             return None;
         }
-        let distance = age * (2. - age);
-        let side = self.side * (1. - 0.45 * age);
-        // Drift outward and clockwise. The angular inset includes a
-        // particle's half diagonal and AA padding so nearby untouched
-        // tracks never gain dust. All particles remain outside the hub.
-        let radius = (self.radius + self.outward * distance).min(220.);
-        let inset = (side * 0.71 + 2.) / radius;
+        // Release radially, then let the clockwise current catch each
+        // fragment. Slow down and thin out as it reaches open space.
+        let distance = age * (1.65 - 0.65 * age);
+        let side = self.side * (1. - 0.52 * age);
+        let radius = self.radius + self.outward * distance;
+        // Half diagonal + AA padding. The initial radius and side are the
+        // tightest bounds throughout the path (grains shrink as they fly).
+        let inset = (self.side * 0.71 + 1.2) / self.radius;
         let lo = self.start + inset;
         let hi = self.end - inset;
-        if lo >= hi {
-            return None;
-        }
-        let theta = (self.angle + self.tangential * distance / radius).clamp(lo, hi);
+        let start = self.angle.clamp(lo, hi);
+        let drift = (self.tangential / self.radius).min((hi - start) * 0.9);
+        let theta = start + drift * smooth(age);
         let (sin, cos) = theta.sin_cos();
-        let alpha = (self.peak * smooth(age / 0.12) * (1. - smooth((age - 0.2) / 0.8))) as u32;
+        let alpha = (self.peak * smooth(age / 0.13) * (1. - smooth((age - 0.31) / 0.69))) as u32;
         (alpha > 0).then(|| {
             (
                 Rect::new(
@@ -210,7 +245,10 @@ impl Scene {
                         // Sweep only over moved arcs. Gray spans and surviving
                         // selected colors never consume effect time or pixels.
                         let along = midpoint + FRAC_PI_2 - sector.start + ordinal[sector.index];
-                        let wave = ((along / total * WAVES as f32) as usize).min(WAVES - 1);
+                        // Slightly interleave neighbours so tiles crumble at
+                        // the front rather than disappearing in rigid wedges.
+                        let front = along / total * WAVES as f32;
+                        let wave = ((front + 1.6 * (random.unit() - 0.5)) as usize).min(WAVES - 1);
                         split[wave].push(block);
 
                         if ink.width < 4. || block.sweep * ink.radius < 1. || ink.alpha < 32 {
@@ -218,32 +256,21 @@ impl Scene {
                         }
                         // Reservoir sample, so dense charts don't always
                         // concentrate limited particles in their first arcs.
-                        seen += 1;
-                        let slot = if seen <= PARTICLES {
-                            seen - 1
-                        } else {
-                            random.next() as usize % seen
-                        };
-                        if slot >= PARTICLES {
-                            continue;
-                        }
-                        let particle = Particle {
-                            start: sector.start - FRAC_PI_2,
-                            end: sector.end - FRAC_PI_2,
-                            angle: midpoint + block.sweep * 0.42 * (random.unit() - 0.5),
-                            radius: ink.radius + ink.width * 0.52 * (random.unit() - 0.5),
-                            depart: release(wave) + 0.018 + 0.055 * random.unit(),
-                            life: 0.22 + 0.16 * random.unit(),
-                            outward: 14. + 22. * random.unit(),
-                            tangential: 10. + 22. * random.unit(),
-                            side: 0.9 + 2.0 * random.unit(),
-                            rgb: ink.color,
-                            peak: ink.alpha as f32 * (0.45 + 0.45 * random.unit()),
-                        };
-                        if slot == scene.particles.len() {
-                            scene.particles.push(particle);
-                        } else {
-                            scene.particles[slot] = particle;
+                        for _ in 0..GRAINS_PER_TILE {
+                            let Some(particle) =
+                                Particle::from_tile(&mut random, sector, ink, block, wave)
+                            else {
+                                continue;
+                            };
+                            seen += 1;
+                            if seen <= PARTICLES {
+                                scene.particles.push(particle);
+                            } else {
+                                let slot = random.next() as usize % seen;
+                                if slot < PARTICLES {
+                                    scene.particles[slot] = particle;
+                                }
+                            }
                         }
                     }
                     for (wave, blocks) in waves.iter_mut().zip(split) {
@@ -327,6 +354,39 @@ mod tests {
     }
 
     #[test]
+    fn release_has_a_visible_head_and_tail_without_dust_on_retained_sectors() {
+        let sectors = super::super::sectors(&[393, 271, 113, 92]);
+        let roles = [
+            ReceiptTile::Removed,
+            ReceiptTile::Inactive,
+            ReceiptTile::Removed,
+            ReceiptTile::Unchanged,
+        ];
+        let pattern = Pattern {
+            mode: PatternMode::Bayer8,
+            intensity: 72,
+        };
+        let dust = Scene::new(448., &sectors, &roles, pattern, true);
+        assert_eq!(dust.particles.len(), PARTICLES);
+        assert!(opacity(0, 0.25) == 0. && opacity(WAVES - 1, 0.25) == 1.);
+        assert!(dust.particles.iter().all(|p| p.depart + p.life < 1.));
+        let visible = |phase| {
+            dust.particles
+                .iter()
+                .filter_map(|p| p.sample(phase))
+                .filter(|(r, color)| r.width > 1. && color & 255 >= 48)
+                .count()
+        };
+        assert!(visible(0.20) > 70);
+        assert!(visible(0.50) > 250);
+        assert!(
+            visible(0.75) > 35,
+            "the visible trail should outlive the last crumbling tile"
+        );
+        assert_eq!(visible(1.), 0);
+    }
+
+    #[test]
     fn dense_release_is_bounded_deterministic_and_never_emits_idle_dust() {
         let sectors = super::super::sectors(&[1; 200]);
         let roles = [ReceiptTile::Removed; 200];
@@ -342,7 +402,7 @@ mod tests {
         assert!(fragments(448., &dust.particles, 0.).commands().is_empty());
         assert!(fragments(448., &dust.particles, 1.).commands().is_empty());
         let peak = fragments(448., &dust.particles, 0.5).commands().len();
-        assert!((30..=PARTICLES).contains(&peak));
+        assert!((300..=PARTICLES).contains(&peak));
         let only_missing = Scene::new(448., &sectors, &[ReceiptTile::Inactive; 200], pattern, true);
         assert!(only_missing.waves.is_empty() && only_missing.particles.is_empty());
         // The moved slice is <0.5 physical-size logical pixel, and there is

@@ -43,18 +43,18 @@ struct CellSpec {
 }
 fn layout(visible: &[InventoryColumn]) -> Vec<CellSpec> {
     use InventoryColumn::*;
-    let mut need = scaled_font(274.).max(274.);
+    // The header has the same checkbox and tile reservation as the rows.
+    // Split spare width by content instead of pouring it all into Name.
+    let mut need = 2. * space::PANEL + 20. + 38. + 2. * space::GROUP + scaled_font(168.).max(168.);
     visible
         .iter()
         .copied()
         .map(|col| {
             let width = match col {
-                Name => 0.,
-                Size => 85.,
-                Version => 86.,
-                InstallationDate => 102.,
-                AccountScope => 70.,
-                Type => 80.,
+                Name => 168.,
+                Size => 96.,
+                Version | InstallationDate => 112.,
+                AccountScope | Type => 88.,
                 _ => 152.,
             };
             let width = scaled_font(width).max(width as f32);
@@ -71,12 +71,20 @@ fn layout(visible: &[InventoryColumn]) -> Vec<CellSpec> {
 }
 impl CellSpec {
     fn fit(&self, cell: View) -> View {
+        let weight = match self.col {
+            InventoryColumn::Name => 2.,
+            InventoryColumn::Version => 1.5,
+            _ => 1.,
+        };
+        let cell = cell
+            .flex_grow(weight)
+            .flex_basis(self.width)
+            .min_w(0.)
+            .overflow_hidden();
         if self.col == InventoryColumn::Name {
-            cell.grow().flex_basis(0.).min_w(0.).overflow_hidden()
+            cell
         } else {
-            cell.w(self.width)
-                .shrink_0()
-                .overflow_hidden()
+            cell.shrink_0()
                 .when_container(Query::new().max_w(self.threshold), |s| s.hidden())
         }
     }
@@ -162,6 +170,7 @@ fn value(col: InventoryColumn, item: &InventoryRow, language: &str) -> View {
     let size = col == InventoryColumn::Size;
     row().items_center().child(
         text(value_or_dash(label))
+            .min_w(0.)
             .text_size(scaled_font(13.))
             .font_weight(if size { 500 } else { 400 })
             .text_color(rgb(if size { c.primary } else { c.secondary }))
@@ -192,6 +201,7 @@ impl Programs {
             .hover(move |s| s.bg(rgb(c.hover)))
             .child(
                 text(label)
+                    .min_w(0.)
                     .text_size(scaled_font(12.))
                     .text_color(rgb(c.secondary))
                     .font_weight(500)
@@ -254,7 +264,8 @@ impl Programs {
             .h(scaled_font(46.).max(46.))
             .shrink_0()
             .bg(rgb(c.elevated))
-            .child(master);
+            .child(master)
+            .child(div().w(38.).shrink_0().accessible_hidden());
         if state.view_mode == InventoryViewMode::Details {
             for spec in specs {
                 head = head.child(self.column_header(*spec, state));
@@ -349,7 +360,7 @@ impl Programs {
             .accessible_label(label)
             .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
             .hover(move |s| s.outline(1., rgb(c.accent)))
-            .child(monogram(&item.entry.display_name, false));
+            .child(self.program_icon(item, false));
         let tile = self.review(Some(&item.entry), label, tile).tooltip(format!(
             "{}: {}",
             self.t("Review leftovers", "Reste prüfen"),
@@ -383,7 +394,7 @@ impl Programs {
                     .items_center()
                     .justify_center()
                     .gap(space::RELATED)
-                    .child(monogram(&item.entry.display_name, true))
+                    .child(self.program_icon(item, true))
                     .child(
                         text(item.entry.display_name.clone())
                             .w_full()

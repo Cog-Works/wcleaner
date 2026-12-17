@@ -775,6 +775,8 @@ fn start_desktop_inventory_load_with_operation_status(
 /// clone into button handlers.
 #[derive(Clone)]
 struct DesktopExec {
+    #[cfg(windows)]
+    program_icons: Option<programs::ProgramIcons>,
     dialogs: zgx_desktop::FileDialogs,
     export_visible_columns: Signal<bool>,
     focused_program: Signal<Option<String>>,
@@ -2949,6 +2951,19 @@ fn desktop_module_from_id(id: &str) -> DesktopModule {
     }
 }
 
+#[cfg(windows)]
+fn install_window_icons(cx: &mut zgx_desktop::WindowContext) {
+    // Application::run builds the view *before* the native HWND exists.
+    // Bind to native readiness, including window recreation, not a timer.
+    let ready = cx.window_info.ready.clone();
+    let effect = cx.ui.runtime.effect(move || {
+        if ready.get() {
+            wcleaner_windows::apply_window_icons();
+        }
+    });
+    cx.on_closed(move || drop(effect));
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     fixture::initialize()?;
     // Renderer policy: zgx's auto selection falls back to the software
@@ -2978,6 +2993,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             })
             .run(move |cx| {
+                #[cfg(windows)]
+                install_window_icons(cx);
                 // zgx has no general tray API. When the validated preference
                 // is enabled, the narrow Windows adapter owns one
                 // notification-area return icon for the lifetime of exactly
@@ -3057,6 +3074,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         })
         .run(move |cx| {
+            #[cfg(windows)]
+            install_window_icons(cx);
             // Render the tree before creating any inventory worker or reading
             // preferences. Its painted-pixel contract uses the light theme.
             if fixture::current() == Some(fixture::Fixture::Tree) {
@@ -3223,6 +3242,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let review_revision = cx.ui.signal(0_u64);
             let exec_context = fixture::live(|| pool_result.as_ref().ok()).map(|pool| {
                 Rc::new(DesktopExec {
+                    #[cfg(windows)]
+                    program_icons: programs::ProgramIcons::new(),
                     dialogs: cx.dialogs.clone(),
                     export_visible_columns: cx.ui.signal(false),
                     focused_program: focused_program.clone(),
@@ -3975,6 +3996,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .then_some(status.as_str());
                                     let mut page = precision::work_area(
                                         cx,
+                                        &selected,
                                         page,
                                         &startup_advisories,
                                         feedback,

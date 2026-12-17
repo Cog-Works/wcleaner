@@ -19,7 +19,9 @@ mod trace;
 pub(super) use apps::{browser_extensions_list, hunter_windows_list, windows_apps_list};
 pub(super) use archive::{backup_list, operation_history_list};
 pub(super) use clean::junk_files_list;
-pub(crate) use clean::{cleanup_footer, file_icon, junk_header_tools, junk_selection, sector_card};
+pub(crate) use clean::{
+    cleanup_footer, file_icon, junk_header_tools, junk_selection, sector_card, sweep_workspace,
+};
 pub(super) use privacy::browser_privacy_list;
 pub(super) use settings::settings_view;
 pub(super) use system::{autoruns_list, windows_tools_list};

@@ -104,6 +104,8 @@ def validate_check_msi_script(text):
         "OpenDatabase",
         "SELECT `Property`, `Value` FROM `Property`",
         "UpgradeCode changed unexpectedly",
+        "SELECT `Name` FROM `Icon`",
+        "$properties['ARPPRODUCTICON'] -eq 'WCleaner.ico'",
         "ProductVersion",
         "completion custom action type is not deferred/system/non-vital type 3154",
         "completion custom action must not run during uninstall",
@@ -245,6 +247,11 @@ def validate_wxs(path):
     )
     media = package.findall("wix:MediaTemplate", NS)
     require(len(media) == 1 and media[0].get("EmbedCab") == "yes", "setup must embed its cabinet")
+    require(
+        package.find("wix:Icon[@Id='WCleaner.ico'][@SourceFile='WCleaner.ico']", NS) is not None
+        and package.find("wix:Property[@Id='ARPPRODUCTICON'][@Value='WCleaner.ico']", NS) is not None,
+        "Installed Apps must use the bundled WCleaner icon",
+    )
     upgrade = package.find("wix:MajorUpgrade", NS)
     require(upgrade is not None, "MajorUpgrade element missing")
     require(
@@ -360,7 +367,8 @@ def validate_wxs(path):
     shortcut = menu.find("wix:Shortcut[@Id='WCleanerStartMenu']", NS)
     require(
         shortcut is not None and shortcut.get("Target") == r"[INSTALLFOLDER]wcleaner-desktop.exe"
-        and shortcut.get("WorkingDirectory") == "INSTALLFOLDER",
+        and shortcut.get("WorkingDirectory") == "INSTALLFOLDER"
+        and not shortcut.get("Icon") and not shortcut.get("IconIndex"),
         "Start Menu shortcut must launch the desktop from INSTALLFOLDER",
     )
     # Uninstall owns the installed components and empty menu folder, never

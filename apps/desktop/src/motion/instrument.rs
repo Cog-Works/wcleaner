@@ -188,7 +188,7 @@ fn reading(
                 .text_color(rgb(c.secondary)),
         );
     if let Some(driver) = driver {
-        let phase = driver.transition(cx, 200, false, move || Some(bytes.get()));
+        let phase = driver.transition(cx, 280, false, move || Some(bytes.get()));
         figure = figure.reactive_style(move || {
             let t = phase.get();
             Styles::new()
@@ -281,7 +281,7 @@ fn reader(diameter: f32, allow_scan: bool) -> View {
                             };
                             let elapsed = frame.time.saturating_duration_since(start).as_secs_f32();
                             if active {
-                                phase.set((offset + elapsed / 1.25).fract());
+                                phase.set((offset + elapsed / 1.7).fract());
                             } else {
                                 phase.set(finish::smooth(elapsed / (9. * 0.95)));
                                 if elapsed >= 9. * 0.95 {

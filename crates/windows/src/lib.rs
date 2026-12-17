@@ -24,10 +24,12 @@ use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 
 mod background_powershell;
+mod icons;
 mod recycle_bin;
 mod restore_point;
 mod store_app_inventory;
 mod store_app_operations;
+pub use icons::{PROGRAM_ICON_SIZE, apply_window_icons, program_icon};
 pub use recycle_bin::WindowsRecycleBinIo;
 pub use restore_point::*;
 pub use store_app_inventory::*;
@@ -3712,8 +3714,8 @@ fn picker_tray_thread(started: std::sync::mpsc::Sender<Result<PickerTrayThreadTo
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW,
-        MSG, RegisterClassW, TranslateMessage, WNDCLASSW,
+        CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, LoadIconW, MSG,
+        RegisterClassW, TranslateMessage, WNDCLASSW,
     };
 
     let class_name = wide_null("WCleanerPickerTrayReturn");
@@ -3724,7 +3726,7 @@ fn picker_tray_thread(started: std::sync::mpsc::Sender<Result<PickerTrayThreadTo
         // SAFETY: all windowing objects in this block are created and owned on
         // this thread. The class name and window name vectors outlive their
         // synchronous registration/create calls; the tray icon is the shared
-        // system application icon and is never destroyed by WCleaner.
+        // process resource and is never destroyed by WCleaner.
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
             if instance.is_null() {
@@ -3765,9 +3767,9 @@ fn picker_tray_thread(started: std::sync::mpsc::Sender<Result<PickerTrayThreadTo
                     std::io::Error::last_os_error()
                 ));
             }
-            let tray_icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            let tray_icon = LoadIconW(instance, icons::SWEEP);
             if tray_icon.is_null() {
-                return Err("system tray placeholder icon unavailable".into());
+                return Err("bundled WCleaner tray icon unavailable".into());
             }
             icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             icon.hWnd = hwnd;

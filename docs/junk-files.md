@@ -28,7 +28,14 @@ the file and refresh the scan before reviewing it again. Permission, vault,
 backup, transport, identity, or post-mutation failures still stop the queue.
 Expand the Junk Files entry in Operation History to see the failure detail.
 
-The zgx shell uses the same shared preview policy for its Junk files page. Its two-click cleanup action receives only the filtered automatic file targets, and the displayed eligible byte total is the automatic total rather than every visible review row. Guided GUI controls for custom include/exclude patterns, age limits, and drive/folder selection remain incomplete.
+The ZGX desktop uses the same preview policy. **Review cleanup** freezes
+the checked, eligible files in the current filter. The count and size refer
+to that subset only. Scroll the listed paths independently or tab to the
+list and use the arrow keys, Page Up/Down or Home/End. Cancel and **Clean**
+stay on the right, moving to the bottom right in a compact window. Opening
+the dialog does not authorize cleanup. Escape cancels, and an outdated
+review cannot start a job. Guided GUI controls for custom patterns, age
+limits, and drive or folder selection remain incomplete.
 
 Interrupted cleanup/restart recovery, standard-user UAC prompt/denial behavior, and reference-tool ruleset parity remain unverified. Windows system roots remain review-only under the ownership policy even when a preset scans them. Do not run destructive validation outside resettable Windows VMs or disposable volumes with synthetic data.
 
@@ -42,7 +49,9 @@ already-absent files do not count as moved. The receipt distinguishes partial
 results from complete cleanup. Its byte total is the size of moved files, not
 a claim of disk space reclaimed.
 
-The effect is optional visual feedback, not part of approval or execution.
+The clockwise crumble and drifting dust last about 2.6 seconds. They are
+optional visual feedback, not part of approval or execution. The receipt and
+its controls are available immediately, without waiting for the dust to settle.
 Reduce motion, Windows reduced-motion and high contrast show the final result
 immediately. Filters, navigation away, cancellation, and a new scan cannot
 replay old results.

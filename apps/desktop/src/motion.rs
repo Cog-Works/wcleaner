@@ -177,7 +177,7 @@ impl Motion {
             Some(driver) => {
                 let start = entered.clone();
                 let mut last = None;
-                let route = driver.transition(cx, 320, false, move || {
+                let route = driver.transition(cx, 440, false, move || {
                     let id = module.get();
                     if last.as_ref() != Some(&id) {
                         start.set(zgx::clock::now());
@@ -185,7 +185,7 @@ impl Motion {
                     }
                     Some(id)
                 });
-                let help = driver.transition(cx, 360, true, move || open.get().then_some(()));
+                let help = driver.transition(cx, 460, true, move || open.get().then_some(()));
                 (route, help)
             }
             None => (cx.state(1.), cx.state(1.)),
@@ -194,9 +194,9 @@ impl Motion {
             route,
             entered,
             scan_running,
-            inspector: Panel::new(cx, driver.as_ref(), 220),
-            focus_target: Panel::new(cx, driver.as_ref(), 360),
-            review: Panel::new(cx, driver.as_ref(), 250),
+            inspector: Panel::new(cx, driver.as_ref(), 300),
+            focus_target: Panel::new(cx, driver.as_ref(), 460),
+            review: Panel::new(cx, driver.as_ref(), 340),
             help,
             help_open,
             driver,
@@ -204,7 +204,7 @@ impl Motion {
     }
 }
 
-const DUST_MS: u32 = 1420;
+const DUST_MS: u32 = 2640;
 
 /// Presentation-only permission for one just-delivered journal receipt. A
 /// chart can be remounted by a refresh or resize without resetting its clock.
@@ -339,7 +339,7 @@ fn dust_phase(
 }
 
 pub(crate) fn fade(progress: f32) -> Styles {
-    Styles::new().opacity(0.76 + 0.24 * progress)
+    Styles::new().opacity(0.66 + 0.34 * progress)
 }
 
 /// Lift the page title into place, never its neighbours' hit targets.
@@ -396,7 +396,7 @@ pub(crate) fn dialog(panel: View) -> View {
             return panel;
         };
         match &m.driver {
-            Some(driver) => paint(panel, driver.transition(cx, 250, true, || Some(()))),
+            Some(driver) => paint(panel, driver.transition(cx, 340, true, || Some(()))),
             None => panel,
         }
     })

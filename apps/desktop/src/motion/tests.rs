@@ -115,7 +115,7 @@ fn real_frame_requests_stop_on_reduction_completion_and_unmount() {
     route.set(2);
     rig.settle();
     assert_eq!(value.get(), 0.);
-    rig.at(400);
+    rig.at(560);
     assert_eq!(rig.ui.scene.borrow().bounds(id), original);
     assert_eq!(value.get(), 1.);
     assert!(!rig.frames.wants_frame());
@@ -222,7 +222,7 @@ fn dial_only_changes_selection_and_never_ticks_hidden_or_idle() {
     mask.set(vec![false, false, true]);
     rig.settle();
     assert!(rig.frames.wants_frame());
-    rig.at(9250);
+    rig.at(9350);
     assert!(!rig.frames.wants_frame());
     assert_eq!(rig.ui.scene.borrow().bounds(dial), rect);
     busy.set(true);
@@ -269,7 +269,7 @@ fn remounting_the_same_target_does_not_restart_a_pulse() {
     rig.at(125);
     revision.set((7, 1));
     rig.settle();
-    rig.at(265);
+    rig.at(370);
     assert!(
         !rig.frames.wants_frame(),
         "would still be playing if a remount restarted the clock"
@@ -323,6 +323,11 @@ fn receipt_dust_ends_without_scheduling_a_reader() {
     assert!(rig.frames.wants_frame());
     rig.at(450);
     assert!(rig.frames.wants_frame());
+    rig.at(1800);
+    assert!(
+        rig.frames.wants_frame(),
+        "the dust trail must still be visible"
+    );
     rig.at(u64::from(DUST_MS) + 10);
     assert!(
         !rig.frames.wants_frame(),
@@ -370,7 +375,7 @@ fn dust_uses_one_clock_across_remounts_and_never_replays_after_reduction() {
     }));
     assert_eq!(progress.get(), 0.);
     assert!(rig.frames.wants_frame());
-    rig.at(510);
+    rig.at(u64::from(DUST_MS) / 3);
     let before = progress.get();
     assert!(before > 0.3 && before < 0.4);
     key.set(1);
@@ -380,7 +385,7 @@ fn dust_uses_one_clock_across_remounts_and_never_replays_after_reduction() {
         before,
         "a layout/refresh remount cannot replay dust"
     );
-    rig.at(890);
+    rig.at(u64::from(DUST_MS) * 2 / 3);
     assert!(progress.get() > before);
     quiet.set(true);
     rig.settle();

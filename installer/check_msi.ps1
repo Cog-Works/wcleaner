@@ -88,6 +88,10 @@ try {
     Require-Condition ($properties['ProductCode'] -match '^\{[0-9A-Fa-f-]{36}\}$') 'MSI ProductCode is missing or malformed'
     Require-Condition ($properties['ProductCode'] -ine $properties['UpgradeCode']) 'MSI ProductCode must differ from UpgradeCode'
 
+    $icons = @(Get-MsiRows -Database $database -Sql 'SELECT `Name` FROM `Icon`')
+    Require-Condition ($properties['ARPPRODUCTICON'] -eq 'WCleaner.ico' -and
+        $icons.Count -eq 1 -and ($icons[0] -join '') -eq 'WCleaner.ico') 'Installed Apps must use the bundled WCleaner icon'
+
     $actions = @(Get-MsiRows -Database $database -Sql 'SELECT `Action`, `Type`, `Source`, `Target` FROM `CustomAction`')
     Require-Condition ($actions.Count -eq 2) "expected exactly two custom actions, found $($actions.Count)"
     $completionActions = @()
