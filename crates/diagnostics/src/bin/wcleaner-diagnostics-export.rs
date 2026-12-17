@@ -1,12 +1,10 @@
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use serde_json::Value;
 use wcleaner_diagnostics::{
-    DiagnosticApplication, DiagnosticInput, DiagnosticSection, DiagnosticSystem, prepare_export,
-    write_approved_export,
+    DiagnosticApplication, DiagnosticInput, DiagnosticSection, DiagnosticSystem,
+    configured_user_names, local_system_identity, prepare_export, write_approved_export,
 };
 
 #[derive(Parser)]
@@ -82,73 +80,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn collect_system(cli: &Cli) -> DiagnosticSystem {
-    let detected = detect_windows_system();
+    let detected = local_system_identity();
     DiagnosticSystem {
-        os_product: cli
-            .os_product
-            .clone()
-            .or_else(|| detected.as_ref().map(|system| system.os_product.clone()))
-            .unwrap_or_else(|| std::env::var("OS").unwrap_or_else(|_| "unknown".into())),
-        os_version: cli
-            .os_version
-            .clone()
-            .or_else(|| detected.as_ref().map(|system| system.os_version.clone()))
-            .unwrap_or_else(|| "unknown".into()),
-        os_build: cli
-            .os_build
-            .or_else(|| detected.as_ref().map(|system| system.os_build))
-            .unwrap_or(0),
-        architecture: cli
-            .architecture
-            .clone()
-            .unwrap_or_else(|| std::env::consts::ARCH.to_string()),
-        machine_name: std::env::var("COMPUTERNAME").ok(),
+        os_product: cli.os_product.clone().unwrap_or(detected.os_product),
+        os_version: cli.os_version.clone().unwrap_or(detected.os_version),
+        os_build: cli.os_build.unwrap_or(detected.os_build),
+        architecture: cli.architecture.clone().unwrap_or(detected.architecture),
+        machine_name: detected.machine_name,
     }
-}
-
-fn detect_windows_system() -> Option<DiagnosticSystem> {
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber | ConvertTo-Json -Compress",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(&output.stdout).ok()?;
-    Some(DiagnosticSystem {
-        os_product: value.get("Caption")?.as_str()?.to_string(),
-        os_version: value.get("Version")?.as_str()?.to_string(),
-        os_build: value.get("BuildNumber")?.as_str()?.parse().ok()?,
-        architecture: std::env::consts::ARCH.to_string(),
-        machine_name: std::env::var("COMPUTERNAME").ok(),
-    })
-}
-
-fn configured_user_names() -> Vec<String> {
-    let mut names = Vec::new();
-    for variable in ["USERNAME", "USER"] {
-        if let Ok(name) = std::env::var(variable)
-            && !name.trim().is_empty()
-            && !names.contains(&name)
-        {
-            names.push(name);
-        }
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE")
-        && let Some(name) = profile
-            .replace('/', "\\")
-            .rsplit('\\')
-            .next()
-            .map(str::to_string)
-        && !name.trim().is_empty()
-        && !names.contains(&name)
-    {
-        names.push(name);
-    }
-    names
 }

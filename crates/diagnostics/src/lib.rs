@@ -119,6 +119,91 @@ pub enum DiagnosticError {
     Storage(#[from] wcleaner_storage::StorageError),
 }
 
+struct WindowsSystemDetection {
+    os_product: Option<String>,
+    os_version: Option<String>,
+    os_build: Option<u32>,
+    architecture: Option<String>,
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+#[cfg(windows)]
+fn detect_windows_system() -> Option<WindowsSystemDetection> {
+    let platform = wcleaner_windows::windows_tools_host_platform();
+    Some(WindowsSystemDetection {
+        os_product: platform.product_name,
+        os_version: match (
+            platform.major_version,
+            platform.minor_version,
+            platform.build_number,
+        ) {
+            (Some(major), Some(minor), Some(build)) => Some(format!("{major}.{minor}.{build}")),
+            _ => None,
+        },
+        os_build: platform.build_number,
+        architecture: Some(platform.architecture),
+    })
+}
+
+#[cfg(not(windows))]
+fn detect_windows_system() -> Option<WindowsSystemDetection> {
+    None
+}
+
+pub fn configured_user_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for variable in ["USERNAME", "USER"] {
+        if let Some(name) = non_empty_env(variable)
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    if let Some(profile) = non_empty_env("USERPROFILE") {
+        let normalized = profile.replace('/', "\\");
+        if let Some(name) = normalized
+            .trim_end_matches('\\')
+            .rsplit('\\')
+            .next()
+            .map(str::to_string)
+            && !name.trim().is_empty()
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
+pub fn local_system_identity() -> DiagnosticSystem {
+    let detected = detect_windows_system();
+    DiagnosticSystem {
+        os_product: detected
+            .as_ref()
+            .and_then(|system| system.os_product.clone())
+            .or_else(|| non_empty_env("OS"))
+            .unwrap_or_else(|| "unknown".into()),
+        os_version: detected
+            .as_ref()
+            .and_then(|system| system.os_version.clone())
+            .unwrap_or_else(|| "unknown".into()),
+        os_build: detected
+            .as_ref()
+            .and_then(|system| system.os_build)
+            .unwrap_or(0),
+        architecture: detected
+            .as_ref()
+            .and_then(|system| system.architecture.clone())
+            .unwrap_or_else(|| std::env::consts::ARCH.to_string()),
+        machine_name: non_empty_env("COMPUTERNAME").or_else(|| non_empty_env("HOSTNAME")),
+    }
+}
+
 pub fn prepare_export(input: DiagnosticInput) -> Result<PreparedDiagnosticExport, DiagnosticError> {
     validate_input(&input)?;
     let mut redactor = Redactor::new(&input);
