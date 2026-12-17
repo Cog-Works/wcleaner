@@ -1,4 +1,4 @@
-"""Stage and verify an unsigned WCleaner packaging candidate; never install it."""
+"""Stage and verify WCleaner lab or Store-draft MSIX packages; never install them."""
 import argparse
 import hashlib
 import json
@@ -16,6 +16,8 @@ PUBLISHER = "CN=BC988B44-BA0F-4E76-A8FE-9A1D2531F890"
 EXES = ("wcleaner-desktop.exe", "wcleaner-cli.exe", "wcleaner-elevated-worker.exe")
 LOGOS = {"StoreLogo.png": 50, "Square150x150Logo.png": 150, "Square44x44Logo.png": 44}
 ROOT = Path(__file__).resolve().parents[2]
+LAB_MANIFEST = Path("installer/store/AppxManifest.xml")
+STORE = Path("installer/store/release")
 
 
 def need(condition, error):
@@ -23,7 +25,8 @@ def need(condition, error):
         raise ValueError(error)
 
 
-def info(source):
+def info(source, channel="lab"):
+    need(channel in ("lab", "store"), "Unknown package channel")
     sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     expected = os.environ.get("PRODUCT_SOURCE_SHA", "")
     lane = os.environ.get("PRODUCT_SOURCE_LANE", "")
@@ -31,7 +34,21 @@ def info(source):
          "Checkout does not match the requested immutable CI revision")
     need(lane in ("pr-head", "protected-main"), "Unknown source lane")
     version = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-    raw = (ROOT / "installer/store/AppxManifest.xml").read_bytes()
+    if channel == "store":
+        need(source.resolve() == ROOT, "The checkout must contain the running packaging code")
+        need(lane == "protected-main"
+             and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+             and os.environ.get("GITHUB_REPOSITORY") == "suryavamsi6/wcleaner"
+             and os.environ.get("GITHUB_REF") == "refs/heads/main"
+             and os.environ.get("GITHUB_REF_PROTECTED") == "true",
+             "Store upload package requires a manually dispatched protected main")
+        need(sha == os.environ.get("GITHUB_SHA") == os.environ.get("PRODUCT_REQUESTED_SHA"),
+             "Store request, CI event, and checkout do not name the same source")
+        clean = subprocess.check_output(
+            ["git", "-C", str(source), "status", "--porcelain", "--untracked-files=no"], text=True,
+        )
+        need(not clean.strip(), "Store source contains tracked changes")
+    raw = (ROOT / (STORE / "AppxManifest.xml" if channel == "store" else LAB_MANIFEST)).read_bytes()
     doc = ET.fromstring(raw)
     ident = doc.find("{*}Identity").attrib
     parts = re.fullmatch(r"([1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0", ident["Version"])
@@ -42,8 +59,27 @@ def info(source):
     visual = doc.find(".//{*}VisualElements")
     need(visual.attrib["Description"] == f"WCleaner {version} (MSIX {ident['Version']})",
          "Displayed application and package versions are inconsistent")
-    return raw, {"source_sha": sha, "source_lane": lane, "store_channel": True, "application_version": version, "package_version": ident["Version"],
-                 "status": "unsigned lab candidate; no runtime or certification assurance"}
+    metadata = {"source_sha": sha, "source_lane": lane, "store_channel": True,
+                "application_version": version, "package_version": ident["Version"],
+                "status": "unsigned lab candidate; no runtime or certification assurance"}
+    if channel == "store":
+        lab_version = ET.parse(ROOT / LAB_MANIFEST).getroot().find("{*}Identity").attrib["Version"]
+        need(tuple(map(int, ident["Version"].split("."))) > tuple(map(int, lab_version.split("."))),
+             "Store draft package version must be newer than the lab candidate")
+        metadata.update(
+            package_kind="store-draft",
+            package_identity=ident["Name"],
+            publisher=ident["Publisher"],
+            architecture=ident["ProcessorArchitecture"],
+            source_ref="refs/heads/main",
+            source_tree=subprocess.check_output(
+                ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"], text=True,
+            ).strip(),
+            workflow_run_id=os.environ.get("GITHUB_RUN_ID"),
+            workflow_run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"),
+            status="unsigned for Store draft; not uploaded, signed, submitted, or certified",
+        )
+    return raw, metadata
 
 
 def logo(side):
@@ -58,10 +94,20 @@ def logo(side):
             + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
 
 
-def payload(source):
-    manifest, metadata = info(source)
+def store_logo(name, side):
+    content = (ROOT / STORE / "Assets" / name).read_bytes()
+    need(content[:16] == b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+         and len(content) >= 33
+         and struct.unpack(">II", content[16:24]) == (side, side)
+         and content[24:26] == b"\x08\x06", f"Wrong Store logo format or size: {name}")
+    return content
+
+
+def payload(source, channel="lab"):
+    manifest, metadata = info(source, channel)
     files = {"AppxManifest.xml": manifest}
-    files.update({f"Assets/{path}": logo(size) for path, size in LOGOS.items()})
+    files.update({f"Assets/{path}": store_logo(path, size) if channel == "store" else logo(size)
+                  for path, size in LOGOS.items()})
     for name in EXES:
         data = (source / "target/x86_64-pc-windows-msvc/release" / name).read_bytes()
         need(len(data) > 512 and data[:2] == b"MZ", f"Bad executable {name}")
@@ -74,11 +120,20 @@ def payload(source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["stage", "verify"])
+    parser.add_argument("action", choices=["stage", "verify", "version"])
     parser.add_argument("source", type=Path)
-    parser.add_argument("target", type=Path)
+    parser.add_argument("target", type=Path, nargs="?")
+    parser.add_argument("--channel", choices=["lab", "store"], default="lab")
     args = parser.parse_args()
-    files, metadata = payload(args.source)
+    if args.action == "version":
+        need(args.target is None, "version does not accept a target")
+        print(info(args.source, args.channel)[1]["package_version"])
+        return
+    need(args.target is not None, "stage and verify require a target")
+    files, metadata = payload(args.source, args.channel)
+    if args.channel == "store" and args.action == "verify":
+        name = f"WCleaner-{metadata['package_version']}-x64.msix"
+        need(args.target.name == name, f"Store package must be named {name}")
     if args.action == "stage":
         args.target.mkdir(parents=True, exist_ok=False)
         for name, content in files.items():
@@ -92,6 +147,21 @@ def main():
         need(len(names) == len(expected) and set(names) == expected, "Unexpected/duplicate files or signature")
         for name, content in files.items():
             need(archive.read(name) == content, f"Packaged bytes differ for {name}")
+        if args.channel == "store":
+            blocks = ET.fromstring(archive.read("AppxBlockMap.xml"))
+            types = ET.fromstring(archive.read("[Content_Types].xml"))
+            need(blocks.tag == "{http://schemas.microsoft.com/appx/2010/blockmap}BlockMap"
+                 and types.tag == "{http://schemas.openxmlformats.org/package/2006/content-types}Types",
+                 "Invalid MSIX package metadata")
+            indexed = {item.attrib["Name"].replace("\\", "/"): int(item.attrib["Size"])
+                       for item in blocks.findall("{*}File")}
+            need(all(indexed.get(name) == len(content) for name, content in files.items()
+                     if name != "AppxManifest.xml"), "MSIX block map does not describe the package payload")
+            metadata["payload_sha256"] = {
+                name: hashlib.sha256(content).hexdigest() for name, content in files.items()
+            }
+            metadata["package_file"] = args.target.name
+            metadata["package_bytes"] = args.target.stat().st_size
     with args.target.open("rb") as stream:
         metadata["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
     (args.target.parent / "BUILD.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")

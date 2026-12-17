@@ -1,0 +1,79 @@
+name: WCleaner Store package (protected main)
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact reviewed main SHA to package (40 lowercase hex characters)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: >-
+      github.repository == 'suryavamsi6/wcleaner' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      PRODUCT_SOURCE_SHA: ${{ github.sha }}
+      PRODUCT_REQUESTED_SHA: ${{ inputs.source_sha }}
+      PRODUCT_SOURCE_LANE: protected-main
+      CARGO_TARGET_DIR: target
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -Ctarget-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify reviewed source and Store channel
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PRODUCT_REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$PRODUCT_REQUESTED_SHA" = "$PRODUCT_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/desktop/Cargo.toml
+          git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/cli/Cargo.toml
+          python -B scripts/release/test_store_candidate.py
+      - name: Build native x64 Store-channel executables
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust install failed' }
+          $graph = cargo +1.100.1 tree --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker --features wcleaner-desktop/store-channel,wcleaner-cli/store-channel --edges features,no-dev --invert wcleaner-windows
+          if ($LASTEXITCODE) { throw 'Unable to resolve the production feature graph' }
+          $features = $graph -join "`n"
+          if ($features -notmatch 'wcleaner-windows feature "store-channel"' -or $features -match 'test-[^"]+-override') {
+            throw 'The production update guard or feature isolation is invalid'
+          }
+          cargo +1.100.1 build --release --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker --features wcleaner-desktop/store-channel,wcleaner-cli/store-channel
+          if ($LASTEXITCODE) { throw 'WCleaner build failed' }
+      - name: Pack and verify unsigned Store MSIX
+        id: pack
+        shell: pwsh
+        run: |
+          $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits/10/bin'
+          $make = Get-ChildItem -Path "$sdk/*/x64/makeappx.exe" -File | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $make) { throw 'The Windows SDK MakeAppx executable is missing' }
+          $version = python -B scripts/release/store_candidate.py version . --channel store
+          if ($LASTEXITCODE -or -not $version) { throw 'Invalid Store package identity/version' }
+          python -B scripts/release/store_candidate.py stage . store-payload --channel store
+          if ($LASTEXITCODE) { throw 'Store input verification failed' }
+          New-Item -ItemType Directory -Path store-output | Out-Null
+          $file = "store-output/WCleaner-$version-x64.msix"
+          & $make.FullName pack /d store-payload /p $file
+          if ($LASTEXITCODE) { throw 'MSIX packaging failed' }
+          python -B scripts/release/store_candidate.py verify . $file --channel store
+          if ($LASTEXITCODE) { throw 'Store package verification failed' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: WCleaner-Store-${{ steps.pack.outputs.version }}-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: store-output/
+          if-no-files-found: error
+          retention-days: 14
