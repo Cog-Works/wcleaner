@@ -711,14 +711,14 @@ fn toolbar_rail_reverses_in_place_without_a_gap_or_squashed_contents() {
         assert_eq!(rig.ui.input.focused(), Some(toggle));
         click(&mut rig, &tree, "toggle-rail");
         near(bounds(&rig).width, middle);
-        rig.at(48);
+        rig.at(112);
         assert!(bounds(&rig).width > middle);
         meets(&rig);
-        rig.at(300);
+        rig.at(365);
         near(bounds(&rig).width, expected);
         assert!(rig.ui.scene.borrow().inert_around(nav).is_none());
         click(&mut rig, &tree, "toggle-rail");
-        rig.at(300);
+        rig.at(665);
         near(bounds(&rig).width, 0.);
         meets(&rig);
         assert!(!rig.frames.wants_frame());
@@ -745,13 +745,13 @@ fn help_f1_escape_and_backdrop_slide_and_restore_focus_while_rail_also_moves() {
     key(&mut rig, Key::Escape);
     assert!(!open.get());
     near(face(&rig).x, x);
-    rig.at(28);
+    rig.at(100);
     let exiting = face(&rig).x;
     assert!(exiting > x && exiting < 1440., "{exiting}");
     key(&mut rig, Key::Function(1));
     assert!(open.get(), "F1 reverses Help while it owns modal focus");
     near(face(&rig).x, exiting);
-    rig.at(300);
+    rig.at(410);
     assert!(open.get());
     near(face(&rig).x, 892.);
     near(rect(&rig, &tree, "precision-rail-slot").width, 0.);
@@ -762,9 +762,9 @@ fn help_f1_escape_and_backdrop_slide_and_restore_focus_while_rail_also_moves() {
         "the fading drawer still shields the workspace"
     );
     near(face(&rig).x, 892.);
-    rig.at(70);
+    rig.at(480);
     assert!(face(&rig).x > 892. && face(&rig).x < 1440.);
-    rig.at(300);
+    rig.at(780);
     assert!(rig.ui.input.focus_scope().is_none());
     assert_eq!(rig.ui.input.focused(), Some(toggle));
     assert!(!rig.frames.wants_frame());
