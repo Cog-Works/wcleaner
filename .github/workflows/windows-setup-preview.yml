@@ -28,6 +28,8 @@ jobs:
         (github.event_name == 'push' && github.ref_type == 'tag')))
     runs-on: windows-2025
     timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -35,9 +37,7 @@ jobs:
       - name: Match checked out bytes to the protected release tag
         if: github.event_name != 'pull_request'
         shell: bash
-        env:
-          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
-        run: python -B scripts/release/check_release_tag.py
+        run: python -B scripts/release/check_release_tag.py --stamp
       - name: Build and inspect the unsigned offline Setup without installing it
         shell: pwsh
         run: |
@@ -49,7 +49,7 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: wcleaner-Setup-x64-UNSIGNED-preview
+          name: wcleaner-${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}-Setup-x64-UNSIGNED-preview
           path: target/setup-preview/
           if-no-files-found: error
           retention-days: 7

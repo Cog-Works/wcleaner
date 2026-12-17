@@ -11,6 +11,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from release_version import view
 
 PUBLISHER = "CN=BC988B44-BA0F-4E76-A8FE-9A1D2531F890"
 EXES = ("wcleaner-desktop.exe", "wcleaner-cli.exe", "wcleaner-elevated-worker.exe")
@@ -36,19 +37,32 @@ def info(source, channel="lab"):
     version = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     if channel == "store":
         need(source.resolve() == ROOT, "The checkout must contain the running packaging code")
-        need(lane == "protected-main"
-             and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-             and os.environ.get("GITHUB_REPOSITORY") == "suryavamsi6/wcleaner"
-             and os.environ.get("GITHUB_REF") == "refs/heads/main"
-             and os.environ.get("GITHUB_REF_PROTECTED") == "true",
-             "Store upload package requires a manually dispatched protected main")
+        tag = os.environ.get("RELEASE_TAG", "")
+        event, ref = os.environ.get("GITHUB_EVENT_NAME"), os.environ.get("GITHUB_REF")
+        valid_source = ((event == "workflow_dispatch" and ref == "refs/heads/main"
+                         and os.environ.get("GITHUB_REF_PROTECTED") == "true")
+                        or (event == "push" and ref == f"refs/tags/{tag}"))
+        need(lane == "protected-main" and valid_source
+             and os.environ.get("GITHUB_REPOSITORY") == "suryavamsi6/wcleaner",
+             "Store package requires reviewed protected-main release provenance")
         need(sha == os.environ.get("GITHUB_SHA") == os.environ.get("PRODUCT_REQUESTED_SHA"),
              "Store request, CI event, and checkout do not name the same source")
         clean = subprocess.check_output(
             ["git", "-C", str(source), "status", "--porcelain", "--untracked-files=no"], text=True,
         )
-        need(not clean.strip(), "Store source contains tracked changes")
+        need(all(line[3:] in ("Cargo.toml", "Cargo.lock") and line[:3] == " M "
+                 for line in clean.splitlines()), "Unexpected Store source modifications")
+        need(all((source / path).read_bytes() == expected for path, expected in view(tag, source).items()),
+             "Store release version/authored Cargo inputs are inconsistent")
     raw = (ROOT / (STORE / "AppxManifest.xml" if channel == "store" else LAB_MANIFEST)).read_bytes()
+    if channel == "store":
+        template = ET.fromstring(raw)
+        base_msix = template.find("{*}Identity").attrib["Version"]
+        base_app = template.find(".//{*}VisualElements").attrib["Description"]
+        expected = f'WCleaner {base_msix.removesuffix(".0")} (MSIX {base_msix})'
+        need(base_app == expected, "Store template description and identity disagree")
+        raw = raw.replace(f'Version="{base_msix}"'.encode(), f'Version="{version}.0"'.encode(), 1)
+        raw = raw.replace(base_app.encode(), f'WCleaner {version} (MSIX {version}.0)'.encode(), 1)
     doc = ET.fromstring(raw)
     ident = doc.find("{*}Identity").attrib
     parts = re.fullmatch(r"([1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0", ident["Version"])
@@ -73,6 +87,7 @@ def info(source, channel="lab"):
             publisher=ident["Publisher"],
             architecture=ident["ProcessorArchitecture"],
             source_ref="refs/heads/main",
+            release_tag=tag,
             source_tree=subprocess.check_output(
                 ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"], text=True,
             ).strip(),
