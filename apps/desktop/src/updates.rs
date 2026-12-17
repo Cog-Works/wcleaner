@@ -139,6 +139,9 @@ impl UpdateUi {
         exec: Option<&DesktopExec>,
         language: &str,
     ) -> View {
+        if !wcleaner_windows::standalone_updates_allowed() {
+            return status_text(wcleaner_windows::STANDALONE_UPDATE_BLOCKED.to_owned());
+        }
         let mut panel = column()
             .w_full()
             .gap(space::GROUP)
@@ -780,6 +783,9 @@ fn queue(
 }
 
 fn run_update_cli(arguments: Vec<OsString>) -> Result<serde_json::Value, String> {
+    if !wcleaner_windows::standalone_updates_allowed() {
+        return Err(wcleaner_windows::STANDALONE_UPDATE_BLOCKED.to_owned());
+    }
     let stdout = run_trace_cli(&arguments)?;
     serde_json::from_slice(&stdout)
         .map_err(|error| format!("wcleaner-cli returned malformed update output: {error}"))

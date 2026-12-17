@@ -7983,6 +7983,10 @@ fn cleanup_completed_rollback_snapshot(
 }
 
 fn run_update_command(command: UpdateCommand) -> anyhow::Result<()> {
+    // Includes compatibility aliases, scheduled entrypoints and MSI journal completion.
+    if !wcleaner_windows::standalone_updates_allowed() {
+        return Err(target_invalid(wcleaner_windows::STANDALONE_UPDATE_BLOCKED));
+    }
     match command {
         UpdateCommand::Download {
             manifest,

@@ -1,0 +1,102 @@
+"""Stage and verify an unsigned WCleaner packaging candidate; never install it."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tomllib
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+
+PUBLISHER = "CN=BC988B44-BA0F-4E76-A8FE-9A1D2531F890"
+EXES = ("wcleaner-desktop.exe", "wcleaner-cli.exe", "wcleaner-elevated-worker.exe")
+LOGOS = {"StoreLogo.png": 50, "Square150x150Logo.png": 150, "Square44x44Logo.png": 44}
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def need(condition, error):
+    if not condition:
+        raise ValueError(error)
+
+
+def info(source):
+    sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    expected = os.environ.get("PRODUCT_SOURCE_SHA", "")
+    lane = os.environ.get("PRODUCT_SOURCE_LANE", "")
+    need(re.fullmatch(r"[0-9a-f]{40}", expected) and sha == expected,
+         "Checkout does not match the requested immutable CI revision")
+    need(lane in ("pr-head", "protected-main"), "Unknown source lane")
+    version = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    raw = (ROOT / "installer/store/AppxManifest.xml").read_bytes()
+    doc = ET.fromstring(raw)
+    ident = doc.find("{*}Identity").attrib
+    parts = re.fullmatch(r"([1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0", ident["Version"])
+    need(parts and all(int(i) <= 65535 for i in parts.groups()), "MSIX version violates Store format")
+    need(ident["Name"] == "CogWorks.WCleaner" and ident["Publisher"] == PUBLISHER
+         and ident["ProcessorArchitecture"] == "x64"
+         and doc.findtext(".//{*}PublisherDisplayName") == "Cog Works", "Identity/architecture changed")
+    visual = doc.find(".//{*}VisualElements")
+    need(visual.attrib["Description"] == f"WCleaner {version} (MSIX {ident['Version']})",
+         "Displayed application and package versions are inconsistent")
+    return raw, {"source_sha": sha, "source_lane": lane, "store_channel": True, "application_version": version, "package_version": ident["Version"],
+                 "status": "unsigned lab candidate; no runtime or certification assurance"}
+
+
+def logo(side):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    def pixel(x, y):
+        x, y = x * 100 // side, y * 100 // side
+        color = (224, 237, 253) if (18 <= x < 37 or 45 <= x < 63) and (25 <= y < 45 or 55 <= y < 74) else (21, 34, 56)
+        return bytes(color)
+    pixels = b"".join(b"\0" + b"".join(pixel(x, y) for x in range(side)) for y in range(side))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
+def payload(source):
+    manifest, metadata = info(source)
+    files = {"AppxManifest.xml": manifest}
+    files.update({f"Assets/{path}": logo(size) for path, size in LOGOS.items()})
+    for name in EXES:
+        data = (source / "target/x86_64-pc-windows-msvc/release" / name).read_bytes()
+        need(len(data) > 512 and data[:2] == b"MZ", f"Bad executable {name}")
+        off = int.from_bytes(data[60:64], "little")
+        need(64 <= off <= len(data) - 26 and data[off:off + 6] == bytes.fromhex("504500006486")
+             and data[off + 24:off + 26] == bytes.fromhex("0b02"), f"Not x64 PE {name}")
+        files[name] = data
+    return files, metadata
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["stage", "verify"])
+    parser.add_argument("source", type=Path)
+    parser.add_argument("target", type=Path)
+    args = parser.parse_args()
+    files, metadata = payload(args.source)
+    if args.action == "stage":
+        args.target.mkdir(parents=True, exist_ok=False)
+        for name, content in files.items():
+            path = args.target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        return
+    with zipfile.ZipFile(args.target) as archive:
+        expected = set(files) | {"AppxBlockMap.xml", "[Content_Types].xml"}
+        names = archive.namelist()
+        need(len(names) == len(expected) and set(names) == expected, "Unexpected/duplicate files or signature")
+        for name, content in files.items():
+            need(archive.read(name) == content, f"Packaged bytes differ for {name}")
+    with args.target.open("rb") as stream:
+        metadata["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    (args.target.parent / "BUILD.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(metadata))
+
+
+if __name__ == "__main__":
+    main()
