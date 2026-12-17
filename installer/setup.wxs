@@ -1,0 +1,14 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+  <Bundle Id="com.github.suryavamsi6.WCleaner.Setup" Name="WCleaner unsigned preview"
+          Manufacturer="WCleaner" Version="$(Version)" Compressed="yes">
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
+          LicenseUrl="" SuppressOptionsUI="yes" ShowVersion="yes" />
+    </BootstrapperApplication>
+    <Chain>
+      <MsiPackage Id="WCleanerMsi" SourceFile="$(MsiPath)" Compressed="yes"
+                  Visible="no" Vital="yes" />
+    </Chain>
+  </Bundle>
+</Wix>

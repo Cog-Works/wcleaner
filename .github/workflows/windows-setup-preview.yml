@@ -1,0 +1,44 @@
+name: Windows standalone Setup preview
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-setup-preview.yml
+      - installer/**
+      - scripts/release/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.repository == 'suryavamsi6/wcleaner' &&
+       github.ref == 'refs/heads/main' && github.ref_protected)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Match checked out bytes to dispatch
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build and inspect the unsigned offline Setup without installing it
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { throw 'Toolchain installation failed' }
+          $env:RUSTUP_TOOLCHAIN = '1.100.1'
+          ./scripts/release/setup_preview.ps1
+      - name: Save protected-main artifact for lab testing only
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wcleaner-Setup-x64-UNSIGNED-preview
+          path: target/setup-preview/
+          if-no-files-found: error
+          retention-days: 7
