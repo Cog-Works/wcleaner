@@ -56,6 +56,7 @@ def validate_build_script(text):
         "-SignCertThumbprint and -AllowUnsigned are contradictory",
         "-TimestampUrl is meaningful only with -SignCertThumbprint",
         r"if (Test-Path 'C:\dotnet\dotnet.exe')",
+        "-Ctarget-feature=+crt-static",
         "function Assert-NativeSuccess",
         "if ($LASTEXITCODE -ne 0)",
         "cargo build --locked --release --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker",
@@ -242,6 +243,8 @@ def validate_wxs(path):
         package.get("UpgradeCode") == "A7E3C9F1-4B2D-4E5A-9C6F-1D8B3A5E7F20",
         "UpgradeCode changed; an upgrade could leave two installed products",
     )
+    media = package.findall("wix:MediaTemplate", NS)
+    require(len(media) == 1 and media[0].get("EmbedCab") == "yes", "setup must embed its cabinet")
     upgrade = package.find("wix:MajorUpgrade", NS)
     require(upgrade is not None, "MajorUpgrade element missing")
     require(

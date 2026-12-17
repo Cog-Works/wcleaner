@@ -308,6 +308,12 @@ pub(crate) fn operation_history_list(
                 entry.account_scope,
                 localized_state(language, &entry.state)
             )));
+        if module == "junk-files"
+            && let Some(reason) =
+                crate::precision_cleanup::failure_detail(&entry.operation_id, &entry.items)
+        {
+            details = details.child(note(reason).text_color(rgb(c.danger)));
+        }
         if !items.is_empty() {
             details = details
                 .child(note(format!("{} {states}", tr(language, "history.states"))))

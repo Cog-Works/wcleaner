@@ -1,4 +1,5 @@
 pub mod inventory_view;
+pub mod junk;
 pub mod resources;
 pub mod restore_point;
 pub mod settings;
@@ -863,6 +864,17 @@ pub fn validate_privileged_request(
                 )
             });
             if !approved {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::QuarantineFile { path, .. }
+            if request.plan.module == Module::JunkFiles =>
+        {
+            // A junk scan authorizes individual leaves, never a tree that
+            // subsequently appeared at (or under) one of those paths.
+            if !request.plan.targets.iter().any(|target| {
+                matches!(target, CleanupTarget::File { path: approved } if path == approved)
+            }) {
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
         }
@@ -2040,6 +2052,34 @@ mod tests {
             100,
         );
         validate_privileged_request(&request).unwrap();
+    }
+
+    #[test]
+    fn junk_quarantine_requires_exact_individually_approved_files() {
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.module = Module::JunkFiles;
+        let path = r"C:\Temp\single.tmp";
+        plan.targets = vec![CleanupTarget::File { path: path.into() }];
+        let check = |plan: &OperationPlan, path: &str| {
+            validate_privileged_request(&request_for(
+                plan,
+                PrivilegedOperation::QuarantineFile {
+                    operation_id: plan.id.clone(),
+                    path: path.into(),
+                },
+                100,
+            ))
+        };
+        assert_eq!(check(&plan, path), Ok(()));
+        assert_eq!(
+            check(&plan, r"C:\Temp\single.tmp\other.tmp"),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
+        plan.targets = vec![CleanupTarget::Directory { path: path.into() }];
+        assert_eq!(
+            check(&plan, path),
+            Err(PrivilegedRequestError::TargetOutsidePlan)
+        );
     }
 
     #[test]

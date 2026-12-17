@@ -75,7 +75,11 @@ if ($wixVersion -notmatch '^6\.0\.2(\+|$)') {
 
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
+$priorTargetFlags = $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
 try {
+    # A clean PC must not need a separately installed VC++ redistributable.
+    # The target-specific setting leaves build tools and proc macros alone.
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "$priorTargetFlags -Ctarget-feature=+crt-static".Trim()
     cargo build --locked --release --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker
     Assert-NativeSuccess 'cargo build'
 
@@ -201,5 +205,6 @@ try {
     }
     Write-Output "built $PSScriptRoot\wcleaner.msi"
 } finally {
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $priorTargetFlags
     Pop-Location
 }

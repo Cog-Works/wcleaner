@@ -97,6 +97,7 @@ class PEFile:
         pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
         if data[pe_offset:pe_offset + 4] != b"PE\0\0":
             raise PEFormatError("missing PE signature")
+        self.machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
         section_count = struct.unpack_from("<H", data, pe_offset + 6)[0]
         optional_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
         optional_offset = pe_offset + 24
@@ -113,6 +114,7 @@ class PEFile:
             self.image_base = struct.unpack_from("<I", data, optional_offset + 28)[0]
         else:
             raise PEFormatError(f"unknown PE optional-header magic 0x{magic:x}")
+        self.subsystem = struct.unpack_from("<H", data, optional_offset + 68)[0]
         self.data_directory_offset = data_directory_offset
         self.sections = []
         section_offset = optional_offset + optional_size

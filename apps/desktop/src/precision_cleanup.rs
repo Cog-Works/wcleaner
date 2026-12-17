@@ -1,7 +1,9 @@
 //! Junk Files is a review flow, not a select-and-delete shortcut. A portal
 //! owns consent to one immutable snapshot; a fresh inventory or changed mask
 //! cannot silently broaden it. A receipt is delivered only by the typed job.
+mod failure;
 mod receipt;
+pub(super) use failure::failure_detail;
 pub(super) use receipt::Receipt;
 
 use super::{

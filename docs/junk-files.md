@@ -19,6 +19,15 @@ Scan output now separates review evidence from executable eligibility:
 
 Automatic cleanup executes through the journaled backup-before-delete engine. Synthetic Windows evidence for correct-fingerprint execution, rollback, locked files, protected/unrelated negative controls, and stale-fingerprint refusal is consolidated in `docs/junk-cleaner.md`. Automated portable tests cover the preview policy, and Windows-cfg-gated engine tests cover locked-file failure plus excluded/protected negative controls with synthetic temporary fixtures.
 
+If a reviewed file is in use, the Windows worker refuses it before backup
+or removal. Only a matching source preflight refusal (Windows error 32 or
+33) lets the queue proceed to the next explicitly approved file. The busy
+file remains in place, its journal item and the overall operation remain
+failed, and the desktop reports an incomplete cleanup. Close the app using
+the file and refresh the scan before reviewing it again. Permission, vault,
+backup, transport, identity, or post-mutation failures still stop the queue.
+Expand the Junk Files entry in Operation History to see the failure detail.
+
 The zgx shell uses the same shared preview policy for its Junk files page. Its two-click cleanup action receives only the filtered automatic file targets, and the displayed eligible byte total is the automatic total rather than every visible review row. Guided GUI controls for custom include/exclude patterns, age limits, and drive/folder selection remain incomplete.
 
 Interrupted cleanup/restart recovery, standard-user UAC prompt/denial behavior, and reference-tool ruleset parity remain unverified. Windows system roots remain review-only under the ownership policy even when a preset scans them. Do not run destructive validation outside resettable Windows VMs or disposable volumes with synthetic data.

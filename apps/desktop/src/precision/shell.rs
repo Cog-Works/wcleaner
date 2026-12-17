@@ -643,6 +643,74 @@ fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Sign
         .child(foot)
 }
 
+/// Pane chrome spans the space beside the rail. Only reading content (the
+/// module and the text inside each notice) is centered on ultrawide displays.
+pub(crate) fn work_area(
+    cx: &Context,
+    page: View,
+    advisories: &[String],
+    status: Option<&str>,
+) -> View {
+    let limit = 1920_f32.max(scaled_font(1920.));
+    let reading_column = || {
+        column()
+            .w_full()
+            .min_w(0.)
+            .max_w(limit)
+            .align_self(zgx::scene::Align::Center)
+    };
+    let mut area = column().w_full().h_full().min_w(0.).min_h(0.);
+    if !advisories.is_empty() || status.is_some() {
+        let c = colors();
+        // Allow large type and multiple diagnostics to wrap without pushing
+        // the module's own scrolling and controls out of the window.
+        let mut notices = scroll(cx.state(0.))
+            .id("precision-feedback")
+            .w_full()
+            .min_w(0.)
+            .max_h_percent(35.)
+            .shrink_0()
+            .scrollbar(true)
+            .scrollbar_style(super::rail())
+            .bg(rgb(c.elevated));
+        for message in advisories.iter().map(String::as_str).chain(status) {
+            notices = notices.child(
+                column()
+                    .w_full()
+                    .shrink_0()
+                    .container()
+                    .border_edges(bottom_edge())
+                    .border_color(rgb(c.border))
+                    .child(
+                        reading_column()
+                            .px(space::GUTTER)
+                            .py(space::RELATED)
+                            .when_container(Query::new().max_w(scaled_font(824.)), |s| {
+                                s.px(space::PANEL)
+                            })
+                            .child(
+                                text(message.to_owned())
+                                    .role(zgx::semantics::Role::Status)
+                                    .text_color(rgb(c.primary))
+                                    .text_wrap(true)
+                                    .w_full()
+                                    .text_size(scaled_font(12.)),
+                            ),
+                    ),
+            );
+        }
+        area = area.child(notices);
+    }
+    area.child(
+        reading_column()
+            .grow()
+            .flex_basis(0.)
+            .min_h(0.)
+            .overflow_hidden()
+            .child(page),
+    )
+}
+
 pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View) -> View {
     component(move |cx| {
         let offset = cx.state(0.);
@@ -699,16 +767,79 @@ pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View) -> Vie
                     .h_full()
                     .overflow_hidden()
                     .child(header(&shell, refresh, collapsed))
-                    .child(
-                        // Keep a row and its metadata in one visual sweep on
-                        // ultrawide monitors. Only the work area is capped;
-                        // native chrome and the navigation rail stay at the edges.
-                        content
-                            .w_full()
-                            .max_w(1920_f32.max(scaled_font(1920.)))
-                            .align_self(zgx::scene::Align::Center),
-                    ),
+                    .child(content.w_full()),
             );
         provide(super::Viewport(viewport), window)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zgx::widgets::Ui;
+
+    #[test]
+    fn feedback_fills_the_pane_while_module_rows_stay_centered() {
+        for (width, height) in [(3440., 1440.), (1440., 900.), (640., 480.)] {
+            let mut ui = Ui::new(width, height);
+            let shell = Shell {
+                module: ui.signal(DesktopModule::JunkFiles),
+                query: ui.signal(String::new()),
+                data: ui.signal(DesktopData::empty()),
+                language: "en".into(),
+                hidden_modules: Rc::default(),
+                theme: ui.signal(Theme::Dark),
+                system_dark: ui.signal(true),
+                help_open: ui.signal(false),
+                pattern: ui.signal(Pattern::default()),
+                search: ViewRef::default(),
+                synthetic: false,
+                elevated: Some(false),
+            };
+            let visible = ui.signal(true);
+            let show = visible.clone();
+            let route = switch_keeping_focus(
+                move || show.get(),
+                |show, cx| {
+                    work_area(
+                        cx,
+                        div().id("test-module").w_full().h_full(),
+                        &[],
+                        show.then_some("Cleanup stopped. Check Operation History."),
+                    )
+                },
+            )
+            .grow()
+            .flex_basis(0.)
+            .min_h(0.)
+            .min_w(0.);
+            let tree = ui.mount(precision_shell(shell, div(), route));
+            let settle = || {
+                for _ in 0..4 {
+                    ui.prepare_frame();
+                    ui.scene.borrow_mut().flush();
+                }
+            };
+            let rect = |name: &str| ui.scene.borrow().bounds(tree.find(name).unwrap());
+            settle();
+            let rail = rect("precision-rail");
+            let header = rect("precision-header");
+            let strip = rect("precision-feedback");
+            let body = rect("test-module");
+            assert_eq!(strip.x, rail.x + rail.width);
+            assert_eq!(strip.x + strip.width, width);
+            assert_eq!(strip.y, header.y + header.height);
+            assert!(strip.height > 0. && body.height > 0.);
+            assert_eq!(body.y, strip.y + strip.height);
+            assert_eq!(body.width, (width - rail.width).min(1920.));
+            assert_eq!(body.x, strip.x + (strip.width - body.width) / 2.);
+
+            visible.set(false);
+            settle();
+            assert!(tree.find("precision-feedback").is_none());
+            let clear = rect("test-module");
+            assert_eq!((clear.x, clear.width), (body.x, body.width));
+            assert_eq!(clear.y, strip.y);
+        }
+    }
 }

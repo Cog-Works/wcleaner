@@ -2,8 +2,13 @@
 
 import io
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
+from check_setup_payload import PAYLOADS, WINDOWS_CUI, WINDOWS_GUI, verify_binary, verify_files
 from check_installer_authoring import (
     LIFECYCLE_TEST,
     NS,
@@ -16,6 +21,39 @@ from check_installer_authoring import (
 class InstallerAuthoringTests(unittest.TestCase):
     def test_committed_package(self):
         validate_wxs(WXS)
+
+    def test_setup_rejects_unbundled_runtimes_and_wrong_subsystem(self):
+        # Both ordinary and delayed imports matter on a clean machine.
+        pe = SimpleNamespace(
+            path="synthetic", machine=0x8664, thunk_size=8, subsystem=WINDOWS_GUI,
+            ordinary_imports=lambda: [("KERNEL32.dll", [])],
+            delay_imports=lambda: [("api-ms-win-core-synch-l1-2-0.dll", [])],
+        )
+        verify_binary(pe, WINDOWS_GUI)
+        with self.assertRaisesRegex(ValueError, "subsystem"):
+            verify_binary(pe, WINDOWS_CUI)
+        for dll in ("VCRUNTIME140.dll", "api-ms-win-crt-stdio-l1-1-0.dll", "sqlite3.dll"):
+            with self.subTest(dll=dll):
+                pe.delay_imports = lambda: [(dll, [])]
+                with self.assertRaisesRegex(ValueError, "runtime import"):
+                    verify_binary(pe, WINDOWS_GUI)
+
+    def test_setup_rejects_incomplete_cabinet_or_payload_mismatch(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            staged = directory / "bin"
+            extracted = directory / "File"
+            staged.mkdir()
+            extracted.mkdir()
+            for file_id, (name, _) in PAYLOADS.items():
+                (staged / name).write_bytes(b"expected")
+                (extracted / file_id).write_bytes(b"changed")
+            with patch("check_setup_payload.PEFile", return_value=SimpleNamespace(data=b"changed")):
+                with self.assertRaisesRegex(ValueError, "embedded bytes differ"):
+                    verify_files(extracted, staged)
+            (extracted / "WorkerFile").unlink()
+            with self.assertRaisesRegex(ValueError, "missing embedded"):
+                verify_files(extracted, staged)
 
     def test_committed_lifecycle_harness(self):
         validate_lifecycle_harness(LIFECYCLE_TEST.read_text(encoding="utf-8"))
@@ -58,6 +96,7 @@ class InstallerAuthoringTests(unittest.TestCase):
     def test_rejects_unsafe_or_unserviceable_package(self):
         for path, field, value in [
             ("Package", "UpgradeCode", "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB"),
+            ("MediaTemplate", "EmbedCab", "no"),
             ("MajorUpgrade", "AllowDowngrades", "yes"),
             ("MajorUpgrade", "AllowSameVersionUpgrades", "yes"),
             ("StandardDirectory[@Id='ProgramFiles64Folder']", "Id", "ProgramFilesFolder"),

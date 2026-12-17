@@ -26,6 +26,8 @@ pub enum BackupError {
     Storage(#[from] wcleaner_storage::StorageError),
     #[error("links are not quarantined: {0}")]
     LinkNotSupported(String),
+    #[error("the reviewed file is no longer a regular file; rescan before retrying")]
+    ExpectedRegularFile,
     #[error("backup vault must not contain or be contained by the source")]
     OverlappingVault,
     #[error("backup verification failed for {path}")]
@@ -294,6 +296,44 @@ fn capture_security_descriptor(
         .transpose()
 }
 
+/// Check the reviewed leaf without starting a backup or changing its contents.
+/// Only this probe can report a source lock that permits the next junk item.
+/// A later race or any failure in backup/removal must still stop the operation.
+pub fn preflight_junk_file(path: &Path) -> Result<(), BackupError> {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(BackupError::UnsafeBackupPath);
+    }
+    for ancestor in path.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        if is_reparse_point(&metadata) {
+            return Err(BackupError::LinkNotSupported(
+                ancestor.display().to_string(),
+            ));
+        }
+        if ancestor == path && !metadata.is_file() {
+            return Err(BackupError::ExpectedRegularFile);
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // Deny sharing only for this non-mutating probe. Do not close another
+        // process's handles, change permissions, or schedule delayed removal.
+        options
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Err(BackupError::ExpectedRegularFile);
+    }
+    Ok(())
+}
+
 pub fn quarantine_path(
     source: &Path,
     vault: &Path,
@@ -331,6 +371,19 @@ pub fn quarantine_path_with_security(
         disk_space_probe,
         security_io,
     )?;
+    // Some callers use item_key_seed purely as a stable backup identity
+    // (including unpacked browser extensions), not as a reviewed target.
+    remove_verified_source(source, manifest, false)
+}
+
+fn remove_verified_source(
+    source: &Path,
+    manifest: BackupManifest,
+    file_only: bool,
+) -> Result<BackupManifest, BackupError> {
+    if file_only && manifest.original_is_directory {
+        return Err(BackupError::ExpectedRegularFile);
+    }
     if source.try_exists()? {
         ensure_source_matches_backup(source, &manifest)?;
         if manifest.original_is_directory {
@@ -388,7 +441,13 @@ pub fn remove_recoverably(
     item_key_seed: &wcleaner_core::CleanupTarget,
     context: RecoverableRemovalContext<'_>,
 ) -> Result<RecoverableRemoval, BackupError> {
-    match quarantine_path_with_security(
+    // A reviewed file must never turn into a recursive removal, including
+    // when the source is swapped between the probe and backup or fallback.
+    let file_only = matches!(item_key_seed, wcleaner_core::CleanupTarget::File { .. });
+    if file_only && source.is_dir() {
+        return Err(BackupError::ExpectedRegularFile);
+    }
+    match backup_path(
         source,
         context.vault,
         context.operation_id,
@@ -396,7 +455,9 @@ pub fn remove_recoverably(
         context.now_epoch_seconds,
         context.disk_space_probe,
         context.security_io,
-    ) {
+    )
+    .and_then(|manifest| remove_verified_source(source, manifest, file_only))
+    {
         Ok(manifest) => Ok(RecoverableRemoval::Vault { manifest }),
         Err(BackupError::UnsupportedMetadata(vault_refusal)) => {
             let Some(recycle_bin) = context.recycle_bin else {
@@ -405,6 +466,9 @@ pub fn remove_recoverably(
             // Same redirect rules as the vault: never hand a linked tree to the shell.
             let size_bytes = measured_source_bytes(source)?;
             let is_directory = fs::symlink_metadata(source)?.is_dir();
+            if is_directory && file_only {
+                return Err(BackupError::ExpectedRegularFile);
+            }
             let receipt = recycle_bin
                 .recycle(source)
                 .map_err(BackupError::RecycleBin)?;
@@ -1961,6 +2025,61 @@ mod tests {
         assert!(applied.iter().all(|(path, sddl)| {
             path == &source.display().to_string() && sddl.contains("D:(A;;FA;;;WD)")
         }));
+    }
+
+    #[test]
+    fn junk_preflight_refuses_changed_leaf_and_preserves_directory_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("file.tmp");
+        let target = wcleaner_core::CleanupTarget::File {
+            path: source.display().to_string(),
+        };
+        assert!(
+            matches!(preflight_junk_file(&source), Err(BackupError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
+        );
+        fs::write(&source, b"reviewed").unwrap();
+        preflight_junk_file(&source).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"reviewed");
+        fs::remove_file(&source).unwrap();
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("keep"), b"not reviewed").unwrap();
+        assert!(preflight_junk_file(&source).is_err());
+        let vault = temp.path().join("vault");
+        let result = remove_recoverably(
+            &source,
+            &target,
+            RecoverableRemovalContext {
+                vault: &vault,
+                operation_id: "op",
+                now_epoch_seconds: 1,
+                disk_space_probe: &AllowSpaceProbe,
+                security_io: None,
+                recycle_bin: None,
+            },
+        );
+        assert!(matches!(result, Err(BackupError::ExpectedRegularFile)));
+        assert!(!vault.exists());
+        assert_eq!(fs::read(source.join("keep")).unwrap(), b"not reviewed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_junk_probe_recognizes_busy_source_without_mutation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("busy.tmp");
+        fs::write(&source, b"busy").unwrap();
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&source)
+            .unwrap();
+        assert!(
+            matches!(preflight_junk_file(&source), Err(BackupError::Io(e)) if matches!(e.raw_os_error(), Some(32 | 33)))
+        );
+        drop(handle);
+        preflight_junk_file(&source).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"busy");
     }
 
     #[test]

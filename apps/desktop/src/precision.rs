@@ -3,7 +3,7 @@
 //! geometry, not spacing. The painter never reads the user's filesystem.
 mod icons;
 mod shell;
-pub(super) use shell::{Shell, ViewRef, active_label, module_label, precision_shell};
+pub(super) use shell::{Shell, ViewRef, active_label, module_label, precision_shell, work_area};
 pub(super) use wcleaner_core::settings::{DiskPattern as PatternMode, DiskSurface as Pattern};
 
 use super::scaled_font;

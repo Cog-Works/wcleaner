@@ -14,7 +14,6 @@ mod programs;
 mod support;
 mod updates;
 
-use precision::space;
 use precision_modules::*;
 use std::{
     cell::RefCell,
@@ -1733,8 +1732,13 @@ fn run_desktop_targets(
     if plan.module == wcleaner_core::Module::JunkFiles
         && (report.cancelled || report.pending_restart || report.failed_items > 0)
     {
+        let detail = store
+            .all_operation_items(&plan.id)
+            .ok()
+            .and_then(|items| precision_cleanup::failure_detail(&plan.id, &items))
+            .unwrap_or_else(|| "Check Operation History before retrying.".into());
         return Err(format!(
-            "Cleanup stopped. {} of {} targets processed; {} failed. Check Operation History.",
+            "Cleanup incomplete. {} of {} processed; {} failed. {detail}",
             report.completed_items,
             plan.targets.len(),
             report.failed_items
@@ -3935,12 +3939,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         && content_exec
                                             .as_ref()
                                             .is_some_and(|exec| exec.cleanup.shows_status(&status));
-                                    let page = if status.is_empty() || receipt_visible {
-                                        page
-                                    } else {
-                                        with_update_advisory(page, std::slice::from_ref(&status))
-                                    };
-                                    let mut page = with_update_advisory(page, &startup_advisories);
+                                    let feedback = (!status.is_empty() && !receipt_visible)
+                                        .then_some(status.as_str());
+                                    let mut page = precision::work_area(
+                                        cx,
+                                        page,
+                                        &startup_advisories,
+                                        feedback,
+                                    );
                                     if let Some(portal) = review.or(help_drawer) {
                                         page = page.child(portal);
                                     }
@@ -4465,36 +4471,6 @@ fn startup_available_update_version() -> Option<String> {
         return None;
     }
     cache.version
-}
-
-fn with_update_advisory(page: View, advisories: &[String]) -> View {
-    if advisories.is_empty() {
-        return page;
-    }
-    let mut banner = column().w_full();
-    for advisory in advisories {
-        banner = banner.child(
-            row()
-                .w_full()
-                .px(space::SECTION)
-                .py(space::RELATED)
-                .bg(rgb(precision::colors().elevated))
-                .border_edges(precision::bottom_edge())
-                .border_color(rgb(precision::colors().border))
-                .child(
-                    text(advisory.to_owned())
-                        .role(zgx::semantics::Role::Status)
-                        .text_color(rgb(precision::colors().primary))
-                        .text_wrap(true)
-                        .text_size(scaled_font(12.)),
-                ),
-        );
-    }
-    column()
-        .w_full()
-        .h_full()
-        .child(banner)
-        .child(column().grow().flex_basis(0.).overflow_hidden().child(page))
 }
 
 /// Match an inventory entry against the locally cached signed catalog.
