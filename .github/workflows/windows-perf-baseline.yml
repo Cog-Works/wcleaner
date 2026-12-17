@@ -1,0 +1,62 @@
+name: Windows synthetic performance baseline
+
+# Measurement-only. No installer, release, elevation, or real system cleanup.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-perf-baseline.yml'
+      - 'validation/performance/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WC_BASELINE: 8c8b912cb4fdcb4a3ec374324aaffb3cd94b0c4a
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    name: x64 release CLI, catalog and fixture desktop
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the benchmark harness
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out immutable WCleaner source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.WC_BASELINE }}
+          path: baseline
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'baseline -> target'
+          key: windows-perf-release
+      - name: Build native release binaries, without installer
+        working-directory: baseline
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne $env:WC_BASELINE) { throw "wrong baseline source" }
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-catalog-benchmark
+      - name: Measure only generated fixtures
+        shell: pwsh
+        run: |
+          python -B validation/performance/windows_baseline.py --bin-dir baseline/target/x86_64-pc-windows-msvc/release --catalog-cases baseline/catalog/benchmark-cases-ci.json --baseline-sha $env:WC_BASELINE --output perf-results/windows-baseline.json
+      - name: Attach raw samples and summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wcleaner-windows-perf-baseline
+          path: perf-results/windows-baseline.json
+          if-no-files-found: warn
+          retention-days: 14
