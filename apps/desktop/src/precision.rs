@@ -8,7 +8,7 @@ pub(super) use wcleaner_core::settings::{DiskPattern as PatternMode, DiskSurface
 
 use super::scaled_font;
 use std::{cell::Cell, sync::Arc};
-use wcleaner_core::settings::Theme;
+use wcleaner_core::settings::{AccentColor, Theme};
 use zgx::{compose::prelude::*, scene::Insets};
 
 /// The actual client area, in points. Edge-to-edge drawers must follow
@@ -66,14 +66,26 @@ impl Colors {
     pub fn contrast(self) -> bool {
         self.canvas == 0
     }
+    pub fn is_light(self) -> bool {
+        self.canvas == LIGHT.canvas
+    }
     pub fn on_accent(self) -> u32 {
-        if self.contrast() {
-            0
-        } else if self == DARK {
-            self.canvas
-        } else {
+        if self.is_light() {
             0xffffff
+        } else {
+            self.canvas
         }
+    }
+    pub fn accent_hover(self) -> u32 {
+        // Light-mode white text needs a darker hover fill; dark-mode text
+        // needs the opposite. Don't change the text's brightness with it.
+        let toward = if self.is_light() { 0 } else { 0xffffff };
+        let mix = |shift: u32| {
+            let from = (self.accent >> shift) & 0xff;
+            let to = (toward >> shift) & 0xff;
+            ((from * 92 + to * 8 + 50) / 100) << shift
+        };
+        mix(16) | mix(8) | mix(0)
     }
 }
 
@@ -137,7 +149,7 @@ const CONTRAST: Colors = Colors {
     surface: 0x0a0a0a,
     elevated: 0x141414,
     hover: 0x222222,
-    active: 0x0038ff,
+    active: 0x142748,
     border: 0xffffff,
     strong: 0xffffff,
     soft: 0xffffff,
@@ -158,11 +170,35 @@ const CONTRAST: Colors = Colors {
     danger_soft: 0x450a0a,
 };
 
-pub(super) const fn palette(theme: Theme) -> Colors {
-    match theme {
-        Theme::HighContrast => CONTRAST,
-        Theme::Light => LIGHT,
-        Theme::Dark | Theme::System => DARK,
+pub(super) const fn palette(theme: Theme, accent: AccentColor) -> Colors {
+    let (base, tokens) = match theme {
+        Theme::HighContrast => return CONTRAST,
+        Theme::Light => (
+            LIGHT,
+            match accent {
+                AccentColor::Orange => return LIGHT,
+                AccentColor::Blue => (0x245bab, 0xe3eeff, 0xe6efff),
+                AccentColor::Teal => (0x09685d, 0xdff2ed, 0xe0f4f1),
+                AccentColor::Violet => (0x6240a6, 0xefe7ff, 0xf1ebff),
+                AccentColor::Slate => (0x47556e, 0xe5eaf3, 0xe8eef6),
+            },
+        ),
+        Theme::Dark | Theme::System => (
+            DARK,
+            match accent {
+                AccentColor::Orange => return DARK,
+                AccentColor::Blue => (0x8ab7ff, 0x253447, 0x212e42),
+                AccentColor::Teal => (0x65d5c8, 0x203834, 0x1d3330),
+                AccentColor::Violet => (0xc6afff, 0x342c48, 0x302844),
+                AccentColor::Slate => (0xc2cbe0, 0x2e333e, 0x292f3b),
+            },
+        ),
+    };
+    Colors {
+        accent: tokens.0,
+        active: tokens.1,
+        accent_soft: tokens.2,
+        ..base
     }
 }
 
@@ -173,8 +209,8 @@ thread_local! {
     static APPEARANCE: Cell<(Colors, Pattern)> = const { Cell::new((DARK, Pattern::INITIAL)) };
 }
 
-pub(super) fn configure(theme: Theme, pattern: Pattern) {
-    APPEARANCE.set((palette(theme), pattern));
+pub(super) fn configure(theme: Theme, pattern: Pattern, accent: AccentColor) {
+    APPEARANCE.set((palette(theme, accent), pattern));
 }
 
 pub(super) fn pattern() -> Pattern {
@@ -247,17 +283,33 @@ pub(super) fn control(label: impl Into<String>, accent: bool) -> View {
         .border_color(rgb(edge))
         .hover(move |s| {
             if accent {
-                s.brightness(1.08)
+                s.bg(rgb(c.accent_hover()))
+                    .border_color(rgb(c.accent_hover()))
             } else {
                 s.bg(rgb(c.hover)).border_color(rgb(c.strong))
             }
         })
+        .active(move |s| s.bg(rgb(if accent { c.accent_hover() } else { c.selected })))
         .focus(move |s| {
-            s.outline(2., rgb(if accent { c.primary } else { c.accent }))
+            s.outline(2., rgb(if accent { fg } else { c.accent }))
                 .outline_offset(-2.)
         })
         .disabled_style(|s| s.opacity(0.58))
         .accessible_label(label)
+}
+
+/// Irreversible confirmations have a stable warning color. An appearance
+/// preset can change the review button, but never the execution gate.
+pub(super) fn danger_control(label: impl Into<String>) -> View {
+    let c = colors();
+    let fg = c.on_accent();
+    control(label, false)
+        .bg(rgb(c.danger))
+        .text_color(rgb(fg))
+        .border_color(rgb(c.danger))
+        .hover(move |s| s.bg(rgb(c.danger)).border_color(rgb(fg)))
+        .active(move |s| s.bg(rgb(c.danger)).border_color(rgb(fg)))
+        .focus(move |s| s.outline(2., rgb(fg)).outline_offset(-2.))
 }
 
 pub(super) fn action(label: impl Into<String>) -> View {
@@ -334,7 +386,7 @@ mod tests {
 
     #[test]
     fn interfaces_use_the_sweep_palette_with_contrasting_text() {
-        let colors = palette(Theme::Dark);
+        let colors = palette(Theme::Dark, AccentColor::Orange);
         assert_eq!(colors.accent, 0xff8054);
         assert_eq!(colors.on_accent(), 0x101115);
         for color in [colors.accent, colors.safe, colors.caution, colors.danger] {
@@ -342,9 +394,65 @@ mod tests {
         }
     }
 
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let light = |value: u32| {
+            let linear = |shift: u32| {
+                let s = f64::from((value >> shift) & 0xff) / 255.;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_preset_keeps_readable_actions_rows_and_semantic_states() {
+        for theme in [Theme::Dark, Theme::Light, Theme::HighContrast] {
+            let base = palette(theme, AccentColor::Orange);
+            for accent in AccentColor::ALL {
+                let c = palette(theme, accent);
+                let check = |fg, bg, min| {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= min,
+                        "{theme:?} {accent:?}: {fg:06x} on {bg:06x}: {ratio}"
+                    );
+                };
+                check(c.on_accent(), c.accent, 4.5);
+                check(c.on_accent(), c.accent_hover(), 4.5);
+                check(c.on_accent(), c.danger, 4.5);
+                check(c.accent, c.sidebar, 4.5);
+                check(c.accent, c.active, 4.5);
+                check(c.accent, c.selected, 3.);
+                check(c.accent, c.accent_soft, 4.5);
+                for fill in [c.sidebar, c.hover, c.active, c.selected] {
+                    check(c.primary, fill, 4.5);
+                    check(c.secondary, fill, 4.5);
+                    check(c.muted, fill, 3.);
+                }
+                assert_eq!(
+                    [c.safe, c.caution, c.danger],
+                    [base.safe, base.caution, base.danger]
+                );
+                assert_eq!(
+                    [c.safe_soft, c.caution_soft, c.danger_soft],
+                    [base.safe_soft, base.caution_soft, base.danger_soft]
+                );
+                if theme == Theme::HighContrast {
+                    assert_eq!(c, base);
+                }
+            }
+        }
+    }
+
     #[test]
     fn contrast_removes_decorative_noise_and_preserves_boundaries() {
-        let c = palette(Theme::HighContrast);
+        let c = palette(Theme::HighContrast, AccentColor::Orange);
         assert!(c.contrast());
         assert_eq!(c.border, 0xffffff);
         assert_eq!(c.on_accent(), 0);

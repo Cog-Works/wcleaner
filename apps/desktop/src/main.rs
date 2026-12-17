@@ -796,6 +796,8 @@ struct DesktopExec {
 /// visible status text happens to be identical to the previous one.
 #[derive(Clone)]
 struct SettingsUiState {
+    runtime: zgx::reactive::Runtime,
+    accent: Signal<wcleaner_core::settings::AccentColor>,
     surface: Signal<precision::Pattern>,
     reduce_motion: Signal<bool>,
     dialogs: zgx_desktop::FileDialogs,
@@ -2859,8 +2861,12 @@ fn system_prefers_dark() -> bool {
 fn resolve_live_theme(
     theme: wcleaner_core::settings::Theme,
     system_dark: bool,
+    system_contrast: bool,
 ) -> wcleaner_core::settings::Theme {
     match theme {
+        wcleaner_core::settings::Theme::System if system_contrast => {
+            wcleaner_core::settings::Theme::HighContrast
+        }
         wcleaner_core::settings::Theme::System => {
             if system_dark {
                 wcleaner_core::settings::Theme::Dark
@@ -2896,18 +2902,28 @@ fn zgx_font_family(family: wcleaner_core::settings::UiFontFamily) -> zgx::text_l
 fn zgx_font_theme_name(
     theme: wcleaner_core::settings::Theme,
     family: wcleaner_core::settings::UiFontFamily,
+    accent: wcleaner_core::settings::AccentColor,
 ) -> String {
-    use wcleaner_core::settings::Theme;
+    use wcleaner_core::settings::{AccentColor, Theme};
     let appearance = match theme {
         Theme::Dark => "dark",
         Theme::HighContrast => "contrast",
         Theme::Light | Theme::System => "light",
     };
-    format!("wcleaner-{appearance}-{}", family.as_str())
+    let accent = if theme == Theme::HighContrast {
+        AccentColor::Orange
+    } else {
+        accent
+    };
+    format!(
+        "wcleaner-{appearance}-{}-{}",
+        family.as_str(),
+        accent.as_str()
+    )
 }
 
 fn register_font_themes(themes: &zgx::theme::Themes) {
-    use wcleaner_core::settings::Theme;
+    use wcleaner_core::settings::{AccentColor, Theme};
     use zgx::theme::{ThemeKind, tok};
     for family in UI_FONT_FAMILIES {
         for (appearance, base, kind) in [
@@ -2915,19 +2931,29 @@ fn register_font_themes(themes: &zgx::theme::Themes) {
             (Theme::Dark, zgx::theme::DARK, ThemeKind::Dark),
             (Theme::HighContrast, zgx::theme::DARK, ThemeKind::Dark),
         ] {
-            let c = precision::palette(appearance);
-            let theme = zgx::theme::Theme::new(zgx_font_theme_name(appearance, family), kind)
-                .extending(base)
-                .with(tok::ACCENT, rgb(c.accent))
-                .with(tok::FONT_SANS, zgx_font_family(family));
-            let theme = if c.contrast() {
-                theme
-            } else {
-                theme
-                    .with(tok::SCROLLBAR_THUMB, rgb(c.strong))
-                    .with(tok::SCROLLBAR_THUMB_ACTIVE, rgb(c.muted))
-            };
-            themes.register(theme);
+            for accent in AccentColor::ALL {
+                if appearance == Theme::HighContrast && accent != AccentColor::Orange {
+                    continue;
+                }
+                let c = precision::palette(appearance, accent);
+                let theme =
+                    zgx::theme::Theme::new(zgx_font_theme_name(appearance, family, accent), kind)
+                        .extending(base)
+                        .with(tok::ACCENT, rgb(c.accent))
+                        .with(tok::ACCENT_HOVER, rgb(c.accent_hover()))
+                        .with(tok::ACCENT_TEXT, rgb(c.on_accent()))
+                        .with(tok::FOCUS_RING, rgb(c.accent))
+                        .with(tok::SELECTION_ITEM, rgb(c.active))
+                        .with(tok::FONT_SANS, zgx_font_family(family));
+                let theme = if c.contrast() {
+                    theme
+                } else {
+                    theme
+                        .with(tok::SCROLLBAR_THUMB, rgb(c.strong))
+                        .with(tok::SCROLLBAR_THUMB_ACTIVE, rgb(c.muted))
+                };
+                themes.register(theme);
+            }
         }
     }
 }
@@ -3094,6 +3120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             set_font_scale(ui_settings.font_scale);
             let pattern = cx.ui.signal(ui_settings.disk_surface);
             let theme_signal = cx.ui.signal(ui_settings.theme);
+            let accent_signal = cx.ui.signal(ui_settings.accent_color);
             let font_family_signal = cx.ui.signal(ui_settings.font_family);
             // Live OS light/dark tracking: a background thread watches the
             // personalization key; a UI poller applies changes to the signal
@@ -3121,28 +3148,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // Precision's high-contrast canvas is black, so it needs the dark
             // glyph theme as well. Keep the selected font when following the OS.
-            let initial_theme = resolve_live_theme(ui_settings.theme, system_dark_signal.get());
-            precision::configure(initial_theme, pattern.get());
+            let initial_theme = resolve_live_theme(
+                ui_settings.theme,
+                system_dark_signal.get(),
+                cx.ui.theme().system_preferences().increased_contrast,
+            );
+            let appearance_signal = cx.ui.signal(initial_theme);
+            precision::configure(initial_theme, pattern.get(), ui_settings.accent_color);
             register_font_themes(cx.ui.theme());
-            let initial_zgx_theme = zgx_font_theme_name(initial_theme, ui_settings.font_family);
+            let initial_zgx_theme = zgx_font_theme_name(
+                initial_theme,
+                ui_settings.font_family,
+                ui_settings.accent_color,
+            );
             let _ = cx.ui.theme().set(&initial_zgx_theme);
-            {
-                let theme_watch = theme_signal.clone();
-                let dark_watch = system_dark_signal.clone();
-                let font_watch = font_family_signal.clone();
+            let widget_theme = {
+                let theme = theme_signal.clone();
+                let dark = system_dark_signal.clone();
+                let font = font_family_signal.clone();
+                let accent = accent_signal.clone();
+                let appearance = appearance_signal.clone();
                 let themes = cx.ui.theme().clone();
-                cx.tasks.spawn(async move {
-                    let mut applied = String::new();
-                    loop {
-                        zgx::timer::sleep(std::time::Duration::from_millis(500)).await;
-                        let resolved = resolve_live_theme(theme_watch.get(), dark_watch.get());
-                        let name = zgx_font_theme_name(resolved, font_watch.get());
-                        if name != applied && themes.set(&name).is_ok() {
-                            applied = name;
-                        }
+                move || {
+                    let resolved = resolve_live_theme(
+                        theme.get(),
+                        dark.get(),
+                        themes.system_preferences().increased_contrast,
+                    );
+                    if appearance.with_untracked(|current| *current != resolved) {
+                        appearance.set(resolved);
                     }
-                });
-            }
+                    let name = zgx_font_theme_name(resolved, font.get(), accent.get());
+                    // Registered above. Theme, font, and accent apply together;
+                    // retained widgets don't wait for the Windows theme poll.
+                    let _ = themes.set(&name);
+                }
+            };
             let language: Rc<str> = Rc::from(ui_settings.language.as_str());
             // The picker's in-app search jump launches the shell with the
             // resolved product name pre-filled in the programs module.
@@ -3279,6 +3320,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 armed_delete: cx.ui.signal(None::<String>),
             };
             let settings_ui = SettingsUiState {
+                runtime: cx.ui.runtime.clone(),
+                accent: accent_signal.clone(),
                 surface: pattern.clone(),
                 reduce_motion: cx.ui.signal(ui_settings.reduce_motion),
                 dialogs: cx.dialogs.clone(),
@@ -3312,18 +3355,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let cancel_running = scan_running.clone();
 
                     let stop = tr(&language, "action.cancel-scan");
-                    let watch_theme = theme_signal.clone();
-                    let watch_system = system_dark_signal.clone();
+                    let watch_theme = appearance_signal.clone();
+                    let watch_accent = accent_signal.clone();
+                    let watch_pattern = pattern.clone();
                     let watch_running = scan_running.clone();
                     switch(
                         move || {
                             (
-                                resolve_live_theme(watch_theme.get(), watch_system.get()),
+                                watch_theme.get(),
+                                watch_pattern.get(),
+                                watch_accent.get(),
                                 watch_running.get(),
                             )
                         },
-                        move |(theme, working), _| {
-                            let c = precision::palette(theme);
+                        move |(theme, pattern, accent, working), _| {
+                            precision::configure(theme, pattern, accent);
+                            let c = precision::colors();
                             if working && cancel_button_state.borrow().is_some() {
                                 let state = cancel_button_state.clone();
                                 let running = cancel_running.clone();
@@ -3588,8 +3635,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let review_query = query.clone();
             let review_armed = armed_uninstall.clone();
             let inventory_view_for_key = content_inventory_view.clone();
-            let theme_key = theme_signal.clone();
-            let system_dark_key = system_dark_signal.clone();
+            let theme_key = appearance_signal.clone();
+            let accent_key = accent_signal.clone();
             let pattern_key = pattern.clone();
             let program_key = focused_program.clone();
             let tab_key = autoruns_tab.clone();
@@ -3610,8 +3657,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 data: desktop_data.clone(),
                 language: language.clone(),
                 hidden_modules,
-                theme: theme_signal.clone(),
-                system_dark: system_dark_signal.clone(),
+                theme: appearance_signal.clone(),
+                accent: accent_signal.clone(),
                 help_open: help_open.clone(),
                 pattern: pattern.clone(),
                 search: search_handle.clone(),
@@ -3745,6 +3792,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         scope.retain(root_keys);
                         scope.retain(root_listener);
                         scope.retain(scope.runtime().effect(guard));
+                        scope.retain(scope.runtime().effect(widget_theme));
                         let motion =
                             motion::Motion::new(scope, &shell, motion_setting, scan_running);
                         let route = motion.route.clone();
@@ -3784,7 +3832,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             ),
                                         ),
                                         inventory_view_for_key.get(),
-                                        (theme_key.get(), system_dark_key.get(), pattern_key.get()),
+                                        (theme_key.get(), pattern_key.get(), accent_key.get()),
                                         (
                                             content_trace_ui_key.detail_revision.get(),
                                             content_trace_ui_key.monitor_revision.get(),
@@ -3811,14 +3859,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         (update_state, _, _),
                                     ),
                                     _,
-                                    (live_theme, live_system_dark, live_pattern),
+                                    (live_theme, live_pattern, live_accent),
                                     _,
                                 ),
                                       cx| {
-                                    precision::configure(
-                                        resolve_live_theme(live_theme, live_system_dark),
-                                        live_pattern,
-                                    );
+                                    precision::configure(live_theme, live_pattern, live_accent);
                                     let review = if let Some(exec) = &content_exec {
                                         if selected != DesktopModule::Programs {
                                             exec.review.close();
@@ -4423,18 +4468,21 @@ fn spawn_settings_import_dialog(
                     });
                 match result {
                     Ok(settings) => {
-                        // Motion, theme and font family can be applied safely
+                        // Motion, theme, accent and font family can apply safely
                         // in-process; the rest remain honestly labelled as
                         // next-launch preferences.
-                        theme_signal.set(settings.theme);
-                        revision_ui.surface.set(settings.disk_surface);
-                        revision_ui.reduce_motion.set(settings.reduce_motion);
-                        font_family_signal.set(settings.font_family);
-                        bump_settings_revision(&revision_ui);
-                        status.set(wcleaner_core::resources::tr(
-                            &settings.language,
-                            "settings.import-success",
-                        ));
+                        revision_ui.runtime.batch(|| {
+                            theme_signal.set(settings.theme);
+                            revision_ui.accent.set(settings.accent_color);
+                            revision_ui.surface.set(settings.disk_surface);
+                            revision_ui.reduce_motion.set(settings.reduce_motion);
+                            font_family_signal.set(settings.font_family);
+                            bump_settings_revision(&revision_ui);
+                            status.set(wcleaner_core::resources::tr(
+                                &settings.language,
+                                "settings.import-success",
+                            ));
+                        });
                     }
                     Err(error) => {
                         status.set(wcleaner_core::resources::trf(

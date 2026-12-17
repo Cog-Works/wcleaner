@@ -23,6 +23,43 @@ pub enum Theme {
     System,
 }
 
+/// Cosmetic accent preset. Values are stable for export and old files
+/// without a preset still use WCleaner's original orange.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccentColor {
+    #[default]
+    Orange,
+    Blue,
+    Teal,
+    Violet,
+    Slate,
+}
+
+impl AccentColor {
+    pub const ALL: [Self; 5] = [
+        Self::Orange,
+        Self::Blue,
+        Self::Teal,
+        Self::Violet,
+        Self::Slate,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Orange => "orange",
+            Self::Blue => "blue",
+            Self::Teal => "teal",
+            Self::Violet => "violet",
+            Self::Slate => "slate",
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// User-selectable interface font families. Named families are ordinary
 /// presentation choices only; unavailable families fall back through the
 /// platform font database rather than executing or loading anything.
@@ -95,6 +132,9 @@ pub struct UiSettings {
 
     #[serde(default)]
     pub theme: Theme,
+
+    #[serde(default, skip_serializing_if = "AccentColor::is_default")]
+    pub accent_color: AccentColor,
 
     /// Disable decorative motion in addition to system accessibility settings.
     #[serde(default)]
@@ -190,6 +230,7 @@ impl Default for UiSettings {
             // New installations start on the Precision dark canvas. Existing
             // persisted choices and the legacy serde fallback are unchanged.
             theme: Theme::Dark,
+            accent_color: AccentColor::default(),
             reduce_motion: false,
             disk_surface: DiskSurface::default(),
             font_scale: 1.0,
@@ -393,6 +434,28 @@ mod tests {
         assert!(parsed.reduce_motion);
         assert_eq!(parsed.font_scale, 1.5);
         assert_eq!(parsed.start_module, "junk-files");
+    }
+
+    #[test]
+    fn accent_is_optional_and_round_trips_as_a_validated_preset() {
+        let mut settings = parse_settings(r#"{"schema_version":1,"theme":"dark"}"#).unwrap();
+        assert_eq!(settings.accent_color, AccentColor::Orange);
+        let default_document = serialize_settings(&settings).unwrap();
+        assert!(!default_document.contains("accent_color"));
+        for accent in AccentColor::ALL {
+            settings.accent_color = accent;
+            let document = serialize_settings(&settings).unwrap();
+            assert_eq!(parse_settings(&document).unwrap().accent_color, accent);
+            if accent != AccentColor::Orange {
+                let json: serde_json::Value = serde_json::from_str(&document).unwrap();
+                assert_eq!(json["accent_color"], accent.as_str());
+            }
+        }
+        for bad in [r#""magenta""#, r##""#ff8054""##, "1", "null"] {
+            assert!(
+                parse_settings(&format!(r#"{{"schema_version":1,"accent_color":{bad}}}"#)).is_err()
+            );
+        }
     }
 
     #[test]

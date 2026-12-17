@@ -1262,11 +1262,8 @@ impl Panel<'_> {
                 "Back Up & Remove Approved",
                 "Freigegebene sichern und entfernen",
             );
-            let remove = control(label, false)
+            let remove = crate::precision::danger_control(label)
                 .id("review-remove")
-                .bg(rgb(c.danger))
-                .border_color(rgb(c.danger))
-                .hover(|v| v.brightness(1.08))
                 .disabled(
                     !removal_ready(s.approved_at, Instant::now())
                         || self.exec.running.with_untracked(|v| *v),

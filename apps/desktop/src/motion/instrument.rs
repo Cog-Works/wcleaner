@@ -317,7 +317,7 @@ pub(crate) fn reticle(diameter: f32, identity: u64) -> View {
             })
             .child(icon(
                 "crosshair",
-                if c.contrast() { c.primary } else { 0xff8054 },
+                if c.contrast() { c.primary } else { c.accent },
                 48. * diameter / 400.,
             ));
         if let Some(motion) = cx.try_service::<Motion>() {

@@ -1,9 +1,12 @@
 //! Native, responsive shell. Search is mounted outside the content switch so
 //! filtering 10,000 virtual rows cannot replace the editor or lose IME focus.
 use super::{Pattern, bottom_edge, caption, colors, configure, icon, palette, phrase, rule, space};
-use crate::{DesktopData, DesktopModule, resolve_live_theme, scaled_font};
+use crate::{DesktopData, DesktopModule, scaled_font};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
-use wcleaner_core::{resources::tr, settings::Theme};
+use wcleaner_core::{
+    resources::tr,
+    settings::{AccentColor, Theme},
+};
 use zgx::{
     compose::{prelude::*, switch_keeping_focus},
     container_query::Query,
@@ -20,8 +23,9 @@ pub(crate) struct Shell {
     pub data: Signal<DesktopData>,
     pub language: Rc<str>,
     pub hidden_modules: Rc<Vec<String>>,
+    /// Already resolved, including any system appearance preferences.
     pub theme: Signal<Theme>,
-    pub system_dark: Signal<bool>,
+    pub accent: Signal<AccentColor>,
     pub help_open: Signal<bool>,
     pub pattern: Signal<Pattern>,
     pub search: ViewRef,
@@ -30,11 +34,8 @@ pub(crate) struct Shell {
 }
 
 impl Shell {
-    fn appearance(&self) -> (Theme, Pattern) {
-        (
-            resolve_live_theme(self.theme.get(), self.system_dark.get()),
-            self.pattern.get(),
-        )
+    fn appearance(&self) -> (Theme, Pattern, AccentColor) {
+        (self.theme.get(), self.pattern.get(), self.accent.get())
     }
 }
 
@@ -245,13 +246,14 @@ fn header(shell: &Shell, cancel: View, collapsed: Signal<bool>) -> View {
         .when_container(compact(), |s| s.pl(space::RELATED).gap(space::RELATED))
         .border_edges(bottom_edge())
         .reactive_style(move || {
-            let c = palette(paint.appearance().0);
+            let (theme, _, accent) = paint.appearance();
+            let c = palette(theme, accent);
             Styles::new().bg(rgb(c.canvas)).border_color(rgb(c.border))
         })
         .child(switch_keeping_focus(
             move || (active.appearance(), active.module.get()),
-            move |((theme, pattern), route), _| {
-                configure(theme, pattern);
+            move |((theme, pattern, accent), route), _| {
+                configure(theme, pattern, accent);
                 breadcrumb(&crumbs, &route, collapsed.clone())
             },
         ))
@@ -259,36 +261,39 @@ fn header(shell: &Shell, cancel: View, collapsed: Signal<bool>) -> View {
         .child(cancel)
         .child(switch_keeping_focus(
             watch.clone(),
-            move |(theme, pattern), _| {
-                configure(theme, pattern);
+            move |(theme, pattern, accent), _| {
+                configure(theme, pattern, accent);
                 search_box(&search)
             },
         ))
-        .child(switch_keeping_focus(watch, move |(theme, pattern), _| {
-            configure(theme, pattern);
-            let c = colors();
-            let help = help.clone();
-            row()
-                .shrink_0()
-                .items_center()
-                .gap(space::PANEL)
-                .child(
-                    toolbar_action(phrase(&lang, "Help & shortcuts", "Hilfe & Tastenkürzel"))
-                        .shortcut("F1")
-                        .child(icon("circle-question-mark", c.primary, 18.))
-                        .child(
-                            text(phrase(&lang, "Help", "Hilfe"))
-                                .font_weight(500)
-                                .text_size(scaled_font(14.))
-                                .text_color(rgb(c.primary))
-                                .when_container(compact(), |s| s.hidden()),
-                        )
-                        .on_click(move || {
-                            help.set(!help.get());
-                        }),
-                )
-                .child(separator())
-        }))
+        .child(switch_keeping_focus(
+            watch,
+            move |(theme, pattern, accent), _| {
+                configure(theme, pattern, accent);
+                let c = colors();
+                let help = help.clone();
+                row()
+                    .shrink_0()
+                    .items_center()
+                    .gap(space::PANEL)
+                    .child(
+                        toolbar_action(phrase(&lang, "Help & shortcuts", "Hilfe & Tastenkürzel"))
+                            .shortcut("F1")
+                            .child(icon("circle-question-mark", c.primary, 18.))
+                            .child(
+                                text(phrase(&lang, "Help", "Hilfe"))
+                                    .font_weight(500)
+                                    .text_size(scaled_font(14.))
+                                    .text_color(rgb(c.primary))
+                                    .when_container(compact(), |s| s.hidden()),
+                            )
+                            .on_click(move || {
+                                help.set(!help.get());
+                            }),
+                    )
+                    .child(separator())
+            },
+        ))
 }
 
 fn module_count(module: &DesktopModule, data: &DesktopData) -> Option<usize> {
@@ -462,6 +467,7 @@ fn nav_item(shell: &Shell, item: &Item, active: &DesktopModule, data: &DesktopDa
         .when_container(compact(), |s| s.justify_center().px(space::TIGHT))
         .bg(if selected { rgb(c.active) } else { rgba(0) })
         .hover(move |s| s.bg(rgb(if selected { c.active } else { c.hover })))
+        .active(move |s| s.bg(rgb(if selected { c.active } else { c.selected })))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .on_click(move || {
             help.set(false);
@@ -732,11 +738,11 @@ pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View) -> Vie
                     hidden.get(),
                 )
             },
-            move |((theme, pattern), active, data, hidden), _| {
+            move |((theme, pattern, accent), active, data, hidden), _| {
                 if hidden {
                     return div().hidden();
                 }
-                configure(theme, pattern);
+                configure(theme, pattern, accent);
                 sidebar(&rail_shell, active, data, offset.clone())
             },
         );
@@ -759,7 +765,8 @@ pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View) -> Vie
             .overflow_hidden()
             .font_family(zgx::theme::tok::FONT_SANS)
             .reactive_style(move || {
-                let c = palette(paint.appearance().0);
+                let (theme, _, accent) = paint.appearance();
+                let c = palette(theme, accent);
                 Styles::new().bg(rgb(c.canvas)).text_color(rgb(c.primary))
             })
             .child(nav)
@@ -800,7 +807,7 @@ mod tests {
                 language: "en".into(),
                 hidden_modules: Rc::default(),
                 theme: ui.signal(Theme::Dark),
-                system_dark: ui.signal(true),
+                accent: ui.signal(AccentColor::Orange),
                 help_open: ui.signal(false),
                 pattern: ui.signal(Pattern::default()),
                 search: ViewRef::default(),

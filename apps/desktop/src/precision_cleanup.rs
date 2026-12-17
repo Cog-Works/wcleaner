@@ -692,7 +692,7 @@ fn review_panel(
         .shrink_0()
         .when_container(wide, |s| s.w_full())
         .on_click(dismiss.clone());
-    let clean = control(&confirm, true)
+    let clean = crate::precision::danger_control(&confirm)
         .id("cleanup-confirm")
         .min_h(44.)
         .px(space::GROUP)

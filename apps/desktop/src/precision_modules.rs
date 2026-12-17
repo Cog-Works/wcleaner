@@ -251,6 +251,7 @@ fn choice(label: impl Into<String>, selected: bool) -> View {
         .justify_center()
         .selected_when(move || selected)
         .hover(move |s| s.bg(rgb(if selected { c.selected } else { c.hover })))
+        .active(move |s| s.bg(rgb(c.selected)))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .child(
             text(label)

@@ -248,7 +248,9 @@ impl Picker {
             .child(note(e.path.clone()))
             .child(
                 cluster().child(
-                    icon_action("trash-2", caption.clone(), true)
+                    crate::precision::danger_control(&caption)
+                        .child(icon("trash-2", colors().on_accent(), 17.))
+                        .child(text(caption.clone()).text_wrap(true))
                         .id(format!("privacy-confirm-{index}"))
                         .accessible_label(format!("{caption} · {name} · {}", e.path))
                         .on_click(move || approve.approve(index, generation)),

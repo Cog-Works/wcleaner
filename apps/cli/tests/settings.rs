@@ -25,6 +25,7 @@ fn valid_document() -> Value {
     json!({
         "schema_version": 1,
         "theme": "system",
+        "accent_color": "teal",
         "font_scale": 1.25,
         "font_family": "consolas",
         "language": "de-AT",
@@ -71,6 +72,7 @@ fn settings_import_show_and_export_round_trip_through_real_cli() {
     let shown = show_settings(root);
     assert_eq!(shown["schema_version"], 1);
     assert_eq!(shown["theme"], "system");
+    assert_eq!(shown["accent_color"], "teal");
     assert_eq!(shown["font_scale"], 1.25);
     assert_eq!(shown["font_family"], "consolas");
     assert_eq!(shown["language"], "de-AT");
@@ -102,26 +104,26 @@ fn settings_import_show_and_export_round_trip_through_real_cli() {
 }
 
 #[test]
-fn schema_one_settings_without_font_family_keep_system_default() {
+fn schema_one_settings_without_new_appearance_fields_keep_defaults() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut legacy = valid_document();
-    assert!(
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("font_family")
-            .is_some(),
-        "fixture starts with a font family"
-    );
+    for field in ["font_family", "accent_color"] {
+        assert!(legacy.as_object_mut().unwrap().remove(field).is_some());
+    }
 
     let imported = import_document(root, &legacy);
     assert!(
         imported.status.success(),
-        "schema-one document without the additive font field failed: {}",
+        "schema-one document without additive appearance fields failed: {}",
         String::from_utf8_lossy(&imported.stderr)
     );
-    assert_eq!(show_settings(root)["font_family"], "system");
+    let shown = show_settings(root);
+    assert_eq!(shown["font_family"], "system");
+    assert!(
+        shown.get("accent_color").is_none(),
+        "orange is the omitted default"
+    );
 }
 
 #[test]
@@ -159,6 +161,9 @@ fn invalid_settings_imports_fail_closed_and_leave_existing_bytes_untouched() {
     let mut bad_font_family = baseline.clone();
     bad_font_family["font_family"] = json!("script;rm");
     cases.push(("unknown font family", bad_font_family));
+    let mut bad_accent = baseline.clone();
+    bad_accent["accent_color"] = json!("#0264ff");
+    cases.push(("unknown accent preset", bad_accent));
     let mut bad_language = baseline.clone();
     bad_language["language"] = json!("en; drop table");
     cases.push(("malformed language tag", bad_language));

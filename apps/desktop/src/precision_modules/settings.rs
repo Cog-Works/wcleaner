@@ -1,6 +1,8 @@
 use super::*;
 use crate::precision::{Pattern, PatternMode};
-use wcleaner_core::settings::{KNOWN_MODULE_IDS, Theme, UiSettings, load_settings, save_settings};
+use wcleaner_core::settings::{
+    AccentColor, KNOWN_MODULE_IDS, Theme, UiSettings, load_settings, save_settings,
+};
 
 fn setting(heading: impl Into<String>, body: View) -> View {
     card()
@@ -23,10 +25,25 @@ fn save(
     change(&mut settings);
     match save_settings(&settings) {
         Ok(()) => {
-            ui.surface.set(settings.disk_surface);
-            ui.reduce_motion.set(settings.reduce_motion);
-            bump_settings_revision(ui);
-            status.set(success.into());
+            // A save is one appearance update. Several sequential paints
+            // would replace the just-remounted control before ZGX restores
+            // keyboard focus from the first branch change.
+            ui.runtime.batch(|| {
+                if ui.accent.with_untracked(|a| *a != settings.accent_color) {
+                    ui.accent.set(settings.accent_color);
+                }
+                if ui.surface.with_untracked(|s| *s != settings.disk_surface) {
+                    ui.surface.set(settings.disk_surface);
+                }
+                if ui
+                    .reduce_motion
+                    .with_untracked(|m| *m != settings.reduce_motion)
+                {
+                    ui.reduce_motion.set(settings.reduce_motion);
+                }
+                bump_settings_revision(ui);
+                status.set(success.into());
+            });
             true
         }
         Err(error) => {
@@ -418,9 +435,99 @@ fn disk_preview(language: &str) -> View {
 fn reset_appearance(settings: &mut UiSettings) {
     let defaults = UiSettings::default();
     settings.theme = defaults.theme;
+    settings.accent_color = defaults.accent_color;
     settings.font_scale = defaults.font_scale;
     settings.reduce_motion = defaults.reduce_motion;
     settings.disk_surface = defaults.disk_surface;
+}
+
+fn accent_options(
+    language: &str,
+    current: AccentColor,
+    ui: &SettingsUiState,
+    status: &Signal<String>,
+) -> View {
+    let c = colors();
+    let high_contrast = c.contrast();
+    let theme = if c.is_light() {
+        Theme::Light
+    } else {
+        Theme::Dark
+    };
+    let mut options = cluster()
+        .w_full()
+        .role(zgx::semantics::Role::Group)
+        .accessible_label(tr(language, "settings.accent"));
+    for accent in AccentColor::ALL {
+        let name = tr(language, &format!("accent.{}", accent.as_str()));
+        let selected = accent == current;
+        let bg = if selected { c.active } else { c.sidebar };
+        let swatch = if high_contrast {
+            c.secondary
+        } else {
+            crate::precision::palette(theme, accent).accent
+        };
+        let saved = trf(language, "settings.accent-set", &[&name]);
+        let ui = ui.clone();
+        let status = status.clone();
+        options = options.child(
+            button()
+                .id(format!("settings-accent-{}", accent.as_str()))
+                .accessible_label(trf(language, "settings.accent-option", &[&name]))
+                .pressed_when(move || selected)
+                .disabled(high_contrast)
+                .disabled_style(|s| s.opacity(1.))
+                .flex_row()
+                .items_center()
+                .min_h(scaled_font(34.).max(40.))
+                .gap(space::RELATED)
+                .px(space::GROUP)
+                .py(space::TIGHT)
+                .rounded(8.)
+                .bg(rgb(bg))
+                .border(1.)
+                .border_color(rgb(if selected { c.accent } else { c.strong }))
+                .hover(move |s| s.bg(rgb(if selected { bg } else { c.hover })))
+                .active(move |s| s.bg(rgb(if selected { bg } else { c.selected })))
+                .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
+                .child(
+                    div()
+                        .size(12., 12.)
+                        .shrink_0()
+                        .rounded(6.)
+                        .bg(rgb(swatch))
+                        .pointer_events(false)
+                        .accessible_hidden(),
+                )
+                .child(
+                    text(name)
+                        .text_size(scaled_font(13.))
+                        .text_color(rgb(c.primary))
+                        .font_weight(if selected { 600 } else { 500 }),
+                )
+                .child(if selected {
+                    icon("check", c.accent, 15.)
+                } else {
+                    div().size(15., 15.).shrink_0().accessible_hidden()
+                })
+                .on_click(move || {
+                    if !selected {
+                        save(&ui, &status, saved.clone(), |s| s.accent_color = accent);
+                    }
+                }),
+        );
+    }
+    let group = column()
+        .w_full()
+        .min_w(0.)
+        .gap(space::RELATED)
+        .child(title(tr(language, "settings.accent")).text_size(scaled_font(15.)))
+        .child(options);
+    if high_contrast {
+        group.child(note(tr(language, "settings.accent-contrast")))
+    } else {
+        group
+    }
 }
 
 /// Keep Precision's controls and hierarchical grouping; use the desktop host's
@@ -448,14 +555,16 @@ pub(crate) fn settings_view(
     );
     let reset = icon_action("rotate-ccw", reset_label, false)
         .on_click(move || {
-            if save(&reset_ui, &reset_status, reset_message, reset_appearance) {
-                reset_theme.set(UiSettings::default().theme);
-            }
+            reset_ui.runtime.batch(|| {
+                if save(&reset_ui, &reset_status, reset_message, reset_appearance) {
+                    reset_theme.set(UiSettings::default().theme);
+                }
+            });
         })
         .tooltip(copy(
             language,
-            "Reset theme, font scale, disk surface and motion only.",
-            "Nur Design, Schriftgrad, Laufwerksansicht und Bewegung zurücksetzen.",
+            "Reset theme, accent, font scale, disk surface and motion only.",
+            "Nur Design, Akzentfarbe, Schriftgrad, Laufwerksansicht und Bewegung zurücksetzen.",
         ));
     let mut themes = tabs();
     for theme in [
@@ -473,9 +582,11 @@ pub(crate) fn settings_view(
             choice(&label, theme == current.theme)
                 .accessible_label(trf(language, "settings.theme-option", &[&label]))
                 .on_click(move || {
-                    if save(&ui, &status, pending.clone(), |s| s.theme = theme) {
-                        theme_signal.set(theme);
-                    }
+                    ui.runtime.batch(|| {
+                        if save(&ui, &status, pending.clone(), |s| s.theme = theme) {
+                            theme_signal.set(theme);
+                        }
+                    });
                 }),
         );
     }
@@ -530,9 +641,11 @@ pub(crate) fn settings_view(
             choice(&label, family == current.font_family)
                 .accessible_label(trf(language, "settings.font-family-option", &[&label]))
                 .on_click(move || {
-                    if save(&ui, &status, pending.clone(), |s| s.font_family = family) {
-                        family_signal.set(family);
-                    }
+                    ui.runtime.batch(|| {
+                        if save(&ui, &status, pending.clone(), |s| s.font_family = family) {
+                            family_signal.set(family);
+                        }
+                    });
                 }),
         );
     }
@@ -653,6 +766,12 @@ pub(crate) fn settings_view(
         .justify_between()
         .child(headline(copy(language, "Appearance", "Darstellung"), 20.))
         .child(themes)
+        .child(accent_options(
+            language,
+            current.accent_color,
+            &settings_ui,
+            &status,
+        ))
         .child(line())
         .child(
             cluster()
@@ -778,6 +897,7 @@ mod tests {
     fn reset_leaves_navigation_and_update_consent_untouched() {
         let mut settings = UiSettings {
             theme: Theme::Light,
+            accent_color: AccentColor::Violet,
             font_scale: 1.5,
             reduce_motion: true,
             disk_surface: Pattern {
@@ -792,6 +912,7 @@ mod tests {
         };
         reset_appearance(&mut settings);
         assert_eq!(settings.theme, Theme::Dark);
+        assert_eq!(settings.accent_color, AccentColor::Orange);
         assert_eq!(settings.font_scale, 1.);
         assert!(!settings.reduce_motion);
         assert_eq!(settings.disk_surface, Pattern::INITIAL);

@@ -36,7 +36,7 @@ fn stroke(canvas: &mut Canvas, path: Path, color: u32, width: f32) {
     );
 }
 
-fn ticks(canvas: &mut Canvas, center: f32, scale: f32, n: usize, contrast: bool) {
+fn ticks(canvas: &mut Canvas, center: f32, scale: f32, n: usize, c: Colors) {
     let mut ordinary = Path::builder();
     let mut index = Path::builder();
     let hunter = n == 120;
@@ -61,10 +61,10 @@ fn ticks(canvas: &mut Canvas, center: f32, scale: f32, n: usize, contrast: bool)
         path.move_to(center + inside * scale * x, center - inside * scale * y)
             .line_to(center + outside * scale * x, center - outside * scale * y);
     }
-    let (ink, mark) = if contrast {
+    let (ink, mark) = if c.contrast() {
         (0xffffff, 0xffffff)
     } else if hunter {
-        (0x62636d, 0xff8054)
+        (0x62636d, c.accent)
     } else {
         (0x585a66, 0xb9bbc5)
     };
@@ -89,7 +89,7 @@ pub(super) fn target(diameter: f32, c: Colors) -> Canvas {
         let ink = if c.contrast() {
             c.primary
         } else if i == 0 {
-            0xff8054
+            c.accent
         } else if c.canvas > 0x888888 {
             c.strong
         } else {
@@ -102,7 +102,7 @@ pub(super) fn target(diameter: f32, c: Colors) -> Canvas {
             s * if i == 0 { 2. } else { 1. },
         );
     }
-    ticks(&mut out, diameter * 0.5, s, 120, c.contrast());
+    ticks(&mut out, diameter * 0.5, s, 120, c);
     out
 }
 
@@ -122,7 +122,7 @@ pub(super) fn bezel(diameter: f32, c: Colors) -> Canvas {
         if neutral { c.strong } else { 0x34343d },
         s,
     );
-    ticks(&mut out, center, s, 180, c.contrast());
+    ticks(&mut out, center, s, 180, c);
     out
 }
 

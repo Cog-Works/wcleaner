@@ -70,6 +70,7 @@ fn pill(label: impl Into<String>, active: bool, segmented: bool) -> View {
         .border(if segmented { 0. } else { 1. })
         .border_color(rgb(edge))
         .hover(move |s| s.bg(rgb(if active { bg } else { c.hover })))
+        .active(move |s| s.bg(rgb(if active { bg } else { c.selected })))
         .child(
             text(label)
                 .text_color(rgb(fg))

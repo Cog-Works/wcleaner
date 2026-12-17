@@ -1,4 +1,48 @@
 use super::*;
+use crate::precision::Colors;
+
+// Only the row paints its resting, hovered or inspected surface. A
+// nested ZGX button otherwise layers its default hover/pressed fill over
+// the cells (and not the checkbox or icon), especially with Windows tokens.
+fn row_target(c: Colors) -> View {
+    button()
+        .p(0.)
+        .border(0.)
+        .bg(rgba(0))
+        .hover(|s| s.bg(rgba(0)))
+        .active(|s| s.bg(rgba(0)))
+        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
+}
+
+fn row_surface(body: View, c: Colors, rest: u32, inspected: bool, checked: bool) -> View {
+    let fill = if inspected {
+        c.active
+    } else if checked {
+        c.selected
+    } else {
+        rest
+    };
+    let hovered = if inspected || checked { fill } else { c.hover };
+    let body = body
+        .relative()
+        .bg(rgb(fill))
+        .hover(move |s| s.bg(rgb(hovered)));
+    if inspected {
+        body.child(
+            div()
+                .absolute()
+                .left(0.)
+                .top(0.)
+                .h_full()
+                .w(space::UNIT)
+                .bg(rgb(c.accent))
+                .pointer_events(false)
+                .accessible_hidden(),
+        )
+    } else {
+        body
+    }
+}
 
 fn check(label: String, checked: bool, partial: bool) -> View {
     let c = colors();
@@ -7,7 +51,7 @@ fn check(label: String, checked: bool, partial: bool) -> View {
         .size(19., 19.)
         .rounded(5.)
         .border(1.)
-        .border_color(rgb(if active { c.accent } else { c.strong }))
+        .border_color(rgb(if active { c.accent } else { c.muted }))
         .bg(if active { rgb(c.accent) } else { rgba(0) })
         .items_center()
         .justify_center()
@@ -17,9 +61,8 @@ fn check(label: String, checked: bool, partial: bool) -> View {
     } else if partial {
         face = face.child(div().w(8.).h(2.).bg(rgb(c.on_accent())));
     }
-    button()
+    row_target(c)
         .size(20., 36.)
-        .p(0.)
         .shrink_0()
         .items_center()
         .justify_center()
@@ -27,9 +70,6 @@ fn check(label: String, checked: bool, partial: bool) -> View {
         .role(Role::CheckBox)
         .accessible_label(label)
         .checked_when(move || checked)
-        .bg(rgba(0))
-        .border(0.)
-        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .child(face)
 }
 
@@ -147,7 +187,7 @@ fn row_title(item: &InventoryRow, details: bool, language: &str) -> View {
                 item.entry.publisher.clone().unwrap_or_default(),
             ))
             .text_size(scaled_font(13.))
-            .text_color(rgb(c.muted))
+            .text_color(rgb(c.secondary))
             .truncate(),
         );
     }
@@ -287,31 +327,33 @@ impl Programs {
             &[&item.entry.display_name],
         );
         let id = item.entry.stable_id.clone();
-        self.change(check(label, item.selected, false), false, move |s| {
-            s.toggle_selected(&id);
-        })
+        self.change(
+            check(label, item.selected, false).id(format!("program-check-{id}")),
+            false,
+            move |s| {
+                s.toggle_selected(&id);
+            },
+        )
     }
 
     fn item_focus(&self, item: &InventoryRow, focused: bool) -> View {
         let c = colors();
         let ctx = self.clone();
         let id = item.entry.stable_id.clone();
-        button()
-            .p(0.)
+        row_target(c)
+            .id(format!("program-inspect-{id}"))
             .h_full()
             .grow()
             .flex_basis(0.)
             .min_w(0.)
+            .rounded(6.)
             .overflow_hidden()
-            .bg(rgba(0))
-            .border(0.)
             .selected_when(move || focused)
             .accessible_label(format!(
                 "{} · {}",
                 item.entry.display_name,
                 item.entry.publisher.as_deref().unwrap_or("")
             ))
-            .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
             .on_click(move || ctx.focus(&id))
     }
 
@@ -350,33 +392,30 @@ impl Programs {
         // column. The remaining cells focus this record; only the checkbox
         // changes selection. These three targets must stay independent.
         let label = self.t("Leftovers", "Reste");
-        let tile = button()
+        let tile = row_target(c)
+            .id(format!("program-leftovers-{}", item.entry.stable_id))
             .size(38., 38.)
             .shrink_0()
-            .p(0.)
-            .bg(rgba(0))
-            .rounded(10.)
-            .border(0.)
+            .rounded(8.)
             .accessible_label(label)
-            .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-            .hover(move |s| s.outline(1., rgb(c.accent)))
             .child(self.program_icon(item, false));
         let tile = self.review(Some(&item.entry), label, tile).tooltip(format!(
             "{}: {}",
             self.t("Review leftovers", "Reste prüfen"),
             item.entry.display_name
         ));
-        line()
-            .bg(rgb(if focused { c.active } else { c.sidebar }))
-            .hover(move |s| s.bg(rgb(if focused { c.active } else { c.hover })))
-            .child(self.item_check(item))
-            .child(tile)
-            .child(cells)
+        row_surface(
+            line().child(self.item_check(item)).child(tile).child(cells),
+            c,
+            c.sidebar,
+            focused,
+            item.selected,
+        )
     }
 
     fn icon_card(&self, item: &InventoryRow, focused: bool) -> View {
         let c = colors();
-        row()
+        let tile = row()
             .items_center()
             .grow()
             .flex_basis(0.)
@@ -384,7 +423,6 @@ impl Programs {
             .h_full()
             .gap(space::TIGHT)
             .px(space::RELATED)
-            .bg(rgb(if focused { c.active } else { c.surface }))
             .border(1.)
             .border_color(rgb(c.border))
             .child(self.item_check(item))
@@ -402,7 +440,8 @@ impl Programs {
                             .text_color(rgb(c.primary))
                             .text_size(scaled_font(12.)),
                     ),
-            )
+            );
+        row_surface(tile, c, c.surface, focused, item.selected)
     }
 
     pub(super) fn table(
@@ -474,5 +513,103 @@ impl Programs {
             .overflow_hidden()
             .child(header)
             .child(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wcleaner_core::settings::{AccentColor, Theme};
+    use zgx::input::{InputEvent, Key, PointerButton};
+    use zgx::scene::Rect;
+    use zgx::theme::tok;
+    use zgx::widgets::Ui;
+
+    #[test]
+    fn programs_row_owns_the_fill_on_hover_press_and_keyboard_focus() {
+        const W: usize = 320;
+        const H: usize = 64;
+        for (theme, accent) in [
+            (Theme::Dark, AccentColor::Orange),
+            (Theme::Dark, AccentColor::Teal),
+            (Theme::Light, AccentColor::Violet),
+            (Theme::HighContrast, AccentColor::Slate),
+        ] {
+            let c = crate::precision::palette(theme, accent);
+            for (inspected, checked) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut ui = Ui::new(W as f32, H as f32);
+                // Simulate an unrelated toolkit accent, including hosts that
+                // change their widget-state tokens underneath the app.
+                let foreign = rgb(0x0264ff);
+                ui.theme().set_system_tokens([
+                    (tok::BUTTON_HOVER.0, foreign.into()),
+                    (tok::BUTTON_PRESSED.0, foreign.into()),
+                ]);
+                let view = ui.mount(row_surface(
+                    row()
+                        .size(W as f32, H as f32)
+                        .pl(space::PANEL)
+                        .child(row_target(c).id("test-icon").size(48., 48.))
+                        .child(row_target(c).id("test-body").w(224.).h_full()),
+                    c,
+                    c.sidebar,
+                    inspected,
+                    checked,
+                ));
+                let mut raster = zgx_desktop::raster::Raster::new(W, H);
+                let fill = if inspected {
+                    c.active
+                } else if checked {
+                    c.selected
+                } else {
+                    c.sidebar
+                };
+                let hover = if inspected || checked { fill } else { c.hover };
+                let raster_frame = |ui: &mut Ui, raster: &mut zgx_desktop::raster::Raster, bg| {
+                    ui.prepare_frame();
+                    ui.scene.borrow_mut().flush();
+                    raster.render(&ui.scene.borrow(), &[Rect::new(0., 0., W as f32, H as f32)]);
+                    for x in [8, 24, 186, 300] {
+                        assert_eq!(raster.pixels[28 * W + x], bg, "{theme:?} {accent:?}, x={x}");
+                    }
+                    assert_eq!(
+                        raster.pixels[28 * W + 1],
+                        if inspected { c.accent } else { bg }
+                    );
+                };
+                raster_frame(&mut ui, &mut raster, fill);
+                for (x, y) in [(24., 24.), (186., 24.)] {
+                    ui.dispatch(InputEvent::PointerMove { x, y });
+                    raster_frame(&mut ui, &mut raster, hover);
+                    let button = PointerButton::Primary;
+                    ui.dispatch(InputEvent::PointerDown { x, y, button });
+                    raster_frame(&mut ui, &mut raster, hover);
+                    ui.dispatch(InputEvent::PointerUp { x, y, button });
+                    raster_frame(&mut ui, &mut raster, hover);
+                }
+                ui.dispatch(InputEvent::KeyDown {
+                    key: Key::Tab,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+                raster_frame(&mut ui, &mut raster, hover);
+                let target = ui
+                    .input
+                    .focused()
+                    .expect("keyboard focus must remain available");
+                assert!(
+                    view.find("test-icon") == Some(target)
+                        || view.find("test-body") == Some(target)
+                );
+                let bounds = ui.scene.borrow().bounds(target);
+                let x = (bounds.x + bounds.width * 0.5) as usize;
+                let y = bounds.y as usize;
+                assert!(
+                    (y..y + 3).any(|y| raster.pixels[y * W + x] == c.accent),
+                    "the focused control must retain a visible keyboard outline"
+                );
+            }
+        }
     }
 }
