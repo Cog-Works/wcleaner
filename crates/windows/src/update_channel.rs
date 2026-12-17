@@ -1,6 +1,9 @@
 //! Gate only the standalone MSI update path. This is not a general privilege check.
 
-pub const STANDALONE_UPDATE_BLOCKED: &str = if cfg!(all(feature = "inno-channel", not(feature = "store-channel"))) {
+pub const STANDALONE_UPDATE_BLOCKED: &str = if cfg!(all(
+    feature = "inno-channel",
+    not(feature = "store-channel")
+)) {
     "The Inno Setup edition does not use the legacy MSI updater. To update manually, download the signed WCleaner Setup from https://github.com/suryavamsi6/wcleaner/releases when one is available. Do not use an MSI or unsigned preview."
 } else {
     "Standalone MSI updates are unavailable for packaged builds or when Windows package identity cannot be verified. Update the Store edition through Microsoft Store."

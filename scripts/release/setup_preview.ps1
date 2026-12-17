@@ -47,12 +47,17 @@ try {
     $start.RedirectStandardError = $true
     $start.ArgumentList.Add('update')
     $start.ArgumentList.Add('check')
+    $start.ArgumentList.Add('--manifest')
+    $start.ArgumentList.Add((Join-Path $work 'nonexistent-probe-manifest.json'))
+    $start.ArgumentList.Add('--signer-thumbprint')
+    $start.ArgumentList.Add('1111111111111111111111111111111111111111')
     $guard = [Diagnostics.Process]::Start($start)
     $stdout = $guard.StandardOutput.ReadToEndAsync()
     $stderr = $guard.StandardError.ReadToEndAsync()
     if (-not $guard.WaitForExit(15000)) { $guard.Kill($true); throw 'MSI updater gate probe timed out' }
     if ($guard.ExitCode -eq 0 -or ($stdout.Result + $stderr.Result) -notlike '*Inno Setup edition*') {
-        throw 'Branded CLI did not refuse the legacy MSI updater'
+        $diagnostic = ($stdout.Result + $stderr.Result).Trim()
+        throw "Branded CLI did not refuse the legacy MSI updater (exit $($guard.ExitCode)): $diagnostic"
     }
 
     $version = & python -B -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])"
