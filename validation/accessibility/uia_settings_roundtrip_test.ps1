@@ -83,7 +83,7 @@ function Invoke-And-Require($rootEl, [string]$buttonName, [scriptblock]$predicat
         return
     }
     if (Wait-SettingPredicate $predicate) {
-        Write-Output "$evidence: yes"
+        Write-Output "${evidence}: yes"
     } else {
         Add-Failure "$evidence did not persist in the isolated settings.json"
     }
@@ -112,8 +112,8 @@ try {
         Add-Failure 'settings module did not expose contextual theme controls'
     }
 
-    Invoke-And-Require $root 'Theme: Dark' { param($s) $s.theme -eq 'dark' } 'theme persisted as dark through UI invoke'
-    Invoke-And-Require $root 'Theme: Light' { param($s) $s.theme -eq 'light' } 'theme round-tripped to light through UI invoke'
+    Invoke-And-Require $root 'Theme: Light' { param($s) $s.theme -eq 'light' } 'theme persisted as light through UI invoke'
+    Invoke-And-Require $root 'Theme: Dark' { param($s) $s.theme -eq 'dark' } 'theme round-tripped to dark through UI invoke'
 
     Invoke-And-Require $root 'Font scale: 125%' { param($s) [double]$s.font_scale -eq 1.25 } 'font scale persisted as 1.25 through UI invoke'
     Invoke-And-Require $root 'Font scale: 100%' { param($s) [double]$s.font_scale -eq 1.0 } 'font scale round-tripped to 1.0 through UI invoke'

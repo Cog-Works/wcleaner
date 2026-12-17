@@ -9,6 +9,7 @@
 //! the CLI revalidates it during the explicitly confirmed operation.
 
 use super::{DesktopExec, run_trace_cli, scaled_font};
+use crate::precision::{action, colors, space};
 use std::ffi::OsString;
 use wcleaner_core::resources::{tr, trf};
 use zgx::{compose::prelude::*, reactive::Signal};
@@ -138,7 +139,10 @@ impl UpdateUi {
         exec: Option<&DesktopExec>,
         language: &str,
     ) -> View {
-        let mut panel = column().w_full().gap(6.);
+        let mut panel = column()
+            .w_full()
+            .gap(space::GROUP)
+            .text_color(rgb(colors().primary));
         let expanded = self.expanded.with_untracked(|value| *value);
         let expanded_signal = self.expanded.clone();
         let toggle_key = if expanded {
@@ -148,8 +152,9 @@ impl UpdateUi {
         };
         panel = panel.child(
             row()
-                .gap(8.)
+                .gap(space::RELATED)
                 .items_center()
+                .flex_wrap()
                 .child(text(tr(language, "updates.heading")).text_size(scaled_font(15.)))
                 .child(update_button(tr(language, toggle_key), false, move || {
                     let current = expanded_signal.with_untracked(|value| *value);
@@ -169,7 +174,7 @@ impl UpdateUi {
             ))
             .child(
                 row()
-                    .gap(8.)
+                    .gap(space::RELATED)
                     .flex_wrap()
                     .child(input_row(
                         tr(language, "updates.signer-label"),
@@ -209,7 +214,7 @@ impl UpdateUi {
 
         panel = panel.child(
             row()
-                .gap(6.)
+                .gap(space::RELATED)
                 .flex_wrap()
                 .child(update_button(
                     tr(language, "updates.save-settings"),
@@ -282,20 +287,29 @@ impl UpdateUi {
 }
 
 fn input_row(label: String, value: Signal<String>, width: f32) -> View {
-    row()
-        .gap(6.)
-        .items_center()
-        .child(text(label.clone()).text_size(scaled_font(12.)).w(150.))
-        .child(text_input(label, value).w(width))
+    // Stack each label over its field so long locales and 200% text do not
+    // steal the edit box's usable width on a compact screen.
+    column()
+        .w_full()
+        .min_w(0.)
+        .grow()
+        .max_w(width + 150.)
+        .gap(space::TIGHT)
+        .child(
+            text(label.clone())
+                .text_wrap(true)
+                .text_size(scaled_font(12.)),
+        )
+        .child(
+            text_input(label, value)
+                .w_full()
+                .min_w(0.)
+                .text_size(scaled_font(12.)),
+        )
 }
 
 fn update_button(label: String, disabled: bool, on_click: impl FnMut() + 'static) -> View {
-    button()
-        .px(10.)
-        .py(5.)
-        .disabled(disabled)
-        .child(text(label).text_size(scaled_font(12.)))
-        .on_click(on_click)
+    action(label).disabled(disabled).on_click(on_click)
 }
 
 fn render_state(
@@ -304,7 +318,7 @@ fn render_state(
     exec: Option<&DesktopExec>,
     language: &str,
 ) -> View {
-    let mut body = column().w_full().gap(6.);
+    let mut body = column().w_full().gap(space::RELATED);
     match current {
         UpdateState::Idle => {}
         UpdateState::Checking => {
@@ -388,7 +402,8 @@ fn render_state(
             let cancel = staged.clone();
             body = body.child(
                 row()
-                    .gap(6.)
+                    .gap(space::RELATED)
+                    .flex_wrap()
                     .child(update_button(
                         tr(language, "updates.confirm-install"),
                         exec.is_none(),
@@ -464,7 +479,8 @@ fn render_state(
             let cancel = report.clone();
             body = body.child(
                 row()
-                    .gap(6.)
+                    .gap(space::RELATED)
+                    .flex_wrap()
                     .child(update_button(
                         tr(language, "updates.confirm-rollback"),
                         exec.is_none(),

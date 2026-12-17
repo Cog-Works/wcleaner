@@ -78,21 +78,27 @@ function Capture-Palette($win) {
     }
 }
 
-function Palette-Percent($capture, [string]$hex) {
+function Palette-Percent($capture, [string[]]$hex) {
     if (-not $capture -or $capture.Total -eq 0) { return 0.0 }
     $count = 0
-    if ($capture.Histogram.ContainsKey($hex)) { $count = $capture.Histogram[$hex] }
+    foreach ($color in $hex) {
+        if ($capture.Histogram.ContainsKey($color)) { $count += $capture.Histogram[$color] }
+    }
     return [math]::Round(100.0 * $count / $capture.Total, 1)
 }
 
-function Wait-ThemePalette($win, [string]$contentHex, [string]$navHex, [double]$contentMinimum, [double]$navMinimum, [int]$timeoutMs = 8000) {
+function Wait-ThemePalette($win, [string[]]$contentHex, [string]$navHex, [double]$contentMinimum, [double]$navMinimum, [int]$timeoutMs = 8000) {
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     $last = $null
+    # Precision splits the content area between canvas and cards. The
+    # high-contrast rail and canvas are both black: also require its distinct
+    # card colour, so a blank black frame can never satisfy both checks.
     while ($deadline.ElapsedMilliseconds -lt $timeoutMs) {
         $last = Capture-Palette $win
         $content = Palette-Percent $last $contentHex
         $nav = Palette-Percent $last $navHex
-        if ($content -ge $contentMinimum -and $nav -ge $navMinimum) {
+        $surfaceVisible = $navHex -ne '000000' -or (Palette-Percent $last '0A0A0A') -ge 1.5
+        if ($content -ge $contentMinimum -and $nav -ge $navMinimum -and $surfaceVisible) {
             return @{
                 Capture = $last
                 ContentPercent = $content
@@ -110,7 +116,7 @@ function Wait-ThemePalette($win, [string]$contentHex, [string]$navHex, [double]$
     }
 }
 
-function Require-Theme($rootEl, [string]$buttonName, [string]$contentHex, [string]$navHex, [string]$evidence) {
+function Require-Theme($rootEl, [string]$buttonName, [string[]]$contentHex, [string]$navHex, [string]$evidence) {
     if (-not (Invoke-Named $rootEl $buttonName)) {
         $script:failures += "$buttonName button not present/invokable"
         return
@@ -140,24 +146,24 @@ try {
         exit 1
     }
 
-    $initial = Wait-ThemePalette $root 'F4F6F8' '101820' 15.0 1.5
-    Write-Output ("initial light paint: content=" + $initial.ContentPercent + '% nav=' + $initial.NavPercent + '%')
+    $initial = Wait-ThemePalette $root @('0B0E14', '141923') '0F131B' 15.0 1.5
+    Write-Output ("initial dark paint: content=" + $initial.ContentPercent + '% nav=' + $initial.NavPercent + '%')
     if (-not $initial.Passed) {
-        $failures += 'initial light theme did not present the expected palette'
+        $failures += 'initial dark theme did not present the expected palette'
     }
 
     if (-not (Invoke-Named $root 'Settings')) {
         $failures += 'Settings nav button not invokable'
-    } elseif (-not (Find-NamedButton $root 'Theme: Dark')) {
+    } elseif (-not (Find-NamedButton $root 'Theme: Light')) {
         Start-Sleep -Milliseconds 1000
-        if (-not (Find-NamedButton $root 'Theme: Dark')) {
-            $failures += 'settings module did not expose the dark theme control'
+        if (-not (Find-NamedButton $root 'Theme: Light')) {
+            $failures += 'settings module did not expose the light theme control'
         }
     }
 
-    Require-Theme $root 'Theme: Dark' '161C22' '0A0E12' 'dark theme'
-    Require-Theme $root 'Theme: High contrast' 'FFFFFF' '000000' 'high-contrast theme'
-    Require-Theme $root 'Theme: Light' 'F4F6F8' '101820' 'light theme round-trip'
+    Require-Theme $root 'Theme: Light' @('F5F7FA', 'FFFFFF') 'EDF1F6' 'light theme'
+    Require-Theme $root 'Theme: High contrast' @('000000', '0A0A0A') '000000' 'high-contrast theme'
+    Require-Theme $root 'Theme: Dark' @('0B0E14', '141923') '0F131B' 'dark theme round-trip'
 
     if ($failures.Count -eq 0) {
         Write-Output 'RESULT live theme repaint validation passed'

@@ -6,10 +6,14 @@ mod help_content;
 mod leftovers;
 mod list_export;
 mod picker;
+mod precision;
+mod precision_modules;
 mod programs;
 mod support;
 mod updates;
 
+use precision::space;
+use precision_modules::*;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -73,11 +77,11 @@ struct RefreshInventoryAction;
 
 struct ToggleHelpAction;
 
+struct FocusSearchAction;
+
 struct CloseApplicationAction;
 
 struct InstallProgramsAction;
-
-struct UninstallDetailAction;
 
 #[derive(Clone, Default)]
 
@@ -87,6 +91,10 @@ struct JunkInventory {
     eligible_bytes: u64,
 
     issue_count: usize,
+
+    protected_documents_excluded: usize,
+
+    retained_bytes: u64,
 
     truncated: bool,
 
@@ -103,6 +111,10 @@ impl JunkInventory {
             eligible_bytes: 0,
 
             issue_count: 0,
+
+            protected_documents_excluded: 0,
+
+            retained_bytes: 0,
 
             truncated: false,
 
@@ -764,6 +776,7 @@ fn start_desktop_inventory_load_with_operation_status(
 struct DesktopExec {
     dialogs: zgx_desktop::FileDialogs,
     export_visible_columns: Signal<bool>,
+    focused_program: Signal<Option<String>>,
     review: leftovers::ReviewUi,
     pool: BackgroundPool,
     tasks: TaskSpawner,
@@ -2268,15 +2281,6 @@ fn spawn_trace_library_operation(
     spawn_desktop_operation(exec, in_progress, operation, |_| {});
 }
 
-fn trace_action_button(label: String, disabled: bool, action: impl FnMut() + 'static) -> View {
-    button()
-        .px(8.)
-        .py(4.)
-        .disabled(disabled)
-        .child(text(label).text_size(scaled_font(12.)))
-        .on_click(action)
-}
-
 fn spawn_trace_import_dialog(exec: Rc<DesktopExec>, trace: TraceUi) {
     let dialogs = trace.dialogs.clone();
     trace.tasks.spawn(async move {
@@ -2597,165 +2601,6 @@ fn spawn_trace_cancel_operation(
     }
 }
 
-fn trace_detail_panel(palette: ShellPalette, trace: &TraceUi) -> View {
-    let (log_id, loading, lines, error) = {
-        let state = trace.detail_state.lock().unwrap();
-        (
-            state.log_id.clone(),
-            state.loading,
-            state.lines.clone(),
-            state.error.clone(),
-        )
-    };
-    let Some(log_id) = log_id else {
-        return column().w_full();
-    };
-    let mut panel = column()
-        .w_full()
-        .p(8.)
-        .gap(4.)
-        .bg(rgb(palette.card_bg))
-        .child(
-            text(format!("Trace log detail: {log_id}"))
-                .text_size(scaled_font(15.))
-                .text_color(rgb(0xf4f7fa)),
-        );
-    if loading {
-        panel = panel.child(
-            text("loading validated trace detail...")
-                .text_size(scaled_font(12.))
-                .text_color(rgb(0xf4f7fa)),
-        );
-    }
-    if let Some(error) = error {
-        panel = panel.child(
-            text(format!("trace detail unavailable: {error}"))
-                .text_size(scaled_font(12.))
-                .text_color(rgb(0xf4f7fa)),
-        );
-    }
-    if !lines.is_empty() {
-        let mut detail_lines = column().w_full().gap(4.);
-        for line in lines {
-            detail_lines = detail_lines.child(
-                text(line)
-                    .text_size(scaled_font(11.))
-                    .text_color(rgb(0xf4f7fa)),
-            );
-        }
-        panel = panel.child(
-            scroll(trace.detail_scroll.clone())
-                .w_full()
-                .h(260.)
-                .scrollbar(true)
-                .child(detail_lines),
-        );
-    }
-    panel
-}
-
-fn trace_management_panel(
-    palette: ShellPalette,
-    exec: Option<Rc<DesktopExec>>,
-    trace: Option<TraceUi>,
-    language: &str,
-) -> View {
-    let mut panel = column()
-        .w_full()
-        .p(8.)
-        .gap(6.)
-        .bg(rgb(palette.card_bg))
-        .child(
-            text(tr(language, "trace.monitor-title"))
-                .text_size(scaled_font(16.))
-                .text_color(rgb(0xf4f7fa)),
-        );
-    let Some((exec, trace)) = exec.zip(trace) else {
-        return panel.child(
-            text("trace operations unavailable because the background worker is offline")
-                .text_size(scaled_font(12.))
-                .text_color(rgb(0xf4f7fa)),
-        );
-    };
-    let monitor_active = trace.monitor_artifact.lock().unwrap().is_some();
-    let browse_exec = exec.clone();
-    let browse_trace = trace.clone();
-    let start_exec = exec.clone();
-    let start_trace = trace.clone();
-    let cancel_exec = exec.clone();
-    let cancel_trace = trace.clone();
-    let import_exec = exec.clone();
-    let import_trace = trace.clone();
-    panel = panel
-        .child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .items_center()
-                .child(
-                    text_input(
-                        tr(language, "trace.installer-placeholder"),
-                        trace.monitor_path.clone(),
-                    )
-                    .w(390.),
-                )
-                .child(trace_action_button(
-                    tr(language, "trace.browse-installer"),
-                    false,
-                    move || spawn_trace_installer_dialog(browse_exec.clone(), browse_trace.clone()),
-                ))
-                .child(trace_action_button(
-                    tr(language, "trace.start-monitor"),
-                    monitor_active,
-                    move || {
-                        let installer = start_trace
-                            .monitor_path
-                            .with_untracked(|value| value.clone());
-                        spawn_trace_monitor_operation(&start_exec, &start_trace, installer);
-                    },
-                ))
-                .child(trace_action_button(
-                    tr(language, "trace.cancel-monitor"),
-                    !monitor_active,
-                    move || {
-                        let artifact = cancel_trace.monitor_artifact.lock().unwrap().clone();
-                        if let Some(artifact) = artifact {
-                            spawn_trace_cancel_operation(&cancel_exec, &cancel_trace, artifact);
-                        }
-                    },
-                ))
-                .child(trace_action_button(
-                    tr(language, "trace.import-archive"),
-                    false,
-                    move || spawn_trace_import_dialog(import_exec.clone(), import_trace.clone()),
-                )),
-        )
-        .child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .items_center()
-                .child(
-                    text_input(
-                        tr(language, "trace.rename-placeholder"),
-                        trace.rename_input.clone(),
-                    )
-                    .w(300.),
-                )
-                .child(
-                    text(tr(language, "trace.rename-note"))
-                        .text_size(scaled_font(12.))
-                        .text_color(rgb(0xf4f7fa)),
-                ),
-        )
-        .child(
-            text(tr(language, "trace.monitor-note"))
-                .text_size(scaled_font(12.))
-                .text_color(rgb(0xf4f7fa)),
-        );
-    panel
-}
-
 /// Execute the traced uninstall for one library log through the exact shared
 /// planning pipeline as the CLI: decode the validated archive, plan in
 /// complete mode, refuse wholesale on blocked/unresolvable records, reconcile
@@ -2851,11 +2696,27 @@ fn execute_browser_privacy_cleanup(
 /// to exactly one inventory entry; a closed, ambiguous, or retargeted window
 /// refuses rather than guessing. Execution then reuses the exact vendor
 /// uninstall pipeline as Programs rows.
-fn execute_hunter_uninstall(pid: u32) -> Result<String, String> {
+fn execute_hunter_uninstall(
+    pid: u32,
+    creation_filetime: u64,
+    expected_id: String,
+) -> Result<String, String> {
     let entries =
         wcleaner_windows::discover_desktop_installs().map_err(|error| error.to_string())?;
     let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
-    let (stable_id, _) = wcleaner_engine::hunter::resolve_hunter_stable_id(&windows, pid, None)?;
+    // Never resolve a recycled PID to a different process or application.
+    // Passing None retains the resolver's exactly-one-match requirement.
+    let (stable_id, matched) =
+        wcleaner_engine::hunter::resolve_hunter_stable_id(&windows, pid, None)?;
+    if expected_id.trim().is_empty()
+        || creation_filetime == 0
+        || stable_id != expected_id
+        || matched
+            .iter()
+            .any(|window| window.ambiguous || window.creation_filetime != Some(creation_filetime))
+    {
+        return Err("Hunter target changed or cannot be verified. Refresh and try again.".into());
+    }
     let matches = entries
         .iter()
         .filter(|entry| entry.stable_id == stable_id)
@@ -2883,20 +2744,6 @@ fn scaled_font(base: f64) -> f32 {
 
 fn set_font_scale(factor: f64) {
     FONT_SCALE.with(|scale| scale.set(factor));
-}
-
-/// Shell chrome palette (content background, navigation background,
-/// navigation text, card background) driven by the validated UI settings.
-/// High contrast uses pure black/white with maximum luminance separation.
-#[derive(Clone, Copy)]
-struct ShellPalette {
-    content_bg: u32,
-
-    nav_bg: u32,
-
-    nav_text: u32,
-
-    card_bg: u32,
 }
 
 /// The OS light/dark application preference from the Windows personalization
@@ -2949,7 +2796,10 @@ fn zgx_font_theme_name(
     theme: wcleaner_core::settings::Theme,
     family: wcleaner_core::settings::UiFontFamily,
 ) -> String {
-    let appearance = if matches!(theme, wcleaner_core::settings::Theme::Dark) {
+    let appearance = if matches!(
+        theme,
+        wcleaner_core::settings::Theme::Dark | wcleaner_core::settings::Theme::HighContrast
+    ) {
         "dark"
     } else {
         "light"
@@ -2968,44 +2818,6 @@ fn register_font_themes(themes: &zgx::theme::Themes) {
                     .extending(base)
                     .with(zgx::theme::tok::FONT_SANS, zgx_font_family(family)),
             );
-        }
-    }
-}
-
-fn palette_for(theme: wcleaner_core::settings::Theme) -> ShellPalette {
-    let theme = match theme {
-        wcleaner_core::settings::Theme::System => {
-            if system_prefers_dark() {
-                wcleaner_core::settings::Theme::Dark
-            } else {
-                wcleaner_core::settings::Theme::Light
-            }
-        }
-        other => other,
-    };
-    match theme {
-        wcleaner_core::settings::Theme::Light => ShellPalette {
-            content_bg: 0xf4f6f8,
-            nav_bg: 0x101820,
-            nav_text: 0xf4f7fa,
-            card_bg: 0x1b2733,
-        },
-        wcleaner_core::settings::Theme::Dark => ShellPalette {
-            content_bg: 0x161c22,
-            nav_bg: 0x0a0e12,
-            nav_text: 0xe8edf2,
-            card_bg: 0x232d38,
-        },
-        wcleaner_core::settings::Theme::HighContrast => ShellPalette {
-            content_bg: 0xffffff,
-            nav_bg: 0x000000,
-            nav_text: 0xffffff,
-            card_bg: 0x000000,
-        },
-        // System is resolved to a concrete variant above; this arm only
-        // exists so the match stays exhaustive if resolution ever changes.
-        wcleaner_core::settings::Theme::System => {
-            unreachable!("system theme is resolved before palette selection")
         }
     }
 }
@@ -3118,9 +2930,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .window(WindowOptions {
             title: "WCleaner".into(),
 
-            width: 1120.,
-
-            height: 720.,
+            width: 1440.,
+            height: 900.,
+            min_size: Some((640., 480.)),
 
             ..Default::default()
         })
@@ -3141,7 +2953,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ui_settings = fixture::live(wcleaner_core::settings::load_settings);
             let hidden_modules: Rc<Vec<String>> = Rc::new(ui_settings.hidden_modules.clone());
             set_font_scale(ui_settings.font_scale);
-            let palette = palette_for(ui_settings.theme);
+            let pattern = cx.ui.signal(precision::Pattern::default());
             let theme_signal = cx.ui.signal(ui_settings.theme);
             let font_family_signal = cx.ui.signal(ui_settings.font_family);
             // Live OS light/dark tracking: a background thread watches the
@@ -3168,19 +2980,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
-            // zgx's built-in default theme is dark-oriented, but the shell
-            // paints light surfaces for the light and high-contrast themes:
-            // unless the zgx theme follows the app theme, body text keeps the
-            // dark theme's light glyph colour on a light background and is
-            // nearly invisible. Register light/dark variants for every
-            // selectable font family, apply the matching one at startup, and
-            // follow later settings changes (and, for System, OS light/dark
-            // flips) through a poller.
+            // Precision's high-contrast canvas is black, so it needs the dark
+            // glyph theme as well. Keep the selected font when following the OS.
+            let initial_theme = resolve_live_theme(ui_settings.theme, system_dark_signal.get());
+            precision::configure(initial_theme, pattern.get());
             register_font_themes(cx.ui.theme());
-            let initial_zgx_theme = zgx_font_theme_name(
-                resolve_live_theme(ui_settings.theme, !synthetic && system_prefers_dark()),
-                ui_settings.font_family,
-            );
+            let initial_zgx_theme = zgx_font_theme_name(initial_theme, ui_settings.font_family);
             let _ = cx.ui.theme().set(&initial_zgx_theme);
             {
                 let theme_watch = theme_signal.clone();
@@ -3268,11 +3073,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let scan_running = cx.ui.signal(false);
 
-            let inventory_view_state = cx.ui.signal(fixture::live(
+            let inventory_view_state = cx.ui.signal(programs::initial_state(fixture::live(
                 wcleaner_core::inventory_view::load_inventory_view_state,
-            ));
+            )));
+            let focused_program = cx.ui.signal(None::<String>);
+            let inspector_scroll = cx.ui.signal(0.0_f32);
+            let search_handle = precision::ViewRef::default();
+            let autoruns_tab = cx.ui.signal(0usize);
+            let programs_route = (!synthetic && !hidden_modules.iter().any(|m| m == "programs"))
+                .then(|| (module.clone(), query.clone()));
+            let hunter_offset = cx.ui.signal(0.0_f32);
+            let apps_offset = cx.ui.signal(0.0_f32);
+            let history_offset = cx.ui.signal(0.0_f32);
+            let extensions_offset = cx.ui.signal(0.0_f32);
+            let privacy_offset = cx.ui.signal(0.0_f32);
+            let backup_offset = cx.ui.signal(0.0_f32);
+            let junk_offset = cx.ui.signal(0.0_f32);
+            let autoruns_offset = cx.ui.signal(0.0_f32);
             let inventory_group_input = cx.ui.signal(String::new());
-            let inventory_comment_input = cx.ui.signal(String::new());
+            let inventory_comment_input = programs::NoteDraft::new(cx.ui.signal(String::new()));
 
             let armed_uninstall = cx.ui.signal(None::<String>);
 
@@ -3284,6 +3103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Rc::new(DesktopExec {
                     dialogs: cx.dialogs.clone(),
                     export_visible_columns: cx.ui.signal(false),
+                    focused_program: focused_program.clone(),
                     review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.)),
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
@@ -3351,62 +3171,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     let cancel_running = scan_running.clone();
 
-                    let refresh_button = button()
-                        .w_full()
-                        .px(10.)
-                        .py(7.)
-                        .bg(rgb(0x1b2733))
-                        .text_color(rgb(0xf4f7fa))
-                        .child(
-                            text(wcleaner_core::resources::tr(&language, "action.refresh"))
-                                .text_size(scaled_font(14.)),
-                        )
-                        .on_click(move || {
-                            start_desktop_inventory_load(
-                                &refresh_pool,
-                                &refresh_tasks,
-                                refresh_data.clone(),
-                                refresh_status.clone(),
-                                refresh_running.clone(),
-                                refresh_inventory_view.clone(),
-                                refresh_cancel_state.clone(),
-                            );
-                        });
-
-                    let cancel_button = button()
-                        .w_full()
-                        .px(10.)
-                        .py(7.)
-                        .bg(rgb(0x1b2733))
-                        .text_color(rgb(0xf4f7fa))
-                        .child(
-                            text(tr(&language, "action.cancel-scan")).text_size(scaled_font(14.)),
-                        )
-                        .on_click(move || {
-                            if !cancel_running.with_untracked(|running| *running) {
-                                return;
+                    let label = tr(&language, "action.refresh");
+                    let caption = precision::phrase(&language, "Refresh", "Aktualisieren");
+                    let stop = tr(&language, "action.cancel-scan");
+                    let watch_theme = theme_signal.clone();
+                    let watch_system = system_dark_signal.clone();
+                    let watch_running = scan_running.clone();
+                    switch(
+                        move || {
+                            (
+                                resolve_live_theme(watch_theme.get(), watch_system.get()),
+                                watch_running.get(),
+                            )
+                        },
+                        move |(theme, working), _| {
+                            let c = precision::palette(theme);
+                            if working && cancel_button_state.borrow().is_some() {
+                                let state = cancel_button_state.clone();
+                                let running = cancel_running.clone();
+                                let status = cancel_status.clone();
+                                return precision::action(stop.clone())
+                                    .text_color(rgb(c.danger))
+                                    .on_click(move || {
+                                        if !running.with_untracked(|v| *v) {
+                                            return;
+                                        }
+                                        if let Some(token) = state.borrow().as_ref() {
+                                            token.store(true, Ordering::Release);
+                                        } else {
+                                            return;
+                                        }
+                                        running.set(false);
+                                        status.set(tr(
+                                            &fixture::live(wcleaner_core::settings::load_settings)
+                                                .language,
+                                            "status.cancellation-requested",
+                                        ));
+                                    });
                             }
-
-                            if let Some(token) = cancel_button_state.borrow().as_ref() {
-                                token.store(true, Ordering::Release);
-                            } else {
-                                // Process launches have no inventory scan to cancel.
-                                return;
-                            }
-
-                            cancel_running.set(false);
-
-                            cancel_status.set(wcleaner_core::resources::tr(
-                                &fixture::live(wcleaner_core::settings::load_settings).language,
-                                "status.cancellation-requested",
-                            ));
-                        });
-
-                    column()
-                        .w_full()
-                        .gap(6.)
-                        .child(refresh_button)
-                        .child(cancel_button)
+                            let pool = refresh_pool.clone();
+                            let tasks = refresh_tasks.clone();
+                            let data = refresh_data.clone();
+                            let status = refresh_status.clone();
+                            let running = refresh_running.clone();
+                            let inventory = refresh_inventory_view.clone();
+                            let cancel = refresh_cancel_state.clone();
+                            precision::control(&label, false)
+                                .shortcut("F5")
+                                .bg(rgb(c.elevated))
+                                .border_color(rgb(c.border))
+                                .text_color(rgb(c.primary))
+                                .disabled(working)
+                                .px(space::RELATED)
+                                .child(precision::icon("refresh-cw", c.primary, 14.))
+                                .child(text(caption).text_size(scaled_font(12.)).when_container(
+                                    zgx::container_query::Query::new().max_w(scaled_font(800.)),
+                                    |s| s.hidden(),
+                                ))
+                                .on_click(move || {
+                                    start_desktop_inventory_load(
+                                        &pool,
+                                        &tasks,
+                                        data.clone(),
+                                        status.clone(),
+                                        running.clone(),
+                                        inventory.clone(),
+                                        cancel.clone(),
+                                    );
+                                })
+                        },
+                    )
                 }
 
                 Err(error) => {
@@ -3416,10 +3250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &[&error.to_string()],
                     ));
 
-                    button().w_full().px(10.).py(7.).disabled(true).child(
-                        text(tr(&language, "action.refresh-unavailable"))
-                            .text_size(scaled_font(14.)),
-                    )
+                    precision::action(tr(&language, "action.refresh-unavailable")).disabled(true)
                 }
             };
 
@@ -3464,17 +3295,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let content_trace_ui_key = content_trace_ui.clone();
             let content_armed_key = content_armed.clone();
 
-            // Keyboard shortcuts: Ctrl+1..Ctrl+9,Ctrl+0 switch the first ten
-            // modules in visible nav order; Ctrl+Alt+T covers Trace Logs and
-            // Alt+O covers Settings through the reference accelerators. Alt+X
-            // requests normal window close, Ctrl+L opens the monitored-install
-            // flow, and F5/Ctrl+R refreshes inventories through the exact same
-            // pipeline as the Refresh button. Unhandled keystrokes bubble
-            // unchanged.
+            // Preserve the established Ctrl+digit bindings across sidebar regrouping; F5 refreshes inventories through the exact same pipeline
+            // as the Refresh button. Unhandled keystrokes bubble unchanged.
             let module_visible = |module_kind: &DesktopModule| {
-                !hidden_modules
-                    .iter()
-                    .any(|hidden| desktop_module_from_id(hidden) == *module_kind)
+                !synthetic
+                    && !hidden_modules
+                        .iter()
+                        .any(|hidden| desktop_module_from_id(hidden) == *module_kind)
             };
             let modules_in_order = [
                 DesktopModule::Programs,
@@ -3507,6 +3334,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let digit_keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
             let help_open_action = help_open.clone();
             let mut keymap = zgx::actions::Keymap::new()
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("k".into()),
+                            control,
+                        )],
+                        zgx::actions::Action::new(FocusSearchAction),
+                    )
+                    .expect("single-stroke search binding"),
+                )
                 .bind(
                     zgx::actions::KeyBinding::new(
                         [zgx::actions::Keystroke::new(
@@ -3557,18 +3394,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .expect("single-stroke Alt+X binding"),
                 );
-            if module_visible(&DesktopModule::Programs) {
-                keymap = keymap.bind(
-                    zgx::actions::KeyBinding::new(
-                        [zgx::actions::Keystroke::new(
-                            zgx::input::Key::Character("u".into()),
-                            control,
-                        )],
-                        zgx::actions::Action::new(UninstallDetailAction),
-                    )
-                    .expect("single-stroke Ctrl+U binding"),
-                );
-            }
+            // A ZGX action discards the physical key's repeat flag. Handle
+            // Ctrl+U as a raw key below; a held key must never confirm.
+            let uninstall_available = module_visible(&DesktopModule::Programs);
+            let install_available = module_visible(&DesktopModule::TraceLogs);
             if module_visible(&DesktopModule::TraceLogs) {
                 keymap = keymap.bind(
                     zgx::actions::KeyBinding::new(
@@ -3628,8 +3457,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let install_trace_ui = trace_ui.clone();
             let uninstall_module = module.clone();
             let uninstall_exec = exec_context.clone();
-            let uninstall_data = desktop_data.clone();
-            let uninstall_view_state = inventory_view_state.clone();
             let uninstall_query = query.clone();
             let uninstall_armed = armed_uninstall.clone();
             let uninstall_status = inventory_status.clone();
@@ -3646,27 +3473,133 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inventory_view_for_key = content_inventory_view.clone();
             let theme_key = theme_signal.clone();
             let system_dark_key = system_dark_signal.clone();
+            let pattern_key = pattern.clone();
+            let program_key = focused_program.clone();
+            let tab_key = autoruns_tab.clone();
+            let export_key = exec_context.clone();
+            let review_is_open = {
+                let exec = exec_context.clone();
+                move || exec.as_ref().is_some_and(|exec| exec.review.is_open())
+            };
+            let key_help = help_open.clone();
+            let shell = precision::Shell {
+                module: module.clone(),
+                query: query.clone(),
+                data: desktop_data.clone(),
+                language: language.clone(),
+                hidden_modules,
+                theme: theme_signal.clone(),
+                system_dark: system_dark_signal.clone(),
+                help_open: help_open.clone(),
+                pattern: pattern.clone(),
+                search: search_handle.clone(),
+                synthetic,
+                elevated: fixture::live(wcleaner_windows::current_process_is_elevated),
+            };
+            let guard = {
+                let armed = armed_uninstall.clone();
+                let route = module.clone();
+                let filter = query.clone();
+                let rows = desktop_data.clone();
+                let state = inventory_view_state.clone();
+                let focused = focused_program.clone();
+                let help = help_open.clone();
+                let trace = trace_ui.armed_delete.clone();
+                move || {
+                    // Single-action confirmations are never portable across
+                    // filters, inspections, navigation or inventory revisions.
+                    route.with(|_| ());
+                    filter.with(|_| ());
+                    rows.with(|_| ());
+                    state.with(|_| ());
+                    focused.with(|_| ());
+                    help.with(|_| ());
+                    armed.set(None);
+                    trace.set(None);
+                }
+            };
+            // ZGX resolves typed keybindings from scene.root() until the first
+            // control has focus. Binding to a child lost F1/F5/Ctrl+K at startup
+            // and after a focused module was unmounted. Keep these guards for
+            // exactly the mounted workspace lifetime; a modal's focus scope
+            // prevents this keymap from reaching the background.
+            let root = cx.ui.scene.borrow().root();
+            let root_keys = cx.ui.input.bind_keys(root, keymap);
+            let root_listener = cx.ui.input.listen(root, move |event| {
+                use zgx::input::{EventPhase, InputEvent};
+                if event.phase == EventPhase::Capture || review_is_open() {
+                    return;
+                }
+                if uninstall_available && programs::uninstall_shortcut(&event.event) {
+                    if uninstall_module.with_untracked(|m| *m != DesktopModule::Programs)
+                        || help_open_action.with_untracked(|open| *open)
+                    {
+                        uninstall_armed.set(None);
+                        uninstall_status
+                            .set(tr(&uninstall_language, "programs.uninstall-wrong-module"));
+                    } else if let Some(exec) = &uninstall_exec {
+                        programs::uninstall_detail(
+                            exec,
+                            &uninstall_query,
+                            &uninstall_armed,
+                            &uninstall_language,
+                        );
+                    }
+                    event.prevent_default();
+                    event.stop_propagation();
+                    return;
+                }
+                let InputEvent::Action(action) = &event.event else {
+                    return;
+                };
+                if let Some(switch) = action.downcast_ref::<SwitchModuleAction>() {
+                    help_open_action.set(false);
+                    shortcut_module.set(switch.0.clone());
+                } else if action.downcast_ref::<ToggleHelpAction>().is_some() {
+                    help_open_action.set(!help_open_action.get());
+                } else if action.downcast_ref::<FocusSearchAction>().is_some() {
+                    help_open_action.set(false);
+                    if let Some(search) = search_handle.borrow().clone() {
+                        search.focus();
+                    }
+                } else if action.downcast_ref::<CloseApplicationAction>().is_some() {
+                    shortcut_window.request_close();
+                } else if action.downcast_ref::<InstallProgramsAction>().is_some()
+                    && install_available
+                {
+                    help_open_action.set(false);
+                    install_module.set(DesktopModule::TraceLogs);
+                    if let Some(exec) = &install_exec {
+                        spawn_trace_installer_dialog(exec.clone(), install_trace_ui.clone());
+                    }
+                } else if action.downcast_ref::<RefreshInventoryAction>().is_some() {
+                    if let Some((pool, tasks)) = shortcut_handles.as_ref() {
+                        start_desktop_inventory_load(
+                            pool,
+                            tasks,
+                            shortcut_data.clone(),
+                            shortcut_status.clone(),
+                            shortcut_scan_running.clone(),
+                            shortcut_inventory_view.clone(),
+                            shortcut_cancel.clone(),
+                        );
+                    }
+                } else {
+                    return;
+                }
+                event.prevent_default();
+                event.stop_propagation();
+            });
+
             let view = cx.render(
-                row()
+                column()
                     .w_full()
                     .h_full()
-                    .bg(rgb(palette.content_bg))
-                    .reactive_style({
-                        let theme = theme_signal.clone();
-                        let system_dark = system_dark_signal.clone();
-                        move || {
-                            Styles::new().bg(rgb(palette_for(resolve_live_theme(
-                                theme.get(),
-                                system_dark.get(),
-                            ))
-                            .content_bg))
-                        }
-                    })
-                    .keymap(keymap)
                     // Replacing the review page can unmount the focused row.
                     .takes_unfocused_keys()
                     .on_event(move |cx| {
                         if cx.phase != zgx::input::EventPhase::Bubble
+                            && !key_help.with_untracked(|open| *open)
                             && let Some(command) = leftovers::shortcut(&cx.event)
                             && review_module.with_untracked(|m| *m == DesktopModule::Programs)
                             && let Some(exec) = &review_exec
@@ -3676,318 +3609,180 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cx.stop_propagation();
                         }
                     })
-                    .on_action(move |action: &SwitchModuleAction, action_cx| {
-                        shortcut_module.set(action.0.clone());
-                        action_cx.prevent_default();
-                        action_cx.stop_propagation();
-                    })
-                    .on_action(move |action: &ToggleHelpAction, action_cx| {
-                        let _ = action;
-                        let open = help_open_action.get();
-                        help_open_action.set(!open);
-                        action_cx.stop_propagation();
-                    })
-                    .on_action(move |action: &CloseApplicationAction, action_cx| {
-                        let _ = action;
-                        shortcut_window.request_close();
-                        action_cx.prevent_default();
-                        action_cx.stop_propagation();
-                    })
-                    .on_action(move |action: &InstallProgramsAction, action_cx| {
-                        let _ = action;
-                        install_module.set(DesktopModule::TraceLogs);
-                        if let Some(exec) = install_exec.as_ref() {
-                            spawn_trace_installer_dialog(exec.clone(), install_trace_ui.clone());
-                        }
-                        action_cx.prevent_default();
-                        action_cx.stop_propagation();
-                    })
-                    .on_action(move |action: &UninstallDetailAction, action_cx| {
-                        let _ = action;
-                        if uninstall_module
-                            .with_untracked(|module| *module != DesktopModule::Programs)
-                        {
-                            uninstall_status.set(wcleaner_core::resources::tr(
-                                &uninstall_language,
-                                "programs.uninstall-wrong-module",
-                            ));
-                            action_cx.prevent_default();
-                            action_cx.stop_propagation();
-                            return;
-                        }
-                        let Some(exec) = uninstall_exec.as_ref().cloned() else {
-                            action_cx.prevent_default();
-                            action_cx.stop_propagation();
-                            return;
-                        };
-                        let data = uninstall_data.with_untracked(Clone::clone);
-                        let view_state = uninstall_view_state.with_untracked(Clone::clone);
-                        let search = uninstall_query.with_untracked(Clone::clone);
-                        let target = programs::detail_target(
-                            data.entries.as_ref(),
-                            data.entries_metadata.as_ref(),
-                            &view_state,
-                            &search,
-                        );
-                        let Some(target) = target else {
-                            uninstall_status.set(wcleaner_core::resources::tr(
-                                &uninstall_language,
-                                "programs.uninstall-no-target",
-                            ));
-                            action_cx.prevent_default();
-                            action_cx.stop_propagation();
-                            return;
-                        };
-                        let entry = target.entry;
-                        let stable_id = entry.stable_id.clone();
-                        let is_armed = uninstall_armed
-                            .with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
-                        if !is_armed {
-                            uninstall_status.set(wcleaner_core::resources::trf(
-                                &uninstall_language,
-                                "programs.uninstall-armed",
-                                &[&entry.display_name],
-                            ));
-                            uninstall_armed.set(Some(stable_id));
-                        } else {
-                            let in_progress = wcleaner_core::resources::trf(
-                                &uninstall_language,
-                                "programs.running-vendor-uninstall",
-                                &[&entry.display_name],
-                            );
-                            programs::execute_confirmed_vendor_uninstall(
-                                exec,
-                                entry,
-                                uninstall_armed.clone(),
-                                in_progress,
-                            );
-                        }
-                        action_cx.prevent_default();
-                        action_cx.stop_propagation();
-                    })
-                    .on_action(move |action: &RefreshInventoryAction, action_cx| {
-                        let _ = action;
-                        if let Some((pool, tasks)) = shortcut_handles.as_ref() {
-                            start_desktop_inventory_load(
-                                pool,
-                                tasks,
-                                shortcut_data.clone(),
-                                shortcut_status.clone(),
-                                shortcut_scan_running.clone(),
-                                shortcut_inventory_view.clone(),
-                                shortcut_cancel.clone(),
-                            );
-                        }
-                        action_cx.prevent_default();
-                        action_cx.stop_propagation();
-                    })
-                    .child(module_navigation(
-                        palette,
-                        module.clone(),
-                        refresh_control,
-                        language.clone(),
-                        hidden_modules.clone(),
-                        theme_signal.clone(),
-                        (system_dark_signal.clone(), help_open.clone()),
-                    ))
-                    .child(
-                        switch(
-                            move || {
-                                (
+                    .child(component(move |scope| {
+                        scope.retain(root_keys);
+                        scope.retain(root_listener);
+                        scope.retain(scope.runtime().effect(guard));
+                        precision::precision_shell(
+                            shell,
+                            refresh_control,
+                            zgx::compose::switch_keeping_focus(
+                                move || {
                                     (
-                                        // Validate the Programs view only. Neither an environment
-                                        // override nor navigation may open a live module here.
-                                        if synthetic {
-                                            DesktopModule::Programs
-                                        } else {
-                                            content_module.get()
-                                        },
-                                        content_query.get().to_lowercase(),
-                                        content_data.get(),
-                                        content_status.get(),
-                                        tuple_settings_status.get(),
-                                        tuple_settings_revision.get(),
-                                        review_revision.get(),
-                                        help_open_key.get(),
-                                        tuple_diag_state.get(),
                                         (
-                                            tuple_update_state.get(),
-                                            tuple_update_expanded.get(),
-                                            tuple_update_config_status.get(),
+                                            // Validate the Programs view only. Neither an environment
+                                            // override nor navigation may open a live module here.
+                                            if synthetic {
+                                                DesktopModule::Programs
+                                            } else {
+                                                content_module.get()
+                                            },
+                                            content_query.get().to_lowercase(),
+                                            content_data.get(),
+                                            content_status.get(),
+                                            (
+                                                tuple_settings_status.get(),
+                                                tuple_settings_revision.get(),
+                                            ),
+                                            review_revision.get(),
+                                            help_open_key.get(),
+                                            tuple_diag_state.get(),
+                                            (
+                                                tuple_update_state.get(),
+                                                tuple_update_expanded.get(),
+                                                tuple_update_config_status.get(),
+                                            ),
                                         ),
-                                    ),
-                                    inventory_view_for_key.get(),
-                                    (theme_key.get(), system_dark_key.get()),
+                                        inventory_view_for_key.get(),
+                                        (theme_key.get(), system_dark_key.get(), pattern_key.get()),
+                                        (
+                                            content_trace_ui_key.detail_revision.get(),
+                                            content_trace_ui_key.monitor_revision.get(),
+                                            content_trace_ui_key.armed_delete.get(),
+                                            content_armed_key.get(),
+                                            program_key.get(),
+                                            tab_key.get(),
+                                            export_key.as_ref().is_some_and(|exec| {
+                                                exec.export_visible_columns.get()
+                                            }),
+                                        ),
+                                    )
+                                },
+                                move |(
                                     (
-                                        content_trace_ui_key.detail_revision.get(),
-                                        content_trace_ui_key.monitor_revision.get(),
-                                        content_trace_ui_key.armed_delete.get(),
-                                        content_armed_key.get(),
+                                        selected,
+                                        search,
+                                        data,
+                                        status,
+                                        (settings_status_text, _),
+                                        _,
+                                        help_shown,
+                                        diag_state,
+                                        (update_state, _, _),
                                     ),
-                                )
-                            },
-                            move |(
-                                (
-                                    selected,
-                                    search,
-                                    data,
-                                    status,
-                                    settings_status_text,
                                     _,
+                                    (live_theme, live_system_dark, live_pattern),
                                     _,
-                                    help_shown,
-                                    diag_state,
-                                    (update_state, _, _),
                                 ),
-                                _,
-                                (live_theme, live_system_dark),
-                                _,
-                            ),
-                                  _cx| {
-                                // Recomputed inside the reactive closure so a live
-                                // theme change rethemes every content surface, not
-                                // just the chrome.
-                                let palette =
-                                    palette_for(resolve_live_theme(live_theme, live_system_dark));
-                                if let Some(exec) = &content_exec {
-                                    if selected != DesktopModule::Programs {
-                                        exec.review.close();
-                                    } else if let Some(view) = exec.review_view() {
-                                        return view;
-                                    }
-                                }
-                                if help_shown {
-                                    return help_content::help_panel(
-                                        module_help_ids(&selected),
-                                        help_open_panel.clone(),
-                                        help_scroll_panel.clone(),
-                                        &language,
+                                      cx| {
+                                    precision::configure(
+                                        resolve_live_theme(live_theme, live_system_dark),
+                                        live_pattern,
                                     );
-                                }
-                                let page = match selected {
-                                    DesktopModule::Programs => module_shell(
-                                        tr(&language, "nav.programs"),
-                                        query.clone(),
-                                        &status,
-                                        programs::inventory_list_filtered(
-                                            data.entries.clone(),
-                                            data.entries_metadata.clone(),
-                                            data.inventory_error.clone(),
-                                            data.inventory_merge,
-                                            &search,
-                                            content_offset.clone(),
-                                            inventory_status.clone(),
-                                            content_inventory_view.clone(),
-                                            content_inventory_group_input.clone(),
-                                            content_inventory_comment_input.clone(),
-                                            content_exec.clone(),
-                                            content_armed.clone(),
+                                    let review = if let Some(exec) = &content_exec {
+                                        if selected != DesktopModule::Programs {
+                                            exec.review.close();
+                                            None
+                                        } else {
+                                            exec.review_view(cx, &language)
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if help_shown && review.is_none() {
+                                        return help_content::help_panel(
+                                            module_help_ids(&selected),
+                                            help_open_panel.clone(),
+                                            help_scroll_panel.clone(),
                                             &language,
-                                        ),
-                                        &language,
-                                    ),
+                                        );
+                                    }
+                                    let page = match selected {
+                                        DesktopModule::Programs => {
+                                            programs::inventory_list_filtered(
+                                                data.entries.clone(),
+                                                data.entries_metadata.clone(),
+                                                data.inventory_error.clone(),
+                                                data.inventory_merge,
+                                                &search,
+                                                content_offset.clone(),
+                                                inventory_status.clone(),
+                                                content_inventory_view.clone(),
+                                                content_inventory_group_input.clone(),
+                                                content_inventory_comment_input.clone(),
+                                                content_exec.clone(),
+                                                content_armed.clone(),
+                                                &language,
+                                                focused_program.clone(),
+                                                inspector_scroll.clone(),
+                                            )
+                                        }
 
-                                    DesktopModule::Hunter => module_shell(
-                                        tr(&language, "nav.hunter"),
-                                        query.clone(),
-                                        &status,
-                                        hunter_windows_list(
+                                        DesktopModule::Hunter => hunter_windows_list(
                                             data.hunter_windows.clone(),
                                             &search,
                                             content_exec.clone(),
                                             content_armed.clone(),
                                             &language,
+                                            hunter_offset.clone(),
+                                            programs_route.clone(),
                                         ),
-                                        &language,
-                                    ),
 
-                                    DesktopModule::WindowsApps => module_shell(
-                                        tr(&language, "nav.windows-apps"),
-                                        query.clone(),
-                                        &status,
-                                        windows_apps_list(
+                                        DesktopModule::WindowsApps => windows_apps_list(
                                             data.windows_apps.clone(),
                                             &search,
                                             content_exec.clone(),
                                             content_armed.clone(),
                                             &language,
+                                            apps_offset.clone(),
                                         ),
-                                        &language,
-                                    ),
 
-                                    DesktopModule::OperationHistory => module_shell(
-                                        tr(&language, "nav.operation-history"),
-                                        query.clone(),
-                                        &status,
-                                        operation_history_list(
+                                        DesktopModule::OperationHistory => operation_history_list(
                                             data.operation_history.clone(),
                                             &search,
                                             &language,
+                                            history_offset.clone(),
                                         ),
-                                        &language,
-                                    ),
 
-                                    DesktopModule::BrowserExtensions => module_shell(
-                                        tr(&language, "nav.browser-extensions"),
-                                        query.clone(),
-                                        &status,
-                                        browser_extensions_list(
-                                            data.browser_inventory.clone(),
-                                            &search,
-                                            content_exec.clone(),
-                                            content_armed.clone(),
-                                            &language,
-                                        ),
-                                        &language,
-                                    ),
+                                        DesktopModule::BrowserExtensions => {
+                                            browser_extensions_list(
+                                                data.browser_inventory.clone(),
+                                                &search,
+                                                content_exec.clone(),
+                                                content_armed.clone(),
+                                                &language,
+                                                extensions_offset.clone(),
+                                            )
+                                        }
 
-                                    DesktopModule::BrowserCleaner => module_shell(
-                                        tr(&language, "nav.browser-cleaner"),
-                                        query.clone(),
-                                        &status,
-                                        browser_privacy_list(
+                                        DesktopModule::BrowserCleaner => browser_privacy_list(
                                             data.privacy_rows.clone(),
                                             &search,
                                             content_exec.clone(),
                                             content_armed.clone(),
                                             &language,
+                                            privacy_offset.clone(),
                                         ),
-                                        &language,
-                                    ),
 
-                                    DesktopModule::Backups => module_shell(
-                                        tr(&language, "nav.backups"),
-                                        query.clone(),
-                                        &status,
-                                        backup_list(
+                                        DesktopModule::Backups => backup_list(
                                             data.backup_rows.clone(),
                                             &search,
                                             content_exec.clone(),
                                             content_armed.clone(),
                                             &language,
+                                            backup_offset.clone(),
                                         ),
-                                        &language,
-                                    ),
 
-                                    DesktopModule::JunkFiles => module_shell(
-                                        tr(&language, "nav.junk-files"),
-                                        query.clone(),
-                                        &status,
-                                        junk_files_list(
+                                        DesktopModule::JunkFiles => junk_files_list(
                                             data.junk_inventory.clone(),
                                             &search,
                                             content_exec.clone(),
                                             content_armed.clone(),
                                             &language,
+                                            junk_offset.clone(),
                                         ),
-                                        &language,
-                                    ),
 
-                                    DesktopModule::Tools => module_shell(
-                                        tr(&language, "nav.windows-tools"),
-                                        query.clone(),
-                                        &status,
-                                        windows_tools_list(
+                                        DesktopModule::Tools => windows_tools_list(
                                             tools_offset.clone(),
                                             data.tools.clone(),
                                             data.tools_error.clone(),
@@ -3995,30 +3790,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             content_exec.clone(),
                                             &language,
                                         ),
-                                        &language,
-                                    ),
 
-                                    DesktopModule::Autoruns => module_shell(
-                                        tr(&language, "nav.autoruns"),
-                                        query.clone(),
-                                        &status,
-                                        autoruns_list(
+                                        DesktopModule::Autoruns => autoruns_list(
                                             data.autoruns.clone(),
                                             data.services.clone(),
                                             data.scheduled_tasks.clone(),
                                             &search,
                                             content_exec.clone(),
                                             &language,
+                                            autoruns_offset.clone(),
+                                            autoruns_tab.clone(),
                                         ),
-                                        &language,
-                                    ),
 
-                                    DesktopModule::TraceLogs => module_shell(
-                                        tr(&language, "nav.trace-logs"),
-                                        query.clone(),
-                                        &status,
-                                        trace_logs_list(
-                                            palette,
+                                        DesktopModule::TraceLogs => trace_logs_list(
                                             data.trace_logs.clone(),
                                             data.trace_logs_error.as_deref(),
                                             &search,
@@ -4029,13 +3813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             },
                                             &language,
                                         ),
-                                        &language,
-                                    ),
-                                    DesktopModule::Settings => module_shell(
-                                        tr(&language, "nav.settings"),
-                                        query.clone(),
-                                        &status,
-                                        settings_view(
+                                        DesktopModule::Settings => settings_view(
                                             content_settings_status.clone(),
                                             &settings_status_text,
                                             theme_signal.clone(),
@@ -4054,17 +3832,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     &language,
                                                 ),
                                             },
+                                            pattern.clone(),
                                         ),
-                                        &language,
-                                    ),
-                                };
-                                with_update_advisory(page, &startup_advisories)
-                            },
+                                    };
+                                    let page = if status.is_empty() {
+                                        page
+                                    } else {
+                                        with_update_advisory(page, std::slice::from_ref(&status))
+                                    };
+                                    let mut page = with_update_advisory(page, &startup_advisories);
+                                    if let Some(portal) = review {
+                                        page = page.child(portal);
+                                    }
+                                    page
+                                },
+                            )
+                            .grow()
+                            .min_w(0.)
+                            .min_h(0.)
+                            .flex_basis(0.)
+                            .overflow_hidden(),
                         )
-                        .grow()
-                        .flex_basis(0.)
-                        .overflow_hidden(),
-                    ),
+                    })),
             );
 
             if smoke {
@@ -4239,6 +4028,14 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
     // approval is meaningless if the discovered set changed underneath it.
     // Rows shown only for manual review are deliberately outside both the
     // targets and the eligible byte total.
+    // Other scanned regular temp files are context for the storage map,
+    // not cleanup targets. No extra traversal or excluded paths are retained.
+    let retained_bytes = report
+        .candidates
+        .iter()
+        .filter(|candidate| !candidate.is_link && !candidate.is_directory)
+        .fold(0u64, |sum, file| sum.saturating_add(file.logical_bytes))
+        .saturating_sub(preview.review_logical_bytes);
     let rows = std::mem::take(&mut preview.candidates);
     let automatic_targets = std::mem::take(&mut preview.automatic_targets);
     let eligible_bytes = preview.eligible_reclaimable_bytes;
@@ -4257,6 +4054,10 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
         eligible_bytes,
 
         issue_count: report.issues.len(),
+
+        protected_documents_excluded: preview.protected_documents_excluded,
+
+        retained_bytes,
 
         truncated: report.truncated,
 
@@ -4334,554 +4135,6 @@ struct TraceListContext {
     exec: Option<Rc<DesktopExec>>,
     trace_ui: Option<TraceUi>,
     armed_uninstall: Signal<Option<String>>,
-}
-
-fn trace_logs_list(
-    palette: ShellPalette,
-
-    entries: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
-
-    load_error: Option<&str>,
-
-    search: &str,
-
-    context: TraceListContext,
-
-    language: &str,
-) -> View {
-    let TraceListContext {
-        exec,
-        trace_ui,
-        armed_uninstall,
-    } = context;
-    let filtered = entries
-        .iter()
-        .filter(|entry| {
-            search.is_empty()
-                || entry.log_id.to_lowercase().contains(search)
-                || entry.display_name.to_lowercase().contains(search)
-                || entry
-                    .product_id
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .contains(search)
-                || entry
-                    .version
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .contains(search)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = filtered
-        .iter()
-        .take(200)
-        .cloned()
-        .map(|entry| {
-            let log_id = entry.log_id.clone();
-            let mut action_row = row().gap(6.).flex_wrap().items_center();
-            let mut export_row = row().gap(6.).flex_wrap().items_center();
-            if let Some((exec_action, trace_action)) = exec.clone().zip(trace_ui.clone()) {
-                let inspect_exec = exec_action.clone();
-                let inspect_trace = trace_action.clone();
-                let inspect_id = log_id.clone();
-                action_row = action_row.child(trace_action_button(
-                    tr(language, "trace.inspect"),
-                    false,
-                    move || {
-                        spawn_trace_detail_load(&inspect_exec, &inspect_trace, inspect_id.clone());
-                    },
-                ));
-                let rename_exec = exec_action.clone();
-                let rename_trace = trace_action.clone();
-                let rename_id = log_id.clone();
-                action_row = action_row.child(trace_action_button(
-                    tr(language, "trace.rename"),
-                    false,
-                    move || {
-                        let new_name = rename_trace
-                            .rename_input
-                            .with_untracked(|value| value.clone());
-                        let operation_id = rename_id.clone();
-                        let detail_trace = rename_trace.clone();
-                        let detail_id = rename_id.clone();
-                        spawn_desktop_operation(
-                            &rename_exec,
-                            format!("renaming trace log `{rename_id}`..."),
-                            move || execute_trace_rename(operation_id, new_name),
-                            move |exec| {
-                                let inspecting =
-                                    detail_trace.detail_state.lock().unwrap().log_id.as_deref()
-                                        == Some(detail_id.as_str());
-                                if inspecting {
-                                    spawn_trace_detail_load(exec, &detail_trace, detail_id.clone());
-                                }
-                            },
-                        );
-                    },
-                ));
-                let icon_exec = exec_action.clone();
-                let icon_trace = trace_action.clone();
-                let icon_id = log_id.clone();
-                action_row = action_row.child(trace_action_button(
-                    tr(language, "trace.change-icon"),
-                    false,
-                    move || {
-                        spawn_trace_icon_dialog(
-                            icon_exec.clone(),
-                            icon_trace.clone(),
-                            icon_id.clone(),
-                        );
-                    },
-                ));
-                let clear_exec = exec_action.clone();
-                let clear_id = log_id.clone();
-                action_row = action_row.child(trace_action_button(
-                    tr(language, "trace.clear-icon"),
-                    !entry.has_icon,
-                    move || {
-                        let operation_id = clear_id.clone();
-                        spawn_trace_library_operation(
-                            &clear_exec,
-                            format!("clearing icon for trace log `{clear_id}`..."),
-                            move || execute_trace_clear_icon(operation_id),
-                        );
-                    },
-                ));
-                let delete_exec = exec_action.clone();
-                let delete_trace = trace_action.clone();
-                let delete_id = log_id.clone();
-                let delete_armed = delete_trace
-                    .armed_delete
-                    .with_untracked(|armed| armed.as_deref() == Some(delete_id.as_str()));
-                action_row = action_row.child(trace_action_button(
-                    if delete_armed {
-                        tr(language, "trace.confirm-delete")
-                    } else {
-                        tr(language, "trace.delete")
-                    },
-                    false,
-                    move || {
-                        let id = delete_id.clone();
-                        let is_armed = delete_trace
-                            .armed_delete
-                            .with_untracked(|armed| armed.as_deref() == Some(id.as_str()));
-                        if !is_armed {
-                            delete_trace.armed_delete.set(Some(id));
-                            return;
-                        }
-                        delete_trace.armed_delete.set(None);
-                        let operation_id = delete_id.clone();
-                        let detail_trace = delete_trace.clone();
-                        let detail_id = delete_id.clone();
-                        spawn_desktop_operation(
-                            &delete_exec,
-                            format!("deleting trace log `{delete_id}` permanently..."),
-                            move || execute_trace_delete(operation_id),
-                            move |_| {
-                                clear_trace_detail_if(&detail_trace, &detail_id);
-                            },
-                        );
-                    },
-                ));
-                for kind in [
-                    TraceExportKind::Json,
-                    TraceExportKind::Zip,
-                    TraceExportKind::Text,
-                    TraceExportKind::Html,
-                ] {
-                    let export_exec = exec_action.clone();
-                    let export_trace = trace_action.clone();
-                    let export_id = log_id.clone();
-                    export_row = export_row.child(trace_action_button(
-                        tr(language, kind.label_key()),
-                        false,
-                        move || {
-                            spawn_trace_export_dialog(
-                                export_exec.clone(),
-                                export_trace.clone(),
-                                export_id.clone(),
-                                kind,
-                            );
-                        },
-                    ));
-                }
-            } else {
-                action_row = action_row.child(trace_action_button(
-                    tr(language, "trace.inspect"),
-                    true,
-                    || {},
-                ));
-                export_row = export_row.child(trace_action_button(
-                    tr(language, TraceExportKind::Json.label_key()),
-                    true,
-                    || {},
-                ));
-            }
-            column()
-                .w_full()
-                .p(8.)
-                .gap(4.)
-                .bg(rgb(palette.card_bg))
-                .child(text(entry.display_name).text_size(scaled_font(16.)))
-                .child(
-                    text(wcleaner_core::resources::trf(
-                        language,
-                        "traces.records-line",
-                        &[
-                            &entry.log_id,
-                            &entry.record_count.to_string(),
-                            &entry.automatic_records.to_string(),
-                            &entry.review_records.to_string(),
-                            &entry.blocked_records.to_string(),
-                        ],
-                    ))
-                    .text_size(scaled_font(13.)),
-                )
-                .child(action_row)
-                .child(export_row)
-                .child(row().gap(10.).items_center().child({
-                    // Two-click destructive consent armed on the exact log
-                    // id; execution decodes, plans, reconciles, and runs
-                    // through the shared journaled engine.
-                    if let Some(exec) = exec.clone() {
-                        let log_id = entry.log_id.clone();
-                        let armed_now = armed_uninstall
-                            .with_untracked(|armed| armed.as_deref() == Some(log_id.as_str()));
-                        let armed_state = armed_uninstall.clone();
-                        let log_id_click = log_id.clone();
-                        let running_text = wcleaner_core::resources::trf(
-                            language,
-                            "trace.uninstall-running",
-                            &[&log_id_click],
-                        );
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(entry.automatic_records == 0)
-                            .child(
-                                text(if armed_now {
-                                    tr(language, "action.confirm-traced-uninstall")
-                                } else {
-                                    tr(language, "action.uninstall-traced")
-                                })
-                                .text_size(scaled_font(13.)),
-                            )
-                            .on_click(move || {
-                                let id = log_id_click.clone();
-                                let is_armed = armed_state
-                                    .with_untracked(|armed| armed.as_deref() == Some(id.as_str()));
-                                if !is_armed {
-                                    armed_state.set(Some(id));
-                                    return;
-                                }
-                                armed_state.set(None);
-                                let operation_id = log_id_click.clone();
-                                spawn_autoruns_operation(&exec, running_text.clone(), move || {
-                                    execute_traced_uninstall_log(operation_id)
-                                });
-                            })
-                    } else {
-                        button().px(10.).py(5.).disabled(true).child(
-                            text(tr(language, "action.uninstall-traced"))
-                                .text_size(scaled_font(13.)),
-                        )
-                    }
-                }))
-        })
-        .collect::<Vec<_>>();
-
-    let row_count = rows.len();
-    let rows_view = match trace_ui.as_ref() {
-        Some(trace) => scroll(trace.list_scroll.clone())
-            .w_full()
-            .grow()
-            .min_h(0.)
-            .scrollbar(true)
-            .children_vec(rows),
-        None => column().w_full().children_vec(rows),
-    };
-
-    let matching_count = filtered.len();
-    let exports = if let Some(exec) = exec.clone().filter(|_| load_error.is_none()) {
-        list_export::controls(exec, list_export::Snapshot::Traces(filtered), language)
-    } else {
-        row()
-    };
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(trace_management_panel(
-            palette,
-            exec.clone(),
-            trace_ui.clone(),
-            language,
-        ))
-        .child(trace_ui.as_ref().map_or_else(
-            || column().w_full(),
-            |trace| trace_detail_panel(palette, trace),
-        ))
-        .child(load_error.map_or_else(
-            || column().w_full(),
-            |error| {
-                text(wcleaner_core::resources::trf(
-                    language,
-                    "traces.load-error",
-                    &[error],
-                ))
-                .text_size(scaled_font(12.))
-                .text_color(rgb(0xf4b8b8))
-            },
-        ))
-        .child(text(wcleaner_core::resources::trf(
-            language,
-            "traces.counts-note",
-            &[&row_count.to_string(), &matching_count.to_string()],
-        )))
-        .child(exports)
-        .child(rows_view)
-}
-
-fn browser_privacy_list(
-    rows: Rc<Vec<BrowserPrivacyRow>>,
-    search: &str,
-    exec: Option<Rc<DesktopExec>>,
-    armed_clean: Signal<Option<String>>,
-
-    language: &str,
-) -> View {
-    let filtered = rows
-        .iter()
-        .filter(|row| {
-            search.is_empty()
-                || row.browser.to_lowercase().contains(search)
-                || row.profile_id.to_lowercase().contains(search)
-                || row.category.contains(search)
-        })
-        .take(200)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = filtered
-        .into_iter()
-        .map(|entry| {
-            let running_note = if entry.browser_running {
-                tr(language, "browser.running-blocked")
-            } else {
-                tr(language, "browser.not-running")
-            };
-            row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .gap(12.)
-                .items_center()
-                .child(
-                    column()
-                        .grow()
-                        .flex_basis(0.)
-                        .overflow_hidden()
-                        .gap(2.)
-                        .child(
-                            text(format!(
-                                "{} · {} · {}",
-                                entry.browser, entry.profile_id, entry.category
-                            ))
-                            .text_size(scaled_font(15.)),
-                        )
-                        .child(
-                            text(wcleaner_core::resources::trf(
-                                language,
-                                "browser.entries-line",
-                                &[
-                                    &entry.entries.to_string(),
-                                    &entry.reclaimable_bytes.to_string(),
-                                    &running_note,
-                                    &entry.path,
-                                ],
-                            ))
-                            .text_size(scaled_font(12.)),
-                        ),
-                )
-                .child({
-                    // Two-click destructive consent armed on the exact
-                    // browser/profile/category triple; disabled while the
-                    // browser runs because the worker would refuse anyway.
-                    if let Some(exec) = exec.clone() {
-                        let arm_key =
-                            format!("{}|{}|{}", entry.browser, entry.profile_id, entry.category);
-                        let armed_now = armed_clean
-                            .with_untracked(|armed| armed.as_deref() == Some(arm_key.as_str()));
-                        let armed_state = armed_clean.clone();
-                        let entry_click = entry.clone();
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(entry.browser_running || entry.entries == 0)
-                            .child(
-                                text(if armed_now {
-                                    tr(language, "browser.confirm-cleanup")
-                                } else {
-                                    tr(language, "browser.clean")
-                                })
-                                .text_size(scaled_font(13.)),
-                            )
-                            .on_click(move || {
-                                let key = arm_key.clone();
-                                let is_armed = armed_state
-                                    .with_untracked(|armed| armed.as_deref() == Some(key.as_str()));
-                                if !is_armed {
-                                    armed_state.set(Some(key));
-                                    return;
-                                }
-                                armed_state.set(None);
-                                let operation = entry_click.clone();
-                                spawn_autoruns_operation(
-                                    &exec,
-                                    format!(
-                                        "Cleaning {} {} for {}...",
-                                        operation.browser, operation.category, operation.profile_id
-                                    ),
-                                    move || {
-                                        execute_browser_privacy_cleanup(
-                                            operation.browser.clone(),
-                                            operation.profile_id.clone(),
-                                            operation.category.to_string(),
-                                        )
-                                    },
-                                );
-                            })
-                    } else {
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(true)
-                            .child(text(tr(language, "action.clean")).text_size(scaled_font(13.)))
-                    }
-                })
-        })
-        .collect::<Vec<_>>();
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(wcleaner_core::resources::trf(
-            language,
-            "privacy.counts-note",
-            &[&rows.len().to_string()],
-        )))
-        .children_vec(rows)
-}
-
-fn module_navigation(
-    palette: ShellPalette,
-
-    selected: Signal<DesktopModule>,
-
-    refresh_control: View,
-
-    language: Rc<str>,
-
-    hidden_modules: Rc<Vec<String>>,
-
-    theme: Signal<wcleaner_core::settings::Theme>,
-
-    system_dark_and_help: (Signal<bool>, Signal<bool>),
-) -> View {
-    use wcleaner_core::resources::tr;
-    let (system_dark, help_open) = system_dark_and_help;
-    // (module, settings-id, resource key) in canonical tab order. Hidden
-    // modules are skipped at build time; settings is never hideable.
-    let entries: [(DesktopModule, &str, &str); 11] = [
-        (DesktopModule::Programs, "programs", "nav.programs"),
-        (DesktopModule::Hunter, "hunter", "nav.hunter"),
-        (
-            DesktopModule::WindowsApps,
-            "windows-apps",
-            "nav.windows-apps",
-        ),
-        (
-            DesktopModule::OperationHistory,
-            "history",
-            "nav.operation-history",
-        ),
-        (
-            DesktopModule::BrowserExtensions,
-            "browser-extensions",
-            "nav.browser-extensions",
-        ),
-        (
-            DesktopModule::BrowserCleaner,
-            "browser-cleaner",
-            "nav.browser-cleaner",
-        ),
-        (DesktopModule::Backups, "backups", "nav.backups"),
-        (DesktopModule::JunkFiles, "junk-files", "nav.junk-files"),
-        (DesktopModule::Tools, "windows-tools", "nav.windows-tools"),
-        (DesktopModule::Autoruns, "autoruns", "nav.autoruns"),
-        (DesktopModule::TraceLogs, "trace-logs", "nav.trace-logs"),
-    ];
-    let mut nav = column()
-        .w(220.)
-        .h_full()
-        .p(16.)
-        .gap(8.)
-        .bg(rgb(palette.nav_bg))
-        .text_color(rgb(palette.nav_text))
-        .reactive_style(move || {
-            let palette = palette_for(resolve_live_theme(theme.get(), system_dark.get()));
-            Styles::new()
-                .bg(rgb(palette.nav_bg))
-                .text_color(rgb(palette.nav_text))
-        })
-        .child(text("WCleaner").text_size(scaled_font(24.)));
-    for (module, id, key) in entries {
-        if hidden_modules.iter().any(|hidden| hidden == id) {
-            continue;
-        }
-        nav = nav.child(nav_button(selected.clone(), module, tr(&language, key)));
-    }
-    nav.child(nav_button(
-        selected,
-        DesktopModule::Settings,
-        tr(&language, "nav.settings"),
-    ))
-    .child(refresh_control)
-    .child(
-        button()
-            .w_full()
-            .px(10.)
-            .py(7.)
-            .bg(rgb(0x1b2733))
-            .text_color(rgb(0xf4f7fa))
-            .child(text(tr(&language, "action.help")).text_size(scaled_font(13.)))
-            .on_click(move || {
-                let open = help_open.get();
-                help_open.set(!open);
-            }),
-    )
-}
-
-fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: String) -> View {
-    // The nav rail is dark in every theme, so its chips cannot follow the
-    // zgx theme's light button tokens: style them explicitly or the white
-    // nav text is invisible on light-theme chips.
-    button()
-        .w_full()
-        .px(10.)
-        .py(7.)
-        .bg(rgb(0x1b2733))
-        .text_color(rgb(0xf4f7fa))
-        .child(text(label).text_size(scaled_font(15.)))
-        .on_click(move || {
-            selected.set(module.clone());
-        })
 }
 
 fn bump_settings_revision(settings_ui: &SettingsUiState) {
@@ -5046,425 +4299,6 @@ struct SettingsPanels {
     updates: View,
 }
 
-/// Personalization surface for the validated UI settings. Every change is
-/// validated and persisted immediately through the same schema as the CLI.
-/// Theme and font-family changes apply live; font scaling, language, startup
-/// layout, module visibility, and picker preferences are explicit next-launch
-/// preferences.
-fn settings_view(
-    status: Signal<String>,
-    status_text: &str,
-    theme_signal: Signal<wcleaner_core::settings::Theme>,
-    font_family_signal: Signal<wcleaner_core::settings::UiFontFamily>,
-    settings_ui: SettingsUiState,
-    language: &str,
-    panels: SettingsPanels,
-) -> View {
-    let current = wcleaner_core::settings::load_settings();
-    let theme_rows = [
-        (
-            wcleaner_core::settings::Theme::Light,
-            tr(language, "theme.light"),
-        ),
-        (
-            wcleaner_core::settings::Theme::Dark,
-            tr(language, "theme.dark"),
-        ),
-        (
-            wcleaner_core::settings::Theme::HighContrast,
-            tr(language, "theme.high-contrast"),
-        ),
-        (
-            wcleaner_core::settings::Theme::System,
-            tr(language, "theme.system"),
-        ),
-    ]
-    .into_iter()
-    .map(|(theme, label)| {
-        let status = status.clone();
-        let theme_signal = theme_signal.clone();
-        let settings_ui = settings_ui.clone();
-        let theme_set_text =
-            wcleaner_core::resources::trf(language, "settings.theme-set", &[label.as_str()]);
-        let accessible_label =
-            wcleaner_core::resources::trf(language, "settings.theme-option", &[label.as_str()]);
-        let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
-        button()
-            .px(10.)
-            .py(6.)
-            .accessible_label(accessible_label)
-            .child(text(label).text_size(scaled_font(13.)))
-            .on_click(move || {
-                let mut settings = wcleaner_core::settings::load_settings();
-                settings.theme = theme;
-                match wcleaner_core::settings::save_settings(&settings) {
-                    Ok(()) => {
-                        theme_signal.set(theme);
-                        bump_settings_revision(&settings_ui);
-                        status.set(theme_set_text.clone())
-                    }
-                    Err(error) => {
-                        status.set(save_error_template.replacen("{}", &error.to_string(), 1))
-                    }
-                };
-            })
-    })
-    .collect::<Vec<_>>();
-    let scale_rows = [0.75_f64, 1.0, 1.25, 1.5, 2.0]
-        .into_iter()
-        .map(|factor| {
-            let status = status.clone();
-            let settings_ui = settings_ui.clone();
-            let success_template =
-                wcleaner_core::resources::tr(language, "settings.font-scale-set");
-            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
-            let percent = format!("{}%", (factor * 100.0) as u32);
-            let accessible_label =
-                wcleaner_core::resources::trf(language, "settings.font-scale-option", &[&percent]);
-            button()
-                .px(10.)
-                .py(6.)
-                .accessible_label(accessible_label)
-                .child(text(percent.clone()).text_size(scaled_font(13.)))
-                .on_click(move || {
-                    let mut settings = wcleaner_core::settings::load_settings();
-                    settings.font_scale = factor;
-                    match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => {
-                            bump_settings_revision(&settings_ui);
-                            status.set(success_template.replacen(
-                                "{}",
-                                &((factor * 100.0) as u32).to_string(),
-                                1,
-                            ))
-                        }
-                        Err(error) => {
-                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
-                        }
-                    };
-                })
-        })
-        .collect::<Vec<_>>();
-    let font_rows = UI_FONT_FAMILIES
-        .into_iter()
-        .map(|family| {
-            let status = status.clone();
-            let settings_ui = settings_ui.clone();
-            let font_family_signal = font_family_signal.clone();
-            let label = localized_font_family_label(family, language);
-            let success_template =
-                wcleaner_core::resources::tr(language, "settings.font-family-set");
-            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
-            let accessible_label =
-                wcleaner_core::resources::trf(language, "settings.font-family-option", &[&label]);
-            button()
-                .px(10.)
-                .py(6.)
-                .accessible_label(accessible_label)
-                .child(text(label.clone()).text_size(scaled_font(13.)))
-                .on_click(move || {
-                    let mut settings = wcleaner_core::settings::load_settings();
-                    settings.font_family = family;
-                    match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => {
-                            font_family_signal.set(family);
-                            bump_settings_revision(&settings_ui);
-                            status.set(success_template.replacen("{}", &label, 1))
-                        }
-                        Err(error) => {
-                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
-                        }
-                    };
-                })
-        })
-        .collect::<Vec<_>>();
-    let module_rows = wcleaner_core::settings::KNOWN_MODULE_IDS
-        .iter()
-        .map(|module_id| {
-            let status = status.clone();
-            let settings_ui = settings_ui.clone();
-            let module_id = (*module_id).to_string();
-            let display_label = localized_module_label(&module_id, language);
-            let success_template =
-                wcleaner_core::resources::tr(language, "settings.start-module-set");
-            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
-            let accessible_label = wcleaner_core::resources::trf(
-                language,
-                "settings.start-module-option",
-                &[&display_label],
-            );
-            button()
-                .px(8.)
-                .py(4.)
-                .accessible_label(accessible_label)
-                .child(text(display_label.clone()).text_size(scaled_font(11.)))
-                .on_click(move || {
-                    let mut settings = wcleaner_core::settings::load_settings();
-                    settings.start_module = module_id.clone();
-                    match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => {
-                            bump_settings_revision(&settings_ui);
-                            status.set(success_template.replacen("{}", &display_label, 1))
-                        }
-                        Err(error) => {
-                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
-                        }
-                    };
-                })
-        })
-        .collect::<Vec<_>>();
-    let visibility_rows = wcleaner_core::settings::KNOWN_MODULE_IDS
-        .iter()
-        .map(|module_id| {
-            let module_id = module_id.to_string();
-            let status = status.clone();
-            let settings_ui = settings_ui.clone();
-            let hidden_now = current.hidden_modules.iter().any(|m| m == &module_id);
-            let display_label = localized_module_label(&module_id, language);
-            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
-            let success_template =
-                wcleaner_core::resources::tr(language, "settings.visibility-updated");
-            let label = if hidden_now {
-                wcleaner_core::resources::trf(language, "settings.hidden-suffix", &[&display_label])
-            } else {
-                display_label.clone()
-            };
-            let accessible_label = wcleaner_core::resources::trf(
-                language,
-                if hidden_now {
-                    "settings.show-module-option"
-                } else {
-                    "settings.hide-module-option"
-                },
-                &[&display_label],
-            );
-            button()
-                .px(8.)
-                .py(4.)
-                .accessible_label(accessible_label)
-                .child(text(label).text_size(scaled_font(11.)))
-                .on_click(move || {
-                    let mut settings = wcleaner_core::settings::load_settings();
-                    if let Some(position) =
-                        settings.hidden_modules.iter().position(|m| m == &module_id)
-                    {
-                        settings.hidden_modules.remove(position);
-                    } else {
-                        settings.hidden_modules.push(module_id.clone());
-                    }
-                    match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => {
-                            bump_settings_revision(&settings_ui);
-                            status.set(success_template.replacen("{}", &display_label, 1))
-                        }
-                        Err(error) => {
-                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
-                        }
-                    };
-                })
-        })
-        .collect::<Vec<_>>();
-    let export_status = status.clone();
-    let import_status = status.clone();
-    let export_settings_ui = settings_ui.clone();
-    let import_settings_ui = settings_ui.clone();
-    let export_language = language.to_owned();
-    let import_language = language.to_owned();
-    let import_theme_signal = theme_signal.clone();
-    let import_font_family_signal = font_family_signal.clone();
-    let io_rows = vec![
-        button()
-            .px(8.)
-            .py(4.)
-            .child(text(tr(language, "settings.export")).text_size(scaled_font(11.)))
-            .on_click(move || {
-                spawn_settings_export_dialog(
-                    export_settings_ui.clone(),
-                    export_status.clone(),
-                    export_language.clone(),
-                );
-            }),
-        button()
-            .px(8.)
-            .py(4.)
-            .child(text(tr(language, "settings.import")).text_size(scaled_font(11.)))
-            .on_click(move || {
-                // Imports are validated through the exact schema as the CLI:
-                // unknown fields (including anything resembling consent) are
-                // hard errors and leave existing settings untouched.
-                spawn_settings_import_dialog(
-                    import_settings_ui.clone(),
-                    import_status.clone(),
-                    import_theme_signal.clone(),
-                    import_font_family_signal.clone(),
-                    import_language.clone(),
-                );
-            }),
-    ];
-    let language_rows = [("en", "English"), ("de", "Deutsch")]
-        .into_iter()
-        .map(|(tag, label)| {
-            let status = status.clone();
-            let settings_ui = settings_ui.clone();
-            let success_template = wcleaner_core::resources::tr(language, "settings.language-set");
-            let save_error_template = wcleaner_core::resources::tr(language, "status.save-error");
-            let accessible_label =
-                wcleaner_core::resources::trf(language, "settings.language-option", &[label]);
-            button()
-                .px(8.)
-                .py(4.)
-                .accessible_label(accessible_label)
-                .child(text(label).text_size(scaled_font(11.)))
-                .on_click(move || {
-                    let mut settings = wcleaner_core::settings::load_settings();
-                    settings.language = tag.to_string();
-                    match wcleaner_core::settings::save_settings(&settings) {
-                        Ok(()) => {
-                            bump_settings_revision(&settings_ui);
-                            status.set(success_template.replacen("{}", label, 1))
-                        }
-                        Err(error) => {
-                            status.set(save_error_template.replacen("{}", &error.to_string(), 1))
-                        }
-                    };
-                })
-        })
-        .collect::<Vec<_>>();
-    let current_theme_label = localized_theme_label(current.theme, language);
-    let current_font_scale = ((current.font_scale * 100.0) as u32).to_string();
-    let current_font_family = localized_font_family_label(current.font_family, language);
-    let current_start_module = localized_module_label(&current.start_module, language);
-    let content = column()
-        .w_full()
-        .gap(10.)
-        .p(10.)
-        .child(
-            text(wcleaner_core::resources::trf(
-                language,
-                "settings.current-summary",
-                &[
-                    &current_theme_label,
-                    &current_font_scale,
-                    &current_font_family,
-                    &current_start_module,
-                    &current.language,
-                ],
-            ))
-            .text_size(scaled_font(14.)),
-        )
-        .child(text(tr(language, "settings.theme")).text_size(scaled_font(15.)))
-        .child(row().gap(8.).flex_wrap().children_vec(theme_rows))
-        .child(text(tr(language, "settings.font-scale")).text_size(scaled_font(15.)))
-        .child(row().gap(8.).children_vec(scale_rows))
-        .child(text(tr(language, "settings.font-family")).text_size(scaled_font(15.)))
-        .child(row().gap(8.).flex_wrap().children_vec(font_rows))
-        .child(text(tr(language, "settings.language")).text_size(scaled_font(15.)))
-        .child(row().gap(6.).children_vec(language_rows))
-        .child(text(tr(language, "settings.import-export")).text_size(scaled_font(15.)))
-        .child(row().gap(6.).children_vec(io_rows))
-        .child(panels.updates)
-        .child(text(tr(language, "settings.start-module")).text_size(scaled_font(15.)))
-        .child(row().gap(6.).flex_wrap().children_vec(module_rows))
-        .child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .child({
-                    let status = status.clone();
-                    let settings_ui = settings_ui.clone();
-                    let compact = current.picker_compact;
-                    let save_error_template =
-                        wcleaner_core::resources::tr(language, "status.save-error");
-                    let updated_template =
-                        wcleaner_core::resources::tr(language, "picker.appearance-updated");
-                    let state_label = if compact {
-                        tr(language, "picker.compact-label")
-                    } else {
-                        tr(language, "picker.normal-label")
-                    };
-                    let accessible_label = wcleaner_core::resources::trf(
-                        language,
-                        "settings.picker-density-option",
-                        &[&state_label],
-                    );
-                    button()
-                        .px(8.)
-                        .py(4.)
-                        .accessible_label(accessible_label)
-                        .child(text(state_label).text_size(scaled_font(11.)))
-                        .on_click(move || {
-                            let mut settings = wcleaner_core::settings::load_settings();
-                            settings.picker_compact = !settings.picker_compact;
-                            match wcleaner_core::settings::save_settings(&settings) {
-                                Ok(()) => {
-                                    bump_settings_revision(&settings_ui);
-                                    status.set(updated_template.clone())
-                                }
-                                Err(error) => status.set(save_error_template.replacen(
-                                    "{}",
-                                    &error.to_string(),
-                                    1,
-                                )),
-                            };
-                        })
-                })
-                .child({
-                    let status = status.clone();
-                    let settings_ui = settings_ui.clone();
-                    let tray_return = current.minimize_to_tray;
-                    let save_error_template =
-                        wcleaner_core::resources::tr(language, "status.save-error");
-                    let updated_template =
-                        wcleaner_core::resources::tr(language, "settings.tray-return-updated");
-                    let state_label = if tray_return {
-                        tr(language, "settings.tray-return-enabled")
-                    } else {
-                        tr(language, "settings.tray-return-disabled")
-                    };
-                    let accessible_label = wcleaner_core::resources::trf(
-                        language,
-                        "settings.tray-return-option",
-                        &[&state_label],
-                    );
-                    button()
-                        .px(8.)
-                        .py(4.)
-                        .accessible_label(accessible_label)
-                        .child(text(state_label).text_size(scaled_font(11.)))
-                        .on_click(move || {
-                            let mut settings = wcleaner_core::settings::load_settings();
-                            settings.minimize_to_tray = !settings.minimize_to_tray;
-                            match wcleaner_core::settings::save_settings(&settings) {
-                                Ok(()) => {
-                                    bump_settings_revision(&settings_ui);
-                                    status.set(updated_template.clone())
-                                }
-                                Err(error) => status.set(save_error_template.replacen(
-                                    "{}",
-                                    &error.to_string(),
-                                    1,
-                                )),
-                            };
-                        })
-                }),
-        )
-        .child(text(tr(language, "diagnostics.heading")).text_size(scaled_font(15.)))
-        .child(panels.diagnostics)
-        .child(text(tr(language, "settings.visibility")).text_size(scaled_font(15.)))
-        .child(row().gap(6.).flex_wrap().children_vec(visibility_rows))
-        .child(text(tr(language, "settings.note")).text_size(scaled_font(12.)))
-        .child(text(status_text.to_string()).text_size(scaled_font(12.)));
-
-    // The complete settings surface is taller than small or high-scale
-    // windows. Keep every control reachable through a real scroll container
-    // rather than letting enlarged fonts clip it off the bottom.
-    scroll(settings_ui.scroll.clone())
-        .w_full()
-        .h_full()
-        .scrollbar(true)
-        .child(content)
-}
-
 /// Index module ids whose topics are relevant to each desktop module. The
 /// help index tags topics by task area rather than shell module, so one
 /// shell module often draws on several task areas.
@@ -5538,9 +4372,18 @@ fn with_update_advisory(page: View, advisories: &[String]) -> View {
         banner = banner.child(
             row()
                 .w_full()
-                .px(16.)
-                .py(8.)
-                .child(text(advisory.clone()).text_size(scaled_font(13.))),
+                .px(space::SECTION)
+                .py(space::RELATED)
+                .bg(rgb(precision::colors().elevated))
+                .border_edges(precision::bottom_edge())
+                .border_color(rgb(precision::colors().border))
+                .child(
+                    text(advisory.to_owned())
+                        .role(zgx::semantics::Role::Status)
+                        .text_color(rgb(precision::colors().primary))
+                        .text_wrap(true)
+                        .text_size(scaled_font(12.)),
+                ),
         );
     }
     column()
@@ -5548,24 +4391,6 @@ fn with_update_advisory(page: View, advisories: &[String]) -> View {
         .h_full()
         .child(banner)
         .child(column().grow().flex_basis(0.).overflow_hidden().child(page))
-}
-
-fn module_shell(
-    title: String,
-    query: Signal<String>,
-    status: &str,
-    content: View,
-    language: &str,
-) -> View {
-    column()
-        .w_full()
-        .h_full()
-        .p(16.)
-        .gap(12.)
-        .child(text(title).text_size(scaled_font(24.)))
-        .child(text_input(tr(language, "action.search"), query).w(420.))
-        .child(text(status.to_string()).text_size(scaled_font(12.)))
-        .child(content)
 }
 
 /// Match an inventory entry against the locally cached signed catalog.
@@ -5638,145 +4463,6 @@ fn match_catalog_entry(entry: &InstallEntry) -> String {
         "Catalog: {} for '{}' ({})",
         outcome, entry.display_name, recommendation
     )
-}
-
-fn browser_extensions_list(
-    report: Rc<wcleaner_browser::BrowserInventoryReport>,
-
-    search: &str,
-
-    exec: Option<Rc<DesktopExec>>,
-
-    armed_removal: Signal<Option<String>>,
-
-    language: &str,
-) -> View {
-    let filtered = report
-        .extensions
-        .iter()
-        .filter(|entry| {
-            search.is_empty()
-                || entry
-                    .name
-                    .as_deref()
-                    .unwrap_or(&entry.extension_id)
-                    .to_lowercase()
-                    .contains(search)
-                || entry.extension_id.to_lowercase().contains(search)
-                || format!("{:?}", entry.browser)
-                    .to_lowercase()
-                    .contains(search)
-        })
-        .take(200)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = filtered
-        .into_iter()
-        .map(|entry| {
-            let removable =
-                entry.browser == wcleaner_browser::BrowserKind::Firefox && !entry.managed_or_policy;
-            let base = row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .gap(12.)
-                .items_center()
-                .child(
-                    column()
-                        .grow()
-                        .flex_basis(0.)
-                        .overflow_hidden()
-                        .gap(2.)
-                        .child(
-                            text(
-                                entry
-                                    .name
-                                    .clone()
-                                    .unwrap_or_else(|| entry.extension_id.clone()),
-                            )
-                            .text_size(scaled_font(15.)),
-                        )
-                        .child(
-                            text(format!(
-                                "{:?} · {} · {}",
-                                entry.browser,
-                                entry
-                                    .profile_name
-                                    .clone()
-                                    .unwrap_or_else(|| entry.profile_id.clone()),
-                                entry.version.clone().unwrap_or_default()
-                            ))
-                            .text_size(scaled_font(12.)),
-                        ),
-                )
-                .child(
-                    text(if entry.managed_or_policy {
-                        "Managed"
-                    } else if entry.enabled {
-                        "Enabled"
-                    } else {
-                        "Disabled"
-                    })
-                    .w(90.)
-                    .shrink_0()
-                    .text_size(scaled_font(13.)),
-                );
-            // Two-click destructive consent, same as Programs rows; removal is
-            // only offered for Firefox entries because Chromium Secure
-            // Preferences is tamper-signed.
-            if let Some(exec) = exec.clone().filter(|_| removable) {
-                let stable_id = entry.stable_id.clone();
-                let armed_now = armed_removal
-                    .with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
-                let armed_state = armed_removal.clone();
-                let row_id = stable_id.clone();
-                base.child(
-                    button()
-                        .px(10.)
-                        .py(5.)
-                        .child(
-                            text(if armed_now {
-                                tr(language, "storeapps.confirm-removal")
-                            } else {
-                                tr(language, "storeapps.remove")
-                            })
-                            .text_size(scaled_font(13.)),
-                        )
-                        .on_click(move || {
-                            let row_id_click = row_id.clone();
-                            let is_armed = armed_state.with_untracked(|armed| {
-                                armed.as_deref() == Some(row_id_click.as_str())
-                            });
-                            if !is_armed {
-                                armed_state.set(Some(row_id_click));
-                                return;
-                            }
-                            armed_state.set(None);
-                            let removal_id = row_id_click.clone();
-                            spawn_autoruns_operation(
-                                &exec,
-                                format!("Removing Firefox extension {removal_id}..."),
-                                move || execute_firefox_extension_removal(&removal_id),
-                            );
-                        }),
-                )
-            } else {
-                base
-            }
-        })
-        .collect::<Vec<_>>();
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(wcleaner_core::resources::trf(
-            language,
-            "extensions.counts-note",
-            &[&rows.len().to_string()],
-        )))
-        .children_vec(rows)
 }
 
 #[derive(Clone)]
@@ -5921,304 +4607,6 @@ fn load_backup_rows() -> Vec<BackupRow> {
     rows
 }
 
-fn junk_files_list(
-    inventory: Rc<JunkInventory>,
-    search: &str,
-    exec: Option<Rc<DesktopExec>>,
-    armed_clean: Signal<Option<String>>,
-    language: &str,
-) -> View {
-    let filtered = inventory
-        .rows
-        .iter()
-        .filter(|candidate| search.is_empty() || candidate.path.to_lowercase().contains(search))
-        .take(200)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = filtered
-        .into_iter()
-        .map(|candidate| {
-            let disposition = format!("{:?}", candidate.assessment.disposition);
-
-            row().w_full().px(10.).py(8.).gap(12.).items_center().child(
-                column()
-                    .grow()
-                    .flex_basis(0.)
-                    .overflow_hidden()
-                    .gap(2.)
-                    .child(text(candidate.path).text_size(scaled_font(14.)))
-                    .child(
-                        text(wcleaner_core::resources::trf(
-                            language,
-                            "junk.bytes-line",
-                            &[
-                                &disposition,
-                                &candidate.logical_bytes.to_string(),
-                                &candidate.reclaimable_bytes.to_string(),
-                            ],
-                        ))
-                        .text_size(scaled_font(12.)),
-                    ),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(format!(
-            "{} junk files shown ({} automatic eligible) from {} eligible bytes; {} scan issues{}; results capped at 200",
-            rows.len(),
-            inventory.automatic_targets.len(),
-            inventory.eligible_bytes,
-            inventory.issue_count,
-            if inventory.truncated {
-                "; scan truncated"
-            } else {
-                ""
-            }
-        )))
-        .child({
-            // Two-click destructive consent on the exact scan-result set: the
-            // arming key is the scan-result seed, so a rescan invalidates any
-            // pending confirmation instead of reusing stale consent.
-            if let Some(exec) = exec.clone() {
-                let seed = inventory.target_seed.clone();
-                let target_count = inventory.automatic_targets.len();
-                let armed_now =
-                    armed_clean.with_untracked(|armed| armed.as_deref() == Some(seed.as_str()));
-                let armed_state = armed_clean.clone();
-                let targets = inventory.automatic_targets.clone();
-                let seed_click = seed.clone();
-                let cleaning_text = wcleaner_core::resources::trf(
-                    language,
-                    "junk.cleaning",
-                    &[&target_count.to_string()],
-                );
-                let confirm_text = wcleaner_core::resources::trf(
-                    language,
-                    "junk.confirm-cleanup",
-                    &[&target_count.to_string()],
-                );
-                let clean_text = wcleaner_core::resources::trf(
-                    language,
-                    "junk.clean-count",
-                    &[&target_count.to_string()],
-                );
-                button()
-                    .px(10.)
-                    .py(5.)
-                    .disabled(target_count == 0)
-                    .child(
-                        text(if armed_now { confirm_text } else { clean_text })
-                        .text_size(scaled_font(13.)),
-                    )
-                    .on_click(move || {
-                        let seed_now = seed_click.clone();
-                        let is_armed = armed_state
-                            .with_untracked(|armed| armed.as_deref() == Some(seed_now.as_str()));
-                        if !is_armed {
-                            armed_state.set(Some(seed_now));
-                            return;
-                        }
-                        armed_state.set(None);
-                        let operation_targets = targets.clone();
-                        let operation_seed = seed_click.clone();
-                        spawn_autoruns_operation(
-                            &exec,
-                            cleaning_text.clone(),
-                            move || execute_junk_cleanup(operation_targets, operation_seed),
-                        );
-                    })
-            } else {
-                text(wcleaner_core::resources::tr(
-                    &wcleaner_core::settings::load_settings().language,
-                    "status.worker-offline",
-                ))
-                .text_size(scaled_font(12.))
-            }
-        })
-        .children_vec(rows)
-}
-
-fn backup_list(
-    backups: Rc<Vec<BackupRow>>,
-    search: &str,
-    exec: Option<Rc<DesktopExec>>,
-    armed_restore: Signal<Option<String>>,
-
-    language: &str,
-) -> View {
-    let filtered = backups
-        .iter()
-        .filter(|backup| {
-            search.is_empty()
-                || backup.backup_id.to_lowercase().contains(search)
-                || backup.operation_id.to_lowercase().contains(search)
-                || backup.source.to_lowercase().contains(search)
-        })
-        .take(200)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = filtered
-        .into_iter()
-        .map(|backup| {
-            row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .gap(12.)
-                .items_center()
-                .child(
-                    column()
-                        .grow()
-                        .flex_basis(0.)
-                        .overflow_hidden()
-                        .gap(2.)
-                        .child(text(backup.source.clone()).text_size(scaled_font(15.)))
-                        .child(
-                            text(wcleaner_core::resources::trf(
-                                language,
-                                "backup.item-line",
-                                &[
-                                    backup.kind,
-                                    &backup.detail,
-                                    &backup.verification,
-                                    &backup.operation_id,
-                                ],
-                            ))
-                            .text_size(scaled_font(12.)),
-                        ),
-                )
-                .child(
-                    text(backup.backup_id.clone())
-                        .w(220.)
-                        .text_size(scaled_font(12.)),
-                )
-                .child({
-                    // Two-click destructive consent. Restore is conflict-safe
-                    // but still reintroduces removed leftover payload, so the
-                    // first click arms the exact row and only the second runs.
-                    if let Some(exec) = exec.clone() {
-                        let backup_id = backup.backup_id.clone();
-                        let armed_now = armed_restore
-                            .with_untracked(|armed| armed.as_deref() == Some(backup_id.as_str()));
-                        let armed_state = armed_restore.clone();
-                        let row_for_click = backup.clone();
-                        let restoring_text = wcleaner_core::resources::trf(
-                            language,
-                            "history.restoring",
-                            &[&backup.backup_id],
-                        );
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(row_for_click.verification != "verified")
-                            .child(
-                                text(if armed_now {
-                                    tr(language, "action.confirm-item-restore")
-                                } else {
-                                    tr(language, "action.restore-item")
-                                })
-                                .text_size(scaled_font(13.)),
-                            )
-                            .on_click(move || {
-                                let row_id = row_for_click.backup_id.clone();
-                                let is_armed = armed_state.with_untracked(|armed| {
-                                    armed.as_deref() == Some(row_id.as_str())
-                                });
-                                if !is_armed {
-                                    armed_state.set(Some(row_id));
-                                    return;
-                                }
-                                armed_state.set(None);
-                                let operation_row = row_for_click.clone();
-                                spawn_autoruns_operation(
-                                    &exec,
-                                    restoring_text.clone(),
-                                    move || execute_backup_restore(operation_row),
-                                );
-                            })
-                    } else {
-                        button().px(10.).py(5.).disabled(true).child(
-                            text(tr(language, "action.restore-item")).text_size(scaled_font(13.)),
-                        )
-                    }
-                })
-                .child({
-                    // Operation restore uses the same journal and conflict
-                    // policy as the CLI remainder rollback. Its arming key is
-                    // the exact operation ID rather than a row backup ID.
-                    if let Some(exec) = exec.clone() {
-                        let operation_key = format!("operation:{}", backup.operation_id);
-                        let armed_now = armed_restore.with_untracked(|armed| {
-                            armed.as_deref() == Some(operation_key.as_str())
-                        });
-                        let armed_state = armed_restore.clone();
-                        let row_for_click = backup.clone();
-                        let restoring_text = wcleaner_core::resources::trf(
-                            language,
-                            "backup.restoring-operation",
-                            &[&backup.operation_id],
-                        );
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(
-                                row_for_click.verification != "verified"
-                                    || row_for_click.operation_id == "unknown",
-                            )
-                            .child(
-                                text(if armed_now {
-                                    tr(language, "action.confirm-operation-restore")
-                                } else {
-                                    tr(language, "action.restore-operation")
-                                })
-                                .text_size(scaled_font(13.)),
-                            )
-                            .on_click(move || {
-                                let row_id = operation_key.clone();
-                                let is_armed = armed_state.with_untracked(|armed| {
-                                    armed.as_deref() == Some(row_id.as_str())
-                                });
-                                if !is_armed {
-                                    armed_state.set(Some(row_id));
-                                    return;
-                                }
-                                armed_state.set(None);
-                                let operation_row = row_for_click.clone();
-                                spawn_autoruns_operation(
-                                    &exec,
-                                    restoring_text.clone(),
-                                    move || execute_backup_operation_rollback(operation_row),
-                                );
-                            })
-                    } else {
-                        button().px(10.).py(5.).disabled(true).child(
-                            text(tr(language, "action.restore-operation"))
-                                .text_size(scaled_font(13.)),
-                        )
-                    }
-                })
-        })
-        .collect::<Vec<_>>();
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(wcleaner_core::resources::trf(
-            language,
-            "backups.counts-note",
-            &[&rows.len().to_string()],
-        )))
-        .child(text(tr(language, "backups.rollback-note")).text_size(scaled_font(12.)))
-        .children_vec(rows)
-}
-
 // A process start has no inventory refresh phase. Keep its outcome visible
 // and release the busy signal even when the worker or queue fails.
 fn spawn_tool_launch(
@@ -6254,551 +4642,6 @@ fn spawn_tool_launch(
     });
 }
 
-fn windows_tools_list(
-    offset: Signal<f32>,
-    tools: Rc<Vec<wcleaner_windows::WindowsToolStatus>>,
-    tools_error: Option<String>,
-    search: &str,
-    exec: Option<Rc<DesktopExec>>,
-    language: &str,
-) -> View {
-    let filtered = tools
-        .iter()
-        .filter(|tool| {
-            search.is_empty()
-                || tool.spec.name.to_lowercase().contains(search)
-                || tool.spec.id.to_lowercase().contains(search)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let tool_count = filtered.len();
-    let launch_controls_enabled = exec.is_some();
-    let mut rows = Vec::new();
-
-    if let Some(error) = tools_error {
-        rows.push(
-            row().w_full().px(10.).py(8.).child(
-                text(wcleaner_core::resources::trf(
-                    language,
-                    "tools.load-error",
-                    &[&error],
-                ))
-                .text_size(scaled_font(12.)),
-            ),
-        );
-    }
-
-    for tool in filtered {
-        let can_launch = tool.available;
-        let launch_spec =
-            wcleaner_core::windows_tools::WindowsToolLaunchSpec::for_tool(tool.spec.id.clone());
-        let needs_confirmation =
-            wcleaner_core::windows_tools::resolve_windows_tool_launch(&tool.spec, &launch_spec)
-                .map(|invocation| invocation.confirmation_required)
-                .unwrap_or(tool.spec.changes_system_state);
-        let exec_for_click = exec.clone();
-        let tool_for_click = tool.clone();
-        let cancelled_text =
-            wcleaner_core::resources::trf(language, "tools.launch-cancelled", &[&tool.spec.name]);
-        let launching_text =
-            wcleaner_core::resources::trf(language, "tools.launching", &[&tool.spec.name]);
-
-        rows.push(
-            row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .gap(12.)
-                .items_center()
-                .child(
-                    column()
-                        .grow()
-                        .flex_basis(0.)
-                        .overflow_hidden()
-                        .gap(2.)
-                        .child(text(tool.spec.name.clone()).text_size(scaled_font(15.)))
-                        .child(
-                            text(format!(
-                                "{}{} · {}",
-                                if tool.spec.origin
-                                    == wcleaner_core::windows_tools::WindowsToolOrigin::Custom
-                                {
-                                    "custom · "
-                                } else {
-                                    ""
-                                },
-                                if tool.spec.requires_elevation {
-                                    "elevation expected · "
-                                } else {
-                                    ""
-                                },
-                                tool.availability_detail
-                            ))
-                            .text_size(scaled_font(12.)),
-                        )
-                        .child(
-                            text(format!(
-                                "{} · {}",
-                                tool.spec.side_effect, tool.spec.completion_behavior
-                            ))
-                            .text_size(scaled_font(12.)),
-                        )
-                        .child(
-                            text(format!(
-                                "{}{}",
-                                tool.spec.help_summary,
-                                tool.spec
-                                    .manual_section
-                                    .as_deref()
-                                    .map(|section| format!(" · manual section {section}"))
-                                    .unwrap_or_default()
-                            ))
-                            .text_size(scaled_font(12.)),
-                        ),
-                )
-                .child(
-                    button()
-                        .px(10.)
-                        .py(5.)
-                        .disabled(!can_launch || !launch_controls_enabled)
-                        .child(text(if can_launch {
-                            if needs_confirmation {
-                                tr(language, "tools.confirm-launch")
-                            } else {
-                                tr(language, "tools.launch")
-                            }
-                        } else {
-                            tr(language, "tools.unavailable")
-                        }))
-                        .on_click(move || {
-                            let Some(exec) = exec_for_click.clone() else {
-                                return;
-                            };
-                            let tool = tool_for_click.clone();
-                            let launch_spec = launch_spec.clone();
-                            if needs_confirmation
-                                && !wcleaner_windows::confirm_windows_tool_state_change(
-                                    &tool.spec.name,
-                                    &tool.spec.side_effect,
-                                )
-                            {
-                                exec.status.set(cancelled_text.clone());
-                                return;
-                            }
-                            spawn_tool_launch(
-                                &exec,
-                                launching_text.clone(),
-                                move || {
-                                    wcleaner_engine::windows_tools::validate_windows_tool_launch(
-                                        &launch_spec,
-                                        needs_confirmation,
-                                    )
-                                    .map_err(|error| error.to_string())?;
-                                    let mut store = wcleaner_storage::Store::open(
-                                        desktop_history_database(),
-                                    )
-                                    .map_err(|error| {
-                                        format!(
-                                            "Windows tool launch history unavailable; no process started: {error}"
-                                        )
-                                    })?;
-                                    wcleaner_engine::windows_tools::launch_windows_tool(
-                                        &launch_spec,
-                                        &tool,
-                                        needs_confirmation,
-                                        Some(&mut store),
-                                    )
-                                    .map(|outcome| {
-                                        let process = outcome
-                                            .process_id
-                                            .map(|process_id| format!("pid {process_id}"))
-                                            .unwrap_or_else(|| {
-                                                "process id unavailable".into()
-                                            });
-                                        let elevation = if outcome.elevation_brokered {
-                                            "through the authenticated elevated helper"
-                                        } else {
-                                            "directly"
-                                        };
-                                        let history = if let Some(error) = outcome.history_error {
-                                            format!("; history recording degraded: {error}")
-                                        } else {
-                                            "; journaled as process-start evidence".into()
-                                        };
-                                        let inventory_warning = outcome
-                                            .inventory_warning
-                                            .map(|warning| format!("; {warning}"))
-                                            .unwrap_or_default();
-                                        format!(
-                                            "{} process started ({process}, {elevation}){history}{inventory_warning}; launch only - completion/repair not evaluated",
-                                            tool.spec.name
-                                        )
-                                    })
-                                    .map_err(|error| {
-                                        format!("{} launch failed: {error}", tool.spec.name)
-                                    })
-                                },
-                            );
-                        }),
-                ),
-        );
-    }
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(wcleaner_core::resources::trf(
-            language,
-            "tools.shown-note",
-            &[&tool_count.to_string()],
-        )))
-        .child(
-            scroll(offset)
-                .w_full()
-                .h_full()
-                .scrollbar(true)
-                .children_vec(rows),
-        )
-}
-
-fn autoruns_list(
-    entries: Rc<Vec<wcleaner_windows::StartupEntry>>,
-
-    services: Rc<Vec<wcleaner_windows::ServiceEntry>>,
-
-    scheduled_tasks: Rc<Vec<wcleaner_windows::ScheduledTaskEntry>>,
-
-    search: &str,
-
-    exec: Option<Rc<DesktopExec>>,
-
-    language: &str,
-) -> View {
-    let filtered = entries
-        .iter()
-        .filter(|entry| {
-            !entry.source.starts_with("service:") && !entry.source.starts_with("scheduled-task:")
-        })
-        .filter(|entry| {
-            search.is_empty()
-                || entry.name.to_lowercase().contains(search)
-                || entry.command.to_lowercase().contains(search)
-                || entry.source.to_lowercase().contains(search)
-        })
-        .take(200)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let filtered_services = services
-        .iter()
-        .filter(|entry| {
-            search.is_empty()
-                || entry.name.to_lowercase().contains(search)
-                || entry.display_name.to_lowercase().contains(search)
-                || entry
-                    .path_name
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(search)
-        })
-        .take(100)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let filtered_tasks = scheduled_tasks
-        .iter()
-        .filter(|entry| {
-            search.is_empty()
-                || entry.task_name.to_lowercase().contains(search)
-                || entry.task_path.to_lowercase().contains(search)
-                || entry
-                    .author
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(search)
-        })
-        .take(100)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let startup_count = filtered.len();
-
-    let service_count = filtered_services.len();
-
-    let task_count = filtered_tasks.len();
-
-    let mut rows = Vec::new();
-
-    rows.push(text(tr(language, "autoruns.startup-entries")).text_size(scaled_font(15.)));
-
-    rows.extend(filtered.into_iter().map(|entry| {
-        let toggleable = entry.registry_view.is_some();
-        let enabled = entry.enabled;
-        let enabled_text = text(tr(
-            language,
-            if enabled {
-                "autoruns.enabled"
-            } else {
-                "autoruns.disabled"
-            },
-        ))
-        .w(90.)
-        .shrink_0()
-        .text_size(scaled_font(13.));
-        let base = row()
-            .w_full()
-            .px(10.)
-            .py(8.)
-            .gap(12.)
-            .items_center()
-            .child(
-                column()
-                    .grow()
-                    .flex_basis(0.)
-                    .overflow_hidden()
-                    .gap(2.)
-                    .child(text(entry.name.clone()).text_size(scaled_font(15.)))
-                    .child(
-                        text(if let Some(publisher) = entry.publisher.clone() {
-                            format!("{publisher} · {}", entry.command)
-                        } else {
-                            entry.command.clone()
-                        })
-                        .text_size(scaled_font(12.)),
-                    ),
-            )
-            .child(enabled_text);
-        if let Some(exec) = exec.clone().filter(|_| toggleable) {
-            let entry_for_click = entry.clone();
-            let in_progress = wcleaner_core::resources::trf(
-                language,
-                if enabled {
-                    "autoruns.enabling-entry"
-                } else {
-                    "autoruns.disabling-entry"
-                },
-                &[&entry_for_click.name],
-            );
-            base.child(
-                button()
-                    .px(10.)
-                    .py(5.)
-                    .child(
-                        text(tr(
-                            language,
-                            if enabled {
-                                "autoruns.disable"
-                            } else {
-                                "autoruns.enable"
-                            },
-                        ))
-                        .text_size(scaled_font(13.)),
-                    )
-                    .on_click(move || {
-                        spawn_autoruns_operation(&exec, in_progress.clone(), {
-                            let entry_operation = entry_for_click.clone();
-                            move || execute_startup_state_toggle(&entry_operation, !enabled)
-                        });
-                    }),
-            )
-        } else {
-            base
-        }
-    }));
-
-    rows.push(text(tr(language, "autoruns.services")).text_size(scaled_font(15.)));
-
-    rows.extend(filtered_services.into_iter().map(|entry| {
-        let protected = wcleaner_windows::service_protection_reason(&entry.name).is_some();
-        let base = row()
-            .w_full()
-            .px(10.)
-            .py(8.)
-            .gap(12.)
-            .items_center()
-            .child(
-                column()
-                    .grow()
-                    .flex_basis(0.)
-                    .overflow_hidden()
-                    .gap(2.)
-                    .child(text(entry.display_name.clone()).text_size(scaled_font(15.)))
-                    .child(
-                        text(format!(
-                            "{} · {} · {} · {}",
-                            entry.name,
-                            entry
-                                .publisher
-                                .clone()
-                                .unwrap_or_else(|| tr(language, "autoruns.publisher-unknown")),
-                            entry.start_mode,
-                            entry.path_name.clone().unwrap_or_default()
-                        ))
-                        .text_size(scaled_font(12.)),
-                    ),
-            )
-            .child(
-                text(if protected {
-                    wcleaner_core::resources::trf(
-                        language,
-                        "autoruns.protected-suffix",
-                        &[&entry.state],
-                    )
-                } else {
-                    entry.state.clone()
-                })
-                .w(120.)
-                .text_size(scaled_font(13.)),
-            );
-        // Start-type cycling: each click moves one step towards a safer or
-        // more available configuration through the journaled engine.
-        let mode = entry.start_mode.to_ascii_lowercase();
-        let next = if mode.starts_with("auto") {
-            Some((
-                wcleaner_windows::SERVICE_START_TYPE_MANUAL,
-                "manual",
-                tr(language, "autoruns.set-manual"),
-            ))
-        } else if mode.starts_with("manual") || mode.starts_with("demand") {
-            Some((
-                wcleaner_windows::SERVICE_START_TYPE_DISABLED,
-                "disabled",
-                tr(language, "autoruns.set-disabled"),
-            ))
-        } else if mode.starts_with("disab") {
-            Some((
-                wcleaner_windows::SERVICE_START_TYPE_AUTOMATIC,
-                "automatic",
-                tr(language, "autoruns.set-automatic"),
-            ))
-        } else {
-            None
-        };
-        if let (Some(exec), Some((value, label, caption))) =
-            (exec.clone().filter(|_| !protected), next)
-        {
-            let entry_for_click = entry.clone();
-            let in_progress = wcleaner_core::resources::trf(
-                language,
-                "autoruns.setting-start-type",
-                &[&entry_for_click.name, &caption],
-            );
-            base.child(
-                button()
-                    .px(10.)
-                    .py(5.)
-                    .child(text(caption.clone()).text_size(scaled_font(13.)))
-                    .on_click(move || {
-                        let entry_operation = entry_for_click.clone();
-                        spawn_autoruns_operation(&exec, in_progress.clone(), move || {
-                            execute_service_start_type(&entry_operation, value, label)
-                        });
-                    }),
-            )
-        } else {
-            base
-        }
-    }));
-
-    rows.push(text(tr(language, "autoruns.scheduled-tasks")).text_size(scaled_font(15.)));
-
-    rows.extend(filtered_tasks.into_iter().map(|entry| {
-        let protected =
-            wcleaner_windows::scheduled_task_protection_reason(&entry.task_path, &entry.task_name)
-                .is_some();
-        let base = row()
-            .w_full()
-            .px(10.)
-            .py(8.)
-            .gap(12.)
-            .items_center()
-            .child(
-                column()
-                    .grow()
-                    .flex_basis(0.)
-                    .overflow_hidden()
-                    .gap(2.)
-                    .child(text(entry.task_name.clone()).text_size(scaled_font(15.)))
-                    .child(
-                        text(format!(
-                            "{} · {}",
-                            entry.task_path,
-                            entry.author.clone().unwrap_or_default()
-                        ))
-                        .text_size(scaled_font(12.)),
-                    ),
-            )
-            .child(
-                text(if protected {
-                    wcleaner_core::resources::trf(
-                        language,
-                        "autoruns.protected-suffix",
-                        &[&entry.state],
-                    )
-                } else {
-                    entry.state.clone()
-                })
-                .w(120.)
-                .text_size(scaled_font(13.)),
-            );
-        let disabled = entry.state.to_ascii_lowercase().contains("disabled");
-        if let Some(exec) = exec.clone().filter(|_| !protected) {
-            let entry_for_click = entry.clone();
-            let in_progress = wcleaner_core::resources::trf(
-                language,
-                if disabled {
-                    "autoruns.enabling-task"
-                } else {
-                    "autoruns.disabling-task"
-                },
-                &[&entry_for_click.task_name],
-            );
-            base.child(
-                button()
-                    .px(10.)
-                    .py(5.)
-                    .child(
-                        text(tr(
-                            language,
-                            if disabled {
-                                "autoruns.enable"
-                            } else {
-                                "autoruns.disable"
-                            },
-                        ))
-                        .text_size(scaled_font(13.)),
-                    )
-                    .on_click(move || {
-                        let entry_operation = entry_for_click.clone();
-                        spawn_autoruns_operation(&exec, in_progress.clone(), move || {
-                            execute_scheduled_task_state(&entry_operation, disabled)
-                        });
-                    }),
-            )
-        } else {
-            base
-        }
-    }));
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(wcleaner_core::resources::trf(
-            language,
-            "autoruns.counts-note",
-            &[
-                &startup_count.to_string(),
-                &service_count.to_string(),
-                &task_count.to_string(),
-            ],
-        )))
-        .children_vec(rows)
-}
-
 fn load_operation_history() -> Vec<wcleaner_storage::OperationHistoryRecord> {
     let Some(base) = std::env::var_os("LOCALAPPDATA") else {
         return Vec::new();
@@ -6815,257 +4658,6 @@ fn load_operation_history() -> Vec<wcleaner_storage::OperationHistoryRecord> {
     wcleaner_storage::ReadOnlyStore::open_existing(path)
         .and_then(|store| store.operation_history(200))
         .unwrap_or_default()
-}
-
-fn hunter_windows_list(
-    entries: Rc<Vec<wcleaner_windows::HunterWindowIdentity>>,
-
-    search: &str,
-
-    exec: Option<Rc<DesktopExec>>,
-
-    armed_uninstall: Signal<Option<String>>,
-
-    language: &str,
-) -> View {
-    let filtered = entries
-        .iter()
-        .filter(|entry| {
-            search.is_empty()
-                || entry.title.to_lowercase().contains(search)
-                || entry
-                    .process_path
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(search)
-                || entry
-                    .install_matches
-                    .iter()
-                    .any(|matched| matched.display_name.to_lowercase().contains(search))
-        })
-        .take(200)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = filtered
-        .into_iter()
-        .map(|entry| {
-            let matches = entry
-                .install_matches
-                .iter()
-                .map(|matched| matched.display_name.clone())
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .gap(12.)
-                .items_center()
-                .child(
-                    column()
-                        .grow()
-                        .flex_basis(0.)
-                        .overflow_hidden()
-                        .gap(2.)
-                        .child(text(entry.title).text_size(scaled_font(15.)))
-                        .child(
-                            text(
-                                entry
-                                    .process_path
-                                    .unwrap_or_else(|| tr(language, "picker.path-unknown")),
-                            )
-                            .text_size(scaled_font(12.)),
-                        ),
-                )
-                .child(
-                    text(if matches.is_empty() {
-                        if entry.ambiguous {
-                            tr(language, "picker.ambiguous")
-                        } else {
-                            tr(language, "picker.no-inventory-match")
-                        }
-                    } else {
-                        matches
-                    })
-                    .w(220.)
-                    .text_size(scaled_font(12.)),
-                )
-                .child({
-                    // Two-click destructive consent armed on the exact pid;
-                    // execution re-enumerates windows live and refuses if the
-                    // window closed, retargeted, or is ambiguous. Only rows
-                    // with exactly one install match can execute.
-                    if let Some(exec) = exec.clone() {
-                        let pid = entry.process_id;
-                        let arm_key = format!("hunter-pid-{pid}");
-                        let armed_now = armed_uninstall
-                            .with_untracked(|armed| armed.as_deref() == Some(arm_key.as_str()));
-                        let armed_state = armed_uninstall.clone();
-                        let single_match = entry.install_matches.len() == 1;
-                        button()
-                            .px(10.)
-                            .py(5.)
-                            .disabled(!single_match)
-                            .child(
-                                text(if armed_now {
-                                    tr(language, "action.confirm-uninstall")
-                                } else {
-                                    tr(language, "action.uninstall")
-                                })
-                                .text_size(scaled_font(13.)),
-                            )
-                            .on_click(move || {
-                                let key = arm_key.clone();
-                                let is_armed = armed_state
-                                    .with_untracked(|armed| armed.as_deref() == Some(key.as_str()));
-                                if !is_armed {
-                                    armed_state.set(Some(key));
-                                    return;
-                                }
-                                armed_state.set(None);
-                                spawn_autoruns_operation(
-                                    &exec,
-                                    format!("Running hunter uninstall for pid {pid}..."),
-                                    move || execute_hunter_uninstall(pid),
-                                );
-                            })
-                    } else {
-                        button().px(10.).py(5.).disabled(true).child(
-                            text(tr(language, "action.uninstall")).text_size(scaled_font(13.)),
-                        )
-                    }
-                })
-        })
-        .collect::<Vec<_>>();
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(format!(
-            "{} windows shown; rows with exactly one install match can uninstall; results are capped at 200",
-            rows.len()
-        )))
-        .children_vec(rows)
-}
-
-fn windows_apps_list(
-    entries: Rc<Vec<wcleaner_windows::StoreAppEntry>>,
-
-    search: &str,
-
-    exec: Option<Rc<DesktopExec>>,
-
-    armed_removal: Signal<Option<String>>,
-
-    language: &str,
-) -> View {
-    let filtered = entries
-        .iter()
-        .filter(|entry| {
-            search.is_empty()
-                || entry.name.to_lowercase().contains(search)
-                || entry.publisher.to_lowercase().contains(search)
-                || entry.package_full_name.to_lowercase().contains(search)
-        })
-        .take(200)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = filtered
-        .into_iter()
-        .map(|entry| {
-            let removable = !entry.non_removable
-                && !entry.system_app
-                && !entry.framework
-                && !entry.resource_package;
-            let base = row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .gap(12.)
-                .items_center()
-                .child(
-                    column()
-                        .grow()
-                        .flex_basis(0.)
-                        .overflow_hidden()
-                        .gap(2.)
-                        .child(text(entry.name.clone()).text_size(scaled_font(15.)))
-                        .child(text(entry.package_full_name.clone()).text_size(scaled_font(12.))),
-                )
-                .child(
-                    text(entry.version.clone())
-                        .w(110.)
-                        .text_size(scaled_font(12.)),
-                )
-                .child(
-                    text(if entry.non_removable {
-                        tr(language, "storeapps.protected")
-                    } else if entry.framework {
-                        tr(language, "storeapps.framework")
-                    } else {
-                        tr(language, "storeapps.removable")
-                    })
-                    .w(130.)
-                    .text_size(scaled_font(12.)),
-                );
-            // Two-click destructive consent, same as the other modules.
-            if let Some(exec) = exec.clone().filter(|_| removable) {
-                let package_id = entry.package_full_name.clone();
-                let armed_now = armed_removal
-                    .with_untracked(|armed| armed.as_deref() == Some(package_id.as_str()));
-                let armed_state = armed_removal.clone();
-                let row_id = package_id.clone();
-                let in_progress =
-                    wcleaner_core::resources::trf(language, "storeapps.removing", &[&row_id]);
-                base.child(
-                    button()
-                        .px(10.)
-                        .py(5.)
-                        .child(
-                            text(if armed_now {
-                                tr(language, "storeapps.confirm-removal")
-                            } else {
-                                tr(language, "storeapps.remove")
-                            })
-                            .text_size(scaled_font(13.)),
-                        )
-                        .on_click(move || {
-                            let row_id_click = row_id.clone();
-                            let is_armed = armed_state.with_untracked(|armed| {
-                                armed.as_deref() == Some(row_id_click.as_str())
-                            });
-                            if !is_armed {
-                                armed_state.set(Some(row_id_click));
-                                return;
-                            }
-                            armed_state.set(None);
-                            let removal_id = row_id_click.clone();
-                            spawn_autoruns_operation(&exec, in_progress.clone(), move || {
-                                execute_store_app_removal(&removal_id)
-                            });
-                        }),
-                )
-            } else {
-                base
-            }
-        })
-        .collect::<Vec<_>>();
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(wcleaner_core::resources::trf(
-            language,
-            "storeapps.counts-note",
-            &[&rows.len().to_string()],
-        )))
-        .children_vec(rows)
 }
 
 /// Localize a journaled operation/item state when it is a known terminal or
@@ -7086,115 +4678,4 @@ fn localized_state(language: &str, state: &str) -> String {
         Some(key) => tr(language, key),
         None => state.to_string(),
     }
-}
-
-fn operation_history_list(
-    entries: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
-
-    search: &str,
-
-    language: &str,
-) -> View {
-    let filtered = entries
-        .iter()
-        .filter(|entry| {
-            search.is_empty()
-                || entry.operation_id.to_lowercase().contains(search)
-                || entry.module.to_lowercase().contains(search)
-                || entry.state.to_lowercase().contains(search)
-        })
-        .take(200)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let rows = filtered
-        .into_iter()
-        .map(|entry| {
-            let mut state_counts = std::collections::BTreeMap::new();
-            for item in &entry.items {
-                *state_counts.entry(item.state.clone()).or_insert(0usize) += 1;
-            }
-            let state_summary = state_counts
-                .iter()
-                .map(|(state, count)| format!("{}: {count}", localized_state(language, state)))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let item_preview = entry
-                .items
-                .iter()
-                .take(8)
-                .map(|item| {
-                    format!(
-                        "{} [{}]",
-                        &item.item_key[..item.item_key.len().min(12)],
-                        localized_state(language, &item.state)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            row()
-                .w_full()
-                .px(10.)
-                .py(8.)
-                .gap(12.)
-                .items_center()
-                .child(
-                    column()
-                        .grow()
-                        .flex_basis(0.)
-                        .overflow_hidden()
-                        .gap(2.)
-                        .child(text(entry.operation_id).text_size(scaled_font(15.)))
-                        .child(
-                            text(format!(
-                                "{} · {} · {}",
-                                entry.module,
-                                entry.account_scope,
-                                wcleaner_core::resources::trf(
-                                    language,
-                                    "history.items-word",
-                                    &[&entry.items.len().to_string()],
-                                )
-                            ))
-                            .text_size(scaled_font(12.)),
-                        )
-                        .child(
-                            text(format!(
-                                "{} {state_summary}",
-                                tr(language, "history.states")
-                            ))
-                            .text_size(scaled_font(11.)),
-                        )
-                        .child(
-                            text(format!("{} {item_preview}", tr(language, "history.items")))
-                                .text_size(scaled_font(11.)),
-                        ),
-                )
-                .child(
-                    text(localized_state(language, &entry.state))
-                        .w(120.)
-                        .text_size(scaled_font(12.)),
-                )
-                .child(
-                    text(format!(
-                        "{} {}",
-                        tr(language, "history.updated"),
-                        entry.updated_epoch_seconds
-                    ))
-                    .w(150.)
-                    .text_size(scaled_font(12.)),
-                )
-        })
-        .collect::<Vec<_>>();
-
-    column()
-        .w_full()
-        .h_full()
-        .gap(6.)
-        .child(text(wcleaner_core::resources::trf(
-            language,
-            "history.counts-note",
-            &[&rows.len().to_string()],
-        )))
-        .children_vec(rows)
 }

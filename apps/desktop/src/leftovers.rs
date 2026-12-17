@@ -1,4 +1,7 @@
-use super::{DesktopExec, scaled_font};
+#[path = "precision_review.rs"]
+mod precision_review;
+
+use super::DesktopExec;
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -6,29 +9,43 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use wcleaner_core::{AccountScope, CandidateReason, InstallEntry, ScanIntensity};
+use wcleaner_core::{AccountScope, InstallEntry, ScanIntensity};
 use wcleaner_scanner::review::{Review, ReviewOptions, Tree};
 use zgx::{
-    compose::prelude::*,
     input::{InputEvent, Key},
     reactive::Signal,
 };
 
+const TREE_PAGE: usize = 8;
 const SUMMARY_PAGE: usize = 12;
+// Do not let a double-click on approval become a request to delete.
+const APPLY_PAUSE: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Copy)]
+fn removal_ready(granted: Option<Instant>, current: Instant) -> bool {
+    granted.is_some_and(|at| current.saturating_duration_since(at) >= APPLY_PAUSE)
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Command {
     Open,
     Cancel,
     Scope,
     Intensity,
+    Safe,
+    Moderate,
+    Advanced,
+    Rescan,
+    Notes,
+    PageBack,
+    PageForward,
     Tree,
     Previous,
     Next,
     Inspect(usize),
     Toggle,
+    ToggleAt(usize),
     SelectAll,
     Clear,
     Exclude,
@@ -88,9 +105,37 @@ struct Screen {
     notices: Vec<String>,
     tree: Tree,
     cursor: usize,
+    expanded: Option<usize>,
+    focus: Option<Command>,
+    notes_start: Option<usize>,
+    approved_at: Option<Instant>,
     summary: bool,
     summary_start: usize,
     status: String,
+}
+
+impl Screen {
+    fn notes_count(&self) -> usize {
+        self.review.options().exclusions.len() + self.review.notices().len() + self.notices.len()
+    }
+
+    fn selection_count(&self) -> usize {
+        self.review
+            .items(Tree::Registry)
+            .iter()
+            .chain(self.review.items(Tree::Files))
+            .filter(|item| item.selected())
+            .count()
+    }
+
+    fn approval_expiry(&self, stamp: u64) -> Option<u64> {
+        if !self.summary || self.approved_at.is_none() {
+            return None;
+        }
+        self.review
+            .approved(stamp)
+            .map(|(_, approval)| approval.expires_epoch_seconds)
+    }
 }
 
 impl ReviewUi {
@@ -168,8 +213,10 @@ fn now() -> u64 {
 
 impl DesktopExec {
     pub(super) fn open_review(&self, entry: InstallEntry, armed: &Signal<Option<String>>) {
+        if self.running.with_untracked(|running| *running) || self.review.is_open() {
+            return;
+        }
         armed.set(None);
-        self.review.close();
         let scope = entry.account_scope.clone();
         *self.review.screen.borrow_mut() = Some(Screen {
             entry,
@@ -184,6 +231,10 @@ impl DesktopExec {
             notices: vec![],
             tree: Tree::Registry,
             cursor: 0,
+            expanded: None,
+            focus: None,
+            notes_start: None,
+            approved_at: None,
             summary: false,
             summary_start: 0,
             status: String::new(),
@@ -197,6 +248,11 @@ impl DesktopExec {
         screen.token.store(true, Ordering::Release);
         screen.token = Arc::default();
         screen.cursor = 0;
+        screen.expanded = None;
+        screen.focus = None;
+        screen.notes_start = None;
+        screen.approved_at = None;
+        screen.review.cancel();
         screen.summary = false;
         screen.notices.clear();
         screen.scanning = true;
@@ -245,34 +301,20 @@ impl DesktopExec {
             self.dispatch(command);
             return true;
         }
-        if matches!(command, Command::Open) {
-            let search = query.with_untracked(|s| s.to_lowercase());
-            let entry = self.data.with_untracked(|data| {
-                let view_state = self.inventory_view.with_untracked(Clone::clone);
-                let projection = wcleaner_core::inventory_view::project_inventory(
-                    &view_state,
-                    data.entries.as_slice(),
-                    data.entries_metadata.as_ref(),
-                    &search,
-                    now(),
-                );
-                projection.rows.iter().find_map(|row| match row {
-                    wcleaner_core::inventory_view::InventoryListRow::Entry(row) => {
-                        Some(row.entry.clone())
-                    }
-                    wcleaner_core::inventory_view::InventoryListRow::GroupHeader { .. } => None,
-                })
-            });
-            if let Some(entry) = entry {
-                self.open_review(entry, armed);
-                return true;
-            }
+        if matches!(command, Command::Open)
+            && let Some(entry) = super::programs::current_detail(self, query)
+        {
+            self.open_review(entry, armed);
+            return true;
         }
         false
     }
 
     fn apply_review(&self, screen: &mut Screen) {
-        if self.running.with_untracked(|r| *r) || !screen.summary {
+        if self.running.with_untracked(|r| *r)
+            || !screen.summary
+            || !removal_ready(screen.approved_at, Instant::now())
+        {
             return;
         }
         let Some((plan, approval)) = screen.review.approved(now()) else {
@@ -318,6 +360,7 @@ impl DesktopExec {
                 return;
             }
         };
+        screen.approved_at = None;
         screen.executing = true;
         screen.status = "Waiting for the elevated worker…".into();
         self.running.set(true);
@@ -373,380 +416,248 @@ impl DesktopExec {
     }
 
     fn dispatch(&self, command: Command) {
-        if let Some(screen) = self
-            .review
-            .screen
-            .borrow_mut()
-            .as_mut()
-            .filter(|s| s.executing)
-        {
+        let mut state = self.review.screen.borrow_mut();
+        let Some(screen) = state.as_mut() else { return };
+        if screen.executing {
             if matches!(command, Command::Cancel) {
                 screen.token.store(true, Ordering::Release);
                 screen.status = "Stopping after the current item…".into();
+                drop(state);
                 self.review.revision.update(|r| *r += 1);
             }
             return;
         }
         if matches!(command, Command::Cancel) {
-            self.review.close();
-            self.status.set("Leftover review closed.".into());
+            if screen.summary {
+                // Backing out always requires another explicit approval, even
+                // if no checkbox changes before the next confirmation.
+                screen.approved_at = None;
+                screen.summary = false;
+                screen.focus = Some(Command::Summary);
+                screen.status.clear();
+            } else if screen.notes_start.take().is_some() {
+                screen.focus = Some(Command::Notes);
+            } else if let Some(index) = screen.expanded.take() {
+                screen.focus = Some(Command::Inspect(index));
+            } else {
+                drop(state);
+                self.review.close();
+                self.status.set("Leftover review closed.".into());
+                self.review.redraw();
+                return;
+            }
+            drop(state);
             self.review.redraw();
             return;
         }
-        let mut state = self.review.screen.borrow_mut();
-        let Some(screen) = state.as_mut() else { return };
         if screen.scanning {
             return;
         }
-        let items = screen.review.items(screen.tree);
-        let current = items.get(screen.cursor);
-        match command {
-            Command::Scope | Command::Intensity | Command::Exclude | Command::ClearExclusions => {
-                let mut options = screen.review.options().clone();
-                match command {
-                    Command::Scope => {
-                        options.scope = if options.scope == AccountScope::AllUsers {
-                            if screen.entry.account_scope == AccountScope::Machine {
-                                AccountScope::Machine
-                            } else {
-                                AccountScope::CurrentUser
-                            }
-                        } else {
-                            AccountScope::AllUsers
-                        }
-                    }
-                    Command::Intensity => {
-                        options.intensity = match options.intensity {
-                            ScanIntensity::Safe => ScanIntensity::Moderate,
-                            ScanIntensity::Moderate => ScanIntensity::Advanced,
-                            ScanIntensity::Advanced => ScanIntensity::Safe,
-                        }
-                    }
-                    Command::Exclude => {
-                        let Some(item) = current else { return };
-                        if options.exclusions.contains(&item.path) {
-                            return;
-                        }
-                        options.exclusions.push(item.path.clone());
-                    }
-                    _ => options.exclusions.clear(),
+        if let Command::Scroll(delta) = command {
+            self.review.offset.update(|y| *y = (*y + delta).max(0.));
+            return;
+        }
+        screen.focus = Some(command);
+        if let Some(start) = screen.notes_start {
+            match command {
+                Command::Notes => screen.notes_start = None,
+                Command::Previous => screen.notes_start = Some(start.saturating_sub(SUMMARY_PAGE)),
+                Command::Next if start + SUMMARY_PAGE < screen.notes_count() => {
+                    screen.notes_start = Some(start + SUMMARY_PAGE);
                 }
-                screen.review.reset(options);
-                drop(state);
-                self.rescan();
-                return;
+                Command::ClearExclusions if !screen.review.options().exclusions.is_empty() => {
+                    let mut options = screen.review.options().clone();
+                    options.exclusions.clear();
+                    screen.review.reset(options);
+                    drop(state);
+                    self.rescan();
+                    return;
+                }
+                _ => return,
             }
-            Command::Scroll(delta) => {
-                self.review.offset.update(|y| *y = (*y + delta).max(0.));
-                return;
-            }
-            Command::Summary => {
-                screen.summary = !screen.summary;
-                screen.summary_start = 0;
-            }
-            Command::Previous if screen.summary => {
-                screen.summary_start = screen.summary_start.saturating_sub(SUMMARY_PAGE);
-            }
-            Command::Next if screen.summary => {
-                let count = screen
-                    .review
-                    .items(Tree::Registry)
-                    .iter()
-                    .chain(screen.review.items(Tree::Files))
-                    .filter(|item| item.selected())
-                    .count();
-                if screen.summary_start + SUMMARY_PAGE < count {
+        } else if screen.summary {
+            match command {
+                Command::Summary => {
+                    screen.summary = false;
+                    screen.approved_at = None;
+                    screen.status.clear();
+                }
+                Command::Previous => {
+                    screen.summary_start = screen.summary_start.saturating_sub(SUMMARY_PAGE);
+                }
+                Command::Next if screen.summary_start + SUMMARY_PAGE < screen.selection_count() => {
                     screen.summary_start += SUMMARY_PAGE;
                 }
+                Command::Approve => self.approve_review(screen),
+                Command::Apply => self.apply_review(screen),
+                _ => return,
             }
-            Command::Apply => self.apply_review(screen),
-            Command::Approve if screen.summary => {
-                if let Some(sid) = wcleaner_windows::current_user_sid() {
-                    let stamp = now();
-                    screen.review.approve(
-                        format!("review-{}-{stamp}", screen.entry.stable_id),
-                        sid,
-                        stamp,
-                    );
-                    screen.status.clear();
-                    if let Some((_, approval)) = screen.review.approved(stamp) {
-                        let delay = approval.expires_epoch_seconds.saturating_sub(stamp);
-                        let revision = self.review.revision.clone();
-                        let token = screen.token.clone();
-                        self.tasks.spawn(async move {
-                            zgx::timer::sleep(std::time::Duration::from_secs(delay)).await;
-                            if !token.load(Ordering::Acquire) {
-                                revision.update(|n| *n += 1);
+        } else {
+            let items = screen.review.items(screen.tree);
+            match command {
+                Command::Scope
+                | Command::Intensity
+                | Command::Safe
+                | Command::Moderate
+                | Command::Advanced
+                | Command::Exclude
+                | Command::Rescan => {
+                    let mut options = screen.review.options().clone();
+                    match command {
+                        Command::Scope => {
+                            options.scope = if options.scope == AccountScope::AllUsers {
+                                if screen.entry.account_scope == AccountScope::Machine {
+                                    AccountScope::Machine
+                                } else {
+                                    AccountScope::CurrentUser
+                                }
+                            } else {
+                                AccountScope::AllUsers
                             }
-                        });
+                        }
+                        Command::Intensity => {
+                            options.intensity = match options.intensity {
+                                ScanIntensity::Safe => ScanIntensity::Moderate,
+                                ScanIntensity::Moderate => ScanIntensity::Advanced,
+                                ScanIntensity::Advanced => ScanIntensity::Safe,
+                            }
+                        }
+                        Command::Safe => options.intensity = ScanIntensity::Safe,
+                        Command::Moderate => options.intensity = ScanIntensity::Moderate,
+                        Command::Advanced => options.intensity = ScanIntensity::Advanced,
+                        Command::Exclude => {
+                            let Some(item) = screen.expanded.and_then(|index| items.get(index))
+                            else {
+                                return;
+                            };
+                            if options.exclusions.contains(&item.path) {
+                                return;
+                            }
+                            options.exclusions.push(item.path.clone());
+                        }
+                        _ => {}
                     }
-                } else {
-                    screen.status = "Approval unavailable: user SID missing".into();
+                    screen.review.reset(options);
+                    drop(state);
+                    self.rescan();
+                    return;
                 }
-            }
-            Command::Tree => {
-                screen.summary = false;
-                screen.cursor = 0;
-                screen.tree = match screen.tree {
-                    Tree::Registry => Tree::Files,
-                    Tree::Files => Tree::Registry,
-                };
-            }
-            _ if screen.summary => return,
-            Command::Previous => screen.cursor = screen.cursor.saturating_sub(1),
-            Command::Next => screen.cursor = (screen.cursor + 1).min(items.len().saturating_sub(1)),
-            Command::Inspect(index) if index < items.len() => screen.cursor = index,
-            Command::Toggle => {
-                if let Some(item) = current {
+                Command::Summary if screen.selection_count() != 0 => {
+                    screen.summary = true;
+                    screen.approved_at = None;
+                    screen.summary_start = 0;
+                    screen.expanded = None;
+                    screen.focus = None;
+                }
+                Command::Notes if screen.notes_count() != 0 => screen.notes_start = Some(0),
+                Command::Tree => {
+                    screen.cursor = 0;
+                    screen.expanded = None;
+                    screen.tree = match screen.tree {
+                        Tree::Registry => Tree::Files,
+                        Tree::Files => Tree::Registry,
+                    };
+                }
+                Command::PageBack | Command::PageForward => {
+                    let start = screen.cursor / TREE_PAGE * TREE_PAGE;
+                    screen.cursor = if command == Command::PageBack {
+                        start.saturating_sub(TREE_PAGE)
+                    } else if start + TREE_PAGE < items.len() {
+                        start + TREE_PAGE
+                    } else {
+                        return;
+                    };
+                    screen.expanded = None;
+                    screen.focus = Some(Command::Inspect(screen.cursor));
+                }
+                Command::Previous | Command::Next if !items.is_empty() => {
+                    screen.cursor = if command == Command::Previous {
+                        screen.cursor.saturating_sub(1)
+                    } else {
+                        (screen.cursor + 1).min(items.len() - 1)
+                    };
+                    screen.expanded = Some(screen.cursor);
+                    screen.focus = Some(Command::Inspect(screen.cursor));
+                }
+                Command::Inspect(index) if index < items.len() => {
+                    screen.cursor = index;
+                    screen.expanded = (screen.expanded != Some(index)).then_some(index);
+                }
+                Command::Toggle | Command::ToggleAt(_) => {
+                    let index = if let Command::ToggleAt(index) = command {
+                        index
+                    } else {
+                        screen.cursor
+                    };
+                    let Some(item) = items.get(index).filter(|item| item.selectable()) else {
+                        return;
+                    };
+                    screen.cursor = index;
+                    screen.focus = Some(Command::ToggleAt(index));
+                    if screen.expanded != Some(index) {
+                        screen.expanded = None;
+                    }
                     screen
                         .review
-                        .select(screen.tree, Some(screen.cursor), !item.selected());
+                        .select(screen.tree, Some(index), !item.selected());
                 }
+                Command::SelectAll | Command::Clear => {
+                    screen
+                        .review
+                        .select(screen.tree, None, command == Command::SelectAll);
+                }
+                _ => return,
             }
-            Command::SelectAll | Command::Clear => {
-                screen
-                    .review
-                    .select(screen.tree, None, matches!(command, Command::SelectAll))
-            }
-            _ => return,
         }
         drop(state);
         self.review.redraw();
     }
 
-    fn control(&self, label: impl Into<String>, command: Command) -> View {
-        let exec = self.clone();
-        let revision = self.review.revision.with_untracked(|r| *r);
-        button()
-            .px(8.)
-            .py(5.)
-            .child(text(label.into()).text_size(scaled_font(13.)))
-            .on_click(move || {
-                // A click queued before a rescan must never act on a different row.
-                if exec.review.revision.with_untracked(|r| *r == revision) {
-                    exec.dispatch(command);
-                }
-            })
-    }
-
-    pub(super) fn review_view(&self) -> Option<View> {
-        let state = self.review.screen.borrow();
-        let screen = state.as_ref()?;
-        let review = &screen.review;
-        let options = review.options();
-        let mut page = column()
-            .w_full()
-            .p(16.)
-            .gap(8.)
-            .child(
-                row()
-                    .items_center()
-                    .gap(16.)
-                    .child(
-                        text(if screen.summary {
-                            "Approve leftovers"
-                        } else {
-                            "Review leftovers"
-                        })
-                        .text_size(scaled_font(22.)),
-                    )
-                    .child(self.control("Cancel · Esc", Command::Cancel)),
-            )
-            .child(line(format!(
-                "{} · {} · registry {:?} · Ctrl+PgUp/PgDn to scroll",
-                screen.entry.display_name, screen.entry.stable_id, screen.entry.account_scope
-            )));
-        if !screen.status.is_empty() {
-            page = page.child(line(&screen.status));
-        }
-        if screen.scanning || screen.executing {
-            return Some(page);
-        }
-        let files = review.items(Tree::Files);
-        let registry = review.items(Tree::Registry);
-        let selected_files = files.iter().filter(|i| i.selected()).count();
-        let selected_keys = registry.iter().filter(|i| i.selected()).count();
-        let bytes: u64 = files
-            .iter()
-            .filter(|i| i.selected())
-            .map(|i| i.logical_bytes)
-            .sum();
-        let total: u64 = files.iter().map(|i| i.logical_bytes).sum();
-        page = page.child(row().gap(6.).flex_wrap()
-            .child(self.control(format!("Scope: {:?} · F4", options.scope), Command::Scope))
-            .child(self.control(format!("Scan: {:?} · F6", options.intensity), Command::Intensity))
-            .child(self.control(if screen.summary { "Back · F10" } else { "Review selection · F10" }, Command::Summary)))
-            .child(line(format!("Selected   Registry {selected_keys}/{}   Files {selected_files}/{}   Logical size {bytes}/{total} B",
-                registry.len(), files.len())))
-            .child(line(format!("{} exclusions · {} scan notices",
-                options.exclusions.len(), review.notices().len() + screen.notices.len())));
-        if let Some((plan, _)) = review.approved(now())
-            && screen.summary
+    fn approve_review(&self, screen: &mut Screen) {
+        let stamp = now();
+        if self.running.with_untracked(|r| *r)
+            || screen.approval_expiry(stamp).is_some()
+            || screen.selection_count() == 0
         {
-            page = page
-                .child(line(format!(
-                    "Approved {} targets. Restoring leftovers cannot undo a vendor uninstall.",
-                    plan.targets.len()
-                )))
-                .child(self.control("Back up and remove approved items", Command::Apply));
+            return;
         }
-        if screen.summary {
-            if selected_files + selected_keys == 0 {
-                page = page.child(line("Select eligible items before approval."));
-            } else {
-                page = page
-                    .child(line(
-                        "Proposed removal after verified backup. Approval expires in 15 minutes.",
-                    ))
-                    .child(self.control("Approve selection · Ctrl+Enter", Command::Approve));
-                let count = selected_files + selected_keys;
-                if count > SUMMARY_PAGE {
-                    page = page.child(
-                        row()
-                            .gap(8.)
-                            .child(self.control("Previous · Ctrl+↑", Command::Previous))
-                            .child(self.control("Next · Ctrl+↓", Command::Next))
-                            .child(text(format!(
-                                "{}–{} of {count}",
-                                screen.summary_start + 1,
-                                (screen.summary_start + SUMMARY_PAGE).min(count)
-                            ))),
-                    );
-                }
-                for item in registry
-                    .iter()
-                    .chain(files)
-                    .filter(|i| i.selected())
-                    .skip(screen.summary_start)
-                    .take(SUMMARY_PAGE)
-                {
-                    page = page.child(line(format!(
-                        "{} › {} · {}",
-                        item.parent, item.name, item.context
-                    )));
-                }
-            }
-        } else {
-            page = page.child(self.tree_view(screen));
-        }
-        if !options.exclusions.is_empty() {
-            page =
-                page.child(self.control("Clear exclusions and rescan", Command::ClearExclusions));
-            for path in &options.exclusions {
-                page = page.child(line(format!("Excluded: {path}")));
-            }
-        }
-        for notice in review.notices().iter().chain(&screen.notices) {
-            page = page.child(line(notice));
-        }
-        Some(
-            scroll(self.review.offset.clone())
-                .w_full()
-                .h_full()
-                .child(page),
-        )
-    }
-
-    fn tree_view(&self, screen: &Screen) -> View {
-        let items = screen.review.items(screen.tree);
-        let mut view = column()
-            .w_full()
-            .gap(5.)
-            .child(
-                row()
-                    .gap(6.)
-                    .flex_wrap()
-                    .child(self.control(
-                        match screen.tree {
-                            Tree::Registry => "Show files · F3",
-                            Tree::Files => "Show registry · F3",
-                        },
-                        Command::Tree,
-                    ))
-                    .child(self.control("Select all eligible · F8", Command::SelectAll))
-                    .child(self.control("Deselect all · F9", Command::Clear)),
-            )
-            .child(line(format!(
-                "{:?} · Ctrl+↑/↓ to inspect · {} of {}",
-                screen.tree,
-                (screen.cursor + 1).min(items.len()),
-                items.len()
-            )));
-        let Some(current) = items.get(screen.cursor) else {
-            return view.child(line("No items in this tree."));
+        screen.approved_at = None;
+        let Some(sid) = wcleaner_windows::current_user_sid() else {
+            screen.status = "Approval unavailable: user SID missing".into();
+            return;
         };
-        let start = screen.cursor / 4 * 4;
-        let mut previous = None;
-        for (index, item) in items.iter().enumerate().skip(start).take(4) {
-            if previous != Some(&item.parent) {
-                view = view.child(line(&item.parent));
-                previous = Some(&item.parent);
+        screen.review.approve(
+            format!("review-{}-{stamp}", screen.entry.stable_id),
+            sid,
+            stamp,
+        );
+        let Some((_, approval)) = screen.review.approved(stamp) else {
+            screen.status = "Could not approve this selection. Review the items again.".into();
+            return;
+        };
+        let expires = approval.expires_epoch_seconds;
+        let approved_at = Instant::now();
+        screen.approved_at = Some(approved_at);
+        screen.focus = None;
+        screen.status.clear();
+        let token = screen.token.clone();
+        let ui = self.review.clone();
+        self.tasks.spawn(async move {
+            // Only the button's arming and expiry require a modal redraw. The
+            // per-second clock is bound to its text node, not this focus scope.
+            for pause in [
+                APPLY_PAUSE,
+                Duration::from_secs(expires.saturating_sub(stamp)).saturating_sub(APPLY_PAUSE),
+            ] {
+                zgx::timer::sleep(pause).await;
+                let current = ui.screen.borrow().as_ref().is_some_and(|s| {
+                    Arc::ptr_eq(&token, &s.token) && s.approved_at == Some(approved_at)
+                });
+                if !current || token.load(Ordering::Acquire) {
+                    break;
+                }
+                ui.revision.update(|n| *n += 1);
             }
-            let mark = if item.selected() {
-                "[x]"
-            } else if item.selectable() {
-                "[ ]"
-            } else {
-                "—"
-            };
-            let focus = if index == screen.cursor { "›" } else { " " };
-            view = view.child(row().pl(18.).child(self.control(
-                format!("{focus} {mark} {} · {}", item.name, item.context),
-                Command::Inspect(index),
-            )));
-        }
-        let mut actions = row()
-            .gap(8.)
-            .flex_wrap()
-            .child(self.control("Previous", Command::Previous))
-            .child(self.control("Next", Command::Next));
-        if current.selectable() {
-            actions = actions.child(self.control(
-                if current.selected() {
-                    "Deselect · F7"
-                } else {
-                    "Select · F7"
-                },
-                Command::Toggle,
-            ));
-        }
-        view.child(actions.child(self.control(
-            if screen.tree == Tree::Registry {
-                "Exclude key and rescan"
-            } else {
-                "Exclude path and rescan"
-            },
-            Command::Exclude,
-        )))
-        .child(line(format!(
-            "{} › {} · {} B · {:?}",
-            current.parent, current.name, current.logical_bytes, current.assessment.disposition
-        )))
-        .child(line(
-            current
-                .assessment
-                .reasons
-                .iter()
-                .map(|reason| match reason {
-                    CandidateReason::Evidence {
-                        kind,
-                        confidence,
-                        detail,
-                    } => format!("{confidence:?} confidence · {kind:?} · {detail}"),
-                    CandidateReason::BelowThreshold { highest } => {
-                        format!("Below scan threshold · highest confidence {highest:?}")
-                    }
-                    other => format!("{other:?}"),
-                })
-                .collect::<Vec<_>>()
-                .join("  •  "),
-        ))
+        });
     }
-}
-
-fn line(value: impl Into<String>) -> View {
-    text(value.into())
-        .text_size(scaled_font(14.))
-        .text_wrap(true)
-        .w_full()
 }

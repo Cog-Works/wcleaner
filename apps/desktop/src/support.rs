@@ -1,6 +1,7 @@
 //! Operator-reviewed diagnostics. Preparation and persistence are local
 //! background jobs, and a stale control cannot approve another snapshot.
 use super::{DesktopExec, desktop_history_database, scaled_font};
+use crate::precision::{colors, space};
 use std::{path::PathBuf, sync::Arc};
 use wcleaner_core::resources::{tr, trf};
 use wcleaner_diagnostics::{
@@ -33,7 +34,10 @@ impl Review {
     ) -> View {
         let exec = exec.cloned();
         let state = self.state.clone();
-        let body = column().gap(6.);
+        let body = column()
+            .w_full()
+            .gap(space::RELATED)
+            .text_color(rgb(colors().primary));
         match current {
             State::Idle => {
                 let offset = self.scroll.clone();
@@ -74,7 +78,8 @@ impl Review {
                 )
                 .child(
                     row()
-                        .gap(6.)
+                        .gap(space::RELATED)
+                        .flex_wrap()
                         .child(
                             action(language, "diagnostics.write-reviewed")
                                 .disabled(exec.is_none())
@@ -116,10 +121,7 @@ impl Review {
 }
 
 fn action(language: &str, key: &str) -> View {
-    button()
-        .px(10.)
-        .py(5.)
-        .child(text(tr(language, key)).text_size(scaled_font(12.)))
+    crate::precision::action(tr(language, key))
 }
 
 fn is_current(state: &Signal<State>, expected: &Arc<PreparedDiagnosticExport>) -> bool {

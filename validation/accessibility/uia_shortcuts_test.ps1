@@ -43,12 +43,29 @@ function Get-TreeText($root) {
 }
 
 function Test-ModuleTitle($root, [string]$title) {
-    $escaped = [regex]::Escape($title)
+    # A sidebar label can equal the active page heading. Require a real
+    # Text element to the right of the Settings nav button, not its label.
+    $nav = New-Object System.Windows.Automation.AndCondition(
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Settings'))
+    )
+    $heading = New-Object System.Windows.Automation.AndCondition(
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)),
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $title))
+    )
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
-        $tree = Get-TreeText $root
-        if ([regex]::IsMatch($tree, "(?m)^ControlType\.Text::$escaped`r?$")) {
-            return $true
-        }
+        try {
+            $settings = $root.FindFirst([System.Windows.Automation.TreeScope]::Subtree, $nav)
+            if ($settings -and $settings.Current.BoundingRectangle.Width -gt 0) {
+                $railRight = $settings.Current.BoundingRectangle.Right
+                foreach ($item in $root.FindAll([System.Windows.Automation.TreeScope]::Subtree, $heading)) {
+                    $rect = $item.Current.BoundingRectangle
+                    if ($rect.Width -gt 0 -and $rect.Left -gt $railRight -and -not $item.Current.IsOffscreen) {
+                        return $true
+                    }
+                }
+            }
+        } catch { }
         Start-Sleep -Milliseconds 250
     }
     return $false
@@ -97,29 +114,29 @@ try {
     [ShortcutInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 400
 
-    if (-not (Test-ModuleTitle $root 'Programs')) {
+    if (-not (Test-ModuleTitle $root 'Installed Programs')) {
         $failures += 'isolated default session did not start on Programs'
     }
 
     $cases = @(
-        @{ Name = 'Ctrl+1'; Ctrl = $true; Alt = $false; Vk = 0x31; Scan = 0x02; Title = 'Programs' },
-        @{ Name = 'Ctrl+2'; Ctrl = $true; Alt = $false; Vk = 0x32; Scan = 0x03; Title = 'Hunter' },
-        @{ Name = 'Ctrl+3'; Ctrl = $true; Alt = $false; Vk = 0x33; Scan = 0x04; Title = 'Windows apps' },
-        @{ Name = 'Ctrl+4'; Ctrl = $true; Alt = $false; Vk = 0x34; Scan = 0x05; Title = 'Operation history' },
-        @{ Name = 'Ctrl+5'; Ctrl = $true; Alt = $false; Vk = 0x35; Scan = 0x06; Title = 'Browser extensions' },
-        @{ Name = 'Ctrl+6'; Ctrl = $true; Alt = $false; Vk = 0x36; Scan = 0x07; Title = 'Browser cleaner' },
+        @{ Name = 'Ctrl+1'; Ctrl = $true; Alt = $false; Vk = 0x31; Scan = 0x02; Title = 'Installed Programs' },
+        @{ Name = 'Ctrl+2'; Ctrl = $true; Alt = $false; Vk = 0x32; Scan = 0x03; Title = 'Hunter Mode' },
+        @{ Name = 'Ctrl+3'; Ctrl = $true; Alt = $false; Vk = 0x33; Scan = 0x04; Title = 'Windows Apps (Store / UWP)' },
+        @{ Name = 'Ctrl+4'; Ctrl = $true; Alt = $false; Vk = 0x34; Scan = 0x05; Title = 'Operation History' },
+        @{ Name = 'Ctrl+5'; Ctrl = $true; Alt = $false; Vk = 0x35; Scan = 0x06; Title = 'Browser Extensions' },
+        @{ Name = 'Ctrl+6'; Ctrl = $true; Alt = $false; Vk = 0x36; Scan = 0x07; Title = 'Browser Privacy Cleaner' },
         @{ Name = 'Ctrl+7'; Ctrl = $true; Alt = $false; Vk = 0x37; Scan = 0x08; Title = 'Backup Manager' },
-        @{ Name = 'Ctrl+8'; Ctrl = $true; Alt = $false; Vk = 0x38; Scan = 0x09; Title = 'Junk files' },
-        @{ Name = 'Ctrl+9'; Ctrl = $true; Alt = $false; Vk = 0x39; Scan = 0x0A; Title = 'Windows tools' },
-        @{ Name = 'Ctrl+0'; Ctrl = $true; Alt = $false; Vk = 0x30; Scan = 0x0B; Title = 'Startup programs' },
-        @{ Name = 'Alt+H'; Ctrl = $false; Alt = $true; Vk = 0x48; Scan = 0x23; Title = 'Hunter' },
-        @{ Name = 'Alt+W'; Ctrl = $false; Alt = $true; Vk = 0x57; Scan = 0x11; Title = 'Windows apps' },
-        @{ Name = 'Alt+R'; Ctrl = $false; Alt = $true; Vk = 0x52; Scan = 0x13; Title = 'Browser extensions' },
-        @{ Name = 'Alt+A'; Ctrl = $false; Alt = $true; Vk = 0x41; Scan = 0x1E; Title = 'Startup programs' },
-        @{ Name = 'Alt+J'; Ctrl = $false; Alt = $true; Vk = 0x4A; Scan = 0x24; Title = 'Junk files' },
-        @{ Name = 'Alt+T'; Ctrl = $false; Alt = $true; Vk = 0x54; Scan = 0x14; Title = 'Windows tools' },
+        @{ Name = 'Ctrl+8'; Ctrl = $true; Alt = $false; Vk = 0x38; Scan = 0x09; Title = 'Junk Files' },
+        @{ Name = 'Ctrl+9'; Ctrl = $true; Alt = $false; Vk = 0x39; Scan = 0x0A; Title = 'Windows Tools' },
+        @{ Name = 'Ctrl+0'; Ctrl = $true; Alt = $false; Vk = 0x30; Scan = 0x0B; Title = 'Autoruns' },
+        @{ Name = 'Alt+H'; Ctrl = $false; Alt = $true; Vk = 0x48; Scan = 0x23; Title = 'Hunter Mode' },
+        @{ Name = 'Alt+W'; Ctrl = $false; Alt = $true; Vk = 0x57; Scan = 0x11; Title = 'Windows Apps (Store / UWP)' },
+        @{ Name = 'Alt+R'; Ctrl = $false; Alt = $true; Vk = 0x52; Scan = 0x13; Title = 'Browser Extensions' },
+        @{ Name = 'Alt+A'; Ctrl = $false; Alt = $true; Vk = 0x41; Scan = 0x1E; Title = 'Autoruns' },
+        @{ Name = 'Alt+J'; Ctrl = $false; Alt = $true; Vk = 0x4A; Scan = 0x24; Title = 'Junk Files' },
+        @{ Name = 'Alt+T'; Ctrl = $false; Alt = $true; Vk = 0x54; Scan = 0x14; Title = 'Windows Tools' },
         @{ Name = 'Alt+B'; Ctrl = $false; Alt = $true; Vk = 0x42; Scan = 0x30; Title = 'Backup Manager' },
-        @{ Name = 'Ctrl+Alt+T'; Ctrl = $true; Alt = $true; Vk = 0x54; Scan = 0x14; Title = 'Tracing logs' },
+        @{ Name = 'Ctrl+Alt+T'; Ctrl = $true; Alt = $true; Vk = 0x54; Scan = 0x14; Title = 'Installation Trace Logs' },
         @{ Name = 'Alt+O'; Ctrl = $false; Alt = $true; Vk = 0x4F; Scan = 0x18; Title = 'Settings' }
     )
 
@@ -133,6 +150,9 @@ try {
         }
     }
 
+    if (-not (Test-ModuleTitle $root 'Settings')) {
+        throw 'Settings was not active; refusing to send the wrong-module uninstall probe.'
+    }
     Send-ModifiedKey $true $false 0x55 0x16
     $wrongModuleStatus = $false
     $wrongModuleArmed = $false
@@ -157,14 +177,15 @@ try {
     }
 
     Send-ModifiedKey $false $true 0x55 0x16
-    if (Test-ModuleTitle $root 'Programs') {
+    $programsVisible = Test-ModuleTitle $root 'Installed Programs'
+    if ($programsVisible) {
         Write-Output 'Alt+U -> Programs: yes'
     } else {
         Write-Output 'Alt+U -> Programs: NO'
         $failures += 'Alt+U did not expose the Programs module title in UIA'
     }
 
-    if (-not $wrongModuleArmed) {
+    if ($programsVisible -and $wrongModuleStatus -and -not $wrongModuleArmed) {
         Send-ModifiedKey $true $false 0x55 0x16
         $uninstallArmed = $false
         for ($attempt = 0; $attempt -lt 6; $attempt++) {

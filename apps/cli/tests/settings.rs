@@ -222,7 +222,7 @@ fn missing_or_corrupt_settings_fall_back_to_defaults_without_data_loss() {
     let root = temp.path();
 
     let missing = show_settings(root);
-    assert_eq!(missing["theme"], "light");
+    assert_eq!(missing["theme"], "dark");
     assert_eq!(missing["font_scale"], 1.0);
     assert_eq!(missing["language"], "en");
     assert!(!settings_file(root).exists());
@@ -230,7 +230,7 @@ fn missing_or_corrupt_settings_fall_back_to_defaults_without_data_loss() {
     fs::create_dir_all(settings_file(root).parent().unwrap()).unwrap();
     fs::write(settings_file(root), b"{not valid json").unwrap();
     let corrupt = show_settings(root);
-    assert_eq!(corrupt["theme"], "light");
+    assert_eq!(corrupt["theme"], "dark");
     assert_eq!(corrupt["font_scale"], 1.0);
     assert_eq!(corrupt["language"], "en");
     assert_eq!(
@@ -248,5 +248,5 @@ fn missing_or_corrupt_settings_fall_back_to_defaults_without_data_loss() {
     assert!(exported.status.success());
     let exported_document: Value =
         serde_json::from_slice(&fs::read(&export_path).unwrap()).unwrap();
-    assert_eq!(exported_document["theme"], "light");
+    assert_eq!(exported_document["theme"], "dark");
 }

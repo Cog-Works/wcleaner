@@ -88,17 +88,17 @@ Do not use these checks as evidence for those paths or a release decision.
   endpoints for the desktop process after startup or during sustained
   operation. UDP captured while the process is alive.
 - `pixel_paint_test.ps1` — painted-pixel capture: screen-region capture at
-  the window rectangle must show the shell palette. The default GPU path is
+  the fixture window rectangle must show the default Precision palette. The default GPU path is
   expected to pass on this VM through the CPU/Dx12 adapter; forcing the
   raster path exits 2 for the documented raster presentation boundary.
 - `pixel_theme_test.ps1` — live theme repaint evidence in an isolated
-  default-light session: invoking Dark, High contrast, and Light through the
+  default-dark session: invoking Light, High contrast, and Dark through the
   Settings accessibility controls must repaint the captured shell to each
   exact content/navigation palette. This covers manual live theme changes,
   not OS light/dark flipping or Narrator.
 - `wc02_10k_render_test.ps1` — WC-02 10k-row visible-rendering evidence:
   launches `--smoke-test --fixture-rows=10000`, captures the painted window
-  after rows load, requires shell palette and lower-content row ink, and
+  after rows load, requires shell palette and central-table light row ink, and
   records frames/fps/max frame gap, memory, inventory bounds, current DPI,
   and virtual accessibility `size_of_set`.
 - `wc02_checked_tree_test.ps1` — WC-02 checked-tree keyboard evidence:

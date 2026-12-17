@@ -1,11 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::BTreeMap,
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use wcleaner_core::resources::tr;
 use wcleaner_exporters::list::{column_value, format_size};
 
+use super::precision::{
+    action, bottom_edge, caption, colors, control, hero, icon, mono, phrase, space,
+};
 use wcleaner_core::{
     InstallEntry,
     inventory_view::{
@@ -15,7 +18,28 @@ use wcleaner_core::{
         project_inventory, save_inventory_view_state, visual_inventory_rows,
     },
 };
-use zgx::{compose::prelude::*, reactive::Signal};
+use zgx::{
+    compose::prelude::*, container_query::Query, reactive::Signal, scene::Insets, semantics::Role,
+};
+mod inspector;
+mod table;
+mod toolbar;
+
+pub(super) fn initial_state(state: InventoryViewState) -> InventoryViewState {
+    // Only a new profile gets the Precision column set. Leave saved layouts,
+    // comments, first-seen timestamps and individual filter choices alone.
+    if state != InventoryViewState::default() {
+        return state;
+    }
+    use InventoryColumn::*;
+    InventoryViewState {
+        group_mode: InventoryGroupMode::None,
+        sort_column: Size,
+        sort_direction: InventorySortDirection::Descending,
+        visible_columns: vec![Name, Size, Version, InstallationDate, AccountScope],
+        ..state
+    }
+}
 
 use super::{
     DesktopExec, execute_vendor_uninstall_entry, match_catalog_entry, scaled_font,
@@ -66,21 +90,6 @@ fn try_mutate_view_state(
     true
 }
 
-fn state_button(
-    label: impl Into<String>,
-    view_state: Signal<InventoryViewState>,
-    status: Signal<String>,
-    mutate: impl Fn(&mut InventoryViewState) + 'static,
-) -> View {
-    button()
-        .px(8.)
-        .py(4.)
-        .child(text(label.into()).text_size(scaled_font(12.)))
-        .on_click(move || {
-            mutate_view_state(&view_state, &status, true, |state| mutate(state));
-        })
-}
-
 fn mode_name(mode: InventoryViewMode, language: &str) -> String {
     match mode {
         InventoryViewMode::Details => tr(language, "programs.details"),
@@ -119,25 +128,6 @@ fn next_sort_column(column: InventoryColumn) -> InventoryColumn {
     InventoryColumn::ALL[(position + 1) % InventoryColumn::ALL.len()]
 }
 
-fn column_width(column: InventoryColumn) -> f32 {
-    match column {
-        InventoryColumn::Name => 205.,
-        InventoryColumn::Size => 62.,
-        InventoryColumn::Version => 72.,
-        InventoryColumn::Type => 58.,
-        InventoryColumn::InstallationDate => 92.,
-        InventoryColumn::Company => 118.,
-        InventoryColumn::Comment => 128.,
-        InventoryColumn::UninstallString => 170.,
-        InventoryColumn::RegistryKey => 170.,
-        InventoryColumn::Website => 140.,
-        InventoryColumn::AccountScope => 82.,
-        InventoryColumn::ProductId => 105.,
-    }
-}
-
-/// Desktop-localized column labels; the core `label()` stays English
-/// because CLI export formats depend on it.
 fn column_label(column: InventoryColumn, language: &str) -> String {
     let key = match column {
         InventoryColumn::Name => "column.name",
@@ -156,128 +146,221 @@ fn column_label(column: InventoryColumn, language: &str) -> String {
     tr(language, key)
 }
 
-fn sort_header_button(
-    column: InventoryColumn,
-    state: &InventoryViewState,
-    view_state: Signal<InventoryViewState>,
-    status: Signal<String>,
-    language: &str,
-) -> View {
-    let marker = if state.sort_column == column {
-        match state.sort_direction {
-            InventorySortDirection::Ascending => " ↑",
-            InventorySortDirection::Descending => " ↓",
-        }
-    } else {
-        ""
-    };
-    state_button(
-        format!("{}{marker}", column_label(column, language)),
-        view_state,
-        status,
-        move |state| {
-            if state.sort_column == column {
-                state.sort_direction = match state.sort_direction {
-                    InventorySortDirection::Ascending => InventorySortDirection::Descending,
-                    InventorySortDirection::Descending => InventorySortDirection::Ascending,
-                };
-            } else {
-                state.sort_column = column;
-                state.sort_direction = InventorySortDirection::Ascending;
-            }
-        },
-    )
-    .w(column_width(column))
-}
-
-fn selection_button(
-    row: &InventoryRow,
-    view_state: Signal<InventoryViewState>,
-    status: Signal<String>,
-    language: &str,
-) -> View {
-    let stable_id = row.entry.stable_id.clone();
-    let selected = row.selected;
-    button()
-        .px(5.)
-        .py(3.)
-        .accessible_label(wcleaner_core::resources::trf(
-            language,
-            if selected {
-                "programs.deselect-entry"
-            } else {
-                "programs.select-entry"
-            },
-            &[&row.entry.display_name],
-        ))
-        .child(text(if selected { "[x]" } else { "[ ]" }).text_size(scaled_font(12.)))
-        .on_click(move || {
-            let stable_id = stable_id.clone();
-            mutate_view_state(&view_state, &status, false, |state| {
-                state.toggle_selected(&stable_id);
-            });
-        })
-}
-
-fn entry_badges(row: &InventoryRow, language: &str) -> String {
-    let mut badges = Vec::new();
-    if row.is_new {
-        badges.push(tr(language, "programs.badge-new"));
-    }
-    if row.is_update {
-        badges.push(tr(language, "programs.badge-update"));
-    }
-    if row.entry.hidden {
-        badges.push(tr(language, "programs.badge-hidden"));
-    }
-    if row.entry.system_component {
-        badges.push(tr(language, "programs.badge-system"));
-    }
-    badges.join(" · ")
-}
-
-fn detail_candidate(projection: &InventoryProjection) -> Option<InventoryRow> {
-    let mut entries = projection.rows.iter().filter_map(|row| match row {
+fn visible_rows(projection: &InventoryProjection) -> impl Iterator<Item = &InventoryRow> {
+    projection.rows.iter().filter_map(|item| match item {
         InventoryListRow::Entry(row) => Some(row.as_ref()),
         InventoryListRow::GroupHeader { .. } => None,
-    });
-    entries
-        .find(|row| row.selected)
-        .or_else(|| {
-            projection.rows.iter().find_map(|row| match row {
-                InventoryListRow::Entry(row) => Some(row.as_ref()),
-                InventoryListRow::GroupHeader { .. } => None,
+    })
+}
+
+pub(super) fn detail_candidate<'a>(
+    projection: &'a InventoryProjection,
+    focused: Option<&str>,
+) -> Option<&'a InventoryRow> {
+    // Match the F2 review shortcut. A filtered-out / removed row is never a
+    // hidden target, and checking many items never arms a vendor operation.
+    visible_rows(projection)
+        .find(|r| Some(r.entry.stable_id.as_str()) == focused)
+        .or_else(|| visible_rows(projection).find(|r| r.selected))
+        .or_else(|| visible_rows(projection).next())
+}
+
+/// Keep an unfinished note across re-renders, but never offer a draft for
+/// another app simply because sorting/filtering changed the focused row.
+#[derive(Clone)]
+pub(super) struct NoteDraft {
+    owner: Rc<std::cell::RefCell<Option<String>>>,
+    input: Signal<String>,
+}
+
+impl NoteDraft {
+    pub(super) fn new(input: Signal<String>) -> Self {
+        Self {
+            owner: Rc::default(),
+            input,
+        }
+    }
+    fn for_entry(&self, entry: &InstallEntry) -> Signal<String> {
+        let id = wcleaner_core::install_entry_identity_hash(entry);
+        let mut owner = self.owner.borrow_mut();
+        if owner.as_ref() != Some(&id) {
+            self.input.set(String::new());
+            *owner = Some(id);
+        }
+        self.input.clone()
+    }
+}
+
+#[derive(Clone)]
+struct Programs {
+    state: Signal<InventoryViewState>,
+    status: Signal<String>,
+    focused: Signal<Option<String>>,
+    inspector_scroll: Signal<f32>,
+    armed: Signal<Option<String>>,
+    exec: Option<Rc<DesktopExec>>,
+    language: Rc<str>,
+}
+
+impl Programs {
+    fn t<'a>(&self, en: &'a str, de: &'a str) -> &'a str {
+        phrase(&self.language, en, de)
+    }
+    fn focus(&self, id: &str) {
+        self.armed.set(None);
+        self.inspector_scroll.set(0.);
+        self.focused.set(Some(id.to_owned()));
+    }
+    fn change(
+        &self,
+        view: View,
+        persist: bool,
+        mutate: impl Fn(&mut InventoryViewState) + 'static,
+    ) -> View {
+        let state = self.state.clone();
+        let status = self.status.clone();
+        view.on_click(move || mutate_view_state(&state, &status, persist, |s| mutate(s)))
+    }
+    fn review(&self, entry: Option<&InstallEntry>, title: &str, primary: bool) -> View {
+        let c = colors();
+        let mut view = control(title, primary);
+        if primary {
+            view = view.child(icon("scan-search", c.on_accent(), 14.));
+        } else {
+            view = view.px(space::RELATED).min_h(scaled_font(28.).max(28.));
+        }
+        let mut label = text(title.to_owned())
+            .text_size(scaled_font(if primary { 12. } else { 11. }))
+            .truncate();
+        if title.contains("(F2)") {
+            label = label.when_container(Query::new().max_w(scaled_font(660.)), |s| s.hidden());
+        }
+        view = view.child(label);
+        let Some((entry, exec)) = entry.cloned().zip(self.exec.clone()) else {
+            return view.disabled(true);
+        };
+        let ctx = self.clone();
+        view.accessible_label(format!("{title}: {}", entry.display_name))
+            .disabled(exec.running.get())
+            .on_click(move || {
+                if !is_current(&exec, &entry) {
+                    return;
+                }
+                ctx.focus(&entry.stable_id);
+                exec.open_review(entry.clone(), &ctx.armed);
             })
+    }
+}
+
+// Refuse stale or ambiguous rows even if an event arrived in the frame
+// between a background inventory refresh and a retained view being removed.
+pub(super) fn is_current(exec: &DesktopExec, entry: &InstallEntry) -> bool {
+    !exec.running.with_untracked(|value| *value)
+        && !exec.review.is_open()
+        && exec.data.with_untracked(|data| {
+            data.inventory_error.is_none() && unique_snapshot(&data.entries, entry)
         })
-        .cloned()
 }
 
-pub(super) fn detail_target(
-    entries: &[InstallEntry],
-    metadata: &BTreeMap<String, InventoryEntryMetadata>,
-    state: &InventoryViewState,
-    search: &str,
-) -> Option<InventoryRow> {
-    let projection = project_inventory(state, entries, metadata, search, now_epoch_seconds());
-    detail_candidate(&projection)
+// F2 and Ctrl+U must operate on the same visible identity as the inspector.
+// Do not use persisted selections or a previously highlighted invisible row.
+pub(super) fn current_detail(exec: &DesktopExec, query: &Signal<String>) -> Option<InstallEntry> {
+    let search = query.with_untracked(|s| s.to_lowercase());
+    let entry = exec.data.with_untracked(|data| {
+        let state = exec.inventory_view.with_untracked(Clone::clone);
+        let projection = project_inventory(
+            &state,
+            &data.entries,
+            &data.entries_metadata,
+            &search,
+            now_epoch_seconds(),
+        );
+        let focused = exec.focused_program.with_untracked(Clone::clone);
+        detail_candidate(&projection, focused.as_deref()).map(|row| row.entry.clone())
+    });
+    entry.filter(|entry| is_current(exec, entry))
 }
 
-pub(super) fn execute_confirmed_vendor_uninstall(
-    exec: Rc<DesktopExec>,
-    entry: InstallEntry,
-    armed_state: Signal<Option<String>>,
-    in_progress: String,
+pub(super) fn uninstall_shortcut(event: &zgx::input::InputEvent) -> bool {
+    matches!(
+        event,
+        zgx::input::InputEvent::KeyDown {
+            key: zgx::input::Key::Character(letter),
+            modifiers, repeat: false
+        } if modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.meta
+            && letter.eq_ignore_ascii_case("u")
+    )
+}
+
+fn vendor_key(entry: &InstallEntry) -> String {
+    format!(
+        "vendor:{}",
+        wcleaner_core::install_entry_identity_hash(entry)
+    )
+}
+
+fn has_vendor_command(entry: &InstallEntry) -> bool {
+    entry
+        .uninstall_command
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+pub(super) fn uninstall_detail(
+    exec: &Rc<DesktopExec>,
+    query: &Signal<String>,
+    armed: &Signal<Option<String>>,
+    language: &str,
 ) {
-    armed_state.set(None);
-    let entry_operation = entry;
-    // Keep the original scan roots even if the vendor removes its inventory
-    // registration.
-    let review_entry = entry_operation.clone();
-    let review_armed = armed_state.clone();
+    let Some(entry) = current_detail(exec, query)
+        .filter(|entry| has_vendor_command(entry) && crate::fixture::current().is_none())
+    else {
+        armed.set(None);
+        exec.status
+            .set(tr(language, "programs.uninstall-no-target"));
+        return;
+    };
+    let key = vendor_key(&entry);
+    if armed.with_untracked(|current| current.as_ref() == Some(&key)) {
+        execute_confirmed_vendor_uninstall(exec, &entry, armed, language);
+    } else {
+        // Never store a confirmation prompt as a persistent operation status.
+        // Render it from the current arm so Cancel and navigation remove it.
+        exec.status.set(String::new());
+        armed.set(Some(key));
+    }
+}
+
+// Click and keyboard confirmation share the very same authorization guard.
+// Consume the arm before dispatch, retain the original roots for leftovers.
+fn execute_confirmed_vendor_uninstall(
+    exec: &Rc<DesktopExec>,
+    entry: &InstallEntry,
+    armed: &Signal<Option<String>>,
+    language: &str,
+) {
+    let key = vendor_key(entry);
+    let confirmed = armed.with_untracked(|current| current.as_ref() == Some(&key));
+    armed.set(None);
+    if !confirmed
+        || crate::fixture::current().is_some()
+        || !is_current(exec, entry)
+        || !has_vendor_command(entry)
+    {
+        return;
+    }
+    let in_progress = wcleaner_core::resources::trf(
+        language,
+        "programs.running-vendor-uninstall",
+        &[&entry.display_name],
+    );
+    let operation = entry.clone();
+    let review_entry = entry.clone();
+    let review_armed = armed.clone();
     spawn_desktop_operation(
-        &exec,
+        exec,
         in_progress,
-        move || execute_vendor_uninstall_entry(&entry_operation),
+        move || execute_vendor_uninstall_entry(&operation),
         move |exec| {
             exec.running.set(false);
             if !exec.review.is_open() {
@@ -287,235 +370,123 @@ pub(super) fn execute_confirmed_vendor_uninstall(
     );
 }
 
-fn uninstall_action(
-    inventory_row: &InventoryRow,
-    exec: Rc<DesktopExec>,
-    armed_uninstall: Signal<Option<String>>,
-    language: &str,
-) -> View {
-    let entry = inventory_row.entry.clone();
-    let stable_id = entry.stable_id.clone();
-    let armed_now =
-        armed_uninstall.with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
-    let armed_state = armed_uninstall.clone();
-    let in_progress = wcleaner_core::resources::trf(
-        language,
-        "programs.running-vendor-uninstall",
-        &[&entry.display_name],
-    );
-    button()
-        .px(10.)
-        .py(5.)
-        .child(
-            text(if armed_now {
-                tr(language, "action.confirm-uninstall")
-            } else {
-                tr(language, "action.uninstall")
-            })
-            .text_size(scaled_font(13.)),
-        )
-        .on_click(move || {
-            let row_id_click = stable_id.clone();
-            let is_armed =
-                armed_state.with_untracked(|armed| armed.as_deref() == Some(row_id_click.as_str()));
-            if !is_armed {
-                armed_state.set(Some(row_id_click));
-                return;
-            }
-            execute_confirmed_vendor_uninstall(
-                exec.clone(),
-                entry.clone(),
-                armed_state.clone(),
-                in_progress.clone(),
-            );
-        })
+fn unique_snapshot(entries: &[InstallEntry], expected: &InstallEntry) -> bool {
+    let mut current = entries.iter().filter(|e| e.stable_id == expected.stable_id);
+    !expected.stable_id.trim().is_empty()
+        && current.next() == Some(expected)
+        && current.next().is_none()
 }
 
-fn details_panel(
-    inventory_row: InventoryRow,
-    exec: Option<Rc<DesktopExec>>,
-    armed_uninstall: Signal<Option<String>>,
-    status: Signal<String>,
-    language: &str,
-) -> View {
-    let entry = inventory_row.entry.clone();
-    let mut panel = column()
-        .w_full()
-        .gap(3.)
-        .p(8.)
-        .child(
-            text(format!(
-                "{} — {}",
-                tr(language, "programs.details"),
-                entry.display_name
-            ))
-            .text_size(scaled_font(16.)),
-        )
-        .child(
-            text(format!(
-                "{} {} · {} · {:?} · {:?} · {}",
-                tr(language, "programs.version"),
-                entry.version.as_deref().unwrap_or("unknown"),
-                entry.publisher.as_deref().unwrap_or("unknown publisher"),
-                entry.kind,
-                entry.account_scope,
-                format_size(entry.size_bytes)
-            ))
-            .text_size(scaled_font(12.)),
-        )
-        .child(
-            text(format!(
-                "{} {} · {} {} · {} {}",
-                tr(language, "programs.install-date"),
-                inventory_row.install_date.as_deref().unwrap_or("unknown"),
-                tr(language, "programs.location"),
-                entry.install_location.as_deref().unwrap_or("unknown"),
-                tr(language, "programs.product"),
-                entry.product_id.as_deref().unwrap_or("unknown")
-            ))
-            .text_size(scaled_font(12.)),
-        )
-        .child(
-            text(format!(
-                "{} {} · {} {}",
-                tr(language, "programs.registry"),
-                entry.registry_key.as_deref().unwrap_or("unavailable"),
-                tr(language, "programs.uninstall-cmd"),
-                entry.uninstall_command.as_deref().unwrap_or("unavailable")
-            ))
-            .text_size(scaled_font(11.)),
-        );
-    if !inventory_row.comment.is_empty() {
-        panel = panel.child(
-            text(format!(
-                "{}: {}",
-                tr(language, "programs.comment"),
-                inventory_row.comment
-            ))
-            .text_size(scaled_font(12.)),
-        );
+fn scope_label(scope: &wcleaner_core::AccountScope, lang: &str) -> &'static str {
+    use wcleaner_core::AccountScope::*;
+    match scope {
+        CurrentUser => phrase(lang, "User", "Benutzer"),
+        AllUsers => phrase(lang, "All users", "Alle Nutzer"),
+        Machine => phrase(lang, "Machine", "Computer"),
     }
-    if let Some(website) = inventory_row
-        .website
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        panel = panel.child(
-            text(format!("{}: {website}", tr(language, "programs.website")))
-                .text_size(scaled_font(12.)),
-        );
-    }
-    if let Some(help_link) = inventory_row
-        .help_link
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        panel = panel.child(
-            text(format!(
-                "{}: {help_link}",
-                tr(language, "programs.help-link")
-            ))
-            .text_size(scaled_font(12.)),
-        );
-    }
-    if let Some(update_link) = inventory_row
-        .update_link
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        panel = panel.child(
-            text(format!(
-                "{}: {update_link}",
-                tr(language, "programs.update-link")
-            ))
-            .text_size(scaled_font(12.)),
-        );
-    }
-    let badges = entry_badges(&inventory_row, language);
-    if !badges.is_empty() {
-        panel = panel.child(text(badges).text_size(scaled_font(12.)));
-    }
-
-    let catalog_status = status.clone();
-    let entry_for_catalog = entry.clone();
-    let mut actions = row().gap(8.).flex_wrap().child(
-        button()
-            .px(10.)
-            .py(5.)
-            .disabled(crate::fixture::current().is_some())
-            .child(text(tr(language, "programs.catalog")).text_size(scaled_font(13.)))
-            .on_click(move || {
-                crate::fixture::live(|| {
-                    catalog_status.set(match_catalog_entry(&entry_for_catalog))
-                });
-            }),
-    );
-    if let Some(exec) = exec {
-        let review_exec = exec.clone();
-        let review_entry = entry.clone();
-        let review_armed = armed_uninstall.clone();
-        actions = actions.child(
-            button()
-                .px(8.)
-                .py(5.)
-                .child(text(tr(language, "programs.leftovers")).text_size(scaled_font(13.)))
-                .on_click(move || review_exec.open_review(review_entry.clone(), &review_armed)),
-        );
-        actions = actions.child(uninstall_action(
-            &inventory_row,
-            exec,
-            armed_uninstall,
-            language,
-        ));
-    }
-    panel.child(actions)
 }
 
-fn icon_card(
-    inventory_row: &InventoryRow,
-    view_state: Signal<InventoryViewState>,
-    status: Signal<String>,
-    language: &str,
-) -> View {
-    let initial = inventory_row
-        .entry
-        .display_name
+fn value_or_dash(value: String) -> String {
+    if value.trim().is_empty() {
+        "—".to_owned()
+    } else {
+        value
+    }
+}
+
+fn date_label(value: &str) -> String {
+    if value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{}-{}-{}", &value[..4], &value[4..6], &value[6..])
+    } else {
+        value.to_owned()
+    }
+}
+
+fn program_color(name: &str) -> u32 {
+    let c = colors();
+    if c.contrast() {
+        return c.accent;
+    }
+    // Stable local initials, not untrusted DisplayIcon executable paths.
+    let (cyan, violet) = if c.canvas == 0x0b0e14 {
+        (0x12ace0, 0x7975ff)
+    } else {
+        (0x01698c, 0x5543af)
+    };
+    let choices = [c.caution, cyan, c.accent, c.safe, c.danger, violet];
+    // FNV-1a is stable on x86 and x64 and does not need a per-row RNG.
+    let hash = name.bytes().fold(0x811c_9dc5u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    choices[hash as usize % choices.len()]
+}
+
+fn initials(name: &str) -> String {
+    let mut words = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let Some(first) = words.next() else {
+        return "?".into();
+    };
+    first
         .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .collect::<String>();
+        .take(1)
+        .chain(
+            words
+                .next()
+                .and_then(|s| s.chars().next())
+                .or_else(|| first.chars().nth(1)),
+        )
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect()
+}
+
+fn monogram(name: &str, large: bool) -> View {
+    let tint = program_color(name);
+    let size = if large { 40. } else { 28. };
+    div()
+        .size(size, size)
+        .shrink_0()
+        .rounded(if large { 8. } else { 6. })
+        .border(1.)
+        .border_color(rgba(tint << 8 | 0x55))
+        .bg(rgba(tint << 8 | 0x1c))
+        .items_center()
+        .justify_center()
+        .accessible_hidden()
+        .child(
+            text(initials(name))
+                .text_color(rgb(tint))
+                .font_weight(600)
+                .text_size(if large { 14. } else { 11. }),
+        )
+}
+
+fn field(heading: &str, value: impl Into<String>) -> View {
+    let c = colors();
     column()
-        .w(270.)
-        .h_full()
-        .p(8.)
-        .gap(3.)
+        .w_full()
+        .min_w(0.)
+        .gap(space::TIGHT)
+        .shrink_0()
+        .child(caption(heading))
         .child(
-            row()
-                .items_center()
-                .gap(8.)
-                .child(text(initial).text_size(scaled_font(28.)))
-                .child(selection_button(
-                    inventory_row,
-                    view_state,
-                    status,
-                    language,
-                )),
+            column()
+                .w_full()
+                .min_w(0.)
+                .bg(rgb(c.canvas))
+                .border(1.)
+                .border_color(rgb(c.border))
+                .rounded(6.)
+                .p(space::RELATED)
+                .child(
+                    mono(value_or_dash(value.into()), 11., c.secondary)
+                        .line_height(scaled_font(16.))
+                        .w_full()
+                        .text_wrap(true),
+                ),
         )
-        .child(text(inventory_row.entry.display_name.clone()).text_size(scaled_font(14.)))
-        .child(
-            text(format!(
-                "{} · {}",
-                inventory_row.entry.version.as_deref().unwrap_or("unknown"),
-                inventory_row
-                    .entry
-                    .publisher
-                    .as_deref()
-                    .unwrap_or("unknown publisher")
-            ))
-            .text_size(scaled_font(11.)),
-        )
-        .child(text(entry_badges(inventory_row, language)).text_size(scaled_font(11.)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,452 +500,291 @@ pub(super) fn inventory_list_filtered(
     export_status: Signal<String>,
     view_state: Signal<InventoryViewState>,
     group_input: Signal<String>,
-    comment_input: Signal<String>,
+    comment_input: NoteDraft,
     exec: Option<Rc<DesktopExec>>,
     armed_uninstall: Signal<Option<String>>,
     language: &str,
+    focused: Signal<Option<String>>,
+    inspector_scroll: Signal<f32>,
 ) -> View {
     let state = view_state.get();
-    let projection = project_inventory(&state, &entries, &metadata, search, now_epoch_seconds());
-    let mut visible_id_set = BTreeSet::new();
-    let visible_ids = Rc::new(
-        projection
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                InventoryListRow::Entry(row) => {
-                    visible_id_set.insert(row.entry.stable_id.clone());
-                    Some(row.entry.stable_id.clone())
-                }
-                InventoryListRow::GroupHeader { .. } => None,
-            })
-            .collect::<Vec<_>>(),
-    );
-    let detail_row = detail_candidate(&projection);
-    let empty_message = inventory_empty_state_message(
+    let projection = Rc::new(project_inventory(
+        &state,
+        &entries,
+        &metadata,
+        search,
+        now_epoch_seconds(),
+    ));
+
+    let c = colors();
+    let ctx = Programs {
+        state: view_state,
+        status: export_status,
+        focused,
+        inspector_scroll,
+        armed: armed_uninstall,
+        exec: exec.filter(|_| inventory_error.is_none()),
+        language: language.into(),
+    };
+    let id = ctx.focused.get();
+    let detail = detail_candidate(&projection, id.as_deref());
+    let total = visible_rows(&projection)
+        .filter_map(|r| r.entry.size_bytes)
+        .fold(0u64, u64::saturating_add);
+    let empty = inventory_empty_state_message(
         inventory_error.as_deref(),
         projection.total_entries,
         projection.visible_entries,
         search,
         &state,
     );
-    let visual = Rc::new(visual_inventory_rows(&projection, state.view_mode));
-    let visual_count = visual.len();
-    let key_rows = visual.clone();
-    let rows_by_key = Rc::new(
-        visual
-            .iter()
-            .map(|row| (row.key(), row.clone()))
-            .collect::<HashMap<_, _>>(),
+    let toolbar = ctx.toolbar(
+        &projection,
+        detail,
+        &state,
+        group_input,
+        merge_summary,
+        total,
     );
-    let selected_count = state.selected_ids.intersection(&visible_id_set).count();
-
-    let mut mode_row = row().gap(6.).flex_wrap().items_center().child(
-        text(format!(
-            "{} of {} entries · {} selected · refresh +{} ~{} -{} · F2 reviews the first match",
-            projection.visible_entries,
-            projection.total_entries,
-            selected_count,
-            merge_summary.added,
-            merge_summary.changed,
-            merge_summary.removed,
-        ))
-        .text_size(scaled_font(12.)),
-    );
-    for mode in [
-        InventoryViewMode::Details,
-        InventoryViewMode::List,
-        InventoryViewMode::Icons,
-    ] {
-        let label = if state.view_mode == mode {
-            format!("{} ✓", mode_name(mode, language))
-        } else {
-            mode_name(mode, language)
-        };
-        mode_row = mode_row.child(state_button(
-            label,
-            view_state.clone(),
-            export_status.clone(),
-            move |state| state.view_mode = mode,
-        ));
-    }
-    mode_row = mode_row.child(state_button(
-        format!(
-            "{} {}",
-            tr(language, "programs.group"),
-            group_mode_name(state.group_mode, language)
-        ),
-        view_state.clone(),
-        export_status.clone(),
-        move |state| state.group_mode = next_group_mode(state.group_mode),
-    ));
-    mode_row = mode_row.child(state_button(
-        format!(
-            "{} {}",
-            tr(language, "programs.sort"),
-            column_label(state.sort_column, language)
-        ),
-        view_state.clone(),
-        export_status.clone(),
-        move |state| state.sort_column = next_sort_column(state.sort_column),
-    ));
-    mode_row = mode_row.child(state_button(
-        match state.sort_direction {
-            InventorySortDirection::Ascending => tr(language, "programs.sort-ascending"),
-            InventorySortDirection::Descending => tr(language, "programs.sort-descending"),
-        },
-        view_state.clone(),
-        export_status.clone(),
-        move |state| {
-            state.sort_direction = match state.sort_direction {
-                InventorySortDirection::Ascending => InventorySortDirection::Descending,
-                InventorySortDirection::Descending => InventorySortDirection::Ascending,
-            };
-        },
-    ));
-
-    if let Some(exec) = exec.clone().filter(|_| inventory_error.is_none()) {
-        let columns = exec
-            .export_visible_columns
-            .get()
-            .then(|| state.visible_columns.clone());
-        let programs = projection
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                InventoryListRow::Entry(row) => Some((**row).clone()),
-                InventoryListRow::GroupHeader { .. } => None,
-            })
-            .collect();
-        mode_row = mode_row.child(super::list_export::controls(
-            exec,
-            super::list_export::Snapshot::Programs(programs, columns),
-            language,
-        ));
-    }
-
-    let mut filter_row = row().gap(6.).flex_wrap();
-    filter_row = filter_row.child(state_button(
-        if state.new_only {
-            format!("{} ✓", tr(language, "programs.new-only"))
-        } else {
-            tr(language, "programs.new-only")
-        },
-        view_state.clone(),
-        export_status.clone(),
-        |state| state.new_only = !state.new_only,
-    ));
-    filter_row = filter_row.child(state_button(
-        if state.updates_only {
-            format!("{} ✓", tr(language, "programs.updates-only"))
-        } else {
-            tr(language, "programs.updates-only")
-        },
-        view_state.clone(),
-        export_status.clone(),
-        |state| state.updates_only = !state.updates_only,
-    ));
-    filter_row = filter_row.child(state_button(
-        if state.include_hidden {
-            format!("{} ✓", tr(language, "programs.hidden-shown"))
-        } else {
-            tr(language, "programs.show-hidden")
-        },
-        view_state.clone(),
-        export_status.clone(),
-        |state| state.include_hidden = !state.include_hidden,
-    ));
-    filter_row = filter_row.child(state_button(
-        if state.include_system {
-            format!("{} ✓", tr(language, "programs.system-shown"))
-        } else {
-            tr(language, "programs.show-system")
-        },
-        view_state.clone(),
-        export_status.clone(),
-        |state| state.include_system = !state.include_system,
-    ));
-    let select_visible_ids = visible_ids.clone();
-    let select_view_state = view_state.clone();
-    let select_status = export_status.clone();
-    filter_row = filter_row.child(
-        button()
-            .px(8.)
-            .py(4.)
-            .child(text(tr(language, "programs.select-visible")).text_size(scaled_font(12.)))
-            .on_click(move || {
-                let ids = select_visible_ids.clone();
-                mutate_view_state(&select_view_state, &select_status, false, |state| {
-                    state.select_ids(ids.iter().cloned());
-                });
-            }),
-    );
-    let clear_view_state = view_state.clone();
-    let clear_status = export_status.clone();
-    filter_row = filter_row.child(
-        button()
-            .px(8.)
-            .py(4.)
-            .child(text(tr(language, "programs.clear-selection")).text_size(scaled_font(12.)))
-            .on_click(move || {
-                mutate_view_state(&clear_view_state, &clear_status, false, |state| {
-                    state.clear_selection();
-                });
-            }),
-    );
-
-    let mut customization_row = row().gap(6.).flex_wrap().items_center();
-    customization_row =
-        customization_row.child(text_input("Group name", group_input.clone()).w(170.));
-    let assign_group_input = group_input.clone();
-    let assign_view_state = view_state.clone();
-    let assign_status = export_status.clone();
-    customization_row = customization_row.child(
-        button()
-            .px(8.)
-            .py(4.)
-            .child(text(tr(language, "programs.assign-selected")).text_size(scaled_font(12.)))
-            .on_click(move || {
-                let group_name =
-                    assign_group_input.with_untracked(|value| value.trim().to_string());
-                let selected = assign_view_state
-                    .with_untracked(|state| state.selected_ids.iter().cloned().collect::<Vec<_>>());
-                if selected.is_empty() {
-                    assign_status
-                        .set("Select one or more programs before assigning a group".into());
-                    return;
-                }
-                if try_mutate_view_state(&assign_view_state, &assign_status, |state| {
-                    state.assign_group(&selected, &group_name).map(|_| ())
-                }) {
-                    assign_group_input.set(String::new());
-                }
-            }),
-    );
-    let ungroup_view_state = view_state.clone();
-    let ungroup_status = export_status.clone();
-    customization_row = customization_row.child(
-        button()
-            .px(8.)
-            .py(4.)
-            .child(text(tr(language, "programs.ungroup-selected")).text_size(scaled_font(12.)))
-            .on_click(move || {
-                let selected = ungroup_view_state
-                    .with_untracked(|state| state.selected_ids.iter().cloned().collect::<Vec<_>>());
-                mutate_view_state(&ungroup_view_state, &ungroup_status, true, |state| {
-                    state.ungroup(&selected);
-                });
-            }),
-    );
-    customization_row =
-        customization_row.child(text_input("Comment", comment_input.clone()).w(190.));
-    let comment_target = detail_row.as_ref().map(|row| row.entry.stable_id.clone());
-    let comment_input_for_click = comment_input.clone();
-    let comment_view_state = view_state.clone();
-    let comment_status = export_status.clone();
-    customization_row = customization_row.child(
-        button()
-            .px(8.)
-            .py(4.)
-            .child(text(tr(language, "programs.set-comment")).text_size(scaled_font(12.)))
-            .on_click(move || {
-                let selected = comment_view_state
-                    .with_untracked(|state| state.selected_ids.iter().cloned().collect::<Vec<_>>());
-                let target = if selected.len() == 1 {
-                    selected.first().cloned()
-                } else {
-                    comment_target.clone()
-                };
-                let Some(target) = target else {
-                    comment_status.set("No visible program can receive a comment".into());
-                    return;
-                };
-                if selected.len() > 1 {
-                    comment_status.set(
-                        "Comments apply to one program; select exactly one or use the details row"
-                            .into(),
-                    );
-                    return;
-                }
-                let comment = comment_input_for_click.with_untracked(|value| value.clone());
-                if try_mutate_view_state(&comment_view_state, &comment_status, |state| {
-                    state.set_comment(&target, &comment).map(|_| ())
-                }) {
-                    comment_input_for_click.set(String::new());
-                }
-            }),
-    );
-
-    let mut column_row = row()
-        .gap(5.)
-        .flex_wrap()
-        .child(text(tr(language, "programs.columns")).text_size(scaled_font(12.)));
-    for column in InventoryColumn::ALL {
-        let visible = state.visible_columns.contains(&column);
-        column_row = column_row.child(
-            state_button(
-                format!(
-                    "{}{}",
-                    column_label(column, language),
-                    if visible { " ✓" } else { "" }
-                ),
-                view_state.clone(),
-                export_status.clone(),
-                move |state| {
-                    state.toggle_column(column);
-                },
-            )
-            .disabled(column == InventoryColumn::Name),
-        );
-    }
-
-    let mut page = column()
-        .w_full()
-        .h_full()
-        .gap(7.)
-        .child(mode_row)
-        .child(filter_row)
-        .child(customization_row)
-        .child(column_row);
-
-    if state.view_mode == InventoryViewMode::Details {
-        let mut header = row().w_full().items_center().gap(4.).child(text("").w(34.));
-        for column in &state.visible_columns {
-            header = header.child(sort_header_button(
-                *column,
-                &state,
-                view_state.clone(),
-                export_status.clone(),
-                language,
-            ));
-        }
-        page = page.child(header);
-    }
-
-    if let Some(row) = detail_row {
-        page = page.child(details_panel(
-            row,
-            exec.clone(),
-            armed_uninstall.clone(),
-            export_status.clone(),
-            language,
-        ));
-    }
-
-    if let Some(message) = empty_message {
-        page = page.child(text(message).text_size(scaled_font(14.)).text_wrap(true));
-    }
-    if let Some(error) = inventory_error
-        && projection.visible_entries != 0
+    let mut center = column()
+        .min_w(0.)
+        .min_h(0.)
+        .grow()
+        .flex_basis(0.)
+        .container()
+        .overflow_hidden()
+        .child(toolbar);
+    if let Some(active) = detail
+        && let Some(key) = ctx.armed.with_untracked(Clone::clone)
+        && key == vendor_key(&active.entry)
+        && ctx
+            .exec
+            .as_ref()
+            .is_some_and(|exec| is_current(exec, &active.entry))
     {
-        page = page.child(
-            text(format!(
-                "Inventory discovery error after showing the previous snapshot: {error}"
+        center = center.child(
+            text(wcleaner_core::resources::trf(
+                language,
+                "programs.uninstall-armed",
+                &[&active.entry.display_name],
             ))
-            .text_size(scaled_font(12.)),
+            .w_full()
+            .px(space::SECTION)
+            .py(space::RELATED)
+            .bg(rgb(c.danger_soft))
+            .text_color(rgb(c.primary))
+            .text_size(scaled_font(12.))
+            .text_wrap(true),
+        );
+    }
+    if let Some(message) = empty {
+        center = center.child(
+            column()
+                .p(space::PAGE)
+                .gap(space::GROUP)
+                .child(icon("search", c.muted, 20.))
+                .child(
+                    text(message)
+                        .text_color(rgb(c.secondary))
+                        .text_size(scaled_font(13.))
+                        .text_wrap(true),
+                ),
+        );
+    } else {
+        if let Some(err) = inventory_error {
+            center = center.child(
+                text(format!(
+                    "{}: {err}",
+                    ctx.t("Previous snapshot", "Vorherige Ansicht")
+                ))
+                .px(space::SECTION)
+                .py(space::TIGHT)
+                .text_color(rgb(c.caution))
+                .text_size(scaled_font(12.))
+                .text_wrap(true),
+            );
+        }
+        center = center.child(ctx.table(&projection, detail, &state, offset));
+    }
+    let mut page = row()
+        .w_full()
+        .min_w(0.)
+        .min_h(0.)
+        .shrink_0()
+        .overflow_hidden()
+        .child(center);
+    if let Some(selected) = detail {
+        page = page.child(ctx.inspector(
+            selected,
+            total,
+            comment_input.for_entry(&selected.entry),
+            &projection,
+        ));
+    }
+    // The table and inspector each scroll independently. In a short window
+    // or at very large text sizes, the workspace itself also needs to be
+    // scrollable; otherwise a wrapped toolbar can collapse the list to zero.
+    // Its bounded, measured viewport keeps 100k rows virtualized.
+    component(move |cx| {
+        let viewport = cx.state(None::<Signal<(f32, f32)>>);
+        let on_mount = viewport.clone();
+        let page = page
+            .reactive_style(move || {
+                let (width, height) = viewport
+                    .with(|signal| signal.as_ref().map(Signal::get))
+                    .unwrap_or((0., 0.));
+                let min = if width <= STACK_WIDTH {
+                    scaled_font(556.)
+                } else {
+                    scaled_font(312.)
+                };
+                Styles::new().h(height.max(min))
+            })
+            .when_container(narrow(), |s| s.flex_col());
+        scroll(cx.state(0.))
+            .id("programs-workspace")
+            .w_full()
+            .h_full()
+            .min_w(0.)
+            .min_h(0.)
+            .container()
+            .scrollbar(true)
+            .on_mount(move |node| {
+                on_mount.mutate(|slot| {
+                    *slot = node.observe_size();
+                    true
+                });
+            })
+            .child(page)
+    })
+}
+
+const STACK_WIDTH: f32 = 748.;
+
+fn narrow() -> Query {
+    Query::new().max_w(STACK_WIDTH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_blank_and_duplicate_records_are_never_live_targets() {
+        let one = entry("one");
+        let same = [one.clone(), one.clone()];
+        assert!(!unique_snapshot(&[], &one));
+        assert!(unique_snapshot(&same[..1], &one));
+        assert!(!unique_snapshot(&same, &one));
+        let blank = entry(" ");
+        assert!(!unique_snapshot(std::slice::from_ref(&blank), &blank));
+        let changed = InstallEntry {
+            version: Some("2".to_owned()),
+            ..one.clone()
+        };
+        assert!(!unique_snapshot(&[changed], &one));
+    }
+
+    fn entry(id: &str) -> InstallEntry {
+        InstallEntry {
+            stable_id: id.to_owned(),
+            display_name: id.to_owned(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: wcleaner_core::AccountScope::CurrentUser,
+            kind: wcleaner_core::InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn focus_outranks_selection_but_never_bypasses_a_filter() {
+        let apps = [entry("one"), entry("two")];
+        let mut state = initial_state(InventoryViewState::default());
+        state.toggle_selected("one");
+        let all = project_inventory(&state, &apps, &BTreeMap::new(), "", 0);
+        let filtered = project_inventory(&state, &apps, &BTreeMap::new(), "one", 0);
+        assert_eq!(
+            detail_candidate(&all, Some("two")).unwrap().entry.stable_id,
+            "two"
+        );
+        assert_eq!(
+            detail_candidate(&filtered, Some("two"))
+                .unwrap()
+                .entry
+                .stable_id,
+            "one"
+        );
+        assert_eq!(detail_candidate(&all, None).unwrap().entry.stable_id, "one");
+    }
+    #[test]
+    fn uninstall_keyboard_activation_requires_fresh_ctrl_u() {
+        use zgx::input::{InputEvent, Key, Modifiers};
+        let event = |letter: &str, control, shift, repeat| InputEvent::KeyDown {
+            key: Key::Character(letter.to_owned()),
+            modifiers: Modifiers {
+                control,
+                shift,
+                ..Default::default()
+            },
+            repeat,
+        };
+        assert!(uninstall_shortcut(&event("u", true, false, false)));
+        assert!(!uninstall_shortcut(&event("u", true, false, true)));
+        assert!(!uninstall_shortcut(&event("u", false, false, false)));
+        assert!(!uninstall_shortcut(&event("U", true, true, false)));
+        assert!(!uninstall_shortcut(&event("i", true, false, false)));
+    }
+
+    #[test]
+    fn uninstall_arm_cannot_cross_an_identity_change() {
+        let one = entry("one");
+        assert!(!has_vendor_command(&one));
+        let valid = InstallEntry {
+            uninstall_command: Some("fixture-only".to_owned()),
+            ..one.clone()
+        };
+        assert!(has_vendor_command(&valid));
+        assert_ne!(vendor_key(&one), vendor_key(&valid));
+        assert_ne!(
+            vendor_key(&valid),
+            vendor_key(&InstallEntry {
+                version: Some("2".to_owned()),
+                ..valid.clone()
+            })
         );
     }
 
-    let row_height = match state.view_mode {
-        InventoryViewMode::Details => 48.,
-        InventoryViewMode::List => 40.,
-        InventoryViewMode::Icons => 92.,
-    };
-    let list_view_state = view_state.clone();
-    let list_status = export_status.clone();
-    let visible_columns = state.visible_columns.clone();
-    let mode = state.view_mode;
-    let row_language: Rc<str> = Rc::from(language);
-    page.child(
-        virtual_list(
-            offset,
-            row_height,
-            4,
-            move || visual_count,
-            move |index| key_rows[index].key(),
-            move |_, key, _| {
-                let Some(visual_row) = rows_by_key.get(&key) else {
-                    return text("Inventory row unavailable");
-                };
-                match visual_row {
-                    InventoryVisualRow::GroupHeader { name, count } => row()
-                        .w_full()
-                        .h_full()
-                        .px(8.)
-                        .items_center()
-                        .child(text(format!("{name} ({count})")).text_size(scaled_font(14.))),
-                    InventoryVisualRow::Entry(inventory_row)
-                        if mode == InventoryViewMode::Details =>
-                    {
-                        let mut line = row().w_full().h_full().px(4.).items_center().gap(4.).child(
-                            selection_button(
-                                inventory_row,
-                                list_view_state.clone(),
-                                list_status.clone(),
-                                row_language.as_ref(),
-                            ),
-                        );
-                        for column in &visible_columns {
-                            line = line.child(
-                                text(column_value(*column, inventory_row))
-                                    .w(column_width(*column))
-                                    .text_size(scaled_font(11.)),
-                            );
-                        }
-                        line
-                    }
-                    InventoryVisualRow::Entry(inventory_row) => row()
-                        .w_full()
-                        .h_full()
-                        .px(8.)
-                        .items_center()
-                        .gap(8.)
-                        .child(selection_button(
-                            inventory_row,
-                            list_view_state.clone(),
-                            list_status.clone(),
-                            row_language.as_ref(),
-                        ))
-                        .child(
-                            text(inventory_row.entry.display_name.clone())
-                                .w(300.)
-                                .text_size(scaled_font(14.)),
-                        )
-                        .child(
-                            text(inventory_row.entry.version.clone().unwrap_or_default())
-                                .w(90.)
-                                .text_size(scaled_font(12.)),
-                        )
-                        .child(
-                            text(inventory_row.entry.publisher.clone().unwrap_or_default())
-                                .w(180.)
-                                .text_size(scaled_font(12.)),
-                        )
-                        .child(
-                            text(entry_badges(inventory_row, row_language.as_ref()))
-                                .w_full()
-                                .text_size(scaled_font(11.)),
-                        ),
-                    InventoryVisualRow::IconSet(rows) => {
-                        let cards = rows
-                            .iter()
-                            .map(|inventory_row| {
-                                icon_card(
-                                    inventory_row,
-                                    list_view_state.clone(),
-                                    list_status.clone(),
-                                    row_language.as_ref(),
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        row().w_full().h_full().px(6.).gap(8.).children_vec(cards)
-                    }
-                }
-            },
-        )
-        .w_full()
-        .h_full()
-        .keyboard_navigation(true)
-        .id("inventory-list"),
-    )
+    #[test]
+    fn fresh_layout_preserves_saved_choices() {
+        let fresh = initial_state(InventoryViewState::default());
+        assert_eq!(fresh.sort_column, InventoryColumn::Size);
+        assert_eq!(fresh.group_mode, InventoryGroupMode::None);
+        let saved = InventoryViewState {
+            include_hidden: true,
+            ..Default::default()
+        };
+        assert_eq!(initial_state(saved.clone()), saved);
+    }
+    #[test]
+    fn windows_dates_do_not_change_locale_strings() {
+        assert_eq!(date_label("20261003"), "2026-10-03");
+        assert_eq!(date_label("2026.10.03"), "2026.10.03");
+        assert_eq!(date_label("äber01x"), "äber01x");
+    }
+    #[test]
+    fn initials_are_bounded_and_unicode_safe() {
+        assert_eq!(initials("Visual Studio Code"), "VS");
+        assert_eq!(initials("7-Zip"), "7Z");
+        assert_eq!(initials(""), "?");
+        assert_eq!(initials("Ångström"), "ÅN");
+    }
 }
