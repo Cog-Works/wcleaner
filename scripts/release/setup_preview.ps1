@@ -12,7 +12,7 @@ $work = Join-Path $PWD 'target/setup-check'
 New-Item -ItemType Directory -Path $drop, $work | Out-Null
 & dotnet tool install --global wix --version 6.0.2
 Check 'Install WiX'
-& wix extension add -g WixToolset.Bal.wixext/6.0.2
+& wix extension add -g WixToolset.BootstrapperApplications.wixext/6.0.2
 Check 'Install WiX Burn extension'
 & ./installer/build.ps1 -AllowUnsigned
 
@@ -21,7 +21,7 @@ Check 'Read Cargo version'
 if ($version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,5}$') { throw 'Unsupported package version' }
 $msi = (Get-Item -LiteralPath './installer/wcleaner.msi').FullName
 $output = Join-Path $drop "WCleaner-$version-Setup-x64-UNSIGNED.exe"
-& wix build -arch x64 -pdbtype none -ext WixToolset.Bal.wixext -d "Version=$version" -d "MsiPath=$msi" ./installer/setup.wxs -o $output
+& wix build -arch x64 -pdbtype none -ext WixToolset.BootstrapperApplications.wixext -d "Version=$version" -d "MsiPath=$msi" ./installer/setup.wxs -o $output
 Check 'Build offline bundle'
 & wix burn extract $output -o $work
 Check 'Extract offline bundle'
