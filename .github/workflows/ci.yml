@@ -100,7 +100,7 @@ jobs:
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked --version 0.22.3
       - name: License and advisory audit
-        run: cargo deny check --locked licenses advisories bans sources
+        run: cargo deny --locked check licenses advisories bans sources
 
   allocate-windows-version:
     needs: [windows, licenses]
