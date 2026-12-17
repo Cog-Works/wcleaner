@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap rescap">
+  <Identity Name="CogWorks.WCleaner" Publisher="CN=BC988B44-BA0F-4E76-A8FE-9A1D2531F890"
+            ProcessorArchitecture="x64" Version="1.2.0.0" />
+  <Properties>
+    <DisplayName>WCleaner</DisplayName>
+    <PublisherDisplayName>Cog Works</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0"/>
+  </Dependencies>
+  <Resources><Resource Language="en-us"/></Resources>
+  <Applications>
+    <Application Id="WCleaner" Executable="wcleaner-desktop.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="WCleaner" Description="WCleaner 0.2.0 (MSIX 1.2.0.0)"
+        BackgroundColor="#152238" Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"/>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust"/>
+    <!-- Explicitly requesting this restricted capability does not imply approval. -->
+    <rescap:Capability Name="allowElevation"/>
+  </Capabilities>
+</Package>
