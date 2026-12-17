@@ -35,6 +35,7 @@ $sum = (Get-FileHash -LiteralPath $output).Hash.ToLowerInvariant()
 $meta = @{
     source_sha = "$(git rev-parse HEAD)"
     application_version = $version
+    release_tag = $env:RELEASE_TAG
     sha256 = $sum
     status = 'unsigned preview; never publish'
 }

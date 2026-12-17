@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -29,6 +32,8 @@ jobs:
         run: python -B scripts/test_installer_authoring.py
       - name: Validate release readiness audit
         run: python scripts/check_release_readiness.py
+      - name: Test release allocation and packaging guards
+        run: python -B -m unittest discover -s scripts/release
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -92,3 +97,49 @@ jobs:
         run: cargo install cargo-deny --locked --version 0.22.3
       - name: License and advisory audit
         run: cargo deny check licenses advisories bans
+
+  allocate-windows-version:
+    needs: [windows, licenses]
+    if: github.repository == 'suryavamsi6/wcleaner' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: wcleaner-create-version-tag
+      queue: max
+    outputs:
+      tag: ${{ steps.allocate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: allocate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/release/release_version.py allocate
+
+  dispatch-windows-packages:
+    needs: allocate-windows-version
+    if: needs.allocate-windows-version.outputs.tag != '' && github.repository == 'suryavamsi6/wcleaner' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Start the two packaging builds without publishing or certification
+        env:
+          RELEASE_TAG: ${{ needs.allocate-windows-version.outputs.tag }}
+          APPROVED_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repository=suryavamsi6/wcleaner
+          [[ "$RELEASE_TAG" =~ ^v[1-9][0-9]*\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          gh api "repos/$repository/branches/main" | jq -e --arg sha "$APPROVED_SHA" '.name == "main" and .protected == true and .commit.sha == $sha' >/dev/null
+          gh api "repos/$repository/git/ref/tags/$RELEASE_TAG" | jq -e --arg sha "$APPROVED_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+          gh workflow run windows-store-package.yml --repo "$repository" --ref main -f "release_tag=$RELEASE_TAG" -f "source_sha=$APPROVED_SHA" -f certify=false
+          gh workflow run windows-setup-preview.yml --repo "$repository" --ref main -f "release_tag=$RELEASE_TAG"
+          echo "Dispatched both build-only workflows for $RELEASE_TAG; check their own runs for results." >> "$GITHUB_STEP_SUMMARY"

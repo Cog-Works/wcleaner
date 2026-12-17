@@ -52,7 +52,7 @@ jobs:
           test "$PRODUCT_REQUESTED_SHA" = "$PRODUCT_SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$PRODUCT_SOURCE_SHA"
           test -z "$(git status --porcelain)"
-          python -B scripts/release/check_release_tag.py
+          python -B scripts/release/check_release_tag.py --stamp
           git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/desktop/Cargo.toml
           git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/cli/Cargo.toml
           python -B scripts/release/test_store_candidate.py
