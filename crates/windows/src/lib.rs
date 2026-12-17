@@ -32,7 +32,10 @@ mod recycle_bin;
 mod restore_point;
 mod store_app_inventory;
 mod store_app_operations;
-pub use icons::{PROGRAM_ICON_SIZE, apply_window_icons, program_icon};
+pub use icons::{
+    PROGRAM_ICON_SIZE, apply_window_icons, has_program_icon_fallback, program_icon,
+    program_icon_for_entry,
+};
 pub use recycle_bin::WindowsRecycleBinIo;
 pub use restore_point::*;
 pub use store_app_inventory::*;
