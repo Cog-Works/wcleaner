@@ -705,18 +705,21 @@ pub fn help_panel(
                 y: PlacementEdge::Start,
                 insets: [0.; 4],
             })
-            .w(MAX_WIDTH)
-            .max_w_percent(100.)
             .reactive_style(move || {
                 let (w, h) = viewport
                     .as_ref()
                     .map(|v| v.0.get())
                     .filter(|(w, h)| *w > 0. && *h > 0.)
                     .unwrap_or((MAX_WIDTH, 900.));
+                // Use the shell's measured width, not a percentage of the
+                // shrink-wrapped position node whose size comes from us.
+                let width = w.min(MAX_WIDTH);
                 Styles::new()
+                    .w(width)
+                    .max_w(width)
                     .h(h)
                     .max_h(h)
-                    .translate(w.min(MAX_WIDTH) * (1. - phase.get()), 0.)
+                    .translate(width * (1. - phase.get()), 0.)
             })
             .p(0.)
             .gap(0.)

@@ -809,7 +809,10 @@ pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View, help: 
                     .overflow_hidden()
                     .child(header(&shell, refresh, navigation_open))
                     .child(content.w_full())
-                    .child(help.absolute()),
+                    // A modal already mounts a zero-size out-of-flow owner.
+                    // Styling it absolute here would remove the actual drawer
+                    // from the portal's right-edge width calculation.
+                    .child(help),
             );
         provide(super::Viewport(viewport), window)
     })
