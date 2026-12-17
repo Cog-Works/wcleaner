@@ -170,8 +170,11 @@ def desktop_validation(stdout, rows):
     count = re.search(r"size_of_set: Some\((\d+)\)", stdout)
     if not frames or not memory or not count:
         raise RuntimeError("native window did not report frame, memory, and inventory evidence")
-    if int(count[1]) != rows or int(frames[1]) < 1:
-        raise RuntimeError("native fixture did not expose the requested inventory")
+    # Default New Installs grouping adds one "Other Programs" row to
+    # the already-seeded inventory fixture. Its virtual set includes it.
+    set_size = int(count[1])
+    if set_size != rows + 1 or int(frames[1]) < 1:
+        raise RuntimeError(f"expected {rows} programs plus one group row; set contained {set_size}")
     return {
         "frames": int(frames[1]),
         "frame_fps": float(frames[2]),
@@ -179,7 +182,8 @@ def desktop_validation(stdout, rows):
         "app_working_set_before_scroll_bytes": int(memory[1]),
         "app_working_set_after_scroll_bytes": int(memory[2]),
         "app_peak_working_set_bytes": int(memory[3]),
-        "virtual_inventory_rows": int(count[1]),
+        "fixture_program_rows": rows,
+        "virtual_accessibility_set_size": set_size,
     }
 
 
