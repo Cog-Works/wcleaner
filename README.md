@@ -24,9 +24,18 @@ the opt-in disposable-VM checks.
 - `apps/cli` — command-line inventory, export, and fixture commands
 - `apps/elevated-worker` — typed-operation worker boundary; no arbitrary elevated command execution
 - `crates/core` — shared typed contracts, approval invalidation, ownership and protection policy
-- `crates/windows` — narrow Windows adapters, currently uninstall registry and MSI discovery
+- `crates/windows` — narrow Windows adapters for uninstall registry, MSI, startup, and history sources
+- `crates/engine` — shared planning, approval, execution, and recovery engine
 - `crates/scanner` — bounded read-only file leftover indexing and size accounting
+- `crates/cleanup` — approval-gated cleanup and permanent-deletion operations
+- `crates/backup` — verified backup, quarantine, restore-point, and registry-backup support
 - `crates/junk` — shared junk preview, eligibility, exclusion, sorting, and automatic target policy
+- `crates/browser` — browser profile, extension, and history inventory boundaries
+- `crates/catalog` — signed static catalog data contracts and offline cache validation
+- `crates/tracing` — install-tracing capture and normalization for traced uninstalls
+- `crates/trace-library` — validated `.wctrace.json` / `.wctrace.zip` exchange without executing imported data
+- `crates/exporters` — inventory and operation export formats
+- `crates/diagnostics` — redacted support-diagnostics export and help metadata
 - `crates/storage` — SQLite migrations, operation journal, and recovery state
 - `crates/fixtures` — resettable synthetic fixture generation
 - `crates/qualification` — cross-version qualification evidence schema, evaluator, and report generator
@@ -46,6 +55,12 @@ the opt-in disposable-VM checks.
 - `docs/cross-version-qualification.md` — WC-77 platform-matrix evidence rules and publication workflow
 - `docs/release-readiness.md` — WC-78 release-candidate decision, known differences, and blocking evidence audit
 - `docs/parity-release-audit.md` — WC-78 structured parity evidence rules, traceability report, and publication workflow
+- `docs/cli.md` — CLI commands, exports, and fixture workflows
+- `docs/contextual-help.md` — offline contextual help topics and shortcuts
+- `docs/backup-manager.md` — backup manager scope and recovery boundaries
+- `docs/browser-history.md` — browser history cleaner boundaries
+- `docs/junk-cleaner.md` — junk cleaner scope, preview, and exclusions
+- `docs/diagnostics.md` — redacted support-diagnostics export
 - `PLAN.md` — milestone roadmap and release criteria
 
 ## Build and test
@@ -92,6 +107,10 @@ artwork. Geist is the default interface font; an explicit font choice in
 Geist Mono, and Windows-provided dialogs keep their system fonts. See
 [asset notices](apps/desktop/src/precision/LICENSE-sweep). No browser, web
 fonts, or Pen runtime is needed.
+
+## Contributing
+
+Read [AGENTS.md](AGENTS.md) for repository safety rules, and use [GitHub issues](https://github.com/suryavamsi6/wcleaner/issues) for current scope, dependencies, and acceptance criteria. Keep discovery and preview read-only, keep destructive integration tests opt-in, and never run destructive checks on a development machine.
 
 ## Roadmap
 
