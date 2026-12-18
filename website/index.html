@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#09090a">
+  <title>WCleaner — Windows, minus the clutter.</title>
+  <meta name="description" content="WCleaner is a free, open-source tool for everyday Windows cleanup. Review installed apps, find leftover files and scan temporary folders offline.">
+  <link rel="icon" href="../apps/desktop/src/precision/sweep.svg">
+  <link rel="stylesheet" href="site.css">
+  <script src="launch.js" defer></script>
+</head>
+<body id="top">
+  <header>
+    <a class="brand" href="#top"><img src="../apps/desktop/src/precision/sweep.svg" alt="">WCleaner</a>
+    <nav aria-label="Main">
+      <a href="#features">Features</a>
+      <button data-launch>Launch video</button>
+      <a href="#faq">FAQ</a>
+      <a href="https://github.com/suryavamsi6/wcleaner">GitHub <img class="external" src="../design/assets/external.svg" alt=""></a>
+    </nav>
+    <a class="pill small" href="https://github.com/suryavamsi6/wcleaner/releases"><img src="../design/assets/download.svg" alt="">Download</a>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="title">
+      <h1 id="title">Windows, minus <span>the clutter.</span></h1>
+      <p>Uninstall apps, find leftover files, and review every change before you make it. WCleaner works offline, right on your PC.</p>
+      <div class="actions">
+        <a href="https://github.com/suryavamsi6/wcleaner/releases" class="pill primary"><img src="../design/assets/windows.svg" alt="">Download for Windows</a>
+        <button class="pill watch" data-launch><img src="../design/assets/play.svg" alt="">Watch launch video</button>
+      </div>
+      <small>Windows x64 <b>·</b> Free and open source</small>
+    </section>
+    <figure class="preview">
+      <img id="junk-files" src="../design/assets/junk-files.png" width="1440" height="900" fetchpriority="high" alt="WCleaner’s Junk Files screen showing 16 selected temporary files and 21.0 MiB available to reclaim before cleanup.">
+    </figure>
+    <section id="features" class="columns" aria-label="Features">
+      <article><img src="../design/assets/app-review.svg" alt=""><h2>Find app leftovers</h2><p>See the files and registry entries an app left behind. Decide which ones to keep.</p></article>
+      <article><img src="../design/assets/file-check.svg" alt=""><h2>Review before cleanup</h2><p>Check the size and path of each temporary file before you approve a cleanup plan.</p></article>
+      <article><img src="../design/assets/offline.svg" alt=""><h2>Keep your data local</h2><p>Scan without an internet connection. Your app list and cleanup history stay on your PC.</p></article>
+    </section>
+    <button class="poster" data-launch>
+      <img src="../apps/desktop/src/precision/sweep.svg" class="emblem" alt="">
+      <strong>Meet WCleaner.</strong>
+      <span><i><img src="../design/assets/play.svg" alt=""></i>Play launch video</span>
+    </button>
+    <section id="faq" aria-labelledby="questions">
+      <div><h2 id="questions">Common questions</h2><a class="docs" href="https://github.com/suryavamsi6/wcleaner#readme">Read the docs <img class="external" src="../design/assets/external.svg" alt=""></a></div>
+      <div>
+        <details open><summary>Is WCleaner free?</summary><p>Yes. WCleaner is open source under the MIT license. You don’t need an account or a subscription to use the app.</p></details>
+        <details><summary>What can I use WCleaner for every day?</summary><p>Check which apps are installed, find leftovers, and see how much space temporary files take up. You can review the results without deleting anything.</p></details>
+        <details><summary>Does a scan change anything on my PC?</summary><p>No. Scans are read-only. Selecting an app for review doesn’t uninstall it, and leftover cleanup requires separate approval.</p></details>
+        <details><summary>Can I undo an uninstall?</summary><p>Restoring backed-up leftovers won’t reinstall an app. You’ll need the original installer for that.</p></details>
+      </div>
+    </section>
+    <section id="download" aria-labelledby="download-title">
+      <h2 id="download-title">Get WCleaner for Windows.</h2>
+      <p>Find the Windows x64 installer under Assets on GitHub Releases.<br> Version 1.2.5 is an unsigned preview for testing.</p>
+      <a class="pill primary" href="https://github.com/suryavamsi6/wcleaner/releases"><img src="../design/assets/download.svg" alt="">Download on GitHub</a>
+      <details><summary>Which file do I download?</summary><p>Expand <strong>Assets</strong> under the release you want and choose the Windows x64 setup file. For v1.2.5, download <code>WCleaner-1.2.5-Setup-x64-UNSIGNED.exe</code>. Compare its SHA-256 hash with <code>SHA256SUMS.txt</code> to check file integrity. Keep Windows security protections enabled.</p></details>
+    </section>
+  </main>
+  <footer><a class="brand" href="#top"><img src="../apps/desktop/src/precision/sweep.svg" alt="">WCleaner</a>
+    <nav aria-label="Footer"><a href="https://github.com/suryavamsi6/wcleaner">GitHub</a><a href="https://github.com/suryavamsi6/wcleaner/blob/main/LICENSE">MIT License</a><a href="https://github.com/suryavamsi6/wcleaner/issues">Report an issue</a></nav>
+  </footer>
+  <dialog id="player" aria-label="WCleaner launch video">
+    <button class="close" aria-label="Close launch video" autofocus>×</button>
+    <video src="assets/wcleaner-launch.mp4" controls playsinline preload="none" aria-label="WCleaner launch video"></video>
+    <p role="alert" hidden>The launch video couldn’t load. Please try again later.</p>
+  </dialog>
+</body>
+</html>

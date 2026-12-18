@@ -1,0 +1,530 @@
+import "design/components/Website.elyx" as ui
+import "apps/desktop/src/precision/sweep.svg" as mark
+import "design/assets/play.svg" as play
+import "design/assets/orbit.svg" as orbit
+import "design/assets/download.svg" as downloadIcon
+import "design/assets/external.svg" as arrow
+import "design/components/WebsiteContent.elyx" as content
+import "design/assets/file-check.svg" as files
+import "design/assets/offline.svg" as offline
+import "design/assets/launch.svg" as launch
+import "design/assets/junk-files.png" as junkFiles
+
+website = frame {
+  meta: {code: "website/index.html#top"},
+  left: 0px,
+  top: 0px,
+  width: 1440px,
+  layout: {stack: {direction: .column, align-items: .center}},
+  fill: rgb(3.5294%, 3.5294%, 3.9216%),
+  overflow: .clip,
+  children: [sky, header, hero, features, launchFilm, faq, download, footer],
+
+  sky = frame {
+    left: 0px,
+    top: 0px,
+    width: 1440px,
+    height: 1060px,
+    ignore-stack: .true,
+    fill: {image: {ref: orbit}}
+  }
+
+  header = frame {
+    width: 1200px,
+    height: 96px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    children: [logo, links, download],
+
+    logo = frame : ui.brand {}
+
+    links = frame {
+      layout: {stack: {align-items: .center, item-gap: 36px}},
+      children: [features, film, faq, repo],
+
+      features = text {
+        fill: rgb(86.6667%, 85.4902%, 85.098%),
+        contents: "Features",
+        font-size: 15,
+        font-style: "Medium",
+        connections: {target: website.features}
+      }
+
+      film = text {
+        fill: rgb(86.6667%, 85.4902%, 85.098%),
+        contents: "Launch video",
+        font-size: 15,
+        font-style: "Medium",
+        connections: {target: launchFilm}
+      }
+
+      faq = text {
+        fill: rgb(86.6667%, 85.4902%, 85.098%),
+        contents: "FAQ",
+        font-size: 15,
+        font-style: "Medium",
+        connections: {target: website.faq}
+      }
+
+      repo = frame {
+        layout: {stack: {align-items: .center, item-gap: 5px}},
+        children: [title, glyph],
+
+        title = text {
+          fill: rgb(86.6667%, 85.4902%, 85.098%),
+          contents: "GitHub",
+          font-size: 15,
+          font-style: "Medium"
+        }
+
+        glyph = asset {
+          width: 13px,
+          height: 13px,
+          contents: arrow
+        }
+      }
+    }
+
+    download = frame {
+      meta: {url: "https://github.com/suryavamsi6/wcleaner/releases"},
+      height: 42px,
+      layout: {stack: {align-items: .center, item-gap: 8px}},
+      fill: rgb(98.0392%, 97.6471%, 97.2549%),
+      corner-radius: 24px,
+      padding: [0px, 20px],
+      children: [glyph, title],
+
+      glyph = asset {
+        width: 17px,
+        height: 17px,
+        contents: downloadIcon
+      }
+
+      title = text {
+        fill: rgb(7.8431%, 7.8431%, 8.2353%),
+        contents: "Download",
+        font-size: 15,
+        font-style: "SemiBold",
+        letter-spacing: -2%
+      }
+    }
+  }
+
+  hero = frame {
+    width: 100%,
+    height: .auto,
+    layout: {stack: {direction: .column, align-items: .center}},
+    padding-top: 54px,
+    children: [headline, subhead, actions, note, preview],
+
+    headline = frame {
+      layout: {stack: {align-items: .center, item-gap: 17px}},
+      children: [lead, end],
+
+      lead = text {
+        fill: rgb(98.0392%, 97.2549%, 96.8627%),
+        contents: "Windows, minus",
+        font-size: 86,
+        font-family: "Geist",
+        font-style: "SemiBold",
+        line-height: 1.1,
+        letter-spacing: -5%
+      }
+
+      end = text {
+        fill: {
+          linear-gradient: {
+            from: point(0%, 8%),
+            to: point(100%, 85%),
+            stops: [
+              stop(0%, rgb(100%, 81.1765%, 67.451%)),
+              stop(100%, rgb(100%, 47.451%, 26.6667%))
+            ]
+          }
+        },
+        contents: "the clutter.",
+        font-size: 86,
+        font-family: "Geist",
+        font-style: "SemiBold",
+        line-height: 1.1,
+        letter-spacing: -5%
+      }
+    }
+
+    subhead = frame {
+      layout: {stack: {}},
+      padding: [20px, 0px, 30px],
+      children: copy,
+
+      copy = text {
+        fill: rgb(81.5686%, 80%, 79.6078%),
+        contents: "Uninstall apps, find leftover files, and review every change before\nyou make it. WCleaner works offline, right on your PC.",
+        font-size: 21,
+        font-family: "Geist",
+        line-height: 1.48,
+        letter-spacing: -1.5%,
+        align: .center
+      }
+    }
+
+    actions = frame {
+      layout: {stack: {item-gap: 14px}},
+      children: [get, video],
+
+      get = frame : ui.primary {
+        meta: {url: "https://github.com/suryavamsi6/wcleaner/releases"}
+      }
+
+      video = frame : ui.watch {
+        connections[0].target: launchFilm
+      }
+    }
+
+    note = frame {
+      layout: {stack: {}},
+      padding-top: 16px,
+      padding-bottom: 111px,
+      children: platform,
+
+      platform = text {
+        fill: rgb(89.4118%, 75.6863%, 67.8431%),
+        contents: "Windows x64    ·    Free and open source",
+        font-size: 14
+      }
+    }
+  }
+
+  preview = frame {
+    layout: {stack: {}},
+    fill: {
+      linear-gradient: {
+        from: point(50%, 0%),
+        to: point(50%, 60%),
+        stops: [
+          stop(0%, rgb(100%, 100%, 100%, 19.6078%)),
+          stop(100%, rgb(100%, 100%, 100%, 3.9216%))
+        ]
+      }
+    },
+    border: rgb(100%, 100%, 100%, 27.8431%),
+    corner-radius: 23px,
+    padding: 9px,
+    children: screenshot
+  }
+
+  features = frame {
+    meta: {code: "website/index.html#features"},
+    width: 1040px,
+    layout: {stack: {justify-content: .space-between}},
+    padding: [89px, 0px, 96px],
+    children: [uninstall, review, local],
+
+    uninstall = frame : content.feature {
+      detail {
+        contents: "See the files and registry entries an app left behind. Decide which ones to keep."
+      }
+
+      title {
+        contents: "Find app leftovers"
+      }
+    }
+
+    review = frame : content.feature {
+      art {
+        glyph {
+          contents: files
+        }
+      }
+
+      title {
+        contents: "Review before cleanup"
+      }
+
+      detail {
+        contents: "Check the size and path of each temporary file before you approve a cleanup plan."
+      }
+    }
+
+    local = frame : content.feature {
+      art {
+        glyph {
+          contents: offline
+        }
+      }
+
+      detail {
+        contents: "Scan without an internet connection. Your app list and cleanup history stay on your PC."
+      }
+
+      title {
+        contents: "Keep your data local"
+      }
+    }
+  }
+
+  launchFilm = frame {
+    width: 1058px,
+    height: 412px,
+    layout: {
+      stack: {direction: .column, justify-content: .center, item-gap: 24px}
+    },
+    fill: {image: {ref: launch}},
+    border: rgb(100%, 100%, 100%, 12.9412%),
+    corner-radius: 24px,
+    overflow: .clip,
+    padding-left: 76px,
+    children: [emblem, title, watch],
+
+    emblem = asset {
+      left: 694px,
+      top: 101px,
+      width: 178px,
+      height: 178px,
+      ignore-stack: .true,
+      contents: mark
+    }
+
+    title = text {
+      fill: rgb(100%, 98.0392%, 96.8627%),
+      contents: "Meet WCleaner.",
+      font-size: 56,
+      font-style: "SemiBold",
+      letter-spacing: -5%
+    }
+
+    watch = frame {
+      layout: {stack: {align-items: .center, item-gap: 14px}},
+      children: [start, label],
+
+      start = frame {
+        width: 52px,
+        height: 52px,
+        layout: {stack: {justify-content: .center, align-items: .center}},
+        fill: rgb(100%, 98.0392%, 96.8627%),
+        corner-radius: 26px,
+        children: glyph,
+
+        glyph = asset {
+          width: 21px,
+          height: 21px,
+          fill: rgb(7.0588%, 4.7059%, 3.9216%),
+          contents: play
+        }
+      }
+
+      label = text {
+        fill: rgb(100%, 98.0392%, 96.8627%),
+        contents: "Play launch video",
+        font-size: 18,
+        font-style: "Medium",
+        letter-spacing: -1.5%
+      }
+    }
+  }
+
+  faq = frame {
+    meta: {code: "website/index.html#faq"},
+    width: 1040px,
+    layout: {stack: {justify-content: .space-between}},
+    padding: [102px, 0px, 104px],
+    children: [intro, items],
+
+    intro = frame {
+      layout: {stack: {direction: .column, item-gap: 22px}},
+      padding-top: 15px,
+      children: [label, link],
+
+      label = text {
+        fill: rgb(97.6471%, 97.2549%, 96.4706%),
+        contents: "Common questions",
+        font-size: 36,
+        font-style: "SemiBold",
+        letter-spacing: -4%
+      }
+
+      link = frame {
+        layout: {stack: {align-items: .center, item-gap: 7px}},
+        children: [caption, glyph],
+
+        caption = text {
+          fill: rgb(100%, 59.6078%, 41.1765%),
+          contents: "Read the docs",
+          font-size: 16,
+          font-style: "Medium"
+        }
+
+        glyph = asset {
+          width: 14px,
+          height: 14px,
+          fill: rgb(100%, 59.6078%, 41.1765%),
+          contents: arrow
+        }
+      }
+    }
+
+    items = frame {
+      layout: {stack: {direction: .column}},
+      children: [price, build, approval, restore],
+
+      price = frame : content.question {
+        line {
+          symbol {
+            contents: "−"
+          }
+        }
+
+        answer {
+          display: .visible
+        }
+      }
+
+      build = frame : content.question {
+        answer {
+          contents: "Check which apps are installed, find leftovers, and see how much space temporary files take up. You can review the results without deleting anything."
+        }
+
+        line {
+          title {
+            contents: "What can I use WCleaner for every day?"
+          }
+        }
+      }
+
+      approval = frame : content.question {
+        line {
+          title {
+            contents: "Does a scan change anything on my PC?"
+          }
+        }
+
+        answer {
+          contents: "No. Scans are read-only. Selecting an app for review doesn’t uninstall it, and leftover cleanup requires separate approval."
+        }
+      }
+
+      restore = frame : content.question {
+        line {
+          title {
+            contents: "Can I undo an uninstall?"
+          }
+        }
+
+        answer {
+          contents: "Restoring backed-up leftovers won’t reinstall an app. You’ll need the original installer for that."
+        }
+      }
+    }
+  }
+
+  download = frame {
+    meta: {code: "website/index.html#download"},
+    width: 1058px,
+    layout: {stack: {direction: .column, align-items: .center, item-gap: 18px}},
+    border: {color: rgb(18.4314%, 18.0392%, 19.2157%), sides: .top},
+    padding: [80px, 0px, 56px],
+    children: [heading, description, link, instructions],
+
+    heading = text {
+      fill: rgb(97.6471%, 97.2549%, 96.4706%),
+      contents: "Get WCleaner for Windows.",
+      font-size: 48,
+      font-style: "SemiBold",
+      letter-spacing: -4.5%
+    }
+
+    description = text {
+      fill: rgb(71.7647%, 70.9804%, 72.9412%),
+      contents: "Find the Windows x64 installer under Assets on GitHub Releases.\nVersion 1.2.5 is an unsigned preview for testing.",
+      font-size: 18,
+      line-height: 1.5,
+      letter-spacing: -1%,
+      align: .center
+    }
+
+    link = frame {
+      layout: {stack: {}},
+      padding-top: 12px,
+      children: button,
+
+      button = frame : ui.primary {
+        meta: {url: "https://github.com/suryavamsi6/wcleaner/releases"},
+
+        glyph {
+          contents: downloadIcon
+        }
+
+        title {
+          contents: "Download on GitHub"
+        }
+      }
+    }
+  }
+
+  footer = frame {
+    width: 1200px,
+    height: 104px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    border: {color: rgb(18.4314%, 18.0392%, 19.2157%), sides: .top},
+    children: [logo, links],
+
+    logo = frame : ui.brand {
+      mark {
+        width: 28px,
+        height: 28px
+      }
+
+      title {
+        font-size: 20
+      }
+    }
+
+    links = frame {
+      layout: {stack: {align-items: .center, item-gap: 32px}},
+      children: [source, license, issues],
+
+      source = text {
+        fill: rgb(71.7647%, 70.9804%, 72.9412%),
+        contents: "GitHub",
+        font-size: 15
+      }
+
+      license = text {
+        fill: rgb(71.7647%, 70.9804%, 72.9412%),
+        contents: "MIT License",
+        font-size: 15
+      }
+
+      issues = text {
+        fill: rgb(71.7647%, 70.9804%, 72.9412%),
+        contents: "Report an issue",
+        font-size: 15
+      }
+    }
+  }
+
+  instructions = frame {
+    layout: {stack: {align-items: .center, item-gap: 8px}},
+    children: [label, more],
+
+    label = text {
+      fill: rgb(68.6275%, 68.2353%, 69.8039%),
+      contents: "Which file do I download?",
+      font-size: 15,
+      font-style: "Medium",
+      letter-spacing: -2%
+    }
+
+    more = text {
+      fill: rgb(73.7255%, 72.549%, 71.3726%),
+      contents: "+",
+      font-size: 18
+    }
+  }
+
+  screenshot = frame {
+    meta: {code: "website/index.html#junk-files"},
+    width: 1040px,
+    height: 650px,
+    fill: {image: {ref: junkFiles, sizing: .fit}},
+    corner-radius: 14px
+  }
+}

@@ -1,0 +1,80 @@
+use "apps/desktop/src/precision/fonts/Geist.ttf"
+
+import "design/assets/app-review.svg" as apps
+
+export feature = frame {
+  left: 0px,
+  top: 0px,
+  width: 312px,
+  layout: {stack: {direction: .column, item-gap: 12px}},
+  children: [art, title, detail],
+
+  art = frame {
+    layout: {stack: {}},
+    padding-bottom: 9px,
+    children: glyph,
+
+    glyph = asset {
+      width: 32px,
+      height: 32px,
+      contents: apps
+    }
+  }
+
+  title = text {
+    fill: rgb(97.6471%, 97.2549%, 96.4706%),
+    contents: "Look beyond uninstall",
+    font-size: 23,
+    font-style: "SemiBold",
+    letter-spacing: -3%
+  }
+
+  detail = text {
+    width: 100%,
+    fill: rgb(68.6275%, 68.2353%, 69.8039%),
+    contents: "See which files and registry entries an app left behind, then choose what to keep.",
+    font-size: 17,
+    line-height: 1.5,
+    letter-spacing: -1%
+  }
+}
+
+export question = frame {
+  left: 0px,
+  top: 245px,
+  width: 630px,
+  layout: {stack: {direction: .column, item-gap: 10px}},
+  border: {color: rgb(18.4314%, 18.0392%, 19.2157%), sides: .bottom},
+  padding: [21px, 0px],
+  children: [line, answer],
+
+  line = frame {
+    width: 100%,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    children: [title, symbol],
+
+    title = text {
+      fill: rgb(97.6471%, 97.2549%, 96.4706%),
+      contents: "Is WCleaner free?",
+      font-size: 19,
+      font-style: "Medium",
+      letter-spacing: -2%
+    }
+
+    symbol = text {
+      fill: rgb(73.7255%, 72.549%, 71.3726%),
+      contents: "+",
+      font-size: 25,
+      line-height: 1
+    }
+  }
+
+  answer = text {
+    width: 95%,
+    display: .none,
+    fill: rgb(68.6275%, 68.2353%, 69.8039%),
+    contents: "Yes. WCleaner is open source under the MIT license. You don’t need an account or a subscription to use the app.",
+    font-size: 16,
+    line-height: 1.52
+  }
+}

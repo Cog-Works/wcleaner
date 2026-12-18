@@ -1,0 +1,93 @@
+use "apps/desktop/src/precision/fonts/Geist.ttf"
+
+import "apps/desktop/src/precision/sweep.svg" as sweep
+import "design/assets/windows.svg" as windows
+import "design/assets/play.svg" as play
+
+export brand = frame {
+  left: 0px,
+  top: 0px,
+  layout: {stack: {align-items: .center, item-gap: 9px}},
+  children: [mark, title],
+
+  mark = asset {
+    width: 36px,
+    height: 36px,
+    contents: sweep
+  }
+
+  title = text {
+    fill: rgb(98.8235%, 98.4314%, 98.0392%),
+    contents: "WCleaner",
+    font-size: 25,
+    font-style: "Bold",
+    letter-spacing: -4%
+  }
+}
+
+export primary = frame {
+  left: 0px,
+  top: 96px,
+  height: 56px,
+  layout: {stack: {align-items: .center, item-gap: 11px}},
+  fill: {
+    linear-gradient: {
+      angle: 180deg,
+      stops: [
+        stop(0%, rgb(100%, 61.5686%, 40.7843%)),
+        stop(100%, rgb(100%, 47.0588%, 27.0588%))
+      ]
+    }
+  },
+  border: {color: rgb(100%, 74.5098%, 59.2157%), opacity: 0.7},
+  shadow: {
+    drop-shadow: {
+      color: rgb(100%, 40.3922%, 13.7255%, 12.549%),
+      offset: point(0px, 5px),
+      blur-radius: 30px
+    }
+  },
+  corner-radius: 30px,
+  padding: [0px, 25px],
+  children: [glyph, title],
+
+  glyph = asset {
+    width: 21px,
+    height: 21px,
+    contents: windows
+  }
+
+  title = text {
+    fill: rgb(12.549%, 5.8824%, 3.1373%),
+    contents: "Download for Windows",
+    font-size: 17,
+    font-style: "SemiBold",
+    letter-spacing: -2%
+  }
+}
+
+export watch = frame {
+  left: 328px,
+  top: 96px,
+  height: 56px,
+  layout: {stack: {align-items: .center, item-gap: 10px}},
+  fill: rgb(12.9412%, 10.9804%, 10.1961%, 90.1961%),
+  border: rgb(100%, 100%, 100%, 23.9216%),
+  corner-radius: 30px,
+  padding: [0px, 25px],
+  children: [glyph, title],
+
+  glyph = asset {
+    width: 19px,
+    height: 19px,
+    contents: play
+  }
+
+  title = text {
+    fill: rgb(100%, 98.0392%, 97.2549%),
+    contents: "Watch launch video",
+    font-size: 17,
+    font-style: "Medium",
+    letter-spacing: -2%
+  }
+}
