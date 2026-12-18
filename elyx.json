@@ -1,0 +1,26 @@
+{
+  "name": "WCleaner",
+  "baseAppearance": "dark",
+  "defaults": {
+    "text": {
+      "font": {
+        "family": "Geist"
+      }
+    }
+  },
+  "assets": {
+    "include": [
+      "design/assets",
+      "apps/desktop/src/precision",
+      "installer"
+    ]
+  },
+  "fonts": {
+    "include": [
+      "apps/desktop/src/precision/fonts"
+    ]
+  },
+  "git": {
+    "flow": "relaxed"
+  }
+}
