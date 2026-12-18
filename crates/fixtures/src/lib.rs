@@ -178,9 +178,10 @@ struct FileSeed {
 /// fixture set without depending on the richer lab manifest type.
 pub fn create_file_fixture(root: &Path) -> Result<FileFixtureManifest, FixtureError> {
     let lab = create_fixture_lab(root)?;
+    let seeds = file_seeds();
     Ok(FileFixtureManifest {
         schema_version: 1,
-        files: legacy_files(root, &lab.files)?,
+        files: legacy_files(root, &lab.files, &seeds)?,
     })
 }
 
@@ -242,7 +243,7 @@ pub fn create_fixture_lab(root: &Path) -> Result<FixtureLabManifest, FixtureErro
         Path::new(LEGACY_FILE_MANIFEST_FILE),
         &serde_json::to_vec_pretty(&FileFixtureManifest {
             schema_version: 1,
-            files: legacy_files(root, &files)?,
+            files: legacy_files(root, &files, &seeds)?,
         })?,
     )?;
     write_bytes_checked(
@@ -530,7 +531,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("sha256-{hex}")
 }
 
-fn legacy_files(root: &Path, files: &[FixtureLabFile]) -> Result<Vec<FixtureFile>, FixtureError> {
+fn legacy_files(
+    root: &Path,
+    files: &[FixtureLabFile],
+    seeds: &[FileSeed],
+) -> Result<Vec<FixtureFile>, FixtureError> {
     files
         .iter()
         .filter(|file| {
@@ -541,10 +546,16 @@ fn legacy_files(root: &Path, files: &[FixtureLabFile]) -> Result<Vec<FixtureFile
         })
         .map(|file| {
             let path = root.join(&file.relative_path);
-            let bytes = std::fs::read(&path)?;
+            let digest = match seeds
+                .iter()
+                .find(|seed| Path::new(seed.relative_path) == file.relative_path)
+            {
+                Some(seed) => stable_fixture_digest(&seed.contents),
+                None => stable_fixture_digest(&std::fs::read(&path)?),
+            };
             Ok(FixtureFile {
                 path,
-                sha256_like_digest: stable_fixture_digest(&bytes),
+                sha256_like_digest: digest,
                 bytes: file.bytes,
                 role: file.role.clone(),
             })

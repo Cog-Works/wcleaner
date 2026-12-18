@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::paths::{
     canonical_file_identity_with_volume_map, canonicalize_path_for_identity,
     normalize_path_identity_with_volume_map, registry_path_identity, registry_scope_identity,
-    relative_path_identity_with_volume_map, snapshot_volume_device_map, strip_registry_root,
+    relative_path_identity_pre_normalized, snapshot_volume_device_map, strip_registry_root,
 };
 use crate::processes::ProcessInstanceTable;
 use crate::time::{capture_system_time_epoch_nanoseconds, normalized_capture_system_time};
@@ -65,7 +65,7 @@ pub fn captured_change_records_with_options(
         .volume_device_map
         .clone()
         .unwrap_or_else(snapshot_volume_device_map);
-    let process_instances = ProcessInstanceTable::from_events(events);
+    let process_instances = ProcessInstanceTable::from_events_with_volume_map(events, &volume_map);
     let extraction = captured_change_records_with_process_instances(
         events,
         scope,
@@ -286,10 +286,11 @@ fn target_is_excluded(
     registry_roots: &BTreeSet<String>,
     volume_map: &BTreeMap<String, String>,
 ) -> bool {
+    let _ = volume_map;
     let file_identity_is_excluded = |identity: &str| {
-        file_roots.iter().any(|root| {
-            relative_path_identity_with_volume_map(identity, root, volume_map).is_some()
-        })
+        file_roots
+            .iter()
+            .any(|root| relative_path_identity_pre_normalized(identity, root).is_some())
     };
     let registry_identity_is_excluded = |identity: &str| {
         registry_roots
@@ -341,14 +342,17 @@ fn captured_change_records_with_process_instances(
     let mut created_registry_key_paths: BTreeSet<String> = BTreeSet::new();
     let mut written_registry_values: BTreeSet<(String, String)> = BTreeSet::new();
     let mut delete_observations: BTreeMap<DeleteObservationKey, u64> = BTreeMap::new();
+    let mut canonical_identity_cache: BTreeMap<String, String> = BTreeMap::new();
 
     for (event_index, event) in events.iter().enumerate() {
         if event.provider == KERNEL_FILE_PROVIDER {
             let correlated_name =
                 correlated_kernel_file_name(event, &names_by_file_object, &names_by_file_key);
-            let rename_source = (event.task == "RenamePath")
-                .then_some(correlated_name.clone())
-                .flatten();
+            let rename_source = if event.task == "RenamePath" {
+                correlated_name.clone()
+            } else {
+                None
+            };
             if let (Some(file_object), Some(file_name)) = (&event.file_object, &event.file_name) {
                 names_by_file_object.insert(file_object.clone(), file_name.clone());
             }
@@ -381,7 +385,11 @@ fn captured_change_records_with_process_instances(
                 unresolved_file_mutation_events += 1;
                 continue;
             };
-            let normalized_path = canonical_file_identity_with_volume_map(file_name, volume_map);
+            let normalized_path = cached_canonical_file_identity(
+                file_name,
+                volume_map,
+                &mut canonical_identity_cache,
+            );
             if normalized_path.starts_with("\\device\\") || normalized_path.starts_with("device\\")
             {
                 unresolved_file_mutation_events += 1;
@@ -418,11 +426,9 @@ fn captured_change_records_with_process_instances(
             }
             let scoped_relative_path = match &file_root_identity {
                 Some(root_identity) => {
-                    let Some(relative) = relative_path_identity_with_volume_map(
-                        &normalized_path,
-                        root_identity,
-                        volume_map,
-                    ) else {
+                    let Some(relative) =
+                        relative_path_identity_pre_normalized(&normalized_path, root_identity)
+                    else {
                         continue;
                     };
                     Some(relative)
@@ -442,9 +448,9 @@ fn captured_change_records_with_process_instances(
                     .system_time
                     .as_deref()
                     .and_then(normalized_capture_system_time),
-                source_normalized_path: rename_source
-                    .as_deref()
-                    .map(|path| canonical_file_identity_with_volume_map(path, volume_map)),
+                source_normalized_path: rename_source.as_deref().map(|path| {
+                    cached_canonical_file_identity(path, volume_map, &mut canonical_identity_cache)
+                }),
                 attribution: process_instances.attribution(event),
                 metadata: BTreeMap::new(),
             });
@@ -488,18 +494,14 @@ fn captured_change_records_with_process_instances(
                         created_registry_key_paths.insert(normalized_key_path.clone());
                     }
                     CaptureOperation::Delete => {
-                        created_registry_key_paths.retain(|created| {
-                            created != &normalized_key_path
-                                && !created
-                                    .strip_prefix(&normalized_key_path)
-                                    .is_some_and(|rest| rest.starts_with('\\'))
-                        });
-                        written_registry_values.retain(|(key_path, _)| {
-                            key_path != &normalized_key_path
-                                && !key_path
-                                    .strip_prefix(&normalized_key_path)
-                                    .is_some_and(|rest| rest.starts_with('\\'))
-                        });
+                        remove_created_registry_subtree(
+                            &mut created_registry_key_paths,
+                            &normalized_key_path,
+                        );
+                        remove_written_registry_value_subtree(
+                            &mut written_registry_values,
+                            &normalized_key_path,
+                        );
                     }
                     _ => {}
                 }
@@ -608,16 +610,76 @@ fn file_operation(event: &CaptureEvent) -> Option<CaptureOperation> {
     }
 }
 
+fn cached_canonical_file_identity(
+    path: &str,
+    volume_map: &BTreeMap<String, String>,
+    cache: &mut BTreeMap<String, String>,
+) -> String {
+    if let Some(identity) = cache.get(path) {
+        return identity.clone();
+    }
+    let identity = canonical_file_identity_with_volume_map(path, volume_map);
+    cache.insert(path.to_string(), identity.clone());
+    identity
+}
+
+fn remove_created_registry_subtree(
+    created_registry_key_paths: &mut BTreeSet<String>,
+    key_path: &str,
+) {
+    created_registry_key_paths.remove(key_path);
+    let prefix = format!("{key_path}\\");
+    let matched = created_registry_key_paths
+        .range(prefix.clone()..)
+        .take_while(|candidate| candidate.starts_with(&prefix))
+        .cloned()
+        .collect::<Vec<_>>();
+    for candidate in matched {
+        created_registry_key_paths.remove(&candidate);
+    }
+}
+
+fn remove_written_registry_value_subtree(
+    written_registry_values: &mut BTreeSet<(String, String)>,
+    key_path: &str,
+) {
+    let exact = written_registry_values
+        .range((key_path.to_string(), String::new())..)
+        .take_while(|(key, _)| key == key_path)
+        .cloned()
+        .collect::<Vec<_>>();
+    for entry in exact {
+        written_registry_values.remove(&entry);
+    }
+    let prefix = format!("{key_path}\\");
+    let descendants = written_registry_values
+        .range((prefix.clone(), String::new())..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .cloned()
+        .collect::<Vec<_>>();
+    for entry in descendants {
+        written_registry_values.remove(&entry);
+    }
+}
+
+/// True when `key_path` is a created key or a descendant of one. Walking the
+/// path's ancestor chain is O(depth log n) instead of scanning every created
+/// key per registry value event.
 fn registry_key_has_created_ancestor(
     key_path: &str,
     created_registry_key_paths: &BTreeSet<String>,
 ) -> bool {
-    created_registry_key_paths.iter().any(|created| {
-        key_path == created
-            || key_path
-                .strip_prefix(created)
-                .is_some_and(|rest| rest.starts_with('\\'))
-    })
+    if created_registry_key_paths.contains(key_path) {
+        return true;
+    }
+    let mut cursor = key_path;
+    while let Some(index) = cursor.rfind('\\') {
+        cursor = &cursor[..index];
+        if created_registry_key_paths.contains(cursor) {
+            return true;
+        }
+    }
+    false
 }
 
 fn registry_mutation(

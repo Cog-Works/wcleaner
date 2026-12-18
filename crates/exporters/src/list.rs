@@ -42,7 +42,7 @@ impl Snapshot {
             Self::Programs(programs, None) => {
                 let rows = programs
                     .iter()
-                    .map(|row| InventoryExportRow::from(&row.entry))
+                    .map(|row| InventoryExportRow::from(row.entry.as_ref()))
                     .collect::<Vec<_>>();
                 export_inventory(&rows, format)
             }

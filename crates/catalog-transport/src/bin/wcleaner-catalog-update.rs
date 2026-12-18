@@ -90,12 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let report = downloader.download_and_install_from_mirrors(
-        &base_urls,
-        &CatalogCache::new(cli.cache_dir),
-        &keys,
-        now,
-    )?;
+    let cache = CatalogCache::new(cli.cache_dir);
+    let report = downloader.download_and_install_from_mirrors(&base_urls, &cache, &keys, now)?;
+    let pruned = cache.prune_unused(&keys, now, 2)?;
     println!(
         "catalog index {} installed: {} bundles downloaded, {} reused, {} index bytes, {} bundle bytes",
         report.index_version,
@@ -106,6 +103,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("source mirror: {}", report.source_base_url);
     println!("index path: {}", report.index_path.display());
+    println!(
+        "pruned {} stale index files, {} unused bundle objects, {} partial downloads, {} bytes",
+        pruned.removed_index_files,
+        pruned.removed_bundle_objects,
+        pruned.removed_partial_downloads,
+        pruned.removed_bytes
+    );
     Ok(())
 }
 

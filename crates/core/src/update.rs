@@ -454,18 +454,34 @@ pub fn is_signed_update_manifest(document: &str) -> bool {
 }
 
 fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
     let value = value.trim();
-    if !value.len().is_multiple_of(2) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let bytes = value.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return Err("invalid hex encoding".into());
     }
-    Ok((0..value.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).unwrap())
-        .collect())
+    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err("invalid hex encoding".into());
+    }
+    for pair in pairs {
+        let high = nibble(pair[0]).ok_or("invalid hex encoding")?;
+        let low = nibble(pair[1]).ok_or("invalid hex encoding")?;
+        decoded.push((high << 4) | low);
+    }
+    Ok(decoded)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::hex_lower(bytes)
 }
 
 /// Bounded, informational record of the newest completed update check. This

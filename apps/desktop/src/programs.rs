@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     rc::Rc,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use wcleaner_core::resources::tr;
@@ -9,13 +10,15 @@ use wcleaner_exporters::list::{column_value, format_size};
 use super::precision::{
     action, bottom_edge, caption, colors, control, heading, icon, mono, phrase, rule, space,
 };
+#[cfg(test)]
+use wcleaner_core::inventory_view::project_inventory;
 use wcleaner_core::{
     InstallEntry,
     inventory_view::{
         InventoryColumn, InventoryEntryMetadata, InventoryGroupMode, InventoryListRow,
         InventoryMergeSummary, InventoryProjection, InventoryRow, InventorySortDirection,
         InventoryViewMode, InventoryViewState, InventoryVisualRow, inventory_empty_state_message,
-        project_inventory, save_inventory_view_state, visual_inventory_rows,
+        project_inventory_shared, save_inventory_view_state, visual_inventory_rows,
     },
 };
 use zgx::{compose::prelude::*, container_query::Query, reactive::Signal, semantics::Role};
@@ -274,7 +277,7 @@ pub(super) fn current_detail(exec: &DesktopExec, query: &Signal<String>) -> Opti
     let search = query.with_untracked(|s| s.to_lowercase());
     let entry = exec.data.with_untracked(|data| {
         let state = exec.inventory_view.with_untracked(Clone::clone);
-        let projection = project_inventory(
+        let projection = project_inventory_shared(
             &state,
             &data.entries,
             &data.entries_metadata,
@@ -282,7 +285,7 @@ pub(super) fn current_detail(exec: &DesktopExec, query: &Signal<String>) -> Opti
             now_epoch_seconds(),
         );
         let focused = exec.focused_program.with_untracked(Clone::clone);
-        detail_candidate(&projection, focused.as_deref()).map(|row| row.entry.clone())
+        detail_candidate(&projection, focused.as_deref()).map(|row| (*row.entry).clone())
     });
     entry.filter(|entry| is_current(exec, entry))
 }
@@ -376,8 +379,11 @@ fn execute_confirmed_vendor_uninstall(
     );
 }
 
-fn unique_snapshot(entries: &[InstallEntry], expected: &InstallEntry) -> bool {
-    let mut current = entries.iter().filter(|e| e.stable_id == expected.stable_id);
+fn unique_snapshot(entries: &[Arc<InstallEntry>], expected: &InstallEntry) -> bool {
+    let mut current = entries
+        .iter()
+        .map(|entry| entry.as_ref())
+        .filter(|e| e.stable_id == expected.stable_id);
     !expected.stable_id.trim().is_empty()
         && current.next() == Some(expected)
         && current.next().is_none()
@@ -507,7 +513,7 @@ fn field(label: &str, value: impl Into<String>) -> View {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inventory_list_filtered(
-    entries: Rc<Vec<InstallEntry>>,
+    entries: Rc<Vec<Arc<InstallEntry>>>,
     metadata: Rc<BTreeMap<String, InventoryEntryMetadata>>,
     inventory_error: Option<String>,
     merge_summary: InventoryMergeSummary,
@@ -524,7 +530,7 @@ pub(super) fn inventory_list_filtered(
     inspector_scroll: Signal<f32>,
 ) -> View {
     let state = view_state.get();
-    let projection = Rc::new(project_inventory(
+    let projection = Rc::new(project_inventory_shared(
         &state,
         &entries,
         &metadata,
@@ -703,17 +709,17 @@ mod tests {
     #[test]
     fn stale_blank_and_duplicate_records_are_never_live_targets() {
         let one = entry("one");
-        let same = [one.clone(), one.clone()];
+        let same = [Arc::new(one.clone()), Arc::new(one.clone())];
         assert!(!unique_snapshot(&[], &one));
         assert!(unique_snapshot(&same[..1], &one));
         assert!(!unique_snapshot(&same, &one));
         let blank = entry(" ");
-        assert!(!unique_snapshot(std::slice::from_ref(&blank), &blank));
+        assert!(!unique_snapshot(&[Arc::new(blank.clone())], &blank));
         let changed = InstallEntry {
             version: Some("2".to_owned()),
             ..one.clone()
         };
-        assert!(!unique_snapshot(&[changed], &one));
+        assert!(!unique_snapshot(&[Arc::new(changed)], &one));
     }
 
     pub(super) fn entry(id: &str) -> InstallEntry {

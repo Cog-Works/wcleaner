@@ -35,15 +35,10 @@ pub fn sha256_file_hex(path: &std::path::Path) -> Option<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Some(
-        hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    )
+    Some(wcleaner_core::hex_lower(&hasher.finalize()))
 }
 
+#[derive(Clone)]
 struct UntracedDirectoryScan {
     untraced: Vec<String>,
     errors: Vec<String>,
@@ -175,40 +170,51 @@ fn enumerate_registry_key_direct(
     key_path: &str,
 ) -> RegistryDirectEnumeration {
     let mut errors = Vec::new();
-    let values = match wcleaner_windows::registry_value_names_if_present(view, key_path) {
-        Ok(Some(values)) => values,
-        Ok(None) => Vec::new(),
+    match wcleaner_windows::registry_key_contents_if_present(view, key_path) {
+        Ok(Some(contents)) => {
+            let values = match contents.values {
+                Ok(values) => values,
+                Err(error) => {
+                    errors.push(format!("{key_path}: values unavailable: {error}"));
+                    Vec::new()
+                }
+            };
+            let subkeys = match contents.subkeys {
+                Ok(subkeys) => subkeys,
+                Err(error) => {
+                    errors.push(format!("{key_path}: subkeys unavailable: {error}"));
+                    Vec::new()
+                }
+            };
+            RegistryDirectEnumeration {
+                values,
+                subkeys,
+                errors,
+            }
+        }
+        Ok(None) => RegistryDirectEnumeration::default(),
         Err(error) => {
             errors.push(format!("{key_path}: values unavailable: {error}"));
-            Vec::new()
-        }
-    };
-    let subkeys = match wcleaner_windows::registry_subkey_names_if_present(view, key_path) {
-        Ok(Some(subkeys)) => subkeys,
-        Ok(None) => Vec::new(),
-        Err(error) => {
             errors.push(format!("{key_path}: subkeys unavailable: {error}"));
-            Vec::new()
+            RegistryDirectEnumeration {
+                errors,
+                ..RegistryDirectEnumeration::default()
+            }
         }
-    };
-    RegistryDirectEnumeration {
-        values,
-        subkeys,
-        errors,
     }
 }
 
 fn direct_registry_enumeration_cached(
-    cache: &mut std::collections::HashMap<String, RegistryDirectEnumeration>,
+    cache: &mut std::collections::HashMap<String, std::rc::Rc<RegistryDirectEnumeration>>,
     view: &wcleaner_core::RegistryView,
     key_path: &str,
-) -> RegistryDirectEnumeration {
+) -> std::rc::Rc<RegistryDirectEnumeration> {
     let identity = registry_key_identity(view, key_path);
     if let Some(cached) = cache.get(&identity) {
-        return cached.clone();
+        return std::rc::Rc::clone(cached);
     }
-    let direct = enumerate_registry_key_direct(view, key_path);
-    cache.insert(identity, direct.clone());
+    let direct = std::rc::Rc::new(enumerate_registry_key_direct(view, key_path));
+    cache.insert(identity, std::rc::Rc::clone(&direct));
     direct
 }
 
@@ -222,7 +228,10 @@ fn scan_registry_key_for_unselected_items(
     view: &wcleaner_core::RegistryView,
     selected_keys: &std::collections::HashSet<String>,
     selected_values: &std::collections::HashSet<String>,
-    enumeration_cache: &mut std::collections::HashMap<String, RegistryDirectEnumeration>,
+    enumeration_cache: &mut std::collections::HashMap<
+        String,
+        std::rc::Rc<RegistryDirectEnumeration>,
+    >,
 ) -> UntracedRegistryScan {
     const MAX_SCAN_KEYS: usize = 5000;
     let mut untraced = Vec::new();
@@ -245,15 +254,15 @@ fn scan_registry_key_for_unselected_items(
         }
         scanned_keys += 1;
         let direct = direct_registry_enumeration_cached(enumeration_cache, view, &key_path);
-        errors.extend(direct.errors);
-        for value_name in direct.values {
-            if !selected_values.contains(&registry_value_identity(view, &key_path, &value_name))
-                && untraced.len() < 8
-            {
+        errors.extend(direct.errors.iter().cloned());
+        let key_identity = registry_key_identity(view, &key_path);
+        for value_name in &direct.values {
+            let value_identity = format!("{key_identity}::{}", value_name.to_lowercase());
+            if !selected_values.contains(&value_identity) && untraced.len() < 8 {
                 untraced.push(format!("{key_path}::{value_name}"));
             }
         }
-        for subkey in direct.subkeys {
+        for subkey in &direct.subkeys {
             let child = format!("{}\\{}", key_path.trim_end_matches('\\'), subkey);
             if !selected_keys.contains(&registry_key_identity(view, &child)) && untraced.len() < 8 {
                 untraced.push(child.clone());
@@ -291,13 +300,13 @@ fn untraced_registry_review(path: &str, scan: UntracedRegistryScan) -> serde_jso
     })
 }
 
-fn traced_target_path_text(target: &wcleaner_core::CleanupTarget) -> String {
+fn traced_target_path_text(target: &wcleaner_core::CleanupTarget) -> &str {
     match target {
         wcleaner_core::CleanupTarget::File { path }
-        | wcleaner_core::CleanupTarget::Directory { path } => path.clone(),
-        wcleaner_core::CleanupTarget::RegistryKey { path, .. } => path.clone(),
-        wcleaner_core::CleanupTarget::RegistryValue { key_path, .. } => key_path.clone(),
-        _ => String::new(),
+        | wcleaner_core::CleanupTarget::Directory { path } => path,
+        wcleaner_core::CleanupTarget::RegistryKey { path, .. } => path,
+        wcleaner_core::CleanupTarget::RegistryValue { key_path, .. } => key_path,
+        _ => "",
     }
 }
 
@@ -365,27 +374,32 @@ pub fn reconcile_traced_targets(
     // target. Their paths are protective content for every enclosing
     // directory check below.
     let mut protected_files: HashSet<String> = HashSet::new();
+    let mut file_hash_cache: std::collections::HashMap<usize, Option<String>> =
+        std::collections::HashMap::new();
     for (index, target) in targets.iter().enumerate() {
         let record = records.get(index);
         if let wcleaner_core::CleanupTarget::File { path } = target {
             let capture_hash = record
                 .and_then(|entry| entry.get("post_capture_file_sha256"))
-                .and_then(|value| value.as_str())
-                .map(str::to_string);
+                .and_then(|value| value.as_str());
             if let Some(expected) = capture_hash {
                 let path_buf = std::path::Path::new(path);
                 if path_buf.is_file() {
-                    let mismatched = match sha256_file_hex(path_buf) {
-                        Some(actual) => !actual.eq_ignore_ascii_case(&expected),
+                    let actual = sha256_file_hex(path_buf);
+                    let mismatched = match &actual {
+                        Some(actual) => !actual.eq_ignore_ascii_case(expected),
                         None => true,
                     };
                     if mismatched {
                         protected_files.insert(path.to_lowercase());
                     }
+                    file_hash_cache.insert(index, actual);
                 }
             }
         }
     }
+    let mut directory_scan_cache: std::collections::HashMap<String, UntracedDirectoryScan> =
+        std::collections::HashMap::new();
     let mut kept = Vec::new();
     let mut reviews = Vec::new();
     for (index, target) in targets.iter().enumerate() {
@@ -394,13 +408,16 @@ pub fn reconcile_traced_targets(
             wcleaner_core::CleanupTarget::File { path } => {
                 let capture_hash = record
                     .and_then(|entry| entry.get("post_capture_file_sha256"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string);
+                    .and_then(|value| value.as_str());
                 if let Some(expected) = capture_hash {
                     let path_buf = std::path::Path::new(path);
                     if path_buf.exists() {
-                        match sha256_file_hex(path_buf) {
-                            Some(actual) if actual.eq_ignore_ascii_case(&expected) => {
+                        let actual = match file_hash_cache.get(&index) {
+                            Some(cached) => cached.clone(),
+                            None => sha256_file_hex(path_buf),
+                        };
+                        match actual {
+                            Some(actual) if actual.eq_ignore_ascii_case(expected) => {
                                 kept.push(target.clone())
                             }
                             Some(_) => reviews.push(serde_json::json!({
@@ -425,11 +442,18 @@ pub fn reconcile_traced_targets(
                         // from files; a traced "file" target that is a live
                         // directory must be held to directory semantics so
                         // untraced user data inside it is never deleted.
-                        let scan = scan_directory_for_untraced_files(
-                            path_buf,
-                            &traced_files,
-                            &protected_files,
-                        );
+                        let cache_key = path.to_lowercase();
+                        let scan = if let Some(cached) = directory_scan_cache.get(&cache_key) {
+                            cached.clone()
+                        } else {
+                            let scan = scan_directory_for_untraced_files(
+                                path_buf,
+                                &traced_files,
+                                &protected_files,
+                            );
+                            directory_scan_cache.insert(cache_key, scan.clone());
+                            scan
+                        };
                         if scan.untraced.is_empty() && scan.errors.is_empty() {
                             kept.push(target.clone());
                         } else {
@@ -443,7 +467,18 @@ pub fn reconcile_traced_targets(
             wcleaner_core::CleanupTarget::Directory { path } => {
                 let root = std::path::Path::new(path);
                 let scan = if root.is_dir() {
-                    scan_directory_for_untraced_files(root, &traced_files, &protected_files)
+                    let cache_key = path.to_lowercase();
+                    if let Some(cached) = directory_scan_cache.get(&cache_key) {
+                        cached.clone()
+                    } else {
+                        let scan = scan_directory_for_untraced_files(
+                            root,
+                            &traced_files,
+                            &protected_files,
+                        );
+                        directory_scan_cache.insert(cache_key, scan.clone());
+                        scan
+                    }
                 } else {
                     UntracedDirectoryScan {
                         untraced: Vec::new(),
@@ -521,21 +556,10 @@ fn normalized_target_identity(target: &wcleaner_tracing::NormalizedTarget) -> se
     }
 }
 
-/// Redacted trace logs store the capturing user's SID as `<UserSid>` so the
-/// log is portable data, never machine-specific instructions. Before a
-/// registry record can become a deletion target on this machine the placeholder
-/// must be re-resolved to a concrete SID: the capture's own user_sid when the
-/// log carries it, falling back to the current user.
-pub fn unredact_registry_identity(identity: &str, capture_user_sid: Option<&str>) -> String {
-    let sid = capture_user_sid
-        .map(str::to_string)
-        .or_else(wcleaner_windows::current_user_sid);
-    let Some(sid) = sid else {
-        return identity.to_string();
-    };
+fn replace_user_sid_identity(identity: &str, sid: &str) -> String {
     let mut result = identity.to_string();
     for form in ["<UserSid>", "<usersid>", "<USERSID>"] {
-        result = result.replace(form, &sid);
+        result = result.replace(form, sid);
     }
     // The worker's registry safety boundary accepts only hkcu/hklm shorthand
     // roots. A redacted per-user record resolved to this user's own SID is
@@ -548,6 +572,21 @@ pub fn unredact_registry_identity(identity: &str, capture_user_sid: Option<&str>
         result = format!("hkcu\\{rest}");
     }
     result
+}
+
+/// Redacted trace logs store the capturing user's SID as `<UserSid>` so the
+/// log is portable data, never machine-specific instructions. Before a
+/// registry record can become a deletion target on this machine the placeholder
+/// must be re-resolved to a concrete SID: the capture's own user_sid when the
+/// log carries it, falling back to the current user.
+pub fn unredact_registry_identity(identity: &str, capture_user_sid: Option<&str>) -> String {
+    let sid = capture_user_sid
+        .map(str::to_string)
+        .or_else(wcleaner_windows::current_user_sid);
+    let Some(sid) = sid else {
+        return identity.to_string();
+    };
+    replace_user_sid_identity(identity, &sid)
 }
 
 pub fn plan_traced_uninstall(
@@ -563,6 +602,8 @@ pub fn plan_traced_uninstall(
         blocked_records: Vec::new(),
         unresolvable_records: Vec::new(),
     };
+    let selected_sequences: std::collections::HashSet<u64> = select.iter().copied().collect();
+    let current_user_sid = wcleaner_windows::current_user_sid();
     for record in &log.normalized_trace.records {
         let base = serde_json::json!({
             "sequence": record.sequence,
@@ -589,8 +630,9 @@ pub fn plan_traced_uninstall(
             plan.review_records.push(entry);
             continue;
         }
+        let sequence_selected = selected_sequences.contains(&record.sequence);
         let selected = if mode == "custom" {
-            select.contains(&record.sequence)
+            sequence_selected
         } else {
             true
         };
@@ -606,7 +648,7 @@ pub fn plan_traced_uninstall(
                 .review_reasons
                 .iter()
                 .any(|reason| matches!(reason, wcleaner_tracing::ReviewReason::SharedModification));
-        let explicitly_selected = !select.is_empty() && select.contains(&record.sequence);
+        let explicitly_selected = !select.is_empty() && sequence_selected;
         if shared && !(mode == "custom" && explicitly_selected) {
             let mut entry = base;
             entry["reason"] = serde_json::json!(
@@ -674,7 +716,10 @@ pub fn plan_traced_uninstall(
             NormalizedTarget::RegistryKey { key_path, view } => {
                 // Trace libraries are per-user, so a redacted `<UserSid>`
                 // component resolves to the user running this uninstall.
-                let resolved_key = unredact_registry_identity(key_path, None);
+                let resolved_key = match current_user_sid.as_deref() {
+                    Some(sid) => replace_user_sid_identity(key_path, sid),
+                    None => key_path.to_string(),
+                };
                 plan.deletion_targets
                     .push(wcleaner_core::CleanupTarget::RegistryKey {
                         path: resolved_key.clone(),
@@ -689,7 +734,10 @@ pub fn plan_traced_uninstall(
                 value_name,
                 view,
             } => {
-                let resolved_key = unredact_registry_identity(key_path, None);
+                let resolved_key = match current_user_sid.as_deref() {
+                    Some(sid) => replace_user_sid_identity(key_path, sid),
+                    None => key_path.to_string(),
+                };
                 plan.deletion_targets
                     .push(wcleaner_core::CleanupTarget::RegistryValue {
                         key_path: resolved_key.clone(),

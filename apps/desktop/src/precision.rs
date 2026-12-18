@@ -7,7 +7,11 @@ pub(super) use shell::{Shell, ViewRef, active_label, module_label, precision_she
 pub(super) use wcleaner_core::settings::{DiskPattern as PatternMode, DiskSurface as Pattern};
 
 use super::scaled_font;
-use std::{cell::Cell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::Arc,
+};
 use wcleaner_core::settings::{AccentColor, Theme};
 use zgx::{compose::prelude::*, scene::Insets};
 
@@ -221,13 +225,28 @@ pub(super) fn colors() -> Colors {
     APPEARANCE.get().0
 }
 
+thread_local! {
+    // SvgData carries a unique source identity; reusing the same parsed
+    // source lets ZGX's raster cache share pixels across every mount.
+    static ICON_CACHE: RefCell<HashMap<(&'static str, u32), Arc<SvgData>>> =
+        RefCell::new(HashMap::new());
+}
+
 pub(super) fn icon(name: &str, color: u32, size: f32) -> View {
     let geometry = icons::geometry(name);
-    let xml = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#{color:06x}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{geometry}</svg>"##
-    );
-    let data = SvgData::new(xml.into_bytes()).expect("built-in Lucide icon");
-    svg("", Arc::new(data))
+    let data = ICON_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(existing) = cache.get(&(geometry, color)) {
+            return Arc::clone(existing);
+        }
+        let xml = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#{color:06x}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{geometry}</svg>"##
+        );
+        let data = Arc::new(SvgData::new(xml.into_bytes()).expect("built-in Lucide icon"));
+        cache.insert((geometry, color), Arc::clone(&data));
+        data
+    });
+    svg("", data)
         .size(size, size)
         .shrink_0()
         .pointer_events(false)

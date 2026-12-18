@@ -88,9 +88,65 @@ pub struct CatalogMatchReport {
 }
 
 #[derive(Clone, Debug)]
+struct PreparedCatalogRecord {
+    record: CatalogRecord,
+    normalized_name: String,
+    tokens: std::collections::BTreeSet<String>,
+}
+
+impl PreparedCatalogRecord {
+    fn new(record: CatalogRecord) -> Self {
+        let normalized_name = normalize_text(&record.display_name);
+        let tokens = tokenize_text(&normalized_name);
+        Self {
+            record,
+            normalized_name,
+            tokens,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PreparedQuery {
+    normalized_name: String,
+    tokens: std::collections::BTreeSet<String>,
+}
+
+impl PreparedQuery {
+    fn new(query: &InstalledProgramQuery) -> Self {
+        let normalized_name = normalize_text(&query.display_name);
+        let tokens = tokenize_text(&normalized_name);
+        Self {
+            normalized_name,
+            tokens,
+        }
+    }
+}
+
+struct ScoredCandidate<'a> {
+    record: &'a CatalogRecord,
+    score: u32,
+    identity_exact: bool,
+    mismatches: Vec<MatchMismatch>,
+    missing_dimensions: Vec<MatchDimension>,
+}
+
+impl ScoredCandidate<'_> {
+    fn into_candidate(self) -> CatalogCandidate {
+        CatalogCandidate {
+            record: self.record.clone(),
+            score: self.score,
+            identity_exact: self.identity_exact,
+            mismatches: self.mismatches,
+            missing_dimensions: self.missing_dimensions,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct CatalogMatcher {
-    records: Vec<CatalogRecord>,
-    revoked_records: Vec<CatalogRecord>,
+    records: Vec<PreparedCatalogRecord>,
+    revoked_records: Vec<PreparedCatalogRecord>,
     freshness: CatalogFreshness,
     cache_issues: Vec<String>,
 }
@@ -98,19 +154,80 @@ pub struct CatalogMatcher {
 impl CatalogMatcher {
     pub fn from_cached(cached: &CachedCatalog) -> Self {
         Self {
-            records: cached.records.clone(),
-            revoked_records: cached.revoked_records.clone(),
+            records: cached
+                .records
+                .iter()
+                .cloned()
+                .map(PreparedCatalogRecord::new)
+                .collect(),
+            revoked_records: cached
+                .revoked_records
+                .iter()
+                .cloned()
+                .map(PreparedCatalogRecord::new)
+                .collect(),
             freshness: cached.freshness,
             cache_issues: cached.issues.clone(),
         }
     }
 
+    /// Build a matcher from an owned cached catalog without deep-copying
+    /// every record (and its embedded normalized trace) first.
+    pub fn from_owned_cached(cached: CachedCatalog) -> Self {
+        let CachedCatalog {
+            freshness,
+            records,
+            revoked_records,
+            issues,
+            ..
+        } = cached;
+        Self {
+            records: records
+                .into_iter()
+                .map(PreparedCatalogRecord::new)
+                .collect(),
+            revoked_records: revoked_records
+                .into_iter()
+                .map(PreparedCatalogRecord::new)
+                .collect(),
+            freshness,
+            cache_issues: issues,
+        }
+    }
+
     pub fn search<'a>(&'a self, filter: &CatalogFilter) -> Vec<&'a CatalogRecord> {
+        let needle_tokens = filter
+            .text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| {
+                normalize_text(text)
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            });
         let mut records = self
             .records
             .iter()
-            .filter(|record| {
-                text_matches(filter.text.as_deref(), record)
+            .filter(|prepared| {
+                let record = &prepared.record;
+                let text_matches = match &needle_tokens {
+                    None => true,
+                    Some(tokens) => {
+                        let fields = [
+                            &record.record_id,
+                            &record.product_id,
+                            &record.display_name,
+                            &record.version,
+                            &record.locale,
+                        ];
+                        let normalized_fields = fields.map(|value| normalize_text(value));
+                        tokens.iter().all(|token| {
+                            normalized_fields.iter().any(|field| field.contains(token))
+                        })
+                    }
+                };
+                text_matches
                     && filter
                         .version
                         .as_deref()
@@ -124,13 +241,16 @@ impl CatalogMatcher {
                         .as_ref()
                         .is_none_or(|architecture| architecture == &record.architecture)
             })
+            .map(|prepared| &prepared.record)
             .collect::<Vec<_>>();
         records.sort_by(|left, right| left.record_id.cmp(&right.record_id));
         records
     }
 
     pub fn match_program(&self, query: &InstalledProgramQuery) -> CatalogMatchReport {
-        let active = ranked_candidates(query, &self.records);
+        let prepared_query = PreparedQuery::new(query);
+        let active = ranked_candidates(query, &prepared_query, &self.records);
+        let revoked_ranked = ranked_candidates(query, &prepared_query, &self.revoked_records);
         let exact = active
             .iter()
             .filter(|candidate| {
@@ -140,13 +260,14 @@ impl CatalogMatcher {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let exact_revoked = ranked_candidates(query, &self.revoked_records)
-            .into_iter()
+        let exact_revoked = revoked_ranked
+            .iter()
             .filter(|candidate| {
                 candidate.identity_exact
                     && candidate.mismatches.is_empty()
                     && candidate.missing_dimensions.is_empty()
             })
+            .cloned()
             .collect::<Vec<_>>();
         let mut explanations = Vec::new();
         if self.freshness == CatalogFreshness::Stale {
@@ -214,8 +335,7 @@ impl CatalogMatcher {
                 )
             }
         } else {
-            let revoked = ranked_candidates(query, &self.revoked_records);
-            if let Some(candidate) = revoked.first() {
+            if let Some(candidate) = revoked_ranked.first() {
                 explanations.push(
                     "the best matching catalog record was revoked and must not be replayed".into(),
                 );
@@ -226,7 +346,7 @@ impl CatalogMatcher {
                     MatchRecommendation::DoNotReplayRevokedRecord,
                 )
             } else {
-                let nearest = nearest_candidate(query, &self.records);
+                let nearest = nearest_candidate(query, &prepared_query, &self.records);
                 explanations.push(
                     "no catalog record matches the installed product; use local tracing or forced-removal review instead"
                         .into(),
@@ -387,7 +507,7 @@ fn score_local_log_candidate(
         if containment {
             score += 60;
         } else {
-            score += token_overlap_score(&query_name, &log_name);
+            score += token_overlap_score(&tokenize_text(&query_name), &tokenize_text(&log_name));
         }
     }
     if product_exact {
@@ -487,11 +607,12 @@ fn score_local_log_candidate(
 
 fn ranked_candidates(
     query: &InstalledProgramQuery,
-    records: &[CatalogRecord],
+    prepared_query: &PreparedQuery,
+    records: &[PreparedCatalogRecord],
 ) -> Vec<CatalogCandidate> {
     let mut candidates = records
         .iter()
-        .map(|record| score_candidate(query, record))
+        .map(|record| score_candidate(query, prepared_query, record))
         .filter(|candidate| candidate.score >= 60)
         .collect::<Vec<_>>();
     candidates.sort_by(|left, right| {
@@ -501,29 +622,48 @@ fn ranked_candidates(
             .then_with(|| left.record.record_id.cmp(&right.record.record_id))
     });
     candidates
+        .into_iter()
+        .map(ScoredCandidate::into_candidate)
+        .collect()
 }
 
 fn nearest_candidate(
     query: &InstalledProgramQuery,
-    records: &[CatalogRecord],
+    prepared_query: &PreparedQuery,
+    records: &[PreparedCatalogRecord],
 ) -> Option<CatalogCandidate> {
-    records
-        .iter()
-        .map(|record| score_candidate(query, record))
-        .filter(|candidate| candidate.score > 0)
-        .max_by(|left, right| {
-            left.score
-                .cmp(&right.score)
-                .then_with(|| right.record.record_id.cmp(&left.record.record_id))
-        })
+    let mut best: Option<ScoredCandidate<'_>> = None;
+    for prepared in records {
+        let scored = score_candidate(query, prepared_query, prepared);
+        if scored.score == 0 {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some(current) => {
+                scored.score > current.score
+                    || (scored.score == current.score
+                        && scored.record.record_id < current.record.record_id)
+            }
+        };
+        if replace {
+            best = Some(scored);
+        }
+    }
+    best.map(ScoredCandidate::into_candidate)
 }
 
-fn score_candidate(query: &InstalledProgramQuery, record: &CatalogRecord) -> CatalogCandidate {
+fn score_candidate<'a>(
+    query: &InstalledProgramQuery,
+    prepared_query: &PreparedQuery,
+    prepared: &'a PreparedCatalogRecord,
+) -> ScoredCandidate<'a> {
+    let record = &prepared.record;
     let mut score = 0;
     let mut mismatches = Vec::new();
     let mut missing_dimensions = Vec::new();
-    let query_name = normalize_text(&query.display_name);
-    let record_name = normalize_text(&record.display_name);
+    let query_name = &prepared_query.normalized_name;
+    let record_name = &prepared.normalized_name;
     let display_exact = !query_name.is_empty() && query_name == record_name;
 
     if let Some(product_id) = query
@@ -545,11 +685,12 @@ fn score_candidate(query: &InstalledProgramQuery, record: &CatalogRecord) -> Cat
     } else {
         let containment = query_name.len() >= 4
             && record_name.len() >= 4
-            && (query_name.contains(&record_name) || record_name.contains(&query_name));
+            && (query_name.contains(record_name.as_str())
+                || record_name.contains(query_name.as_str()));
         if containment {
             score += 60;
         } else {
-            score += token_overlap_score(&query_name, &record_name);
+            score += token_overlap_score(&prepared_query.tokens, &prepared.tokens);
         }
         if query
             .product_id
@@ -596,8 +737,8 @@ fn score_candidate(query: &InstalledProgramQuery, record: &CatalogRecord) -> Cat
         None => missing_dimensions.push(MatchDimension::Architecture),
     }
 
-    CatalogCandidate {
-        record: record.clone(),
+    ScoredCandidate {
+        record,
         score,
         identity_exact: display_exact,
         mismatches,
@@ -605,50 +746,39 @@ fn score_candidate(query: &InstalledProgramQuery, record: &CatalogRecord) -> Cat
     }
 }
 
-fn text_matches(text: Option<&str>, record: &CatalogRecord) -> bool {
-    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
-        return true;
-    };
-    let needle = normalize_text(text);
-    let fields = [
-        &record.record_id,
-        &record.product_id,
-        &record.display_name,
-        &record.version,
-        &record.locale,
-    ];
-    needle.split_whitespace().all(|token| {
-        fields
-            .iter()
-            .any(|value| normalize_text(value).contains(token))
-    })
-}
-
 fn normalize_text(value: &str) -> String {
     let mut normalized = String::with_capacity(value.len());
+    let mut pending_space = false;
     for character in value.chars() {
         if character.is_alphanumeric() {
+            if pending_space && !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            pending_space = false;
             normalized.extend(character.to_lowercase());
         } else {
-            normalized.push(' ');
+            pending_space = true;
         }
     }
-    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+    normalized
 }
 
-fn token_overlap_score(query: &str, candidate: &str) -> u32 {
-    let query_tokens = query
+fn tokenize_text(normalized: &str) -> std::collections::BTreeSet<String> {
+    normalized
         .split_whitespace()
         .filter(|token| token.len() >= 2)
-        .collect::<std::collections::BTreeSet<_>>();
+        .map(str::to_string)
+        .collect()
+}
+
+fn token_overlap_score(
+    query_tokens: &std::collections::BTreeSet<String>,
+    candidate_tokens: &std::collections::BTreeSet<String>,
+) -> u32 {
     if query_tokens.is_empty() {
         return 0;
     }
-    let candidate_tokens = candidate
-        .split_whitespace()
-        .filter(|token| token.len() >= 2)
-        .collect::<std::collections::BTreeSet<_>>();
-    let overlap = query_tokens.intersection(&candidate_tokens).count() as u32;
+    let overlap = query_tokens.intersection(candidate_tokens).count() as u32;
     (overlap * 40) / (query_tokens.len() as u32)
 }
 

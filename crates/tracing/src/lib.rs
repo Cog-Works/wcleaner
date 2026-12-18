@@ -233,15 +233,12 @@ pub fn normalize_trace(capture: &TraceCapture) -> Result<NormalizedTrace, TraceV
         }
     }
 
-    let mut records = capture.records.clone();
-    records.sort_by(|left, right| {
-        left.sequence
-            .cmp(&right.sequence)
-            .then_with(|| target_sort_key(&left.target).cmp(&target_sort_key(&right.target)))
-    });
-    let records = records
-        .iter()
-        .map(|record| normalize_record(capture, record))
+    let mut ordered = capture.records.iter().collect::<Vec<_>>();
+    ordered.sort_by_cached_key(|record| (record.sequence, target_sort_key(&record.target)));
+    let path_scopes = PreparedPathScopes::new(&capture.path_scopes);
+    let records = ordered
+        .into_iter()
+        .map(|record| normalize_record(capture, &path_scopes, record))
         .collect::<Vec<_>>();
     let mut replay = ReplaySummary::default();
     for record in &records {
@@ -310,14 +307,83 @@ pub fn validate_normalized_trace(
     {
         return Err(invalid("normalized replay summary does not match records"));
     }
-    let value = serde_json::to_value(trace)
-        .map_err(|_| invalid("normalized trace could not be inspected as JSON"))?;
-    if contains_unredacted_identity(&value) {
+    if normalized_trace_contains_unredacted_identity(trace) {
         return Err(invalid(
             "normalized trace contains potential unredacted user or machine identity",
         ));
     }
     Ok(())
+}
+
+fn contains_unredacted_identity_text(text: &str) -> bool {
+    fn ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    }
+    let bytes = text.as_bytes();
+    let c_users = bytes.windows(9).any(|window| {
+        window[0].eq_ignore_ascii_case(&b'c')
+            && window[1] == b':'
+            && matches!(window[2], b'\\' | b'/')
+            && window[3..8].eq_ignore_ascii_case(b"users")
+            && matches!(window[8], b'\\' | b'/')
+    });
+    c_users
+        || ascii_ci(bytes, b"s-1-5-21-")
+        || ascii_ci(bytes, b"token=")
+        || ascii_ci(bytes, b"password=")
+}
+
+fn normalized_target_contains_unredacted_identity(target: &NormalizedTarget) -> bool {
+    match target {
+        NormalizedTarget::File { path, .. } => {
+            contains_unredacted_identity_text(&path.placeholder)
+                || contains_unredacted_identity_text(&path.relative_path)
+        }
+        NormalizedTarget::RegistryKey { key_path, .. } => {
+            contains_unredacted_identity_text(key_path)
+        }
+        NormalizedTarget::RegistryValue {
+            key_path,
+            value_name,
+            ..
+        } => {
+            contains_unredacted_identity_text(key_path)
+                || contains_unredacted_identity_text(value_name)
+        }
+    }
+}
+
+fn normalized_trace_contains_unredacted_identity(trace: &NormalizedTrace) -> bool {
+    contains_unredacted_identity_text(&trace.trace_id)
+        || contains_unredacted_identity_text(&trace.os.product)
+        || contains_unredacted_identity_text(&trace.os.version)
+        || trace.records.iter().any(|record| {
+            normalized_target_contains_unredacted_identity(&record.target)
+                || matches!(
+                    &record.operation,
+                    NormalizedOperation::Rename { to }
+                        if normalized_target_contains_unredacted_identity(to)
+                )
+                || record.metadata.iter().any(|(key, value)| {
+                    contains_unredacted_identity_text(key)
+                        || contains_unredacted_identity_text(value)
+                })
+                || record
+                    .before_state
+                    .as_ref()
+                    .is_some_and(|state| match state {
+                        TraceBeforeState::File { sha256, .. } => {
+                            contains_unredacted_identity_text(sha256)
+                        }
+                        TraceBeforeState::RegistryValue { data_type, sha256 } => {
+                            contains_unredacted_identity_text(data_type)
+                                || contains_unredacted_identity_text(sha256)
+                        }
+                        TraceBeforeState::Absent | TraceBeforeState::RegistryKey => false,
+                    })
+        })
 }
 
 fn validate_before_state_evidence(
@@ -671,25 +737,74 @@ fn is_sid_component(component: &str) -> bool {
     })
 }
 
-fn contains_unredacted_identity(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(text) => {
-            let lower = text.replace('/', "\\").to_lowercase();
-            lower.contains("c:\\users\\")
-                || lower.contains("s-1-5-21-")
-                || lower.contains("token=")
-                || lower.contains("password=")
+struct PreparedMapping {
+    scope: TracePathScope,
+    placeholder: String,
+    normalized_root: String,
+}
+
+struct PreparedPathScopes {
+    mappings: Vec<PreparedMapping>,
+}
+
+impl PreparedPathScopes {
+    fn new(mappings: &[PathScopeMapping]) -> Self {
+        let mut prepared = mappings
+            .iter()
+            .map(|mapping| PreparedMapping {
+                scope: mapping.scope.clone(),
+                placeholder: mapping.placeholder.clone(),
+                normalized_root: normalize_path_text(&mapping.root)
+                    .trim_end_matches('\\')
+                    .to_string(),
+            })
+            .collect::<Vec<_>>();
+        prepared.sort_by_key(|mapping| std::cmp::Reverse(mapping.normalized_root.len()));
+        Self { mappings: prepared }
+    }
+
+    fn scope_file_path(&self, path: &str) -> (ScopedPath, bool) {
+        let normalized_path = normalize_path_text(path);
+        if has_dot_path_components(&normalized_path) {
+            return unmapped_scoped_path(normalized_path);
         }
-        serde_json::Value::Array(values) => values.iter().any(contains_unredacted_identity),
-        serde_json::Value::Object(values) => values.iter().any(|(key, value)| {
-            contains_unredacted_identity(&serde_json::Value::String(key.clone()))
-                || contains_unredacted_identity(value)
-        }),
-        _ => false,
+        for mapping in &self.mappings {
+            let root = &mapping.normalized_root;
+            if normalized_path.eq_ignore_ascii_case(root) {
+                return (
+                    ScopedPath {
+                        scope: mapping.scope.clone(),
+                        placeholder: mapping.placeholder.clone(),
+                        relative_path: ".".into(),
+                    },
+                    false,
+                );
+            }
+            if normalized_path.len() > root.len() + 1
+                && normalized_path
+                    .get(..root.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(root))
+                && normalized_path.as_bytes().get(root.len()) == Some(&b'\\')
+            {
+                return (
+                    ScopedPath {
+                        scope: mapping.scope.clone(),
+                        placeholder: mapping.placeholder.clone(),
+                        relative_path: normalized_path[root.len() + 1..].replace('\\', "/"),
+                    },
+                    false,
+                );
+            }
+        }
+        unmapped_scoped_path(normalized_path)
     }
 }
 
-fn normalize_record(capture: &TraceCapture, record: &TraceRecord) -> NormalizedTraceRecord {
+fn normalize_record(
+    capture: &TraceCapture,
+    path_scopes: &PreparedPathScopes,
+    record: &TraceRecord,
+) -> NormalizedTraceRecord {
     let mut review_reasons = Vec::new();
     if capture.completeness != CaptureCompleteness::Complete {
         review_reasons.push(ReviewReason::CaptureIncomplete);
@@ -726,7 +841,7 @@ fn normalize_record(capture: &TraceCapture, record: &TraceRecord) -> NormalizedT
         review_reasons.push(ReviewReason::UnexpectedBeforeState);
     }
 
-    let (target, target_unscoped) = normalize_target(&record.target, capture);
+    let (target, target_unscoped) = normalize_target(&record.target, capture, path_scopes);
     if target_unscoped {
         review_reasons.push(ReviewReason::UnscopedPath);
     }
@@ -738,7 +853,7 @@ fn normalize_record(capture: &TraceCapture, record: &TraceRecord) -> NormalizedT
             if !same_target_kind(&record.target, to) {
                 review_reasons.push(ReviewReason::RenameTargetKindMismatch);
             }
-            let (to, rename_unscoped) = normalize_target(to, capture);
+            let (to, rename_unscoped) = normalize_target(to, capture, path_scopes);
             if rename_unscoped {
                 review_reasons.push(ReviewReason::UnscopedPath);
             }
@@ -762,16 +877,20 @@ fn normalize_record(capture: &TraceCapture, record: &TraceRecord) -> NormalizedT
         before_state: record.before_state.clone(),
         ownership_confidence: record.ownership_confidence,
         shared_resource: record.shared_resource,
-        metadata: redacted_metadata(&record.metadata, capture),
+        metadata: redacted_metadata(&record.metadata, capture, path_scopes),
         disposition,
         review_reasons,
     }
 }
 
-fn normalize_target(target: &TraceTarget, capture: &TraceCapture) -> (NormalizedTarget, bool) {
+fn normalize_target(
+    target: &TraceTarget,
+    capture: &TraceCapture,
+    path_scopes: &PreparedPathScopes,
+) -> (NormalizedTarget, bool) {
     match target {
         TraceTarget::File { path, is_dir } => {
-            let (path, unscoped) = scoped_file_path(path, &capture.path_scopes);
+            let (path, unscoped) = path_scopes.scope_file_path(path);
             (
                 NormalizedTarget::File {
                     path,
@@ -800,46 +919,6 @@ fn normalize_target(target: &TraceTarget, capture: &TraceCapture) -> (Normalized
             false,
         ),
     }
-}
-
-fn scoped_file_path(path: &str, mappings: &[PathScopeMapping]) -> (ScopedPath, bool) {
-    let normalized_path = normalize_path_text(path);
-    if has_dot_path_components(&normalized_path) {
-        return unmapped_scoped_path(normalized_path);
-    }
-    let mut mappings = mappings.iter().collect::<Vec<_>>();
-    mappings.sort_by_key(|mapping| std::cmp::Reverse(normalize_path_text(&mapping.root).len()));
-    for mapping in mappings {
-        let root = normalize_path_text(&mapping.root)
-            .trim_end_matches('\\')
-            .to_string();
-        if normalized_path.eq_ignore_ascii_case(&root) {
-            return (
-                ScopedPath {
-                    scope: mapping.scope.clone(),
-                    placeholder: mapping.placeholder.clone(),
-                    relative_path: ".".into(),
-                },
-                false,
-            );
-        }
-        let prefix = format!("{}\\", root);
-        if normalized_path.len() > prefix.len()
-            && normalized_path
-                .get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-        {
-            return (
-                ScopedPath {
-                    scope: mapping.scope.clone(),
-                    placeholder: mapping.placeholder.clone(),
-                    relative_path: normalized_path[prefix.len()..].replace('\\', "/"),
-                },
-                false,
-            );
-        }
-    }
-    unmapped_scoped_path(normalized_path)
 }
 
 fn unmapped_scoped_path(normalized_path: String) -> (ScopedPath, bool) {
@@ -883,13 +962,14 @@ fn redact_registry_identity(key_path: &str, user_sid: Option<&str>) -> String {
 fn redacted_metadata(
     metadata: &BTreeMap<String, String>,
     capture: &TraceCapture,
+    path_scopes: &PreparedPathScopes,
 ) -> BTreeMap<String, String> {
     metadata
         .iter()
         .filter(|(key, _)| retained_metadata_key(key))
         .map(|(key, value)| {
             let value = if key == "attribution_image_path" {
-                scoped_metadata_path(value, &capture.path_scopes)
+                scoped_metadata_path(value, capture, path_scopes)
             } else {
                 value.clone()
             };
@@ -898,8 +978,13 @@ fn redacted_metadata(
         .collect()
 }
 
-fn scoped_metadata_path(path: &str, mappings: &[PathScopeMapping]) -> String {
-    let (scoped, _) = scoped_file_path(path, mappings);
+fn scoped_metadata_path(
+    path: &str,
+    capture: &TraceCapture,
+    path_scopes: &PreparedPathScopes,
+) -> String {
+    let _ = capture;
+    let (scoped, _) = path_scopes.scope_file_path(path);
     if scoped.relative_path == "." {
         scoped.placeholder
     } else if scoped.scope == TracePathScope::Unmapped {
@@ -962,7 +1047,10 @@ fn same_target_kind(left: &TraceTarget, right: &TraceTarget) -> bool {
 }
 
 fn normalize_path_text(path: &str) -> String {
-    let replaced = path.replace('/', "\\");
+    let replaced: String = path
+        .chars()
+        .map(|character| if character == '/' { '\\' } else { character })
+        .collect();
     let prefix_len = if replaced.starts_with("\\\\") {
         2
     } else if replaced.starts_with('\\') {
@@ -970,13 +1058,20 @@ fn normalize_path_text(path: &str) -> String {
     } else {
         0
     };
-    let body = &replaced[prefix_len..];
-    let normalized_body = body
+    let mut normalized = String::with_capacity(replaced.len());
+    normalized.push_str(&replaced[..prefix_len]);
+    let mut first = true;
+    for component in replaced[prefix_len..]
         .split('\\')
         .filter(|component| !component.is_empty())
-        .collect::<Vec<_>>()
-        .join("\\");
-    format!("{}{normalized_body}", &replaced[..prefix_len])
+    {
+        if !first {
+            normalized.push('\\');
+        }
+        first = false;
+        normalized.push_str(component);
+    }
+    normalized
 }
 
 fn target_sort_key(target: &TraceTarget) -> String {

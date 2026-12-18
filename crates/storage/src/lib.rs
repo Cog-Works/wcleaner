@@ -1,9 +1,10 @@
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 use wcleaner_core::{CleanupTarget, OperationPlan, stable_hex_digest};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -96,6 +97,38 @@ fn query_operation_ids_with_journal_transition(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+fn query_operation_journal_entries_for_ids(
+    conn: &Connection,
+    operation_ids: &[String],
+) -> Result<BTreeMap<String, Vec<OperationJournalEntryRecord>>, StorageError> {
+    let mut grouped: BTreeMap<String, Vec<OperationJournalEntryRecord>> = BTreeMap::new();
+    for chunk in operation_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT operation_id, transition, payload_json, created_epoch_seconds
+             FROM journal_entries
+             WHERE operation_id IN ({placeholders})
+             ORDER BY operation_id, created_epoch_seconds, rowid"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                OperationJournalEntryRecord {
+                    transition: row.get(1)?,
+                    payload_json: row.get(2)?,
+                    created_epoch_seconds: row.get::<_, i64>(3)?.max(0) as u64,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (operation_id, entry) = row?;
+            grouped.entry(operation_id).or_default().push(entry);
+        }
+    }
+    Ok(grouped)
+}
+
 fn query_operation_journal_entries(
     conn: &Connection,
     operation_id: &str,
@@ -144,6 +177,40 @@ pub struct OperationHistoryRecord {
     pub created_epoch_seconds: u64,
     pub updated_epoch_seconds: u64,
     pub items: Vec<OperationItemRecord>,
+}
+
+fn query_operation_items_for_ids(
+    conn: &Connection,
+    operation_ids: &[String],
+) -> Result<BTreeMap<String, Vec<OperationItemRecord>>, StorageError> {
+    let mut grouped: BTreeMap<String, Vec<OperationItemRecord>> = BTreeMap::new();
+    for chunk in operation_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT operation_id, item_key, state, target_json, payload_json, updated_epoch_seconds
+             FROM operation_items
+             WHERE operation_id IN ({placeholders})
+             ORDER BY operation_id, item_key"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                OperationItemRecord {
+                    item_key: row.get(1)?,
+                    state: row.get(2)?,
+                    target_json: row.get(3)?,
+                    payload_json: row.get(4)?,
+                    updated_epoch_seconds: row.get::<_, i64>(5)?.max(0) as u64,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (operation_id, item) = row?;
+            grouped.entry(operation_id).or_default().push(item);
+        }
+    }
+    Ok(grouped)
 }
 
 fn query_readonly_operation_items(
@@ -254,6 +321,13 @@ impl ReadOnlyStore {
         query_operation_journal_entries(&self.conn, operation_id)
     }
 
+    pub fn operation_journal_entries_for_ids(
+        &self,
+        operation_ids: &[String],
+    ) -> Result<BTreeMap<String, Vec<OperationJournalEntryRecord>>, StorageError> {
+        query_operation_journal_entries_for_ids(&self.conn, operation_ids)
+    }
+
     pub fn operation_ids_with_journal_transition(
         &self,
         transition: &str,
@@ -281,11 +355,13 @@ impl ReadOnlyStore {
                 row.get::<_, i64>(5)?.max(0) as u64,
             ))
         })?;
-        let mut history = Vec::new();
-        for row in rows {
-            let (operation_id, module, account_scope, state, created, updated) = row?;
+        let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
+        let operation_ids = rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>();
+        let mut items_by_operation = query_operation_items_for_ids(&self.conn, &operation_ids)?;
+        let mut history = Vec::with_capacity(rows.len());
+        for (operation_id, module, account_scope, state, created, updated) in rows.drain(..) {
             history.push(OperationHistoryRecord {
-                items: query_readonly_operation_items(&self.conn, &operation_id)?,
+                items: items_by_operation.remove(&operation_id).unwrap_or_default(),
                 operation_id,
                 module,
                 account_scope,
@@ -457,6 +533,19 @@ impl Store {
                     ON operation_items(operation_id, state);",
             )?;
         }
+        if version < 4 {
+            let has_journal_entries: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal_entries')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_journal_entries {
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS journal_transition_idx
+                        ON journal_entries(transition, operation_id);",
+                )?;
+            }
+        }
         if inject_failure_before_commit {
             return Err(StorageError::InjectedMigrationFailure);
         }
@@ -472,6 +561,8 @@ impl Store {
         now_epoch_seconds: u64,
     ) -> Result<(), StorageError> {
         let tx = self.conn.transaction()?;
+        let plan_json = serde_json::to_string(plan)?;
+        let now = i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX);
         tx.execute(
             "INSERT INTO operations (
                 id, module, account_scope, state, plan_json,
@@ -482,33 +573,27 @@ impl Store {
                 format!("{:?}", plan.module),
                 format!("{:?}", plan.account_scope),
                 state.as_str(),
-                serde_json::to_string(plan)?,
-                i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX),
+                plan_json,
+                now,
             ],
         )?;
         tx.execute(
             "INSERT INTO journal_entries (operation_id, transition, payload_json, created_epoch_seconds)
              VALUES (?1, ?2, ?3, ?4)",
-            params![
-                plan.id,
-                state.as_str(),
-                serde_json::to_string(plan)?,
-                i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX),
-            ],
+            params![plan.id, state.as_str(), plan_json, now],
         )?;
-        for target in &plan.targets {
-            tx.execute(
+        {
+            let mut stmt = tx.prepare(
                 "INSERT INTO operation_items (
                     operation_id, item_key, state, target_json, payload_json,
                     created_epoch_seconds, updated_epoch_seconds
                 ) VALUES (?1, ?2, 'pending', ?3, ?3, ?4, ?4)",
-                params![
-                    plan.id,
-                    operation_item_key(target)?,
-                    serde_json::to_string(target)?,
-                    i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX),
-                ],
             )?;
+            for target in &plan.targets {
+                let target_json = serde_json::to_string(target)?;
+                let item_key = stable_hex_digest(target_json.as_bytes());
+                stmt.execute(params![plan.id, item_key, target_json, now])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -536,6 +621,26 @@ impl Store {
         operation_id: &str,
     ) -> Result<Vec<OperationJournalEntryRecord>, StorageError> {
         query_operation_journal_entries(&self.conn, operation_id)
+    }
+
+    /// Fetch only the newest journal payload for one transition, avoiding
+    /// materializing every row's payload when a resume needs one evidence row.
+    pub fn latest_operation_evidence(
+        &self,
+        operation_id: &str,
+        transition: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let payload = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM journal_entries
+                 WHERE operation_id = ?1 AND transition = ?2
+                 ORDER BY rowid DESC LIMIT 1",
+                params![operation_id, transition],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(payload)
     }
 
     pub fn operation_history_record(
@@ -655,20 +760,22 @@ impl Store {
         now_epoch_seconds: u64,
         inject_failure_before_commit: bool,
     ) -> Result<(), StorageError> {
-        let item_key = operation_item_key(target)?;
+        let target_json = serde_json::to_string(target)?;
+        let item_key = stable_hex_digest(target_json.as_bytes());
+        let payload_json = serde_json::to_string(payload)?;
+        let journal_payload = format!(
+            "{{\"item_key\":{},\"payload\":{},\"target\":{}}}",
+            serde_json::to_string(&item_key)?,
+            payload_json,
+            target_json,
+        );
         let now = i64::try_from(now_epoch_seconds).unwrap_or(i64::MAX);
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
             "UPDATE operation_items
              SET state = ?3, payload_json = ?4, updated_epoch_seconds = ?5
              WHERE operation_id = ?1 AND item_key = ?2",
-            params![
-                operation_id,
-                item_key,
-                state.as_str(),
-                serde_json::to_string(payload)?,
-                now,
-            ],
+            params![operation_id, item_key, state.as_str(), payload_json, now],
         )?;
         if changed == 0 {
             return Err(StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
@@ -679,11 +786,7 @@ impl Store {
             params![
                 operation_id,
                 format!("item:{}", state.as_str()),
-                serde_json::to_string(&serde_json::json!({
-                    "item_key": item_key,
-                    "target": target,
-                    "payload": payload,
-                }))?,
+                journal_payload,
                 now,
             ],
         )?;
@@ -692,6 +795,30 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Startup reconciliation only needs in-progress items and never reads
+    /// their payloads; avoid loading pending/terminal rows or payload text.
+    pub fn in_progress_items(
+        &self,
+        operation_id: &str,
+    ) -> Result<Vec<OperationItemRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_key, state, target_json, updated_epoch_seconds
+             FROM operation_items
+             WHERE operation_id = ?1 AND state = 'in_progress'
+             ORDER BY item_key",
+        )?;
+        let rows = stmt.query_map(params![operation_id], |row| {
+            Ok(OperationItemRecord {
+                item_key: row.get(0)?,
+                state: row.get(1)?,
+                target_json: row.get(2)?,
+                payload_json: String::new(),
+                updated_epoch_seconds: row.get::<_, i64>(3)?.max(0) as u64,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn resumable_items(
@@ -799,11 +926,13 @@ impl Store {
                 row.get::<_, i64>(5)?.max(0) as u64,
             ))
         })?;
-        let mut history = Vec::new();
-        for row in rows {
-            let (operation_id, module, account_scope, state, created, updated) = row?;
+        let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
+        let operation_ids = rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>();
+        let mut items_by_operation = query_operation_items_for_ids(&self.conn, &operation_ids)?;
+        let mut history = Vec::with_capacity(rows.len());
+        for (operation_id, module, account_scope, state, created, updated) in rows.drain(..) {
             history.push(OperationHistoryRecord {
-                items: self.all_operation_items(&operation_id)?,
+                items: items_by_operation.remove(&operation_id).unwrap_or_default(),
                 operation_id,
                 module,
                 account_scope,

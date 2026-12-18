@@ -1099,45 +1099,61 @@ fn perform_action(
                 ..
             },
         ) => {
-            // Read-only process details straight from the live system — no
-            // arming step because nothing is mutated.
-            match wcleaner_windows::process_details(process_id) {
-                Ok(Some(details)) => {
-                    let summary = format!(
-                        "pid {} · {} · user {} · working set {} · cmd {}",
-                        details.process_id,
-                        details.executable_path.as_deref().unwrap_or("unknown path"),
-                        details.user.as_deref().unwrap_or("unknown"),
-                        details
-                            .working_set_bytes
-                            .map(|bytes| format!("{} MB", bytes / (1024 * 1024)))
-                            .unwrap_or_else(|| "unknown".into()),
-                        details
-                            .command_line
-                            .as_deref()
-                            .unwrap_or("unavailable")
-                            .chars()
-                            .take(80)
-                            .collect::<String>(),
-                    );
-                    log_action("process_details", &summary);
-                    state.set(PickerState::ActionOutcome {
-                        text: format!("{title}: {summary}"),
-                    });
+            // Read-only process details query WMI through PowerShell; run it
+            // off the UI thread and poll the outcome like the other actions.
+            let title = title.clone();
+            let outcome: SharedOutcome<String> = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let outcome_worker = outcome.clone();
+            std::thread::spawn(move || {
+                let result = match wcleaner_windows::process_details(process_id) {
+                    Ok(Some(details)) => {
+                        let summary = format!(
+                            "pid {} · {} · user {} · working set {} · cmd {}",
+                            details.process_id,
+                            details.executable_path.as_deref().unwrap_or("unknown path"),
+                            details.user.as_deref().unwrap_or("unknown"),
+                            details
+                                .working_set_bytes
+                                .map(|bytes| format!("{} MB", bytes / (1024 * 1024)))
+                                .unwrap_or_else(|| "unknown".into()),
+                            details
+                                .command_line
+                                .as_deref()
+                                .unwrap_or("unavailable")
+                                .chars()
+                                .take(80)
+                                .collect::<String>(),
+                        );
+                        log_action("process_details", &summary);
+                        Ok(format!("{title}: {summary}"))
+                    }
+                    Ok(None) => {
+                        log_action("process_details_stale", &format!("pid {process_id}"));
+                        Ok("Process already exited — no details".to_string())
+                    }
+                    Err(error) => {
+                        log_action("process_details_error", &error);
+                        Ok(format!("Details unavailable: {error}"))
+                    }
+                };
+                *outcome_worker.lock().unwrap() = Some(result);
+            });
+            let state_poll = state.clone();
+            tasks.spawn(async move {
+                loop {
+                    zgx::timer::sleep(Duration::from_millis(50)).await;
+                    let result = outcome.lock().unwrap().clone();
+                    if let Some(result) = result {
+                        let _ = match result {
+                            Ok(text) => state_poll.set(PickerState::ActionOutcome { text }),
+                            Err(error) => state_poll.set(PickerState::ActionOutcome {
+                                text: format!("Details unavailable: {error}"),
+                            }),
+                        };
+                        return;
+                    }
                 }
-                Ok(None) => {
-                    log_action("process_details_stale", &format!("pid {process_id}"));
-                    state.set(PickerState::ActionOutcome {
-                        text: "Process already exited — no details".into(),
-                    });
-                }
-                Err(error) => {
-                    log_action("process_details_error", &error);
-                    state.set(PickerState::ActionOutcome {
-                        text: format!("Details unavailable: {error}"),
-                    });
-                }
-            }
+            });
         }
         (
             "uninstall",
@@ -1165,72 +1181,64 @@ fn perform_action(
         }
         ("uninstall", PickerState::UninstallArmed { stable_id, .. }) => {
             log_action("uninstall_confirm", &stable_id);
-            let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
-            let entry = entries
-                .iter()
-                .find(|entry| entry.stable_id == stable_id)
-                .cloned();
-            match entry {
-                // Stale rejection: the inventory entry must still exist at
-                // confirm time — a product removed between resolution and
-                // confirmation is never uninstalled by accident.
-                None => {
-                    log_action("uninstall_stale_refused", &stable_id);
-                    state.set(PickerState::ActionOutcome {
-                        text: "Stale: inventory entry no longer exists — refused".into(),
-                    });
-                }
-                Some(entry) => {
-                    // The vendor uninstaller can run for minutes: execution
-                    // happens off the UI thread exactly like forced removal,
-                    // with the outcome applied when the worker finishes.
-                    let display_name = entry.display_name.clone();
-                    let outcome: SharedOutcome<String> =
-                        std::sync::Arc::new(std::sync::Mutex::new(None));
-                    let outcome_worker = outcome.clone();
-                    std::thread::spawn(move || {
-                        let result = crate::execute_vendor_uninstall_entry(&entry);
-                        *outcome_worker.lock().unwrap() = Some(result);
-                    });
-                    let state_poll = state.clone();
-                    let outcome_poll = outcome.clone();
-                    tasks.spawn(async move {
-                        loop {
-                            zgx::timer::sleep(Duration::from_millis(150)).await;
-                            if !matches!(
-                                state_poll.with_untracked(Clone::clone),
-                                PickerState::Executing {
-                                    kind: PickerExecutionKind::VendorUninstall,
-                                    ..
-                                }
-                            ) {
-                                return;
+            // Registry rediscovery and the vendor uninstaller can both take
+            // seconds; keep both off the UI thread and poll the outcome.
+            let stable_id_worker = stable_id.clone();
+            let outcome: SharedOutcome<String> = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let outcome_worker = outcome.clone();
+            std::thread::spawn(move || {
+                let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
+                let entry = entries
+                    .into_iter()
+                    .find(|entry| entry.stable_id == stable_id_worker);
+                let result = match entry {
+                    // Stale rejection: the inventory entry must still exist at
+                    // confirm time — a product removed between resolution and
+                    // confirmation is never uninstalled by accident.
+                    None => {
+                        log_action("uninstall_stale_refused", &stable_id_worker);
+                        Ok("Stale: inventory entry no longer exists — refused".to_string())
+                    }
+                    Some(entry) => crate::execute_vendor_uninstall_entry(&entry)
+                        .inspect(|message| log_action("uninstall_completed", message))
+                        .inspect_err(|error| log_action("uninstall_failed", error)),
+                };
+                *outcome_worker.lock().unwrap() = Some(result);
+            });
+            let state_poll = state.clone();
+            let outcome_poll = outcome.clone();
+            tasks.spawn(async move {
+                loop {
+                    zgx::timer::sleep(Duration::from_millis(150)).await;
+                    if !matches!(
+                        state_poll.with_untracked(Clone::clone),
+                        PickerState::Executing {
+                            kind: PickerExecutionKind::VendorUninstall,
+                            ..
+                        }
+                    ) {
+                        return;
+                    }
+                    let result = outcome_poll.lock().unwrap().clone();
+                    if let Some(result) = result {
+                        match result {
+                            Ok(message) => {
+                                state_poll.set(PickerState::ActionOutcome { text: message });
                             }
-                            let result = outcome_poll.lock().unwrap().clone();
-                            if let Some(result) = result {
-                                match result {
-                                    Ok(message) => {
-                                        log_action("uninstall_completed", &message);
-                                        state_poll
-                                            .set(PickerState::ActionOutcome { text: message });
-                                    }
-                                    Err(error) => {
-                                        log_action("uninstall_failed", &error);
-                                        state_poll.set(PickerState::ActionOutcome {
-                                            text: format!("Uninstall failed: {error}"),
-                                        });
-                                    }
-                                }
-                                return;
+                            Err(error) => {
+                                state_poll.set(PickerState::ActionOutcome {
+                                    text: format!("Uninstall failed: {error}"),
+                                });
                             }
                         }
-                    });
-                    state.set(PickerState::Executing {
-                        label: format!("vendor uninstall of {display_name}"),
-                        kind: PickerExecutionKind::VendorUninstall,
-                    });
+                        return;
+                    }
                 }
-            }
+            });
+            state.set(PickerState::Executing {
+                label: format!("vendor uninstall of {stable_id}"),
+                kind: PickerExecutionKind::VendorUninstall,
+            });
         }
         _ => {}
     }

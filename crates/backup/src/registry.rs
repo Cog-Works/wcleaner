@@ -495,11 +495,21 @@ fn validate_snapshot_identity(
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    wcleaner_core::hex_lower(&hasher.finalize())
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, RegistryBackupError> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(wcleaner_core::hex_lower(&hasher.finalize()))
 }
 
 pub(super) fn registry_backup_root(vault: &Path, backup_id: &str) -> PathBuf {
@@ -887,6 +897,32 @@ fn validate_hive_payload_format(
     Ok(())
 }
 
+fn validate_hive_file_format(
+    format: RegistryHiveFormat,
+    path: &Path,
+) -> Result<(), RegistryBackupError> {
+    let metadata = fs::metadata(path)?;
+    if metadata.len() == 0 {
+        return Err(RegistryBackupError::CorruptBackup);
+    }
+    match format {
+        RegistryHiveFormat::WindowsRegf => {
+            let mut file = fs::File::open(path)?;
+            let mut magic = [0u8; 4];
+            std::io::Read::read_exact(&mut file, &mut magic)
+                .map_err(|_| RegistryBackupError::CorruptBackup)?;
+            if &magic != WINDOWS_REGF_MAGIC {
+                return Err(RegistryBackupError::CorruptBackup);
+            }
+        }
+        RegistryHiveFormat::SyntheticHive => {
+            let bytes = fs::read(path)?;
+            validate_hive_payload_format(format, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn backup_registry_hives(
     io: &dyn RegistryHiveIo,
     targets: &[RegistryHiveTarget],
@@ -970,9 +1006,9 @@ pub fn backup_registry_hives(
         let exported = io
             .export_hive(target, &destination)
             .map_err(RegistryBackupError::Source)?;
-        let bytes = fs::read(&destination)?;
-        validate_hive_payload_format(exported.format, &bytes)?;
-        let size_bytes = bytes.len() as u64;
+        validate_hive_file_format(exported.format, &destination)?;
+        let size_bytes = fs::metadata(&destination)?.len();
+        let sha256 = sha256_file_hex(&destination)?;
         artifacts.push(RegistryHiveArtifact {
             hive_name: target.hive_name.clone(),
             source_key_path: target.source_key_path.clone(),
@@ -980,7 +1016,7 @@ pub fn backup_registry_hives(
             relative_file,
             format: exported.format,
             size_bytes,
-            sha256: sha256_hex(&bytes),
+            sha256,
             security_descriptor_sddl: exported.security_descriptor_sddl,
         });
     }
@@ -1002,7 +1038,6 @@ pub fn backup_registry_hives(
         .map_err(RegistryBackupError::InsufficientSpace)?;
 
     fs::write(staging.join("manifest.json"), manifest_json)?;
-    verify_registry_hive_backup_at(&staging)?;
     if let Some(parent) = root.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1011,7 +1046,7 @@ pub fn backup_registry_hives(
     Ok(manifest)
 }
 
-fn verify_registry_hive_backup_at(
+fn load_registry_hive_backup_manifest_at(
     root: &Path,
 ) -> Result<RegistryHiveBackupManifest, RegistryBackupError> {
     let manifest: RegistryHiveBackupManifest =
@@ -1026,18 +1061,26 @@ fn verify_registry_hive_backup_at(
     for artifact in &manifest.hives {
         validate_hive_name(&artifact.hive_name).map_err(|_| RegistryBackupError::CorruptBackup)?;
         validate_hive_relative_file(&artifact.relative_file)?;
+    }
+    Ok(manifest)
+}
+
+fn verify_registry_hive_backup_at(
+    root: &Path,
+) -> Result<RegistryHiveBackupManifest, RegistryBackupError> {
+    let manifest = load_registry_hive_backup_manifest_at(root)?;
+    for artifact in &manifest.hives {
         let file_path = root.join(&artifact.relative_file);
         if !file_path.is_file() {
             return Err(RegistryBackupError::CorruptBackup);
         }
-        let bytes = fs::read(&file_path)?;
-        if bytes.len() as u64 != artifact.size_bytes {
+        if fs::metadata(&file_path)?.len() != artifact.size_bytes {
             return Err(RegistryBackupError::CorruptBackup);
         }
-        if sha256_hex(&bytes) != artifact.sha256 {
+        validate_hive_file_format(artifact.format, &file_path)?;
+        if sha256_file_hex(&file_path)? != artifact.sha256 {
             return Err(RegistryBackupError::CorruptBackup);
         }
-        validate_hive_payload_format(artifact.format, &bytes)?;
     }
     Ok(manifest)
 }
@@ -1057,6 +1100,21 @@ pub fn verify_registry_hive_backup(
 pub fn list_registry_hive_backups(
     vault: &Path,
 ) -> Result<RegistryHiveBackupCatalog, RegistryBackupError> {
+    list_registry_hive_backups_impl(vault, true)
+}
+
+/// List registry hive backup manifests without reading or hashing hive
+/// payloads; read-only catalog views use this and mutation paths re-verify.
+pub fn list_registry_hive_backups_unverified(
+    vault: &Path,
+) -> Result<RegistryHiveBackupCatalog, RegistryBackupError> {
+    list_registry_hive_backups_impl(vault, false)
+}
+
+fn list_registry_hive_backups_impl(
+    vault: &Path,
+    verify: bool,
+) -> Result<RegistryHiveBackupCatalog, RegistryBackupError> {
     let root = vault.join("registry-hive-backups");
     if !root.exists() {
         return Ok(RegistryHiveBackupCatalog {
@@ -1072,7 +1130,22 @@ pub fn list_registry_hive_backups(
             continue;
         }
         let backup_id = entry.file_name().to_string_lossy().into_owned();
-        match verify_registry_hive_backup(vault, &backup_id) {
+        let loaded = if verify {
+            verify_registry_hive_backup(vault, &backup_id)
+        } else {
+            validate_backup_id(&backup_id)
+                .map_err(|_| RegistryBackupError::InvalidBackupId)
+                .and_then(|()| {
+                    let manifest = load_registry_hive_backup_manifest_at(
+                        &registry_hive_backup_root(vault, &backup_id),
+                    )?;
+                    if manifest.backup_id != backup_id {
+                        return Err(RegistryBackupError::CorruptBackup);
+                    }
+                    Ok(manifest)
+                })
+        };
+        match loaded {
             Ok(manifest) => backups.push(manifest),
             Err(_) => corrupt_backup_ids.push(backup_id),
         }
