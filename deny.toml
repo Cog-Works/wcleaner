@@ -24,3 +24,12 @@ wildcards = "allow"
 
 [advisories]
 ignore = []
+
+[sources]
+# The lock permits crates.io and ZGX only. Every Git package must be
+# requested by an explicit revision (the lock records the resolved commit).
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "rev"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/zeronsh/zgx"]

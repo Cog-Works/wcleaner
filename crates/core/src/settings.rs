@@ -66,7 +66,8 @@ impl AccentColor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum UiFontFamily {
-    /// The platform's default sans-serif interface font.
+    /// The application's default interface font. Retains the legacy
+    /// `"system"` settings key so existing preference files still load.
     #[default]
     System,
     /// The platform's serif family.

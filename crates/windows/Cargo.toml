@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [features]
 store-channel = []
+inno-channel = []
 test-process-enumeration-override = []
 test-msi-inventory-override = []
 test-elevated-launch-override = []
@@ -59,4 +60,3 @@ windows-future = "0.3.2"
 
 [dev-dependencies]
 tempfile.workspace = true
-

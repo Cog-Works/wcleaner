@@ -1,43 +1,97 @@
 #requires -Version 7.2
+# Build an unsigned standalone preview only. Never install the output in CI.
+param([switch]$AllowUnsigned)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-function Check([string]$step) {
-    if ($LASTEXITCODE -ne 0) { throw "$step failed ($LASTEXITCODE)" }
+if (-not $AllowUnsigned) {
+    throw 'No trusted Inno signing pipeline is configured. -AllowUnsigned is required for lab previews only.'
 }
-
-$env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+function Check([string]$Step) {
+    if ($LASTEXITCODE -ne 0) { throw "$Step failed ($LASTEXITCODE)" }
+}
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-Ctarget-feature=+crt-static'
 $drop = Join-Path $PWD 'target/setup-preview'
-$work = Join-Path $PWD 'target/setup-check'
-New-Item -ItemType Directory -Path $drop, $work | Out-Null
-& dotnet tool install --global wix --version 6.0.2
-Check 'Install WiX'
-& wix extension add -g WixToolset.BootstrapperApplications.wixext/6.0.2
-Check 'Install WiX Burn extension'
-& ./installer/build.ps1 -AllowUnsigned
+if (Test-Path -LiteralPath $drop) { throw 'Use a clean setup preview directory' }
+New-Item -ItemType Directory -Path $drop | Out-Null
+$work = Join-Path ([IO.Path]::GetTempPath()) ("wcleaner-inno-" + [Guid]::NewGuid())
+$payload = Join-Path $work 'payload'
+$tool = Join-Path $work 'compiler'
+New-Item -ItemType Directory -Path $payload | Out-Null
 
-$version = & python -B -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])"
-Check 'Read Cargo version'
-if ($version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,5}$') { throw 'Unsupported package version' }
-$msi = (Get-Item -LiteralPath './installer/wcleaner.msi').FullName
-$output = Join-Path $drop "WCleaner-$version-Setup-x64-UNSIGNED.exe"
-& wix build -arch x64 -pdbtype none -ext WixToolset.BootstrapperApplications.wixext -d "Version=$version" -d "MsiPath=$msi" ./installer/setup.wxs -o $output
-Check 'Build offline bundle'
-& wix burn extract $output -o $work
-Check 'Extract offline bundle'
-$files = @(Get-ChildItem -LiteralPath $work -Recurse -File)
-if ($files.Count -ne 1 -or (Get-FileHash -LiteralPath $files[0].FullName).Hash -ne (Get-FileHash -LiteralPath $msi).Hash) {
-    throw 'The bundle must contain exactly the validated MSI'
-}
-$sum = (Get-FileHash -LiteralPath $output).Hash.ToLowerInvariant()
-[IO.File]::WriteAllText((Join-Path $drop 'SHA256SUMS.txt'), "$sum  $(Split-Path -Leaf $output)" + [char]10)
+try {
+    # Upstream is a versioned immutable release. Verify bytes before executing its compiler installer.
+    $installer = Join-Path $work 'innosetup-6.7.3.exe'
+    $digest = '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732'
+    Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe' -OutFile $installer
+    if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest) {
+        throw 'Pinned Inno Setup compiler download hash did not match upstream'
+    }
+    $process = Start-Process -FilePath $installer -ArgumentList @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=""$tool""") -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw "Compiler install failed ($($process.ExitCode))" }
+    $iscc = Join-Path $tool 'ISCC.exe'
+    if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'Verified compiler did not supply ISCC.exe' }
 
-$meta = @{
-    source_sha = "$(git rev-parse HEAD)"
-    application_version = $version
-    release_tag = $env:RELEASE_TAG
-    sha256 = $sum
-    status = 'unsigned preview; never publish'
+    cargo test --locked --target x86_64-pc-windows-msvc -p wcleaner-windows --features inno-channel update_channel::tests
+    Check 'Test updater channel independently of package identity and path'
+    cargo build --release --locked --target x86_64-pc-windows-msvc -p wcleaner-cli -p wcleaner-desktop -p wcleaner-elevated-worker --features wcleaner-cli/inno-channel,wcleaner-desktop/inno-channel
+    Check 'Build x64 Inno-channel executables'
+    foreach ($file in @('wcleaner-desktop.exe', 'wcleaner-cli.exe', 'wcleaner-elevated-worker.exe')) {
+        Copy-Item -LiteralPath "target/x86_64-pc-windows-msvc/release/$file" -Destination $payload
+    }
+    python -B scripts/release/check_inno_setup.py $payload
+    Check 'Verify PE architecture, imports and branded resources in the input payload'
+    $cli = Join-Path $payload 'wcleaner-cli.exe'
+    $start = [Diagnostics.ProcessStartInfo]::new($cli)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.ArgumentList.Add('update')
+    $start.ArgumentList.Add('check')
+    $start.ArgumentList.Add('--manifest')
+    $start.ArgumentList.Add((Join-Path $work 'nonexistent-probe-manifest.json'))
+    $start.ArgumentList.Add('--signer-thumbprint')
+    $start.ArgumentList.Add('1111111111111111111111111111111111111111')
+    $guard = [Diagnostics.Process]::Start($start)
+    $stdout = $guard.StandardOutput.ReadToEndAsync()
+    $stderr = $guard.StandardError.ReadToEndAsync()
+    if (-not $guard.WaitForExit(15000)) { $guard.Kill($true); throw 'MSI updater gate probe timed out' }
+    if ($guard.ExitCode -eq 0 -or ($stdout.Result + $stderr.Result) -notlike '*Inno Setup edition*') {
+        $diagnostic = ($stdout.Result + $stderr.Result).Trim()
+        throw "Branded CLI did not refuse the legacy MSI updater (exit $($guard.ExitCode)): $diagnostic"
+    }
+
+    $version = & python -B -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])"
+    Check 'Read stamped Cargo version'
+    if ($version -notmatch '^[1-9]\d{0,2}\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,4})$') { throw 'Invalid setup version' }
+    if ($env:RELEASE_TAG -and $env:RELEASE_TAG -ne "v$version") { throw 'Build tag and stamped version differ' }
+    & $iscc "/DAppVersion=$version" "/DPayload=$payload" "/DDrop=$drop" "./installer/setup.iss"
+    Check 'Compile Inno Modern Dark setup'
+    $output = Join-Path $drop "WCleaner-$version-Setup-x64-UNSIGNED.exe"
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($output)
+    $fixedVersion = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
+    if ($fixedVersion -ne "$version.0") {
+        throw "Setup PE fixed file version $fixedVersion, expected $version.0 (display: $($info.FileVersion))"
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $output
+    if ($signature.Status -ne 'NotSigned' -or $null -ne $signature.SignerCertificate) {
+        throw "Setup preview must be unsigned; Authenticode status: $($signature.Status)"
+    }
+    $sum = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $drop 'SHA256SUMS.txt'), "$sum  $(Split-Path -Leaf $output)" + [char]10)
+    $sha = "$(git rev-parse HEAD)"
+    Check 'Verify recorded source'
+    $hashes = @{}
+    Get-ChildItem -LiteralPath $payload -File | ForEach-Object { $hashes[$_.Name] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+    @{
+        source_sha = $sha
+        application_version = $version
+        release_tag = $env:RELEASE_TAG
+        installer = 'Inno Setup 6.7.3 / Modern Dark'
+        compiler_installer_sha256 = $digest
+        sha256 = $sum
+        staged_payload_sha256 = $hashes
+        status = 'unsigned preview; never publish'
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $drop 'BUILD.json') -Encoding utf8
+} finally {
+    if (Test-Path -LiteralPath $payload) { Remove-Item -Recurse -Force -LiteralPath $payload }
 }
-Check 'Verify recorded source'
-$meta | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $drop 'BUILD.json') -Encoding utf8

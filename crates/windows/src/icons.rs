@@ -1,6 +1,8 @@
 //! Windows icon surfaces. No program, command, shell association or thumbnail
 //! handler is invoked. All registry-derived paths are treated as untrusted.
+mod fallback;
 mod location;
+pub use fallback::{has_program_icon_fallback, program_icon_for_entry};
 
 use super::{wide_null, wide_string};
 use std::{

@@ -15,13 +15,15 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master snapshot
         with:
           toolchain: 1.100.1
           components: clippy, rustfmt
           targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Validate parity matrix
         run: python scripts/check_parity_matrix.py
       - name: Check source control bytes
@@ -69,14 +71,14 @@ jobs:
       - name: Smoke launch x86 binaries under WOW64
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_x86_wow64_smoke.ps1
       - name: Attach unsigned setup for testing (not a release or update)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wcleaner-setup-windows-x64
           path: |
             WCleaner-Setup-x64.msi
             WCleaner-Setup-x64.msi.sha256
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wcleaner-windows-x64
           path: |
@@ -88,15 +90,17 @@ jobs:
   licenses:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master snapshot
         with:
           toolchain: 1.100.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked --version 0.22.3
       - name: License and advisory audit
-        run: cargo deny check licenses advisories bans
+        run: cargo deny --locked check licenses advisories bans sources
 
   allocate-windows-version:
     needs: [windows, licenses]

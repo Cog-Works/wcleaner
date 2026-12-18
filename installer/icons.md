@@ -21,7 +21,9 @@ icons from group 101 when ZGX signals readiness; the picker tray uses the
 same resource. The Start Menu shortcut and existing shell verbs inherit their
 EXE icons. WiX sets the Installed Apps / Programs and Features icon through
 `ARPPRODUCTICON`. The downloaded .msi file itself keeps Windows Installer's
-system file-type icon.
+system file-type icon. The standalone Inno Setup EXE uses the same Sweep
+icon and its Installed Apps entry and Start Menu shortcut point to the
+installed desktop EXE.
 
 ## Verification
 

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use wcleaner_backup::{
     BackupError, DiskSpaceProbe, RecoverableRemoval, RecoverableRemovalContext, RecycleBinIo,
-    RecycleBinReceipt, quarantine_path, remove_recoverably, restore_backup, verify_backup,
+    RecycleBinReceipt, preview_restore_backup, quarantine_path, remove_recoverably, restore_backup,
+    restore_backup_selective_with_security, verify_backup,
 };
 use wcleaner_core::CleanupTarget;
 
@@ -418,4 +419,71 @@ fn hard_linked_file_is_not_quarantined_and_both_links_survive() {
     );
     assert_eq!(fs::read_to_string(&source).unwrap(), "shared");
     assert_eq!(fs::read_to_string(&other).unwrap(), "shared");
+}
+
+#[test]
+fn full_and_selective_restore_recreate_empty_nested_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("program");
+    fs::create_dir_all(source.join("empty").join("nested")).unwrap();
+    fs::create_dir_all(source.join("unselected")).unwrap();
+    let vault = temp.path().join("vault");
+    let manifest = quarantine_path(
+        &source,
+        &vault,
+        "op-empty",
+        &target(&source),
+        10,
+        &AllowSpace,
+    )
+    .unwrap();
+
+    let full = temp.path().join("full");
+    restore_backup(&vault, &manifest.backup_id, Some(&full)).unwrap();
+    assert!(full.join("empty").join("nested").is_dir());
+    assert!(full.join("unselected").is_dir());
+
+    let partial = temp.path().join("partial");
+    fs::create_dir(&partial).unwrap();
+    fs::write(partial.join("keep.txt"), b"existing").unwrap();
+    let selected = ["empty/nested".to_owned()];
+    restore_backup_selective_with_security(
+        &vault,
+        &manifest.backup_id,
+        Some(&partial),
+        None,
+        Some(&selected),
+        true,
+    )
+    .unwrap();
+    assert!(partial.join("empty").join("nested").is_dir());
+    assert!(!partial.join("unselected").exists());
+    assert_eq!(fs::read(partial.join("keep.txt")).unwrap(), b"existing");
+
+    let conflict = temp.path().join("conflict");
+    fs::create_dir(&conflict).unwrap();
+    fs::write(conflict.join("empty"), b"existing file").unwrap();
+    let preview = preview_restore_backup(
+        &vault,
+        &manifest.backup_id,
+        Some(&conflict),
+        Some(&selected),
+        true,
+    )
+    .unwrap();
+    assert!(
+        preview
+            .conflicts
+            .contains(&conflict.join("empty").display().to_string())
+    );
+    let result = restore_backup_selective_with_security(
+        &vault,
+        &manifest.backup_id,
+        Some(&conflict),
+        None,
+        Some(&selected),
+        true,
+    );
+    assert!(matches!(result, Err(BackupError::RestoreTargetExists(_))));
+    assert_eq!(fs::read(conflict.join("empty")).unwrap(), b"existing file");
 }

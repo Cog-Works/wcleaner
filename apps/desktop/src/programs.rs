@@ -209,13 +209,16 @@ impl Programs {
         #[cfg(windows)]
         if let Some(exec) = self.exec.as_deref()
             && let Some(icons) = &exec.program_icons
-            && let Some(raw) = item.display_icon.as_deref()
-            && !raw.is_empty()
-            && raw.len() <= 960
             && crate::fixture::current().is_none()
         {
             let revision = exec.data.with_untracked(|data| data.revision);
-            return icons.tile(revision, raw, &item.entry.display_name, large);
+            let raw = item
+                .display_icon
+                .as_deref()
+                .filter(|raw| !raw.is_empty() && raw.len() <= 960);
+            if raw.is_some() || wcleaner_windows::has_program_icon_fallback(&item.entry) {
+                return icons.tile(revision, raw, &item.entry, large);
+            }
         }
         monogram(&item.entry.display_name, large)
     }
