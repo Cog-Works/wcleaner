@@ -1,10 +1,18 @@
 #requires -Version 7.2
 # Build an unsigned standalone preview only. Never install the output in CI.
-param([switch]$AllowUnsigned)
+param([switch]$AllowUnsigned, [switch]$PublicPreRelease)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $AllowUnsigned) {
-    throw 'No trusted Inno signing pipeline is configured. -AllowUnsigned is required for lab previews only.'
+    throw 'No trusted Inno signing pipeline is configured. -AllowUnsigned is required for preview builds only.'
+}
+if ($PublicPreRelease -and (
+    $env:GITHUB_REPOSITORY -cne 'suryavamsi6/wcleaner' -or
+    $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+    $env:GITHUB_REF_PROTECTED -cne 'true' -or $env:APPROVED_SHA -cnotmatch '^[0-9a-f]{40}$' -or
+    $env:APPROVED_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
+    $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9][0-9]*$')) {
+    throw 'Public previews require an explicit dispatch for this exact protected-main revision.'
 }
 function Check([string]$Step) {
     if ($LASTEXITCODE -ne 0) { throw "$Step failed ($LASTEXITCODE)" }
@@ -82,7 +90,7 @@ try {
     Check 'Verify recorded source'
     $hashes = @{}
     Get-ChildItem -LiteralPath $payload -File | ForEach-Object { $hashes[$_.Name] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
-    @{
+    $build = @{
         source_sha = $sha
         application_version = $version
         release_tag = $env:RELEASE_TAG
@@ -91,7 +99,18 @@ try {
         sha256 = $sum
         staged_payload_sha256 = $hashes
         status = 'unsigned preview; never publish'
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $drop 'BUILD.json') -Encoding utf8
+    }
+    if ($PublicPreRelease) {
+        if ($sha -cne $env:APPROVED_SHA) { throw 'Built revision does not match the approved revision.' }
+        $build.status = 'unsigned pre-release; standalone testing only'
+        $build.publication = 'github-prerelease-only'
+        $build.repository = $env:GITHUB_REPOSITORY
+        $build.run_id = $env:GITHUB_RUN_ID
+        $build.run_attempt = $env:GITHUB_RUN_ATTEMPT
+        $build.setup_file_version = $fixedVersion
+        $build.authenticode = 'NotSigned'
+    }
+    $build | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $drop 'BUILD.json') -Encoding utf8
 } finally {
     if (Test-Path -LiteralPath $payload) { Remove-Item -Recurse -Force -LiteralPath $payload }
 }

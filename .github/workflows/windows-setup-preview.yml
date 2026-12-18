@@ -18,6 +18,15 @@ on:
         description: Existing lightweight release tag on the exact reviewed main tip
         required: true
         type: string
+      source_sha:
+        description: Exact protected main commit (required for pre-release publication)
+        required: false
+        type: string
+      publish_pre_release:
+        description: Publish only as an unsigned standalone GitHub pre-release (never Latest)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -31,27 +40,69 @@ jobs:
         (github.event_name == 'push' && github.ref_type == 'tag')))
     runs-on: windows-2025
     timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.setup.outputs.artifact-id }}
+      artifact-digest: ${{ steps.setup.outputs.artifact-digest }}
     env:
       RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+      APPROVED_SHA: ${{ inputs.source_sha }}
+      PUBLIC_PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_pre_release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Match checked out bytes to the protected release tag
         if: github.event_name != 'pull_request'
         shell: bash
-        run: python -B scripts/release/check_release_tag.py --stamp
+        run: |
+          if [[ "$PUBLIC_PREVIEW" == 'true' ]]; then
+            [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVED_SHA" == "$GITHUB_SHA" ]]
+          fi
+          python -B scripts/release/check_release_tag.py --stamp
       - name: Build and inspect the unsigned offline Setup without installing it
         shell: pwsh
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           if ($LASTEXITCODE) { throw 'Toolchain installation failed' }
           $env:RUSTUP_TOOLCHAIN = '1.100.1'
-          ./scripts/release/setup_preview.ps1 -AllowUnsigned
-      - name: Save artifact for lab testing only
+          ./scripts/release/setup_preview.ps1 -AllowUnsigned -PublicPreRelease:($env:PUBLIC_PREVIEW -ceq 'true')
+      - name: Save the verified standalone Setup artifact
+        id: setup
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: WCleaner-Inno-Dark-${{ github.event_name == 'pull_request' && 'pr-preview' || env.RELEASE_TAG }}-Setup-x64-UNSIGNED
+          name: WCleaner-Inno-Dark-${{ github.event_name == 'pull_request' && 'pr-preview' || env.RELEASE_TAG }}-Setup-x64-UNSIGNED${{ inputs.publish_pre_release && format('-publish-{0}', github.run_attempt) || '' }}
           path: target/setup-preview/
           if-no-files-found: error
           retention-days: 7
+
+  publish-pre-release:
+    needs: preview
+    if: >-
+      needs.preview.result == 'success' &&
+      github.repository == 'suryavamsi6/wcleaner' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected && inputs.publish_pre_release &&
+      inputs.source_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: wcleaner-standalone-pre-release-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the same-run artifact and publish a new unsigned pre-release only
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          APPROVED_SHA: ${{ inputs.source_sha }}
+          PUBLIC_PREVIEW: ${{ inputs.publish_pre_release }}
+          ARTIFACT_ID: ${{ needs.preview.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.preview.outputs.artifact-digest }}
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+        run: bash scripts/release/publish_setup_preview.sh
