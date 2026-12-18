@@ -17,7 +17,7 @@ class InnoPreviewContract(unittest.TestCase):
         self.assertEqual(re.findall(r'^Source: "\{#Payload\}\\([^"]+)"', SCRIPT, re.MULTILINE),
                          ["wcleaner-desktop.exe", "wcleaner-cli.exe", "wcleaner-elevated-worker.exe"])
 
-    def test_no_automated_migration_cleanup_or_public_release(self):
+    def test_no_automated_migration_cleanup_or_legacy_publication(self):
         for section in ("Run", "UninstallRun", "InstallDelete", "UninstallDelete"):
             self.assertNotIn(f"\n[{section}]\n", SCRIPT)
         self.assertIn("MsiEnumRelatedProducts(MsiUpgradeCode", SCRIPT)

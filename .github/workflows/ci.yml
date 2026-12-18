@@ -133,7 +133,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - name: Start the two packaging builds without publishing or certification
+      - name: Dispatch the Store build and opt in to the standalone pre-release
         env:
           RELEASE_TAG: ${{ needs.allocate-windows-version.outputs.tag }}
           APPROVED_SHA: ${{ github.sha }}
@@ -145,5 +145,5 @@ jobs:
           gh api "repos/$repository/branches/main" | jq -e --arg sha "$APPROVED_SHA" '.name == "main" and .protected == true and .commit.sha == $sha' >/dev/null
           gh api "repos/$repository/git/ref/tags/$RELEASE_TAG" | jq -e --arg sha "$APPROVED_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
           gh workflow run windows-store-package.yml --repo "$repository" --ref main -f "release_tag=$RELEASE_TAG" -f "source_sha=$APPROVED_SHA" -f certify=false
-          gh workflow run windows-setup-preview.yml --repo "$repository" --ref main -f "release_tag=$RELEASE_TAG"
-          echo "Dispatched both build-only workflows for $RELEASE_TAG; check their own runs for results." >> "$GITHUB_STEP_SUMMARY"
+          gh workflow run windows-setup-preview.yml --repo "$repository" --ref main -f "release_tag=$RELEASE_TAG" -f "source_sha=$APPROVED_SHA" -f publish_pre_release=true
+          echo "Dispatched Store packaging and the unsigned standalone pre-release for $RELEASE_TAG; check their own runs for results." >> "$GITHUB_STEP_SUMMARY"
