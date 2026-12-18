@@ -4,11 +4,106 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#09090a">
-  <title>WCleaner — Windows, minus the clutter.</title>
-  <meta name="description" content="WCleaner is a free, open-source tool for everyday Windows cleanup. Review installed apps, find leftover files and scan temporary folders offline.">
-  <link rel="icon" href="../apps/desktop/src/precision/sweep.svg">
+  <title>WCleaner — Free Windows Uninstaller &amp; Cleanup Tool</title>
+  <meta name="description" content="Free, open-source Windows uninstaller and cleanup tool. Review installed apps, find leftover files, scan temporary folders offline, and approve changes first.">
+  <meta name="robots" content="index,follow,max-image-preview:large">
+  <link rel="canonical" href="https://suryavamsi6.github.io/wcleaner/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="WCleaner">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:url" content="https://suryavamsi6.github.io/wcleaner/">
+  <meta property="og:title" content="WCleaner — Free Windows Uninstaller &amp; Cleanup Tool">
+  <meta property="og:description" content="Free, open-source Windows uninstaller and cleanup tool. Review installed apps, find leftover files, scan temporary folders offline, and approve changes first.">
+  <meta property="og:image" content="https://suryavamsi6.github.io/wcleaner/design/assets/junk-files.png">
+  <meta property="og:image:width" content="1440">
+  <meta property="og:image:height" content="900">
+  <meta property="og:image:alt" content="WCleaner Junk Files screen showing selected temporary files and space available to reclaim.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="WCleaner — Free Windows Uninstaller &amp; Cleanup Tool">
+  <meta name="twitter:description" content="Free, open-source Windows uninstaller and cleanup tool. Review installed apps, find leftover files, scan temporary folders offline, and approve changes first.">
+  <meta name="twitter:image" content="https://suryavamsi6.github.io/wcleaner/design/assets/junk-files.png">
+  <link rel="icon" type="image/svg+xml" href="../apps/desktop/src/precision/sweep.svg">
   <link rel="stylesheet" href="site.css">
   <script src="launch.js" defer></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Organization",
+        "@id": "https://suryavamsi6.github.io/wcleaner/#organization",
+        "name": "WCleaner",
+        "url": "https://suryavamsi6.github.io/wcleaner/",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://suryavamsi6.github.io/wcleaner/apps/desktop/src/precision/sweep.svg"
+        },
+        "description": "WCleaner is a free, open-source Windows uninstaller and cleanup tool.",
+        "sameAs": [
+          "https://github.com/suryavamsi6/wcleaner"
+        ]
+      },
+      {
+        "@type": "WebSite",
+        "@id": "https://suryavamsi6.github.io/wcleaner/#website",
+        "url": "https://suryavamsi6.github.io/wcleaner/",
+        "name": "WCleaner",
+        "description": "Free, open-source Windows uninstaller and cleanup tool.",
+        "inLanguage": "en",
+        "publisher": {"@id": "https://suryavamsi6.github.io/wcleaner/#organization"}
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://suryavamsi6.github.io/wcleaner/#software",
+        "name": "WCleaner",
+        "url": "https://suryavamsi6.github.io/wcleaner/",
+        "description": "Free, open-source Windows uninstaller and cleanup tool for reviewing installed apps, finding leftover files, and previewing temporary files offline.",
+        "applicationCategory": "UtilitiesApplication",
+        "applicationSubCategory": "Uninstaller & Cleanup",
+        "operatingSystem": "Windows x64",
+        "softwareVersion": "1.2.5",
+        "isAccessibleForFree": true,
+        "license": "https://github.com/suryavamsi6/wcleaner/blob/main/LICENSE",
+        "downloadUrl": "https://github.com/suryavamsi6/wcleaner/releases",
+        "image": "https://suryavamsi6.github.io/wcleaner/design/assets/junk-files.png",
+        "screenshot": "https://suryavamsi6.github.io/wcleaner/design/assets/junk-files.png",
+        "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+        "publisher": {"@id": "https://suryavamsi6.github.io/wcleaner/#organization"}
+      },
+      {
+        "@type": "FAQPage",
+        "@id": "https://suryavamsi6.github.io/wcleaner/#faq",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Is WCleaner free?",
+            "acceptedAnswer": {"@type": "Answer", "text": "Yes. WCleaner is open source under the MIT license. You don’t need an account or a subscription to use the app."}
+          },
+          {
+            "@type": "Question",
+            "name": "What can I use WCleaner for every day?",
+            "acceptedAnswer": {"@type": "Answer", "text": "Check which apps are installed, find leftovers, and see how much space temporary files take up. You can review the results without deleting anything."}
+          },
+          {
+            "@type": "Question",
+            "name": "Does a scan change anything on my PC?",
+            "acceptedAnswer": {"@type": "Answer", "text": "No. Scans are read-only. Selecting an app for review doesn’t uninstall it, and leftover cleanup requires separate approval."}
+          },
+          {
+            "@type": "Question",
+            "name": "Can I undo an uninstall?",
+            "acceptedAnswer": {"@type": "Answer", "text": "Restoring backed-up leftovers won’t reinstall an app. You’ll need the original installer for that."}
+          },
+          {
+            "@type": "Question",
+            "name": "Can WCleaner help remove leftover files after an uninstall?",
+            "acceptedAnswer": {"@type": "Answer", "text": "Yes. WCleaner scans for files and registry entries apps leave behind, then shows them for review before any approved cleanup. Restoring backed-up leftovers does not reinstall the removed app."}
+          }
+        ]
+      }
+    ]
+  }
+  </script>
 </head>
 <body id="top">
   <header>
@@ -24,7 +119,7 @@
   <main>
     <section class="hero" aria-labelledby="title">
       <h1 id="title">Windows, minus <span>the clutter.</span></h1>
-      <p>Uninstall apps, find leftover files, and review every change before you make it. WCleaner works offline, right on your PC.</p>
+      <p>WCleaner is a free, open-source Windows uninstaller and cleanup tool. Review installed apps, find leftover files, and approve every change before it happens — offline, right on your PC.</p>
       <div class="actions">
         <a href="https://github.com/suryavamsi6/wcleaner/releases" class="pill primary"><img src="../design/assets/windows.svg" alt="">Download for Windows</a>
         <button class="pill watch" data-launch><img src="../design/assets/play.svg" alt="">Watch launch video</button>
@@ -44,6 +139,14 @@
       <strong>Meet WCleaner.</strong>
       <span><i><img src="../design/assets/play.svg" alt=""></i>Play launch video</span>
     </button>
+    <section id="how-it-works" class="steps" aria-labelledby="how-title">
+      <h2 id="how-title">How WCleaner works</h2>
+      <ol>
+        <li><h3>Review installed apps</h3><p>Browse desktop programs and Microsoft Store apps in one inventory. Check names, sizes, versions, install dates and uninstall details before you act.</p></li>
+        <li><h3>Find leftovers and junk files</h3><p>Look for files and registry entries left behind by apps, and preview temporary files with their paths and sizes. Every scan is read-only.</p></li>
+        <li><h3>Approve every change</h3><p>Selected cleanup becomes a plan you approve first. Recoverable cleanup verifies backups and journals before changing anything, while irreversible actions stay separate.</p></li>
+      </ol>
+    </section>
     <section id="faq" aria-labelledby="questions">
       <div><h2 id="questions">Common questions</h2><a class="docs" href="https://github.com/suryavamsi6/wcleaner#readme">Read the docs <img class="external" src="../design/assets/external.svg" alt=""></a></div>
       <div>
@@ -51,6 +154,7 @@
         <details><summary>What can I use WCleaner for every day?</summary><p>Check which apps are installed, find leftovers, and see how much space temporary files take up. You can review the results without deleting anything.</p></details>
         <details><summary>Does a scan change anything on my PC?</summary><p>No. Scans are read-only. Selecting an app for review doesn’t uninstall it, and leftover cleanup requires separate approval.</p></details>
         <details><summary>Can I undo an uninstall?</summary><p>Restoring backed-up leftovers won’t reinstall an app. You’ll need the original installer for that.</p></details>
+        <details><summary>Can WCleaner help remove leftover files after an uninstall?</summary><p>Yes. WCleaner scans for files and registry entries apps leave behind, then shows them for review before any approved cleanup. Restoring backed-up leftovers does not reinstall the removed app.</p></details>
       </div>
     </section>
     <section id="download" aria-labelledby="download-title">
