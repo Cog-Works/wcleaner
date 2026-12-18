@@ -2878,6 +2878,21 @@ fn resolve_live_theme(
     }
 }
 
+const UI_SANS: &str = "Geist";
+const UI_MONO: &str = "Geist Mono";
+const BUNDLED_UI_FONTS: [&[u8]; 2] = [
+    include_bytes!("precision/fonts/Geist.ttf"),
+    include_bytes!("precision/fonts/GeistMono.ttf"),
+];
+
+fn desktop_application() -> Result<Application, Box<dyn std::error::Error>> {
+    let mut desktop = Application::new();
+    for bytes in BUNDLED_UI_FONTS {
+        desktop = desktop.font(zgx_desktop::FontData::new(Arc::<[u8]>::from(bytes))?);
+    }
+    Ok(desktop)
+}
+
 const UI_FONT_FAMILIES: [wcleaner_core::settings::UiFontFamily; 6] = [
     wcleaner_core::settings::UiFontFamily::System,
     wcleaner_core::settings::UiFontFamily::Serif,
@@ -2890,7 +2905,7 @@ const UI_FONT_FAMILIES: [wcleaner_core::settings::UiFontFamily; 6] = [
 fn zgx_font_family(family: wcleaner_core::settings::UiFontFamily) -> zgx::text_layout::FontFamily {
     use wcleaner_core::settings::UiFontFamily;
     match family {
-        UiFontFamily::System => zgx::text_layout::FontFamily::from("Inter"),
+        UiFontFamily::System => FontFamily::from(UI_SANS),
         UiFontFamily::Serif => zgx::text_layout::FontFamily::Serif,
         UiFontFamily::Monospace => zgx::text_layout::FontFamily::Monospace,
         UiFontFamily::SegoeUi => zgx::text_layout::FontFamily::from("Segoe UI"),
@@ -2944,7 +2959,8 @@ fn register_font_themes(themes: &zgx::theme::Themes) {
                         .with(tok::ACCENT_TEXT, rgb(c.on_accent()))
                         .with(tok::FOCUS_RING, rgb(c.accent))
                         .with(tok::SELECTION_ITEM, rgb(c.active))
-                        .with(tok::FONT_SANS, zgx_font_family(family));
+                        .with(tok::FONT_SANS, zgx_font_family(family))
+                        .with(tok::FONT_MONO, FontFamily::from(UI_MONO));
                 let theme = if c.contrast() {
                     theme
                 } else {
@@ -3009,7 +3025,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if fixture::current().is_none() && std::env::args().any(|arg| arg == "--picker") {
         let picker_settings = wcleaner_core::settings::load_settings();
         let compact = picker_settings.picker_compact;
-        Application::new()
+        desktop_application()?
             .window(WindowOptions {
                 title: "WCleaner Picker".into(),
                 width: if compact { 240. } else { 300. },
@@ -3072,22 +3088,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "ambiguous": false,
                     }));
                 }
-                cx.render(picker::picker_component(cx.window.clone()));
+                // The floating picker is a separate application. Give it the same
+                // type as the main window without changing its colors or layout.
+                cx.render(theme_scope(
+                    ThemeOverride::new()
+                        .with(tok::FONT_SANS, zgx_font_family(picker_settings.font_family))
+                        .with(tok::FONT_MONO, FontFamily::from(UI_MONO)),
+                    picker::picker_component(cx.window.clone()),
+                ));
             })?;
         return Ok(());
     }
 
-    // The export's three OFL variable faces travel with the portable EXE.
-    // Never load code, scripts or font paths from the user's Pen document.
-    let mut desktop = Application::new();
-    for bytes in [
-        &include_bytes!("precision/fonts/Inter.ttf")[..],
-        &include_bytes!("precision/fonts/Geist.ttf")[..],
-        &include_bytes!("precision/fonts/GeistMono.ttf")[..],
-    ] {
-        desktop = desktop.font(zgx_desktop::FontData::new(Arc::<[u8]>::from(bytes))?);
-    }
-    desktop
+    // The two bundled OFL faces need neither a font install nor a web fetch.
+    // ZGX still uses the platform font database for missing glyphs and faces.
+    desktop_application()?
         .window(WindowOptions {
             title: "WCleaner".into(),
             titlebar: zgx_desktop::Titlebar::Inset,
@@ -3211,7 +3226,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let module = cx.ui.signal(initial_module);
             let help_open = cx.ui.signal(false);
             let help_scroll = cx.ui.signal(0.);
-            let help_open_key = help_open.clone();
             let help_open_panel = help_open.clone();
             let help_scroll_panel = help_scroll.clone();
 
@@ -3803,6 +3817,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let motion =
                             motion::Motion::new(scope, &shell, motion_setting, scan_running);
                         let route = motion.route.clone();
+                        let help_shell = shell.clone();
+                        let help_revision = review_revision.clone();
+                        let help_exec = content_exec.clone();
+                        let help_language = language.clone();
+                        // Own Help outside the workspace switch so background
+                        // refreshes cannot interrupt its slide or reset its editor.
+                        let help_drawer = zgx::compose::switch_keeping_focus(
+                            move || {
+                                help_revision.with(|_| ());
+                                let blocked = help_exec.as_ref().is_some_and(|exec| {
+                                    exec.cleanup.revision.with(|_| ());
+                                    exec.review.is_open() || exec.cleanup.is_open()
+                                });
+                                (
+                                    if synthetic {
+                                        DesktopModule::Programs
+                                    } else {
+                                        help_shell.module.get()
+                                    },
+                                    (
+                                        help_shell.theme.get(),
+                                        help_shell.pattern.get(),
+                                        help_shell.accent.get(),
+                                    ),
+                                    blocked,
+                                )
+                            },
+                            move |(module, (theme, pattern, accent), blocked), _| {
+                                if blocked {
+                                    help_open_panel.set(false);
+                                    return div().hidden();
+                                }
+                                precision::configure(theme, pattern, accent);
+                                help_content::help_panel(
+                                    module_help_ids(&module),
+                                    &module,
+                                    help_open_panel.clone(),
+                                    help_scroll_panel.clone(),
+                                    &help_language,
+                                )
+                            },
+                        );
                         let desktop = precision::precision_shell(
                             shell,
                             refresh_control,
@@ -3830,7 +3886,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     .as_ref()
                                                     .map(|e| e.cleanup.revision.get()),
                                             ),
-                                            help_open_key.get(),
                                             tuple_diag_state.get(),
                                             (
                                                 tuple_update_state.get(),
@@ -3861,7 +3916,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         status,
                                         (settings_status_text, _),
                                         _,
-                                        help_shown,
                                         diag_state,
                                         (update_state, _, _),
                                     ),
@@ -3878,17 +3932,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         } else {
                                             exec.review_view(cx, &language)
                                         }
-                                    } else {
-                                        None
-                                    };
-                                    let help_drawer = if help_shown && review.is_none() {
-                                        Some(help_content::help_panel(
-                                            module_help_ids(&selected),
-                                            &selected,
-                                            help_open_panel.clone(),
-                                            help_scroll_panel.clone(),
-                                            &language,
-                                        ))
                                     } else {
                                         None
                                     };
@@ -4053,7 +4096,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &startup_advisories,
                                         feedback,
                                     );
-                                    if let Some(portal) = review.or(help_drawer) {
+                                    if let Some(portal) = review {
                                         page = page.child(portal);
                                     }
                                     page
@@ -4065,6 +4108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .flex_basis(0.)
                             .overflow_hidden()
                             .reactive_style(move || motion::fade(route.get())),
+                            help_drawer,
                         );
                         provide(motion, desktop)
                     })),

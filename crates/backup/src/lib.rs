@@ -723,6 +723,17 @@ pub struct RestorePreview {
     pub read_only: bool,
 }
 
+// Selected existing directories may be merged only after the caller's root
+// check has allowed that mode. A file or redirected directory is a conflict.
+fn restore_entry_conflicts(target: &Path, is_directory: bool) -> Result<bool, BackupError> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => Ok(!is_directory || !meta.is_dir() || is_reparse_point(&meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn preview_restore_backup(
     vault: &Path,
     backup_id: &str,
@@ -776,17 +787,16 @@ pub fn preview_restore_backup(
         .filter(|entry| entry_selected(&entry.relative_path))
     {
         selected_entry_count += 1;
-        if entry.is_directory {
-            continue;
+        if !entry.is_directory {
+            selected_file_count += 1;
+            selected_file_bytes = selected_file_bytes.saturating_add(entry.size_bytes);
         }
-        selected_file_count += 1;
-        selected_file_bytes = selected_file_bytes.saturating_add(entry.size_bytes);
         let target = if manifest.original_is_directory {
             destination.join(Path::new(&entry.relative_path))
         } else {
             destination.clone()
         };
-        if fs::symlink_metadata(&target).is_ok()
+        if restore_entry_conflicts(&target, entry.is_directory)?
             && !conflicts
                 .iter()
                 .any(|path| path == &target.display().to_string())
@@ -877,17 +887,15 @@ pub fn restore_backup_selective_with_security(
     for entry in manifest
         .entries
         .iter()
-        .filter(|entry| !entry.is_directory && entry_selected(&entry.relative_path))
+        .filter(|entry| entry_selected(&entry.relative_path))
     {
         let target = if manifest.original_is_directory {
             destination.join(Path::new(&entry.relative_path))
         } else {
             destination.clone()
         };
-        match fs::symlink_metadata(&target) {
-            Ok(_) => conflicts.push(target.display().to_string()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if restore_entry_conflicts(&target, entry.is_directory)? {
+            conflicts.push(target.display().to_string());
         }
     }
     if !conflicts.is_empty() {
@@ -896,6 +904,12 @@ pub fn restore_backup_selective_with_security(
 
     if manifest.original_is_directory {
         fs::create_dir_all(&destination)?;
+        // Empty directories have no file copy to create them. Materialize the
+        // reviewed structure before metadata is restored, just like file parents.
+        directories.sort_by_key(|(relative, _, _)| Path::new(relative).components().count());
+        for (relative, _, _) in &directories {
+            fs::create_dir_all(destination.join(relative))?;
+        }
     } else if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }

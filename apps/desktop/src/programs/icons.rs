@@ -56,13 +56,25 @@ impl ProgramIcons {
     }
 
     #[cfg(windows)]
-    pub(super) fn tile(&self, revision: u64, raw: &str, name: &str, large: bool) -> View {
-        // The key intentionally contains the full indexed resource, never the
-        // displayed name, scroll position, virtual row index or selected ID.
-        let key = format!("{revision}:{raw}");
-        let raw = raw.to_owned();
-        self.render(key, name.to_owned(), large, move || {
-            let bytes = wcleaner_windows::program_icon(&raw)?;
+    pub(super) fn tile(
+        &self,
+        revision: u64,
+        raw: Option<&str>,
+        entry: &wcleaner_core::InstallEntry,
+        large: bool,
+    ) -> View {
+        let fallback = wcleaner_windows::has_program_icon_fallback(entry);
+        // A fallback is scoped to the exact inventory row and revision, not to
+        // a display name or virtual list index. Explicit-only icons dedupe.
+        let key = if fallback {
+            format!("{revision}:row:{}:{raw:?}", entry.stable_id)
+        } else {
+            format!("{revision}:resource:{raw:?}")
+        };
+        let raw = raw.map(str::to_owned);
+        let entry = entry.clone();
+        self.render(key, entry.display_name.clone(), large, move || {
+            let bytes = wcleaner_windows::program_icon_for_entry(&entry, raw.as_deref())?;
             let size = wcleaner_windows::PROGRAM_ICON_SIZE;
             ImageData::new_premultiplied(size, size, bytes).ok()
         })

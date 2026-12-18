@@ -174,7 +174,7 @@ fn reading(
         .gap(space::TIGHT)
         .child(
             text_signal(move || amount(value.get()).0)
-                .font_family(FontFamily::from("Geist"))
+                .font_family(tok::FONT_SANS)
                 .font_weight(600)
                 .letter_spacing(-2.8 * s)
                 .text_size(font(56.))

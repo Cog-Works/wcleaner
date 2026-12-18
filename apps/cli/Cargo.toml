@@ -12,6 +12,7 @@ find-msvc-tools = "0.1.18"
 
 [features]
 store-channel = ["wcleaner-windows/store-channel"]
+inno-channel = ["wcleaner-windows/inno-channel"]
 
 [dependencies]
 wcleaner-backup.workspace = true
