@@ -362,6 +362,8 @@ impl Programs {
         if let Some(exec) = self.exec.clone() {
             let status = self.status.clone();
             let entry = e.clone();
+            let catalog_tasks = exec.tasks.clone();
+            let catalog_language = lang.to_string();
             let actions = row()
                 .w_full()
                 .gap(space::RELATED)
@@ -373,7 +375,35 @@ impl Programs {
                     action(tr(lang, "programs.catalog"))
                         .disabled(exec.running.get())
                         .on_click(move || {
-                            crate::fixture::live(|| status.set(match_catalog_entry(&entry)));
+                            if crate::fixture::current().is_some() {
+                                return;
+                            }
+                            // Loading/validating the cached signed catalog can
+                            // hash and parse megabytes; keep it off the UI thread.
+                            let status = status.clone();
+                            let entry = entry.clone();
+                            let language = catalog_language.clone();
+                            status.set(format!(
+                                "{}…",
+                                wcleaner_core::resources::tr(&language, "programs.catalog")
+                            ));
+                            let outcome: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+                                std::sync::Arc::new(std::sync::Mutex::new(None));
+                            let outcome_worker = outcome.clone();
+                            std::thread::spawn(move || {
+                                let result = match_catalog_entry(&entry);
+                                *outcome_worker.lock().unwrap() = Some(result);
+                            });
+                            catalog_tasks.spawn(async move {
+                                loop {
+                                    zgx::timer::sleep(std::time::Duration::from_millis(50)).await;
+                                    let result = outcome.lock().unwrap().clone();
+                                    if let Some(result) = result {
+                                        status.set(result);
+                                        return;
+                                    }
+                                }
+                            });
                         }),
                 )
                 .child(uninstall_action(item, exec, self.armed.clone(), lang));

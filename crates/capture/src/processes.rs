@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::paths::{
-    canonical_file_identity_with_volume_map, normalize_path_identity,
-    relative_path_identity_with_volume_map,
+    canonical_file_identity_with_volume_map, normalize_path_identity_with_volume_map,
+    relative_path_identity_pre_normalized, snapshot_volume_device_map,
 };
 use crate::time::normalized_capture_system_time;
 use crate::types::{
@@ -17,6 +17,8 @@ struct ProcessInstance {
     started_system_time: String,
     ended_system_time: Option<String>,
     image_path: Option<String>,
+    image_identity: Option<String>,
+    canonical_image_identity: Option<String>,
     parent_process_id: Option<u32>,
     parent_sequence_number: Option<u64>,
     process_token_elevation_type: Option<u32>,
@@ -25,10 +27,20 @@ struct ProcessInstance {
 
 pub(crate) struct ProcessInstanceTable {
     instances: Vec<ProcessInstance>,
+    by_process_id: BTreeMap<u32, Vec<usize>>,
+    parent_indices: Vec<Option<usize>>,
 }
 
 impl ProcessInstanceTable {
     pub(crate) fn from_events(events: &[CaptureEvent]) -> Self {
+        let volume_map = snapshot_volume_device_map();
+        Self::from_events_with_volume_map(events, &volume_map)
+    }
+
+    pub(crate) fn from_events_with_volume_map(
+        events: &[CaptureEvent],
+        volume_map: &BTreeMap<String, String>,
+    ) -> Self {
         let mut starts = Vec::new();
         let mut stops = BTreeMap::new();
         let mut seen_start_instances = BTreeSet::new();
@@ -70,14 +82,16 @@ impl ProcessInstanceTable {
                 stops.entry((process_id, sequence)).or_insert(system_time);
             }
         }
-        starts.sort_by_key(|(event_index, process_id, system_time, _)| {
+        starts.sort_by_cached_key(|(event_index, process_id, system_time, _)| {
             (*process_id, system_time.clone(), *event_index)
         });
         let mut instances = Vec::new();
         for (index, (_, process_id, started_system_time, event)) in starts.iter().enumerate() {
-            let next_start = starts[index + 1..]
-                .iter()
-                .find(|(_, next_process_id, _, _)| next_process_id == process_id)
+            // Starts are sorted by (process_id, time, index), so the next
+            // lifetime for this pid is adjacent when present.
+            let next_start = starts
+                .get(index + 1)
+                .filter(|(_, next_process_id, _, _)| next_process_id == process_id)
                 .map(|(_, _, next_started, _)| next_started);
             let stopped = event
                 .process_sequence_number
@@ -91,19 +105,44 @@ impl ProcessInstanceTable {
             if ended_system_time.is_some_and(|ended| ended < started_system_time) {
                 continue;
             }
+            let image_path = event.image_name.clone();
+            let image_identity = image_path
+                .as_deref()
+                .map(|image| normalize_path_identity_with_volume_map(image, volume_map));
+            let canonical_image_identity = image_path
+                .as_deref()
+                .map(|image| canonical_file_identity_with_volume_map(image, volume_map));
             instances.push(ProcessInstance {
                 process_id: *process_id,
                 sequence_number: event.process_sequence_number,
                 started_system_time: started_system_time.clone(),
                 ended_system_time: ended_system_time.cloned(),
-                image_path: event.image_name.clone(),
+                image_path,
+                image_identity,
+                canonical_image_identity,
                 parent_process_id: event.parent_process_id,
                 parent_sequence_number: event.parent_process_sequence_number,
                 process_token_elevation_type: event.process_token_elevation_type,
                 process_token_is_elevated: event.process_token_is_elevated,
             });
         }
-        Self { instances }
+        let mut table = Self {
+            instances,
+            by_process_id: BTreeMap::new(),
+            parent_indices: Vec::new(),
+        };
+        for (index, instance) in table.instances.iter().enumerate() {
+            table
+                .by_process_id
+                .entry(instance.process_id)
+                .or_default()
+                .push(index);
+        }
+        let parent_indices = (0..table.instances.len())
+            .map(|index| table.compute_parent_instance_index(index))
+            .collect();
+        table.parent_indices = parent_indices;
+        table
     }
 
     pub(crate) fn attribution(&self, event: &CaptureEvent) -> CaptureAttribution {
@@ -114,18 +153,13 @@ impl ProcessInstanceTable {
                 process_instance: None,
             };
         };
-        let process_instances = self
-            .instances
-            .iter()
-            .filter(|instance| instance.process_id == process_id)
-            .collect::<Vec<_>>();
-        if process_instances.is_empty() {
+        let Some(process_instances) = self.by_process_id.get(&process_id) else {
             return CaptureAttribution {
                 process_id: Some(process_id),
                 correlation: CaptureInstanceCorrelation::NoObservedStart,
                 process_instance: None,
             };
-        }
+        };
         let Some(system_time) = event
             .system_time
             .as_deref()
@@ -137,26 +171,36 @@ impl ProcessInstanceTable {
                 process_instance: None,
             };
         };
-        let matching = process_instances
-            .iter()
-            .filter(|instance| {
-                instance.started_system_time.as_str() <= system_time.as_str()
-                    && instance
-                        .ended_system_time
-                        .as_deref()
-                        .is_none_or(|stopped| system_time.as_str() <= stopped)
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        if matching.len() == 1 {
-            let instance = matching[0];
+        let mut matching_index = None;
+        let mut matching_count = 0usize;
+        for &index in process_instances {
+            let instance = &self.instances[index];
+            if instance.started_system_time.as_str() <= system_time.as_str()
+                && instance
+                    .ended_system_time
+                    .as_deref()
+                    .is_none_or(|stopped| system_time.as_str() <= stopped)
+            {
+                matching_index = Some(index);
+                matching_count += 1;
+            }
+        }
+        if matching_count == 1 {
+            let Some(index) = matching_index else {
+                return CaptureAttribution {
+                    process_id: Some(process_id),
+                    correlation: CaptureInstanceCorrelation::NoObservedStart,
+                    process_instance: None,
+                };
+            };
+            let instance = &self.instances[index];
             CaptureAttribution {
                 process_id: Some(process_id),
                 correlation: CaptureInstanceCorrelation::UniqueProcessInstance,
                 process_instance: Some(ProcessInstanceEvidence {
                     sequence_number: instance.sequence_number,
                     image_path: instance.image_path.clone(),
-                    image_identity: instance.image_path.as_deref().map(normalize_path_identity),
+                    image_identity: instance.image_identity.clone(),
                     started_system_time: instance.started_system_time.clone(),
                     ended_system_time: instance.ended_system_time.clone(),
                     parent_process_id: instance.parent_process_id,
@@ -165,7 +209,7 @@ impl ProcessInstanceTable {
                     process_token_is_elevated: instance.process_token_is_elevated,
                 }),
             }
-        } else if matching.is_empty() {
+        } else if matching_count == 0 {
             CaptureAttribution {
                 process_id: Some(process_id),
                 correlation: CaptureInstanceCorrelation::OutsideObservedLifetimes,
@@ -185,7 +229,7 @@ impl ProcessInstanceTable {
         attribution: &CaptureAttribution,
         process_image_paths: &BTreeSet<String>,
         process_image_names: &BTreeSet<String>,
-        volume_map: &BTreeMap<String, String>,
+        _volume_map: &BTreeMap<String, String>,
     ) -> bool {
         if process_image_paths.is_empty() && process_image_names.is_empty() {
             return false;
@@ -199,12 +243,8 @@ impl ProcessInstanceTable {
                 return false;
             }
             let instance = &self.instances[current_index];
-            if let Some(image_identity) = instance
-                .image_path
-                .as_deref()
-                .map(|image| canonical_file_identity_with_volume_map(image, volume_map))
-            {
-                if process_image_paths.contains(&image_identity) {
+            if let Some(image_identity) = instance.canonical_image_identity.as_deref() {
+                if process_image_paths.contains(image_identity) {
                     return true;
                 }
                 if let Some(file_name) = image_identity.rsplit('\\').next()
@@ -213,7 +253,7 @@ impl ProcessInstanceTable {
                     return true;
                 }
             }
-            let Some(parent_index) = self.parent_instance_index(instance) else {
+            let Some(parent_index) = self.parent_indices[current_index] else {
                 return false;
             };
             current_index = parent_index;
@@ -224,15 +264,10 @@ impl ProcessInstanceTable {
         &self,
         root_process_id: u32,
     ) -> (CaptureProcessRootResolution, Option<usize>, usize) {
-        let candidates = self
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, instance)| instance.process_id == root_process_id)
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
+        let Some(candidates) = self.by_process_id.get(&root_process_id) else {
+            return (CaptureProcessRootResolution::NoObservedStart, None, 0);
+        };
         match candidates.len() {
-            0 => (CaptureProcessRootResolution::NoObservedStart, None, 0),
             1 => (
                 CaptureProcessRootResolution::Resolved,
                 Some(candidates[0]),
@@ -250,29 +285,21 @@ impl ProcessInstanceTable {
         &self,
         attribution: &CaptureAttribution,
         file_root_identity: &str,
-        volume_map: &BTreeMap<String, String>,
+        _volume_map: &BTreeMap<String, String>,
     ) -> bool {
-        self.attributed_image_identity(attribution, volume_map)
+        self.attributed_image_identity(attribution, _volume_map)
             .is_some_and(|image_identity| {
-                relative_path_identity_with_volume_map(
-                    &image_identity,
-                    file_root_identity,
-                    volume_map,
-                )
-                .is_some()
+                relative_path_identity_pre_normalized(&image_identity, file_root_identity).is_some()
             })
     }
 
     pub(crate) fn attributed_image_identity(
         &self,
         attribution: &CaptureAttribution,
-        volume_map: &BTreeMap<String, String>,
+        _volume_map: &BTreeMap<String, String>,
     ) -> Option<String> {
         let index = self.attributed_instance_index(attribution)?;
-        self.instances[index]
-            .image_path
-            .as_deref()
-            .map(|image| canonical_file_identity_with_volume_map(image, volume_map))
+        self.instances[index].canonical_image_identity.clone()
     }
 
     pub(crate) fn attribution_started_after_instance_end(
@@ -295,7 +322,7 @@ impl ProcessInstanceTable {
     pub(crate) fn process_instance_indices_matching_image_paths(
         &self,
         process_image_paths: &BTreeSet<String>,
-        volume_map: &BTreeMap<String, String>,
+        _volume_map: &BTreeMap<String, String>,
     ) -> Vec<usize> {
         if process_image_paths.is_empty() {
             return Vec::new();
@@ -304,12 +331,9 @@ impl ProcessInstanceTable {
             .iter()
             .enumerate()
             .filter_map(|(index, instance)| {
-                let image_identity = instance
-                    .image_path
-                    .as_deref()
-                    .map(|image| canonical_file_identity_with_volume_map(image, volume_map))?;
+                let image_identity = instance.canonical_image_identity.as_deref()?;
                 process_image_paths
-                    .contains(&image_identity)
+                    .contains(image_identity)
                     .then_some(index)
             })
             .collect()
@@ -332,8 +356,7 @@ impl ProcessInstanceTable {
             if !include_descendants || !visited.insert(current_index) {
                 return false;
             }
-            let Some(parent_index) = self.parent_instance_index(&self.instances[current_index])
-            else {
+            let Some(parent_index) = self.parent_indices[current_index] else {
                 return false;
             };
             current_index = parent_index;
@@ -352,69 +375,75 @@ impl ProcessInstanceTable {
     fn attributed_instance_index(&self, attribution: &CaptureAttribution) -> Option<usize> {
         let process_id = attribution.process_id?;
         let evidence = attribution.process_instance.as_ref()?;
-        let candidates = self
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, instance)| instance.process_id == process_id)
-            .collect::<Vec<_>>();
+        let candidates = self.by_process_id.get(&process_id)?;
         if let Some(sequence_number) = evidence.sequence_number {
-            let exact = candidates
-                .iter()
-                .filter(|(_, instance)| instance.sequence_number == Some(sequence_number))
-                .map(|(index, _)| *index)
-                .collect::<Vec<_>>();
-            if exact.len() == 1 {
-                return exact[0].into();
+            let mut exact = None;
+            let mut exact_count = 0usize;
+            for &index in candidates {
+                if self.instances[index].sequence_number == Some(sequence_number) {
+                    exact = Some(index);
+                    exact_count += 1;
+                }
+            }
+            if exact_count == 1 {
+                return exact;
             }
         }
-        let matching_evidence = candidates
-            .iter()
-            .filter(|(_, instance)| {
-                instance.started_system_time == evidence.started_system_time
-                    && instance.ended_system_time == evidence.ended_system_time
-            })
-            .map(|(index, _)| *index)
-            .collect::<Vec<_>>();
-        (matching_evidence.len() == 1).then(|| matching_evidence[0])
+        let mut matching = None;
+        let mut matching_count = 0usize;
+        for &index in candidates {
+            let instance = &self.instances[index];
+            if instance.started_system_time == evidence.started_system_time
+                && instance.ended_system_time == evidence.ended_system_time
+            {
+                matching = Some(index);
+                matching_count += 1;
+            }
+        }
+        if matching_count == 1 { matching } else { None }
     }
 
-    fn parent_instance_index(&self, instance: &ProcessInstance) -> Option<usize> {
+    fn compute_parent_instance_index(&self, index: usize) -> Option<usize> {
+        let instance = &self.instances[index];
         let parent_process_id = instance.parent_process_id?;
-        let all_candidates = self
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, parent)| parent.process_id == parent_process_id)
-            .collect::<Vec<_>>();
+        let all_candidates = self.by_process_id.get(&parent_process_id)?;
         if let Some(parent_sequence_number) = instance.parent_sequence_number {
-            let exact = all_candidates
-                .iter()
-                .filter(|(_, parent)| parent.sequence_number == Some(parent_sequence_number))
-                .map(|(index, _)| *index)
-                .collect::<Vec<_>>();
-            if exact.len() == 1 {
-                let index = exact[0];
-                return (!process_token_privilege_differs(instance, &self.instances[index]))
-                    .then_some(index);
+            let mut exact = None;
+            let mut exact_count = 0usize;
+            for &candidate in all_candidates {
+                if self.instances[candidate].sequence_number == Some(parent_sequence_number) {
+                    exact = Some(candidate);
+                    exact_count += 1;
+                }
+            }
+            if exact_count == 1 {
+                let parent_index = exact?;
+                return (!process_token_privilege_differs(instance, &self.instances[parent_index]))
+                    .then_some(parent_index);
             }
         }
-        let candidates = all_candidates
-            .into_iter()
-            .filter(|(_, parent)| !process_token_privilege_differs(instance, parent))
-            .collect::<Vec<_>>();
-        let lifetime_matches = candidates
-            .iter()
-            .filter(|(_, parent)| {
-                parent.started_system_time <= instance.started_system_time
-                    && parent
-                        .ended_system_time
-                        .as_ref()
-                        .is_none_or(|ended| instance.started_system_time <= *ended)
-            })
-            .map(|(index, _)| *index)
-            .collect::<Vec<_>>();
-        (lifetime_matches.len() == 1).then(|| lifetime_matches[0])
+        let mut lifetime_match = None;
+        let mut lifetime_count = 0usize;
+        for &candidate in all_candidates {
+            let parent = &self.instances[candidate];
+            if process_token_privilege_differs(instance, parent) {
+                continue;
+            }
+            if parent.started_system_time <= instance.started_system_time
+                && parent
+                    .ended_system_time
+                    .as_ref()
+                    .is_none_or(|ended| instance.started_system_time <= *ended)
+            {
+                lifetime_match = Some(candidate);
+                lifetime_count += 1;
+            }
+        }
+        if lifetime_count == 1 {
+            lifetime_match
+        } else {
+            None
+        }
     }
 }
 
@@ -428,7 +457,7 @@ pub fn captured_process_instances(events: &[CaptureEvent]) -> Vec<CapturedProces
         .map(|instance| CapturedProcessInstance {
             process_id: instance.process_id,
             sequence_number: instance.sequence_number,
-            image_identity: instance.image_path.as_deref().map(normalize_path_identity),
+            image_identity: instance.image_identity,
             image_path: instance.image_path,
             started_system_time: instance.started_system_time,
             ended_system_time: instance.ended_system_time,

@@ -187,7 +187,7 @@ impl Programs {
             .min_w(0.)
             .child(export_control)
             .child(
-                self.review(detail.map(|r| &r.entry), review_label, review)
+                self.review(detail.map(|r| r.entry.as_ref()), review_label, review)
                     .shortcut("F2")
                     .tooltip(review_label),
             );

@@ -32,7 +32,7 @@ fn installed() -> InstallEntry {
 
 fn visible_program() -> InventoryRow {
     InventoryRow {
-        entry: installed(),
+        entry: std::sync::Arc::new(installed()),
         comment: "my comment".into(),
         install_date: Some("2026-12-16".into()),
         website: Some("https://example.org".into()),

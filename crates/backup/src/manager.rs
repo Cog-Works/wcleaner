@@ -9,13 +9,14 @@ use wcleaner_storage::{
 
 use crate::registry::{
     RegistryBackupError, RegistryBackupIo, RegistryBackupManifest, RegistryKeySnapshot,
-    list_registry_backups, list_registry_hive_backups, purge_registry_backup,
-    purge_registry_hive_backup, read_registry_backup, restore_registry_backup,
+    list_registry_backups, list_registry_backups_unverified, list_registry_hive_backups,
+    list_registry_hive_backups_unverified, purge_registry_backup, purge_registry_hive_backup,
+    read_registry_backup, restore_registry_backup,
 };
 use crate::{
     BackupError, SecurityMetadataIo, hash_file, is_reparse_point, list_file_backups,
-    list_file_copy_backups, purge_file_backup, purge_file_copy_backup,
-    restore_backup_selective_with_security, verify_backup,
+    list_file_backups_unverified, list_file_copy_backups, list_file_copy_backups_unverified,
+    purge_file_backup, purge_file_copy_backup, restore_backup_selective_with_security,
 };
 
 const ROLLBACK_EVIDENCE_KIND: &str = "backup-rollback";
@@ -388,10 +389,11 @@ fn rollback_states(
     journal: &[OperationJournalEntryRecord],
     operation_id: &str,
 ) -> Result<BTreeMap<String, RollbackJournalState>, BackupManagerError> {
+    let transition = format!("evidence:{ROLLBACK_EVIDENCE_KIND}");
     let mut states = BTreeMap::new();
     for entry in journal
         .iter()
-        .filter(|entry| entry.transition == format!("evidence:{ROLLBACK_EVIDENCE_KIND}"))
+        .filter(|entry| entry.transition == transition)
     {
         let evidence: RollbackEvidence =
             serde_json::from_str(&entry.payload_json).map_err(|error| {
@@ -453,7 +455,10 @@ fn file_entry_target(
 }
 
 fn assess_file_backup(vault: &Path, backup_id: &str) -> Result<FileAssessment, BackupManagerError> {
-    let manifest = verify_backup(vault, backup_id)?;
+    // Assessment only inspects destination conflicts. Mutation paths
+    // (restore_backup_selective_with_security) hash-verify every selected
+    // entry before touching the destination.
+    let manifest = crate::BackupManifest::load(vault, backup_id)?;
     let destination = PathBuf::from(&manifest.original_path);
     let mut conflicts = Vec::new();
     let mut missing_relative_paths = Vec::new();
@@ -815,11 +820,11 @@ fn build_preview(
 ) -> Result<OperationRollbackPreview, BackupManagerError> {
     let operation_id = data.record.operation_id.clone();
     let journal_states = rollback_states(&data.journal, &operation_id)?;
-    let file_catalog = list_file_backups(vault)?;
-    let registry_catalog = list_registry_backups(vault)?;
-    let hive_catalog = list_registry_hive_backups(vault)?;
-    let (file_copy_catalog, corrupt_file_copy_backup_ids) = list_file_copy_backups(vault)?;
-
+    let file_catalog = list_file_backups_unverified(vault)?;
+    let registry_catalog = list_registry_backups_unverified(vault)?;
+    let hive_catalog = list_registry_hive_backups_unverified(vault)?;
+    let (file_copy_catalog, corrupt_file_copy_backup_ids) =
+        list_file_copy_backups_unverified(vault)?;
     let file_backups = file_catalog
         .backups
         .iter()

@@ -752,10 +752,33 @@ impl CatalogCache {
         descriptor: &BundleDescriptor,
     ) -> Result<bool, CatalogError> {
         let path = self.bundle_path(&descriptor.sha256);
-        if !path.exists() {
-            return Ok(false);
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.len() != descriptor.bytes {
+            return Err(CatalogError::BundleSizeMismatch {
+                bundle_id: descriptor.bundle_id.clone(),
+            });
         }
-        validate_downloaded_bundle(descriptor, &std::fs::read(path)?)?;
+        // Reuse only needs proof the immutable object is byte-identical to
+        // the signed descriptor; semantic validation happens when loading.
+        let mut file = File::open(&path)?;
+        let mut hasher = sha2::Sha256::default();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if encode_hex(&hasher.finalize()) != descriptor.sha256 {
+            return Err(CatalogError::BundleDigestMismatch {
+                bundle_id: descriptor.bundle_id.clone(),
+            });
+        }
         Ok(true)
     }
 
@@ -860,11 +883,7 @@ impl CatalogCache {
         descriptor: &BundleDescriptor,
     ) -> Result<CatalogBundle, CatalogError> {
         let bytes = std::fs::read(self.bundle_path(&descriptor.sha256))?;
-        validate_downloaded_bundle(descriptor, &bytes)?;
-        let payload = bundle_payload_bytes(&bytes, &descriptor.bundle_id, descriptor.compression)?;
-        let bundle: CatalogBundle = serde_json::from_slice(&payload)?;
-        validate_bundle_shape(&bundle, &descriptor.bundle_id, payload.len())?;
-        Ok(bundle)
+        parse_validated_bundle(descriptor, &bytes)
     }
 
     fn highest_cached_index_version(&self) -> Result<Option<u64>, CatalogError> {
@@ -1023,10 +1042,10 @@ impl CatalogCache {
     }
 }
 
-fn validate_downloaded_bundle(
+fn parse_validated_bundle(
     descriptor: &BundleDescriptor,
     bytes: &[u8],
-) -> Result<(), CatalogError> {
+) -> Result<CatalogBundle, CatalogError> {
     if bytes.len() as u64 != descriptor.bytes {
         return Err(CatalogError::BundleSizeMismatch {
             bundle_id: descriptor.bundle_id.clone(),
@@ -1045,7 +1064,14 @@ fn validate_downloaded_bundle(
             bundle_id: descriptor.bundle_id.clone(),
         });
     }
-    Ok(())
+    Ok(bundle)
+}
+
+fn validate_downloaded_bundle(
+    descriptor: &BundleDescriptor,
+    bytes: &[u8],
+) -> Result<(), CatalogError> {
+    parse_validated_bundle(descriptor, bytes).map(|_| ())
 }
 
 pub fn validate_bundle(bundle: &CatalogBundle) -> Result<(), CatalogError> {
@@ -1158,13 +1184,14 @@ fn reject_sensitive_text(text: &str) -> Result<(), String> {
 }
 
 fn contains_unredacted_user_profile(lower: &str) -> bool {
-    let normalized = lower.replace('/', "\\");
-    let bytes = normalized.as_bytes();
+    let bytes = lower.as_bytes();
     bytes.iter().enumerate().any(|(index, _)| {
-        index + 10 <= bytes.len()
+        index + 9 <= bytes.len()
             && bytes[index].is_ascii_lowercase()
             && bytes[index + 1] == b':'
-            && bytes[index + 2..].starts_with(b"\\users\\")
+            && matches!(bytes[index + 2], b'\\' | b'/')
+            && &bytes[index + 3..index + 8] == b"users"
+            && matches!(bytes[index + 8], b'\\' | b'/')
     })
 }
 
@@ -1400,7 +1427,7 @@ fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    wcleaner_core::hex_lower(bytes)
 }
 
 fn decode_hex(value: &str, field: &'static str) -> Result<Vec<u8>, CatalogError> {

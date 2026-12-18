@@ -78,14 +78,19 @@ pub fn build_junk_preview(
     min_age_days: Option<u64>,
 ) -> JunkPreview {
     let mut preview = JunkPreview::default();
+    let compiled_patterns = patterns
+        .iter()
+        .map(|pattern| wcleaner_exporters::WildcardPattern::parse(pattern))
+        .collect::<Vec<_>>();
+    let prepared_exclusions = prepare_junk_exclusions(exclusions);
     for candidate in &report.candidates {
         if !is_potential_regular_file(candidate) {
             continue;
         }
         let name = file_name(&candidate.path);
-        if !patterns
+        if !compiled_patterns
             .iter()
-            .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, name))
+            .any(|pattern| pattern.matches(name))
         {
             continue;
         }
@@ -97,7 +102,7 @@ pub fn build_junk_preview(
             continue;
         }
         if candidate.assessment.disposition == CandidateDisposition::Excluded
-            || junk_path_is_excluded(&candidate.path, exclusions)
+            || junk_path_is_excluded_prepared(&candidate.path, &prepared_exclusions)
         {
             continue;
         }
@@ -128,37 +133,76 @@ pub fn build_junk_preview(
     preview
 }
 
+struct PreparedJunkExclusion {
+    normalized: String,
+    wildcard: Option<Vec<char>>,
+}
+
+fn prepare_junk_exclusions(exclusions: &[String]) -> Vec<PreparedJunkExclusion> {
+    exclusions
+        .iter()
+        .map(|exclusion| {
+            let normalized = normalize_junk_path(exclusion);
+            let wildcard = (normalized.contains('*') || normalized.contains('?'))
+                .then(|| normalized.chars().collect::<Vec<_>>());
+            PreparedJunkExclusion {
+                normalized,
+                wildcard,
+            }
+        })
+        .collect()
+}
+
 /// Return whether a candidate path is inside an exact exclusion root or is
 /// covered by a wildcard path exclusion. Unlike the display-name wildcard
 /// helper, path matching treats backslash as an ordinary separator rather
 /// than an escape character; `*` and `?` cannot be literal characters in
 /// Windows filenames.
 pub fn junk_path_is_excluded(path: &str, exclusions: &[String]) -> bool {
-    exclusions
-        .iter()
-        .any(|exclusion| junk_exclusion_matches(path, exclusion))
+    if exclusions.is_empty() {
+        return false;
+    }
+    let prepared = prepare_junk_exclusions(exclusions);
+    junk_path_is_excluded_prepared(path, &prepared)
 }
 
-fn junk_exclusion_matches(path: &str, exclusion: &str) -> bool {
-    let path = normalize_junk_path(path);
-    let exclusion = normalize_junk_path(exclusion);
-    if exclusion.is_empty() {
+fn junk_path_is_excluded_prepared(path: &str, exclusions: &[PreparedJunkExclusion]) -> bool {
+    if exclusions.is_empty() {
         return false;
     }
-    if path == exclusion || path.starts_with(&format!("{exclusion}\\")) {
+    let normalized = normalize_junk_path(path);
+    let path_chars = normalized.chars().collect::<Vec<_>>();
+    exclusions
+        .iter()
+        .any(|exclusion| prepared_exclusion_matches(&normalized, &path_chars, exclusion))
+}
+
+fn prepared_exclusion_matches(
+    path: &str,
+    path_chars: &[char],
+    exclusion: &PreparedJunkExclusion,
+) -> bool {
+    if exclusion.normalized.is_empty() {
+        return false;
+    }
+    if path == exclusion.normalized
+        || (path.len() > exclusion.normalized.len()
+            && path.starts_with(&exclusion.normalized)
+            && path.as_bytes()[exclusion.normalized.len()] == b'\\')
+    {
         return true;
     }
-    if !exclusion.contains('*') && !exclusion.contains('?') {
+    let Some(pattern) = &exclusion.wildcard else {
         return false;
-    }
-    if wildcard_path_matches(&exclusion, &path) {
+    };
+    if wildcard_path_matches_chars(pattern, path_chars) {
         return true;
     }
     // Exclusion patterns name directories. A pattern that exactly matches an
     // ancestor directory also excludes every file below that directory even
     // when the pattern itself does not consume the descendant separators.
-    for (index, character) in path.char_indices() {
-        if character == '\\' && wildcard_path_matches(&exclusion, &path[..index]) {
+    for (index, character) in path_chars.iter().enumerate() {
+        if *character == '\\' && wildcard_path_matches_chars(pattern, &path_chars[..index]) {
             return true;
         }
     }
@@ -166,14 +210,23 @@ fn junk_exclusion_matches(path: &str, exclusion: &str) -> bool {
 }
 
 fn normalize_junk_path(path: &str) -> String {
-    path.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    let mut normalized = String::with_capacity(path.len());
+    for character in path.chars() {
+        if character == '/' {
+            normalized.push('\\');
+        } else {
+            for lower in character.to_lowercase() {
+                normalized.push(lower);
+            }
+        }
+    }
+    while normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
 }
 
-fn wildcard_path_matches(pattern: &str, text: &str) -> bool {
-    let pattern = pattern.chars().collect::<Vec<_>>();
-    let text = text.chars().collect::<Vec<_>>();
+fn wildcard_path_matches_chars(pattern: &[char], text: &[char]) -> bool {
     let mut pattern_index = 0usize;
     let mut text_index = 0usize;
     let mut star_index = None;
@@ -207,6 +260,15 @@ pub fn junk_candidate_meets_age(candidate: &FileCandidate, min_age_days: Option<
     let Some(days) = min_age_days else {
         return true;
     };
+    if let Some(modified_unix_seconds) = candidate.modified_unix_seconds {
+        let minimum_age_seconds = days.saturating_mul(24 * 60 * 60);
+        let now_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        return modified_unix_seconds <= now_seconds
+            && now_seconds - modified_unix_seconds >= minimum_age_seconds;
+    }
     let minimum_age = std::time::Duration::from_secs(days.saturating_mul(24 * 60 * 60));
     let Ok(metadata) = std::fs::symlink_metadata(&candidate.path) else {
         return false;
@@ -283,6 +345,7 @@ mod tests {
             logical_bytes,
             reclaimable_bytes: logical_bytes,
             assessment: assessment(disposition),
+            modified_unix_seconds: None,
         }
     }
 

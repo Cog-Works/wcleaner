@@ -12,7 +12,8 @@ use std::sync::{
 use walkdir::WalkDir;
 use wcleaner_core::{
     CandidateAssessment, CandidateDisposition, CleanupTarget, Confidence, EvidenceKind,
-    OwnershipEvidence, RegistryView, ScanIntensity, assess_candidate, normalize_path,
+    OwnershipEvidence, RegistryView, ScanIntensity, assess_candidate_normalized,
+    normalize_exclusions, normalize_path, path_is_within_normalized,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -58,6 +59,8 @@ pub struct FileCandidate {
     pub logical_bytes: u64,
     pub reclaimable_bytes: u64,
     pub assessment: CandidateAssessment,
+    #[serde(skip)]
+    pub modified_unix_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -78,6 +81,7 @@ pub fn scan_file_roots(options: &FileScanOptions) -> FileScanReport {
     let mut report = FileScanReport::default();
     let mut seen_paths = HashSet::new();
     let mut seen_files = HashSet::new();
+    let normalized_exclusions = normalize_exclusions(&options.custom_exclusions);
     let mut visited = 0usize;
     let mut roots = options.roots.clone();
     roots.sort_by_key(|root| normalize_path(&root.path.to_string_lossy()));
@@ -147,7 +151,10 @@ pub fn scan_file_roots(options: &FileScanOptions) -> FileScanReport {
                 continue;
             }
 
-            let metadata = match std::fs::symlink_metadata(path) {
+            // WalkDir keeps this entry's non-following metadata from the
+            // directory enumeration on Windows; re-statting the path is a
+            // redundant syscall per entry.
+            let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     report.issues.push(FileScanIssue {
@@ -166,27 +173,37 @@ pub fn scan_file_roots(options: &FileScanOptions) -> FileScanReport {
             };
             let mut reclaimable_bytes = 0;
             if metadata.is_file() {
-                match Handle::from_path(path) {
-                    Ok(handle) => {
-                        if seen_files.insert(handle) {
-                            reclaimable_bytes = logical_bytes;
+                if logical_bytes == 0 {
+                    reclaimable_bytes = 0;
+                } else {
+                    match Handle::from_path(path) {
+                        Ok(handle) => {
+                            if seen_files.insert(handle) {
+                                reclaimable_bytes = logical_bytes;
+                            }
                         }
-                    }
-                    Err(error) => {
-                        report.issues.push(FileScanIssue {
-                            path: normalized.clone(),
-                            detail: format!("file identity unavailable: {error}"),
-                        });
+                        Err(error) => {
+                            report.issues.push(FileScanIssue {
+                                path: normalized.clone(),
+                                detail: format!("file identity unavailable: {error}"),
+                            });
+                        }
                     }
                 }
             }
-            let assessment = assess_candidate(
+            let modified_unix_seconds = metadata.modified().ok().and_then(|modified| {
+                modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| duration.as_secs())
+            });
+            let assessment = assess_candidate_normalized(
                 &normalized,
                 &root.evidence,
                 &options.intensity,
                 root.similar_name_only,
                 root.shared_dependency,
-                &options.custom_exclusions,
+                &normalized_exclusions,
             );
             report.candidates.push(FileCandidate {
                 path: normalized,
@@ -195,6 +212,7 @@ pub fn scan_file_roots(options: &FileScanOptions) -> FileScanReport {
                 logical_bytes,
                 reclaimable_bytes,
                 assessment,
+                modified_unix_seconds,
             });
         }
     }
@@ -269,9 +287,21 @@ pub struct RegistryScanReport {
     pub cancelled: bool,
 }
 
+pub type RegistryKeyContents = (
+    Result<Vec<String>, String>,
+    Result<Vec<(String, String)>, String>,
+);
+
 pub trait RegistryProvider {
     fn subkeys(&self, view: &RegistryView, key_path: &str) -> Result<Vec<String>, String>;
     fn values(&self, view: &RegistryView, key_path: &str) -> Result<Vec<(String, String)>, String>;
+
+    /// Read subkeys and values with one provider round-trip. Providers whose
+    /// keys are expensive to open (the real Windows registry) override this
+    /// so each scanned key is opened once instead of twice.
+    fn key_contents(&self, view: &RegistryView, key_path: &str) -> RegistryKeyContents {
+        (self.subkeys(view, key_path), self.values(view, key_path))
+    }
 }
 
 pub fn scan_registry_roots(
@@ -296,8 +326,15 @@ fn scan_registry_with_context(
     let mut visited = 0usize;
     let mut roots = options.roots.clone();
     roots.sort_by_key(|root| normalize_registry_path(&root.key_path));
+    let normalized_exclusions = normalize_exclusions(&options.custom_exclusions);
 
     'roots: for root in roots {
+        let normalized_terms = root
+            .match_terms
+            .iter()
+            .map(|term| term.trim().to_ascii_lowercase())
+            .filter(|term| !term.is_empty())
+            .collect::<Vec<_>>();
         let mut stack = vec![(root.key_path.clone(), 0usize)];
         while let Some((key_path, depth)) = stack.pop() {
             if visited >= options.max_entries {
@@ -317,12 +354,14 @@ fn scan_registry_with_context(
             }
             visited += 1;
             let normalized = normalize_registry_path(&key_path);
-            if registry_excluded(&normalized, &options.custom_exclusions) {
+            if normalized_exclusions
+                .iter()
+                .any(|exclusion| path_is_within_normalized(&normalized, exclusion))
+            {
                 continue;
             }
 
-            let values_result = provider.values(&root.view, &key_path);
-            let subkeys_result = provider.subkeys(&root.view, &key_path);
+            let (subkeys_result, values_result) = provider.key_contents(&root.view, &key_path);
             if values_result.is_err() || subkeys_result.is_err() {
                 record_context(&root.view, &normalized, RegistryContext::Incomplete);
             }
@@ -357,8 +396,8 @@ fn scan_registry_with_context(
             }
             if root.shared_key {
                 for (name, data) in values {
-                    if matches_any_term(&name, &root.match_terms)
-                        || matches_any_term(&data, &root.match_terms)
+                    if matches_any_term(&name, &normalized_terms)
+                        || matches_any_term(&data, &normalized_terms)
                     {
                         let identity = format!(
                             "{:?}|{}|{}|value",
@@ -377,13 +416,13 @@ fn scan_registry_with_context(
                                 view: root.view.clone(),
                                 kind: RegistryCandidateKind::Value,
                                 shared_parent: true,
-                                assessment: assess_candidate(
+                                assessment: assess_candidate_normalized(
                                     &normalized,
                                     &evidence,
                                     &options.intensity,
                                     false,
                                     false,
-                                    &options.custom_exclusions,
+                                    &normalized_exclusions,
                                 ),
                             });
                         }
@@ -398,13 +437,13 @@ fn scan_registry_with_context(
                         view: root.view.clone(),
                         kind: RegistryCandidateKind::Key,
                         shared_parent: false,
-                        assessment: assess_candidate(
+                        assessment: assess_candidate_normalized(
                             &normalized,
                             &root.evidence,
                             &options.intensity,
                             false,
                             false,
-                            &options.custom_exclusions,
+                            &normalized_exclusions,
                         ),
                     });
                 }
@@ -441,25 +480,25 @@ fn evidence_with_detail(evidence: &[OwnershipEvidence], detail: String) -> Vec<O
     evidence
 }
 
-fn matches_any_term(value: &str, terms: &[String]) -> bool {
+/// Terms must already be trimmed, lowercased, and non-empty.
+fn matches_any_term(value: &str, normalized_terms: &[String]) -> bool {
     let value = value.to_ascii_lowercase();
-    terms.iter().any(|term| {
-        let term = term.trim().to_ascii_lowercase();
-        !term.is_empty() && value.contains(&term)
-    })
-}
-
-fn registry_excluded(key_path: &str, exclusions: &[String]) -> bool {
-    exclusions.iter().any(|exclusion| {
-        let exclusion = normalize_registry_path(exclusion);
-        key_path == exclusion || key_path.starts_with(&(exclusion + "\\"))
-    })
+    normalized_terms.iter().any(|term| value.contains(term))
 }
 
 fn normalize_registry_path(path: &str) -> String {
-    path.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let mut normalized = String::with_capacity(path.len());
+    for character in path.chars() {
+        if character == '/' {
+            normalized.push('\\');
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
+    while normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
 }
 
 fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
@@ -492,17 +531,18 @@ pub fn automatic_cleanup_targets(
             candidate.is_directory
                 && candidate.assessment.disposition == CandidateDisposition::Candidate
         })
-        .map(|candidate| format!("{}\\", candidate.path.trim_end_matches("\\")))
-        .collect::<Vec<_>>();
+        .map(|candidate| candidate.path.trim_end_matches('\\'))
+        .collect::<HashSet<_>>();
     for candidate in &file_report.candidates {
         if candidate.assessment.disposition != CandidateDisposition::Candidate {
             continue;
         }
-        if !candidate.is_directory
-            && selected_directories
-                .iter()
-                .any(|directory| candidate.path.starts_with(directory))
-        {
+        let covered_by_parent = !candidate.is_directory
+            && candidate
+                .path
+                .match_indices('\\')
+                .any(|(index, _)| selected_directories.contains(&candidate.path[..index]));
+        if covered_by_parent {
             continue;
         }
         if candidate.is_directory {
@@ -523,21 +563,16 @@ pub fn automatic_cleanup_targets(
             candidate.kind == RegistryCandidateKind::Key
                 && candidate.assessment.disposition == CandidateDisposition::Candidate
         })
-        .map(|candidate| {
-            format!(
-                "{}\\",
-                candidate.key_path.trim_end_matches("\\").to_lowercase()
-            )
-        })
-        .collect::<Vec<_>>();
+        .map(|candidate| candidate.key_path.trim_end_matches('\\').to_lowercase())
+        .collect::<HashSet<_>>();
     for candidate in &registry_report.candidates {
         if candidate.assessment.disposition != CandidateDisposition::Candidate {
             continue;
         }
         let normalized_key = candidate.key_path.to_lowercase();
-        let covered_by_parent = selected_keys.iter().any(|key| {
-            normalized_key.starts_with(key) && normalized_key != key.trim_end_matches("\\")
-        });
+        let covered_by_parent = normalized_key
+            .match_indices('\\')
+            .any(|(index, _)| selected_keys.contains(&normalized_key[..index]));
         if covered_by_parent {
             continue;
         }
@@ -548,9 +583,7 @@ pub fn automatic_cleanup_targets(
             }),
             RegistryCandidateKind::Value => {
                 if let Some(value_name) = &candidate.value_name {
-                    let parent_selected = selected_keys
-                        .iter()
-                        .any(|key| key.trim_end_matches("\\") == normalized_key);
+                    let parent_selected = selected_keys.contains(&normalized_key);
                     if !parent_selected {
                         targets.push(CleanupTarget::RegistryValue {
                             key_path: candidate.key_path.clone(),
@@ -714,6 +747,7 @@ mod tests {
                     logical_bytes: 0,
                     reclaimable_bytes: 0,
                     assessment: assessment(CandidateDisposition::Candidate),
+                    modified_unix_seconds: None,
                 },
                 FileCandidate {
                     path: r"c:\fixture\child.exe".into(),
@@ -722,6 +756,7 @@ mod tests {
                     logical_bytes: 1,
                     reclaimable_bytes: 1,
                     assessment: assessment(CandidateDisposition::Candidate),
+                    modified_unix_seconds: None,
                 },
                 FileCandidate {
                     path: r"c:\fixture\shared.dll".into(),
@@ -730,6 +765,7 @@ mod tests {
                     logical_bytes: 1,
                     reclaimable_bytes: 1,
                     assessment: assessment(CandidateDisposition::ManualReview),
+                    modified_unix_seconds: None,
                 },
             ],
             issues: vec![],

@@ -640,6 +640,7 @@ mod tests {
                 disposition: CandidateDisposition::Candidate,
                 reasons: vec![],
             },
+            modified_unix_seconds: None,
         });
         scan.automatic_targets
             .insert(0, wcleaner_core::CleanupTarget::File { path: path.into() });
@@ -707,6 +708,7 @@ mod tests {
                     disposition,
                     reasons: vec![],
                 },
+                modified_unix_seconds: None,
             });
         }
         scan.eligible_bytes = 8;

@@ -21,7 +21,7 @@ fn matched_install(exec: &DesktopExec, id: &str) -> Option<InstallEntry> {
             data.entries
                 .iter()
                 .find(|entry| entry.stable_id == id)
-                .cloned()
+                .map(|entry| (**entry).clone())
         })
         .filter(|entry| crate::programs::is_current(exec, entry))
 }
@@ -426,6 +426,7 @@ pub(crate) fn windows_apps_list(
     offset: Signal<f32>,
 ) -> View {
     let c = colors();
+    let removability = wcleaner_windows::store_app_removability_index(&entries);
     let mut rows = Vec::new();
     let mut counts = [0_u64; 4];
     let labels = [
@@ -444,8 +445,10 @@ pub(crate) fn windows_apps_list(
         })
         .take(200)
     {
-        let protection =
-            wcleaner_windows::validate_store_app_removable_with_inventory(entry, &entries).err();
+        let protection = removability
+            .get(entry.package_full_name.as_str())
+            .and_then(|result| result.as_ref().err())
+            .cloned();
         let group = if protection.is_none() {
             0
         } else if entry.framework {

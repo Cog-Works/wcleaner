@@ -683,7 +683,8 @@ fn stage_backup(request: StageRequest<'_>) -> Result<BackupManifest, BackupError
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
     fs::write(staging.join("manifest.json"), manifest_json)?;
-    verify_backup_entries(staging, &manifest.entries)?;
+    // Every copied file was already hash-verified by copy_file_verified;
+    // re-reading the same staging payload here is pure duplicate work.
     Ok(manifest)
 }
 
@@ -734,6 +735,20 @@ fn restore_entry_conflicts(target: &Path, is_directory: bool) -> Result<bool, Ba
     }
 }
 
+fn entry_selected_by(relative_path: &str, selections: Option<&[String]>) -> bool {
+    selections.is_none_or(|selected| {
+        selected.iter().any(|selection| {
+            relative_path == selection
+                || relative_path
+                    .strip_prefix(selection.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+                || selection
+                    .strip_prefix(relative_path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    })
+}
+
 pub fn preview_restore_backup(
     vault: &Path,
     backup_id: &str,
@@ -752,17 +767,17 @@ pub fn preview_restore_backup(
                 .collect::<Result<Vec<_>, BackupError>>()
         })
         .transpose()?;
-    let entry_selected = |relative_path: &str| {
-        selections.as_ref().is_none_or(|selected| {
-            selected.iter().any(|selection| {
-                relative_path == selection
-                    || relative_path.starts_with(&format!("{selection}/"))
-                    || selection.starts_with(&format!("{relative_path}/"))
-            })
-        })
-    };
+    let entry_selected =
+        |relative_path: &str| entry_selected_by(relative_path, selections.as_deref());
     let manifest = BackupManifest::load(vault, backup_id)?;
-    verify_backup_entries(&backup_root(vault, backup_id), &manifest.entries)?;
+    let root = backup_root(vault, backup_id);
+    for entry in manifest
+        .entries
+        .iter()
+        .filter(|entry| entry_selected(&entry.relative_path))
+    {
+        verify_backup_entry(&root, entry, !manifest.original_is_directory)?;
+    }
     let destination = restore_destination
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(&manifest.original_path));
@@ -796,11 +811,7 @@ pub fn preview_restore_backup(
         } else {
             destination.clone()
         };
-        if restore_entry_conflicts(&target, entry.is_directory)?
-            && !conflicts
-                .iter()
-                .any(|path| path == &target.display().to_string())
-        {
+        if restore_entry_conflicts(&target, entry.is_directory)? {
             conflicts.push(target.display().to_string());
         }
     }
@@ -837,18 +848,17 @@ pub fn restore_backup_selective_with_security(
                 .collect::<Result<Vec<_>, BackupError>>()
         })
         .transpose()?;
-    let entry_selected = |relative_path: &str| {
-        selections.as_ref().is_none_or(|selected| {
-            selected.iter().any(|selection| {
-                relative_path == selection
-                    || relative_path.starts_with(&format!("{selection}/"))
-                    || selection.starts_with(&format!("{relative_path}/"))
-            })
-        })
-    };
+    let entry_selected =
+        |relative_path: &str| entry_selected_by(relative_path, selections.as_deref());
     let manifest = BackupManifest::load(vault, backup_id)?;
     let root = backup_root(vault, backup_id);
-    verify_backup_entries(&root, &manifest.entries)?;
+    for entry in manifest
+        .entries
+        .iter()
+        .filter(|entry| entry_selected(&entry.relative_path))
+    {
+        verify_backup_entry(&root, entry, !manifest.original_is_directory)?;
+    }
     let destination = restore_destination
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(&manifest.original_path));
@@ -921,10 +931,10 @@ pub fn restore_backup_selective_with_security(
         .iter()
         .filter(|entry| !entry.is_directory && entry_selected(&entry.relative_path))
     {
-        let source = if entry.relative_path == "content" {
-            root.join("content")
-        } else {
+        let source = if manifest.original_is_directory {
             root.join("content").join(Path::new(&entry.relative_path))
+        } else {
+            root.join("content")
         };
         let target = if manifest.original_is_directory {
             destination.join(Path::new(&entry.relative_path))
@@ -1022,16 +1032,6 @@ pub fn backup_file_copy(
     let item_key = operation_item_key(item_key_seed)?;
     let backup_id = stable_hex_digest(format!("copy:{operation_id}:{item_key}").as_bytes());
     let root = file_copy_root(vault, &backup_id);
-    let bytes = fs::read(source)?;
-    let sha256 = stable_hex_digest(&bytes);
-    let record = FileCopyBackup {
-        backup_id: backup_id.clone(),
-        source_path: source.display().to_string(),
-        file_name: file_name.clone(),
-        sha256,
-        bytes: bytes.len() as u64,
-        created_epoch_seconds: now_epoch_seconds,
-    };
     let manifest_path = root.join("copy-manifest.json");
     if manifest_path.exists() {
         return load_file_copy_backup(vault, &backup_id).map(|(existing, _)| existing);
@@ -1043,7 +1043,33 @@ pub fn backup_file_copy(
         )));
     }
     let staging = create_unique_staging_dir(vault, "copy-staging", &backup_id)?;
-    fs::write(staging.join(&file_name), &bytes)?;
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::File::create(staging.join(&file_name))?;
+    let mut digest = 0xcbf29ce484222325u64;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut total_bytes = 0u64;
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        for byte in &buffer[..read] {
+            digest ^= u64::from(*byte);
+            digest = digest.wrapping_mul(0x100000001b3);
+        }
+        std::io::Write::write_all(&mut output, &buffer[..read])?;
+        total_bytes = total_bytes.saturating_add(read as u64);
+    }
+    drop(output);
+    let sha256 = format!("{digest:016x}");
+    let record = FileCopyBackup {
+        backup_id: backup_id.clone(),
+        source_path: source.display().to_string(),
+        file_name: file_name.clone(),
+        sha256,
+        bytes: total_bytes,
+        created_epoch_seconds: now_epoch_seconds,
+    };
     fs::write(
         staging.join("copy-manifest.json"),
         serde_json::to_string_pretty(&record).map_err(|_| BackupError::InvalidManifest)?,
@@ -1052,11 +1078,27 @@ pub fn backup_file_copy(
         fs::create_dir_all(parent)?;
     }
     fs::rename(&staging, &root)?;
-    let verified = fs::read(root.join(&file_name))?;
-    if stable_hex_digest(&verified) != record.sha256 {
+    if stable_file_digest(&root.join(&file_name))? != record.sha256 {
         return Err(BackupError::InvalidManifest);
     }
     Ok(record)
+}
+
+fn stable_file_digest(path: &Path) -> Result<String, BackupError> {
+    let mut file = fs::File::open(path)?;
+    let mut digest = 0xcbf29ce484222325u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        for byte in &buffer[..read] {
+            digest ^= u64::from(*byte);
+            digest = digest.wrapping_mul(0x100000001b3);
+        }
+    }
+    Ok(format!("{digest:016x}"))
 }
 
 fn valid_file_copy_file_name(file_name: &str) -> bool {
@@ -1067,10 +1109,10 @@ fn valid_file_copy_file_name(file_name: &str) -> bool {
             .any(|character| character.is_control() || matches!(character, '/' | '\\'))
 }
 
-fn load_file_copy_backup(
+fn load_file_copy_backup_manifest(
     vault: &Path,
     backup_id: &str,
-) -> Result<(FileCopyBackup, Vec<u8>), BackupError> {
+) -> Result<FileCopyBackup, BackupError> {
     validate_backup_id(backup_id)?;
     let root = file_copy_root(vault, backup_id);
     let manifest_path = root.join("copy-manifest.json");
@@ -1082,7 +1124,15 @@ fn load_file_copy_backup(
     if record.backup_id != backup_id || !valid_file_copy_file_name(&record.file_name) {
         return Err(BackupError::InvalidManifest);
     }
-    let stored = fs::read(root.join(&record.file_name))?;
+    Ok(record)
+}
+
+fn load_file_copy_backup(
+    vault: &Path,
+    backup_id: &str,
+) -> Result<(FileCopyBackup, Vec<u8>), BackupError> {
+    let record = load_file_copy_backup_manifest(vault, backup_id)?;
+    let stored = fs::read(file_copy_root(vault, backup_id).join(&record.file_name))?;
     if stable_hex_digest(&stored) != record.sha256 || stored.len() as u64 != record.bytes {
         return Err(BackupError::InvalidManifest);
     }
@@ -1136,6 +1186,33 @@ pub fn list_file_copy_backups(
         let backup_id = entry.file_name().to_string_lossy().into_owned();
         match load_file_copy_backup(vault, &backup_id) {
             Ok((record, _)) => backups.push(record),
+            Err(_) => corrupt.push(backup_id),
+        }
+    }
+    backups.sort_by_key(|record| record.created_epoch_seconds);
+    corrupt.sort();
+    Ok((backups, corrupt))
+}
+
+/// List file-copy backup manifests without reading or hashing payloads.
+/// Read-only catalog views use this; mutation paths still verify payloads.
+pub fn list_file_copy_backups_unverified(
+    vault: &Path,
+) -> Result<(Vec<FileCopyBackup>, Vec<String>), BackupError> {
+    let root = vault.join("file-copies");
+    let mut backups = Vec::new();
+    let mut corrupt = Vec::new();
+    if !root.exists() {
+        return Ok((backups, corrupt));
+    }
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let backup_id = entry.file_name().to_string_lossy().into_owned();
+        match load_file_copy_backup_manifest(vault, &backup_id) {
+            Ok(record) => backups.push(record),
             Err(_) => corrupt.push(backup_id),
         }
     }
@@ -1213,7 +1290,11 @@ pub fn purge_file_backup(vault: &Path, backup_id: &str) -> Result<bool, BackupEr
 pub fn verify_backup(vault: &Path, backup_id: &str) -> Result<BackupManifest, BackupError> {
     validate_backup_id(backup_id)?;
     let manifest = BackupManifest::load(vault, backup_id)?;
-    verify_backup_entries(&backup_root(vault, backup_id), &manifest.entries)?;
+    verify_backup_entries(
+        &backup_root(vault, backup_id),
+        &manifest.entries,
+        !manifest.original_is_directory,
+    )?;
     Ok(manifest)
 }
 
@@ -1464,24 +1545,37 @@ fn copy_file_verified(
     Ok(())
 }
 
-fn verify_backup_entries(root: &Path, entries: &[BackupEntry]) -> Result<(), BackupError> {
+fn verify_backup_entries(
+    root: &Path,
+    entries: &[BackupEntry],
+    single_file: bool,
+) -> Result<(), BackupError> {
     for entry in entries {
-        validate_relative_path(&entry.relative_path)?;
-        if entry.is_directory {
-            continue;
-        }
-        let path = root.join("content").join(Path::new(&entry.relative_path));
-        if entry.relative_path == "content" {
-            return verify_single_file_backup(root, entry);
-        }
-        if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-            return Err(BackupError::LinkNotSupported(path.display().to_string()));
-        }
-        if Some(hash_file(&path)?) != entry.sha256 {
-            return Err(BackupError::VerificationFailed {
-                path: path.display().to_string(),
-            });
-        }
+        verify_backup_entry(root, entry, single_file)?;
+    }
+    Ok(())
+}
+
+fn verify_backup_entry(
+    root: &Path,
+    entry: &BackupEntry,
+    single_file: bool,
+) -> Result<(), BackupError> {
+    validate_relative_path(&entry.relative_path)?;
+    if entry.is_directory {
+        return Ok(());
+    }
+    if single_file {
+        return verify_single_file_backup(root, entry);
+    }
+    let path = root.join("content").join(Path::new(&entry.relative_path));
+    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        return Err(BackupError::LinkNotSupported(path.display().to_string()));
+    }
+    if Some(hash_file(&path)?) != entry.sha256 {
+        return Err(BackupError::VerificationFailed {
+            path: path.display().to_string(),
+        });
     }
     Ok(())
 }
@@ -1513,11 +1607,7 @@ fn hash_reader(mut file: impl Read) -> Result<String, BackupError> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(wcleaner_core::hex_lower(&hasher.finalize()))
 }
 
 fn validate_relative_path(path: &str) -> Result<(), BackupError> {
@@ -1779,15 +1869,17 @@ pub fn securely_delete_file(path: &Path, passes: u8) -> Result<(), BackupError> 
         ));
     }
     let length = metadata.len();
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    let block_size = 4 * 1024 * 1024usize;
+    let mut block = vec![0u8; block_size];
     for pass in 0..passes {
-        let mut file = fs::OpenOptions::new().write(true).open(path)?;
-        file.set_len(length)?;
         let pattern = match pass % 3 {
             0 => 0x00,
             1 => 0xff,
             _ => 0x5a,
         };
-        let block = vec![pattern; 64 * 1024];
+        block.fill(pattern);
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
         let mut remaining = length;
         while remaining > 0 {
             let amount = remaining.min(block.len() as u64) as usize;
@@ -1796,7 +1888,6 @@ pub fn securely_delete_file(path: &Path, passes: u8) -> Result<(), BackupError> 
         }
         file.sync_all()?;
     }
-    let file = fs::OpenOptions::new().write(true).open(path)?;
     file.set_len(0)?;
     file.sync_all()?;
     drop(file);

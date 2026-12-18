@@ -1367,19 +1367,22 @@ Treffer: {} (mehrdeutig)",
     ),
 ];
 
+static ENGLISH_TABLE: std::sync::LazyLock<std::collections::HashMap<&'static str, &'static str>> =
+    std::sync::LazyLock::new(|| EN.iter().copied().collect());
+
+static GERMAN_TABLE: std::sync::LazyLock<std::collections::HashMap<&'static str, &'static str>> =
+    std::sync::LazyLock::new(|| DE.iter().copied().collect());
+
 /// Look up `key` for `language`, falling back to English for unknown
 /// languages and missing keys, and finally to the key itself so a missing
 /// English entry is visible rather than blank.
 pub fn tr(language: &str, key: &str) -> String {
-    let overlay: &[(&str, &str)] = match language.split('-').next().unwrap_or("") {
-        "de" => DE,
-        _ => &[],
+    let lookup = match language.split('-').next().unwrap_or("") {
+        "de" => GERMAN_TABLE.get(key).or_else(|| ENGLISH_TABLE.get(key)),
+        _ => ENGLISH_TABLE.get(key),
     };
-    overlay
-        .iter()
-        .find(|(candidate, _)| *candidate == key)
-        .or_else(|| EN.iter().find(|(candidate, _)| *candidate == key))
-        .map(|(_, value)| (*value).to_string())
+    lookup
+        .map(|value| (*value).to_string())
         .unwrap_or_else(|| key.to_string())
 }
 

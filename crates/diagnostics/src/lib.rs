@@ -517,6 +517,7 @@ fn item_payload_detail(payload_json: &str) -> Option<String> {
 fn bounded_detail_text(value: &str) -> String {
     let mut normalized = String::new();
     let mut pending_space = false;
+    let mut character_count = 0usize;
     for character in value.chars() {
         if character.is_control() || character.is_whitespace() {
             pending_space = !normalized.is_empty();
@@ -524,10 +525,12 @@ fn bounded_detail_text(value: &str) -> String {
             if pending_space {
                 normalized.push(' ');
                 pending_space = false;
+                character_count += 1;
             }
             normalized.push(character);
+            character_count += 1;
         }
-        if normalized.chars().count() >= 180 {
+        if character_count >= 180 {
             normalized.push_str("...");
             break;
         }
@@ -573,12 +576,51 @@ fn validate_input(input: &DiagnosticInput) -> Result<(), DiagnosticError> {
 }
 
 fn digest_bytes(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push(DIGITS[(byte >> 4) as usize] as char);
+        encoded.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+static REDACTION_PATTERNS: std::sync::LazyLock<Vec<Regex>> = std::sync::LazyLock::new(|| {
+    [
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
+        r"(?i)\b(authorization)(\s*[:=]\s*)digest\s+[^\r\n]+",
+        r"(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|digest)\s+)?([^\s;,&]+)",
+        r"(?i)\b([a-z0-9_-]*(?:password|passphrase|tokens?|secrets?|credentials?|api[-_ ]?key|private[-_ ]?key)[a-z0-9_-]*)(\s*[:=]\s*)([^\s;,&]+)",
+        r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b",
+        r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+        r"\bS-\d+-\d+(?:-\d+)+\b",
+        r#"\b[A-Za-z]:\\\\(?:[^\\/\r\n\t"{},]+\\\\)*[^\\/\r\n\t"{},]*"#,
+        r"\\\\[^\s\\]+(?:\\[^\s]+)*",
+        r"\b[A-Za-z]:[\\/](?:[^\\/\r\n\t]+[\\/])*[^\\/\r\n\t]*",
+    ]
+    .into_iter()
+    .map(|pattern| Regex::new(pattern).expect("static redaction regex"))
+    .collect()
+});
+
+fn apply_redaction_regex(
+    counts: &mut BTreeMap<String, usize>,
+    text: String,
+    regex: &Regex,
+    kind: &str,
+    replacement: impl Fn(&regex::Captures<'_>) -> String,
+) -> String {
+    if !regex.is_match(&text) {
+        return text;
+    }
+    *counts.entry(kind.into()).or_default() += regex.find_iter(&text).count();
+    regex.replace_all(&text, replacement).into_owned()
 }
 
 struct Redactor {
-    literals: Vec<(String, &'static str, &'static str)>,
+    literals: Vec<(Regex, &'static str, &'static str)>,
     counts: BTreeMap<String, usize>,
 }
 
@@ -596,7 +638,15 @@ impl Redactor {
                 "<user-profile>",
             ));
         }
-        literals.retain(|(literal, _, _)| literal.trim().len() >= 3);
+        let literals = literals
+            .into_iter()
+            .filter(|(literal, _, _)| literal.trim().len() >= 3)
+            .filter_map(|(literal, kind, replacement)| {
+                Regex::new(&format!("(?i){}", regex::escape(&literal)))
+                    .ok()
+                    .map(|regex| (regex, kind, replacement))
+            })
+            .collect();
         Self {
             literals,
             counts: BTreeMap::new(),
@@ -624,109 +674,67 @@ impl Redactor {
     }
 
     fn redact_string(&mut self, text: &str) -> String {
+        let patterns = &*REDACTION_PATTERNS;
         let mut text = text.to_string();
-        text = self.replace_regex(
-            &text,
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-            "private-key",
-            |_| "<redacted-private-key>".into(),
-        );
-        text = self.replace_regex(
-            &text,
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
-            "private-key",
-            |_| "<redacted-private-key>".into(),
-        );
-        text = self.replace_regex(
-            &text,
-            r"(?i)\b(authorization)(\s*[:=]\s*)digest\s+[^\r\n]+",
+        text = apply_redaction_regex(&mut self.counts, text, &patterns[0], "private-key", |_| {
+            "<redacted-private-key>".into()
+        });
+        text = apply_redaction_regex(&mut self.counts, text, &patterns[1], "private-key", |_| {
+            "<redacted-private-key>".into()
+        });
+        text = apply_redaction_regex(
+            &mut self.counts,
+            text,
+            &patterns[2],
             "credential",
             |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
         );
-        text = self.replace_regex(
-            &text,
-            r"(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|digest)\s+)?([^\s;,&]+)",
+        text = apply_redaction_regex(
+            &mut self.counts,
+            text,
+            &patterns[3],
             "credential",
             |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
         );
-        text = self.replace_regex(
-            &text,
-            r"(?i)\b([a-z0-9_-]*(?:password|passphrase|tokens?|secrets?|credentials?|api[-_ ]?key|private[-_ ]?key)[a-z0-9_-]*)(\s*[:=]\s*)([^\s;,&]+)",
+        text = apply_redaction_regex(
+            &mut self.counts,
+            text,
+            &patterns[4],
             "credential",
             |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
         );
-        text = self.replace_regex(
-            &text,
-            r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b",
-            "credential",
-            |_| "<redacted-token>".into(),
-        );
-        text = self.replace_regex(
-            &text,
-            r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+        text = apply_redaction_regex(&mut self.counts, text, &patterns[5], "credential", |_| {
+            "<redacted-token>".into()
+        });
+        text = apply_redaction_regex(
+            &mut self.counts,
+            text,
+            &patterns[6],
             "email-address",
             |_| "<email-address>".into(),
         );
-        text = self.replace_regex(
-            &text,
-            r"\bS-\d+-\d+(?:-\d+)+\b",
+        text = apply_redaction_regex(
+            &mut self.counts,
+            text,
+            &patterns[7],
             "security-identifier",
             |_| "<security-identifier>".into(),
         );
-        text = self.replace_regex(
-            &text,
-            r#"\b[A-Za-z]:\\\\(?:[^\\/\r\n\t"{},]+\\\\)*[^\\/\r\n\t"{},]*"#,
-            "local-path",
-            |_| "<local-path>".into(),
-        );
-        text = self.replace_regex(&text, r"\\\\[^\s\\]+(?:\\[^\s]+)*", "network-path", |_| {
+        text = apply_redaction_regex(&mut self.counts, text, &patterns[8], "local-path", |_| {
+            "<local-path>".into()
+        });
+        text = apply_redaction_regex(&mut self.counts, text, &patterns[9], "network-path", |_| {
             "<network-path>".into()
         });
-        text = self.replace_regex(
-            &text,
-            r"\b[A-Za-z]:[\\/](?:[^\\/\r\n\t]+[\\/])*[^\\/\r\n\t]*",
-            "local-path",
-            |_| "<local-path>".into(),
-        );
-        for (literal, kind, replacement) in self.literals.clone() {
-            text = self.replace_literal(&text, &literal, kind, replacement);
+        text = apply_redaction_regex(&mut self.counts, text, &patterns[10], "local-path", |_| {
+            "<local-path>".into()
+        });
+        for (regex, kind, replacement) in &self.literals {
+            text = apply_redaction_regex(&mut self.counts, text, regex, kind, |_| {
+                (*replacement).to_string()
+            });
         }
         text
-    }
-
-    fn replace_literal(
-        &mut self,
-        text: &str,
-        literal: &str,
-        kind: &str,
-        replacement: &str,
-    ) -> String {
-        let pattern = format!("(?i){}", regex::escape(literal));
-        let Ok(regex) = Regex::new(&pattern) else {
-            return text.to_string();
-        };
-        let count = regex.find_iter(text).count();
-        if count != 0 {
-            *self.counts.entry(kind.into()).or_default() += count;
-        }
-        regex.replace_all(text, replacement).into_owned()
-    }
-
-    fn replace_regex(
-        &mut self,
-        text: &str,
-        pattern: &str,
-        kind: &str,
-        replacement: impl Fn(&regex::Captures<'_>) -> String,
-    ) -> String {
-        let Ok(regex) = Regex::new(pattern) else {
-            return text.to_string();
-        };
-        let count = regex.find_iter(text).count();
-        if count != 0 {
-            *self.counts.entry(kind.into()).or_default() += count;
-        }
-        regex.replace_all(text, replacement).into_owned()
     }
 }
 

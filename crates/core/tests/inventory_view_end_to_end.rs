@@ -67,15 +67,20 @@ fn group_names(projection: &InventoryProjection) -> Vec<String> {
         .collect()
 }
 
-fn visual_ids_and_selection(rows: &[InventoryVisualRow]) -> Vec<(String, bool)> {
+fn visual_ids_and_selection(
+    rows: &[InventoryVisualRow],
+    projection: &wcleaner_core::inventory_view::InventoryProjection,
+) -> Vec<(String, bool)> {
+    let entry_row = |index: usize| match &projection.rows[index] {
+        InventoryListRow::Entry(row) => Some((row.entry.stable_id.clone(), row.selected)),
+        InventoryListRow::GroupHeader { .. } => None,
+    };
     rows.iter()
         .flat_map(|row| match row {
-            InventoryVisualRow::Entry(row) => {
-                vec![(row.entry.stable_id.clone(), row.selected)]
-            }
-            InventoryVisualRow::IconSet(rows) => rows
+            InventoryVisualRow::Entry(index) => entry_row(*index).into_iter().collect(),
+            InventoryVisualRow::IconSet(indices) => indices
                 .iter()
-                .map(|row| (row.entry.stable_id.clone(), row.selected))
+                .filter_map(|index| entry_row(*index))
                 .collect(),
             InventoryVisualRow::GroupHeader { .. } => Vec::new(),
         })
@@ -156,7 +161,7 @@ fn view_workflow_composes_filters_survives_refresh_and_restores_after_restart() 
         let projection = project_inventory(&state, &baseline, &metadata, "", now);
         let visual = visual_inventory_rows(&projection, mode);
         assert_eq!(
-            visual_ids_and_selection(&visual),
+            visual_ids_and_selection(&visual, &projection),
             vec![
                 ("alpha-stable".to_string(), true),
                 ("gamma-stable".to_string(), true)

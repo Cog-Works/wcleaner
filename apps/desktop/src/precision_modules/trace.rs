@@ -38,7 +38,6 @@ pub(crate) fn trace_logs_list(
     let rows = filtered
         .iter()
         .take(200)
-        .cloned()
         .enumerate()
         .map(|(index, entry)| {
             let log_id = entry.log_id.clone();
@@ -215,7 +214,7 @@ pub(crate) fn trace_logs_list(
                 Some(v) if !v.trim().is_empty() && !entry.display_name.contains(v) => {
                     format!("{}   {v}", entry.display_name)
                 }
-                _ => entry.display_name,
+                _ => entry.display_name.clone(),
             };
             let heading = column()
                 .w_full()

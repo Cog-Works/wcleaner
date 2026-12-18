@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -234,8 +234,9 @@ where
                 == Some(true);
         let relative_path = entry.get("path").and_then(|value| value.as_str());
         let path = relative_path.and_then(|path| chromium_extension_path(&root.root, path));
-        let manifest = match entry.get("manifest") {
-            Some(value) if value.is_object() => Some(value.clone()),
+        let disk_manifest;
+        let manifest: Option<&serde_json::Value> = match entry.get("manifest") {
+            Some(value) if value.is_object() => Some(value),
             Some(_) => {
                 report.issues.push(issue(
                     root,
@@ -246,17 +247,15 @@ where
                 ));
                 None
             }
-            None => path
-                .as_ref()
-                .and_then(|path| read_chromium_manifest(root, path, &mut report, read_metadata)),
+            None => {
+                disk_manifest = path.as_ref().and_then(|path| {
+                    read_chromium_manifest(root, path, &mut report, read_metadata)
+                });
+                disk_manifest.as_ref()
+            }
         };
-        let (name, version) = chromium_manifest_metadata(
-            manifest.as_ref(),
-            path.as_deref(),
-            root,
-            &mut report,
-            read_metadata,
-        );
+        let (name, version) =
+            chromium_manifest_metadata(manifest, path.as_deref(), root, &mut report, read_metadata);
         report.extensions.push(extension(
             root,
             extension_id,
@@ -631,20 +630,30 @@ fn chromium_profile_dir_candidates(user_data_root: &Path) -> Vec<PathBuf> {
     output
 }
 
+#[derive(Deserialize)]
+struct ChromiumProfileHeader {
+    #[serde(default)]
+    profile: Option<ChromiumProfileInfo>,
+}
+
+#[derive(Deserialize)]
+struct ChromiumProfileInfo {
+    #[serde(default)]
+    name: Option<String>,
+}
+
 fn chromium_profile_name(profile_root: &Path) -> Option<String> {
     for file in ["Secure Preferences", "Preferences"] {
         let Ok(text) = std::fs::read_to_string(profile_root.join(file)) else {
             continue;
         };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        // Only the tiny profile header is materialized; the multi-megabyte
+        // extensions tree is parsed by the inventory pass, not discovery.
+        let Ok(header) = serde_json::from_str::<ChromiumProfileHeader>(&text) else {
             continue;
         };
-        if let Some(name) = json
-            .get("profile")
-            .and_then(|value| value.get("name"))
-            .and_then(|value| value.as_str())
-        {
-            return Some(name.into());
+        if let Some(name) = header.profile.and_then(|profile| profile.name) {
+            return Some(name);
         }
     }
     None
@@ -2181,18 +2190,80 @@ fn scan_firefox_extension_batch_residue(
     payload_candidates: &[PathBuf],
 ) -> FirefoxExtensionResidueScan {
     let mut merged = FirefoxExtensionResidueScan::default();
+    let mut valid_ids = Vec::new();
     for extension_id in extension_ids {
-        let scan = scan_firefox_extension_residue(profile_root, extension_id, payload_candidates);
-        merged
-            .remaining_payload_paths
-            .extend(scan.remaining_payload_paths);
-        merged
-            .metadata_files_reviewed
-            .extend(scan.metadata_files_reviewed);
-        merged
-            .metadata_reference_paths
-            .extend(scan.metadata_reference_paths);
-        merged.scan_warnings.extend(scan.scan_warnings);
+        if valid_firefox_extension_id(extension_id) {
+            valid_ids.push(extension_id.as_str());
+        } else {
+            merged
+                .scan_warnings
+                .push("extension ID is invalid; residue scan refused".into());
+        }
+    }
+    if !valid_ids.is_empty() {
+        for candidate in payload_candidates {
+            match path_presence(candidate) {
+                Ok(true) => merged
+                    .remaining_payload_paths
+                    .push(candidate.display().to_string()),
+                Ok(false) => {}
+                Err(error) => merged
+                    .scan_warnings
+                    .push(format!("payload presence could not be verified: {error}")),
+            }
+        }
+        for file_name in [
+            "extensions.json",
+            "extension-settings.json",
+            "extension-preferences.json",
+        ] {
+            let path = profile_root.join(file_name);
+            match path_presence(&path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    merged.scan_warnings.push(format!(
+                        "residue metadata presence could not be verified: {error}"
+                    ));
+                    continue;
+                }
+            }
+            if let Err(error) = ensure_unredirected_existing_file(&path, "residue metadata file") {
+                merged.scan_warnings.push(error);
+                continue;
+            }
+            merged
+                .metadata_files_reviewed
+                .push(path.display().to_string());
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    merged.scan_warnings.push(format!(
+                        "residue metadata {} is unreadable: {error}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            let json = match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(json) => json,
+                Err(error) => {
+                    merged.scan_warnings.push(format!(
+                        "residue metadata {} is malformed: {error}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            if valid_ids
+                .iter()
+                .any(|extension_id| json_references_extension_id(&json, extension_id))
+            {
+                merged
+                    .metadata_reference_paths
+                    .push(path.display().to_string());
+            }
+        }
     }
     merged.remaining_payload_paths.sort();
     merged.remaining_payload_paths.dedup();

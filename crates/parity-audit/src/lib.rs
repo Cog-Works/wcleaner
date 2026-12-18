@@ -1073,12 +1073,33 @@ fn evaluate_catalog(
     validate_comparison_corpus(&corpus)
         .map_err(|error| AuditError::InvalidCatalog(error.to_string()))?;
 
+    let architecture_rank = |architecture: &wcleaner_tracing::TraceArchitecture| match architecture
+    {
+        wcleaner_tracing::TraceArchitecture::X86 => 0u8,
+        wcleaner_tracing::TraceArchitecture::X64 => 1u8,
+        wcleaner_tracing::TraceArchitecture::Arm64 => 2u8,
+    };
+    let corpus_by_target = corpus
+        .entries
+        .iter()
+        .map(|entry| (entry.target_id.as_str(), entry))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut coverage_index =
+        std::collections::HashMap::<(&str, &str, &str, u8), Vec<&CatalogCoverageEntry>>::new();
     for coverage in &input.coverage {
-        let Some(target) = corpus
-            .entries
-            .iter()
-            .find(|entry| entry.target_id == coverage.target_id)
-        else {
+        coverage_index
+            .entry((
+                coverage.target_id.as_str(),
+                coverage.version_constraint.as_str(),
+                coverage.locale.as_str(),
+                architecture_rank(&coverage.architecture),
+            ))
+            .or_default()
+            .push(coverage);
+    }
+
+    for coverage in &input.coverage {
+        let Some(target) = corpus_by_target.get(coverage.target_id.as_str()) else {
             return Err(AuditError::InvalidCatalog(format!(
                 "coverage entry {} references unknown corpus target {}",
                 coverage.version, coverage.target_id
@@ -1106,16 +1127,15 @@ fn evaluate_catalog(
     for target in &corpus.entries {
         for variant in &target.reference_variants {
             reference_variant_count += 1;
-            let matching: Vec<&CatalogCoverageEntry> = input
-                .coverage
-                .iter()
-                .filter(|coverage| {
-                    coverage.target_id == target.target_id
-                        && coverage.version_constraint == variant.version_constraint
-                        && coverage.locale == variant.locale
-                        && coverage.architecture == variant.architecture
-                })
-                .collect();
+            let matching: &[&CatalogCoverageEntry] = coverage_index
+                .get(&(
+                    target.target_id.as_str(),
+                    variant.version_constraint.as_str(),
+                    variant.locale.as_str(),
+                    architecture_rank(&variant.architecture),
+                ))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let positive = matching.iter().any(|coverage| {
                 coverage.match_status == CatalogMatchStatus::CorrectExact
                     && coverage.cleanup_status == CatalogCleanupStatus::Passed

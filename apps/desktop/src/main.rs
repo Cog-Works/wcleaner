@@ -131,7 +131,7 @@ impl JunkInventory {
 struct DesktopData {
     revision: u64,
 
-    entries: Rc<Vec<InstallEntry>>,
+    entries: Rc<Vec<Arc<InstallEntry>>>,
 
     entries_metadata: Rc<BTreeMap<String, wcleaner_core::inventory_view::InventoryEntryMetadata>>,
 
@@ -494,7 +494,7 @@ impl DesktopData {
     fn loaded(
         loaded: Box<DesktopDataLoad>,
         revision: u64,
-        previous_entries: &[InstallEntry],
+        previous_entries: &[Arc<InstallEntry>],
         previous_entries_metadata: &BTreeMap<
             String,
             wcleaner_core::inventory_view::InventoryEntryMetadata,
@@ -509,11 +509,11 @@ impl DesktopData {
                 wcleaner_core::inventory_view::InventoryMergeSummary::default(),
             )
         } else {
-            let merge = wcleaner_core::inventory_view::merge_inventory_entries(
+            let (entries, summary) = wcleaner_core::inventory_view::merge_inventory_shared(
                 previous_entries,
                 loaded.entries,
             );
-            (merge.entries, loaded.entries_metadata, merge.summary)
+            (entries, loaded.entries_metadata, summary)
         };
         Self {
             revision,
@@ -804,6 +804,23 @@ struct SettingsUiState {
     tasks: TaskSpawner,
     revision: Signal<u64>,
     scroll: Signal<f32>,
+    cached_settings: Rc<RefCell<Option<(u64, wcleaner_core::settings::UiSettings)>>>,
+}
+
+impl SettingsUiState {
+    /// Reuse the validated settings snapshot across renders until a save
+    /// bumps `revision`, instead of re-reading settings.json on every view.
+    fn current_settings(&self) -> wcleaner_core::settings::UiSettings {
+        let revision = self.revision.with_untracked(|revision| *revision);
+        if let Some((cached_revision, settings)) = self.cached_settings.borrow().as_ref()
+            && *cached_revision == revision
+        {
+            return settings.clone();
+        }
+        let settings = wcleaner_core::settings::load_settings();
+        *self.cached_settings.borrow_mut() = Some((revision, settings.clone()));
+        settings
+    }
 }
 
 #[derive(Clone)]
@@ -3349,6 +3366,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tasks: cx.tasks.clone(),
                 revision: cx.ui.signal(0_u64),
                 scroll: cx.ui.signal(0.0_f32),
+                cached_settings: Rc::new(RefCell::new(None)),
             };
             let mut shortcut_handles: Option<(BackgroundPool, TaskSpawner)> = None;
             let refresh_control = match pool_result {
@@ -4662,7 +4680,7 @@ fn match_catalog_entry(entry: &InstallEntry) -> String {
             );
         }
     };
-    let matcher = wcleaner_catalog_matching::CatalogMatcher::from_cached(&cached);
+    let matcher = wcleaner_catalog_matching::CatalogMatcher::from_owned_cached(cached);
     let query = wcleaner_catalog_matching::InstalledProgramQuery {
         product_id: None,
         display_name: entry.display_name.clone(),

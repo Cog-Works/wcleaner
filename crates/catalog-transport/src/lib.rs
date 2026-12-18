@@ -377,22 +377,22 @@ impl<T: StaticTransport> CatalogDownloader<T> {
             &format!("bundles/{}", descriptor.object_file_name()),
         )?;
         let partial_path = cache.partial_bundle_path(descriptor);
-        let mut partial = if partial_path.is_file() {
-            std::fs::read(&partial_path)?
-        } else {
-            Vec::new()
+        let mut partial_len = match std::fs::metadata(&partial_path) {
+            Ok(metadata) => metadata.len(),
+            Err(_) => 0,
         };
-        if partial.len() as u64 > descriptor.bytes {
+        if partial_len > descriptor.bytes {
             let _ = std::fs::remove_file(&partial_path);
-            partial.clear();
+            partial_len = 0;
         }
-        if partial.len() as u64 == descriptor.bytes && !partial.is_empty() {
-            if cache.install_bundle_download(descriptor, &partial).is_ok() {
+        if partial_len == descriptor.bytes && partial_len > 0 {
+            let bytes = std::fs::read(&partial_path)?;
+            if cache.install_bundle_download(descriptor, &bytes).is_ok() {
                 let _ = std::fs::remove_file(&partial_path);
                 return Ok(0);
             }
             let _ = std::fs::remove_file(&partial_path);
-            partial.clear();
+            partial_len = 0;
         }
         if let Some(parent) = partial_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -401,7 +401,7 @@ impl<T: StaticTransport> CatalogDownloader<T> {
         let mut response_bytes = 0u64;
         let mut restarted = false;
         loop {
-            let resume_from = partial.len() as u64;
+            let resume_from = partial_len;
             let mut total_bytes = resume_from;
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
@@ -429,7 +429,7 @@ impl<T: StaticTransport> CatalogDownloader<T> {
                     if resume_from != 0 && !restarted =>
                 {
                     drop(file);
-                    partial.clear();
+                    partial_len = 0;
                     std::fs::OpenOptions::new()
                         .create(true)
                         .write(true)
