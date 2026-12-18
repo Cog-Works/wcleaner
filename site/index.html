@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WCleaner — Free, Open-Source Windows Uninstaller</title>
+  <meta name="description" content="Uninstall Windows apps and review leftover files, folders and registry entries with WCleaner. Free and open source, with offline scans and selective recovery.">
+  <meta name="theme-color" content="#101013">
+  <link rel="canonical" href="https://suryavamsi6.github.io/wcleaner/">
+  <link rel="icon" type="image/png" href="assets/wcleaner.png">
+  <link rel="preload" href="assets/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="WCleaner">
+  <meta property="og:url" content="https://suryavamsi6.github.io/wcleaner/">
+  <meta property="og:title" content="WCleaner — Free, Open-Source Windows Uninstaller">
+  <meta property="og:description" content="Find leftover files and registry entries after uninstalling Windows apps. You choose what stays and what goes.">
+  <meta property="og:image" content="https://suryavamsi6.github.io/wcleaner/assets/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="WCleaner: Uninstall apps. Keep control. Pixel art of a folder and files falling into an orange recycling bin.">
+  <meta name="twitter:card" content="summary_large_image">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "WCleaner",
+      "url": "https://suryavamsi6.github.io/wcleaner/",
+      "image": "https://suryavamsi6.github.io/wcleaner/assets/social.png",
+      "description": "Free, offline-first Windows uninstaller with file and registry leftover review and selective recovery.",
+      "applicationCategory": "UtilitiesApplication",
+      "operatingSystem": "Windows",
+      "softwareVersion": "1.2.4",
+      "video": {
+        "@type": "VideoObject",
+        "name": "WCleaner launch film — Keep control",
+        "description": "See how WCleaner reviews leftover files and registry entries, protects shared files and restores a selected backed-up file in an animated example.",
+        "thumbnailUrl": "https://suryavamsi6.github.io/wcleaner/assets/wcleaner-poster.webp",
+        "contentUrl": "https://suryavamsi6.github.io/wcleaner/assets/wcleaner-web.mp4",
+        "duration": "PT24S",
+        "uploadDate": "2026-12-18T10:16:00+05:30",
+        "inLanguage": "en"
+      },
+      "license": "https://github.com/suryavamsi6/wcleaner/blob/main/LICENSE",
+      "isAccessibleForFree": true,
+      "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
+    }
+  </script>
+  <script src="site.js" defer></script>
+</head>
+<body id="top">
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="external" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .7a11.6 11.6 0 0 0-3.67 22.61c.58.1.79-.25.79-.56v-2.16c-3.22.7-3.9-1.36-3.9-1.36-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.71.08-.71 1.16.08 1.78 1.19 1.78 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.57-.29-5.28-1.29-5.28-5.73 0-1.27.45-2.3 1.2-3.11-.12-.29-.52-1.47.12-3.07 0 0 .98-.31 3.19 1.19a11 11 0 0 1 5.8 0c2.22-1.5 3.19-1.19 3.19-1.19.64 1.6.24 2.78.12 3.07.75.81 1.2 1.84 1.2 3.11 0 4.46-2.71 5.43-5.3 5.72.42.36.79 1.06.79 2.15v3.19c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></symbol>
+    <symbol id="windows" viewBox="0 0 20 20"><path fill="currentColor" d="M1 1h8.4v8.4H1zm9.6 0H19v8.4h-8.4zM1 10.6h8.4V19H1zm9.6 0H19V19h-8.4z"/></symbol>
+    <symbol id="play" viewBox="0 0 20 20"><path d="M5 3.6v12.8L16 10Z" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.8"/></symbol>
+  </svg>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <div class="wrap bar">
+      <a class="logo" href="#top"><img src="assets/wcleaner.png" width="38" height="38" alt="">WCleaner</a>
+      <button class="menu" hidden aria-controls="nav" aria-expanded="false" aria-label="Toggle navigation"><span></span><span></span></button>
+      <nav aria-label="Main" id="nav">
+        <a href="#features">Features</a>
+        <a href="#how">Try demo</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/suryavamsi6/wcleaner/tree/main/docs/help">Docs <svg aria-hidden="true"><use href="#external"/></svg></a>
+      </nav>
+      <a class="button github" href="https://github.com/suryavamsi6/wcleaner"><svg aria-hidden="true"><use href="#github"/></svg>GitHub<svg class="arrow" aria-hidden="true"><use href="#external"/></svg></a>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="wrap hero-inner">
+        <div class="intro">
+          <a class="version" href="https://github.com/suryavamsi6/wcleaner/compare/v1.2.3...v1.2.4"><span>v1.2.4</span> What's new <svg aria-hidden="true"><use href="#external"/></svg></a>
+          <h1 id="headline">Uninstall apps.<br><em>Keep control.</em></h1>
+          <p>WCleaner is a free, open-source Windows uninstaller that finds leftover files and registry entries. You choose what stays and what goes.</p>
+          <div class="actions">
+            <a class="button primary" href="#download"><svg aria-hidden="true"><use href="#windows"/></svg>Download for Windows</a>
+            <a class="button watch" href="assets/wcleaner-launch.mp4"><svg aria-hidden="true"><use href="#play"/></svg>Watch film <span>0:24</span></a>
+          </div>
+        </div>
+        <div class="scene" aria-hidden="true">
+          <img class="ground" src="assets/grid.png" width="320" height="240" alt="">
+          <img class="art" src="assets/cleanup.png" width="260" height="220" fetchpriority="high" alt="">
+        </div>
+      </div>
+    </section>
+    <dialog id="film" aria-labelledby="film-title">
+      <div class="film-bar">
+        <h2 id="film-title">WCleaner <span>Launch film</span></h2>
+        <form method="dialog"><button aria-label="Close film" autofocus>×</button></form>
+      </div>
+      <video controls playsinline preload="none" width="1280" height="720" poster="assets/wcleaner-poster.webp" aria-labelledby="film-title">
+        <source src="assets/wcleaner-web.mp4" type="video/mp4">
+        <track kind="captions" src="assets/wcleaner-launch.en.vtt" srclang="en" label="English">
+      </video>
+      <div class="film-info">
+        <a href="assets/wcleaner-launch.mp4" download>Download 1080p · 5.7 MB</a>
+        <details>
+          <summary>Transcript</summary>
+          <p>Electronic music plays. A click uninstalls the fictional Orbit Editor. Four items remain: a cache folder, a setup log, a registry key and a shared library.</p>
+          <p>WCleaner scans the items. In the cleanup preview, the user adds the setup log to the selection. The shared library stays protected because other apps use it. The plan includes three items totaling 32.45 MB.</p>
+          <p>A chime signals a verified backup. The user restores just the setup log. Files fall into an orange recycling bin. “Uninstall apps. Keep control.” The music ends on the WCleaner logo: “Free &amp; open source for Windows.”</p>
+        </details>
+      </div>
+    </dialog>
+    <section aria-label="WCleaner at a glance" class="benefits">
+      <ul class="wrap">
+        <li><img src="assets/box.png" alt="" width="46" height="46"><div><h2>Open source</h2><p>Free under the MIT license</p></div></li>
+        <li><img src="assets/shield.png" alt="" width="46" height="46"><div><h2>Offline-first</h2><p>No account required</p></div></li>
+        <li><img src="assets/restore.png" alt="" width="46" height="46"><div><h2>Selective recovery</h2><p>Restore backed-up items</p></div></li>
+        <li><img src="assets/terminal.png" alt="" width="46" height="46"><div><h2>Desktop + CLI</h2><p>One engine, two interfaces</p></div></li>
+      </ul>
+    </section>
+    <section class="wrap section walkthrough" id="how" aria-labelledby="how-title">
+      <div>
+        <span class="eyebrow">How it works</span>
+        <h2 id="how-title">See what’s left behind.</h2>
+        <p>After an app’s uninstaller finishes, WCleaner looks for files, folders and registry keys it left behind.</p>
+        <p>Try a sample scan. Choose which items to include in your cleanup plan. Shared files stay protected.</p>
+      </div>
+      <div class="sample">
+        <div class="sample-bar"><span>Cleanup preview</span><span>Sample data</span></div>
+        <form id="scan">
+          <h3>Orbit Editor</h3>
+          <label><input type="checkbox" name="cache" value="32000" checked><span>Cache folder<small>AppData\Local\Orbit\Cache</small></span>32 MB</label>
+          <label><input type="checkbox" name="log" value="450"><span>Setup log<small>Temp\Orbit\setup.log</small></span>450 KB</label>
+          <label><input type="checkbox" name="registry" value="0" checked><span>Registry key<small>HKCU\Software\Orbit</small></span>—</label>
+          <label><input type="checkbox" disabled><span>Shared library<small>Used by other apps</small></span>Protected</label>
+          <div class="summary"><output aria-live="polite"></output><button class="button primary" type="submit" hidden>Review plan</button></div>
+        </form>
+        <div id="plan" hidden>
+          <h3 tabindex="-1">Your cleanup plan</h3>
+          <p></p>
+          <ul></ul>
+          <p>WCleaner checks the backup before changing recoverable items. This demo doesn’t touch your PC.</p>
+          <button class="button" type="button">Edit selection</button>
+        </div>
+      </div>
+    </section>
+    <section class="wrap section toolkit" id="features" aria-labelledby="tools-title">
+      <span class="eyebrow">Features</span>
+      <h2 id="tools-title">Beyond the uninstall.</h2>
+      <div class="tools">
+        <a href="https://github.com/suryavamsi6/wcleaner/blob/main/docs/help/programs-inventory.md"><h3>Installed programs <svg aria-hidden="true"><use href="#external"/></svg></h3><p>Search your software inventory and compare installed versions.</p></a>
+        <a href="https://github.com/suryavamsi6/wcleaner/blob/main/docs/help/traced-programs.md"><h3>Installation tracing <svg aria-hidden="true"><use href="#external"/></svg></h3><p>Review which files and registry keys changed during setup.</p></a>
+        <a href="https://github.com/suryavamsi6/wcleaner/blob/main/docs/help/startup-management.md"><h3>Startup manager <svg aria-hidden="true"><use href="#external"/></svg></h3><p>See which programs start when you sign in to Windows.</p></a>
+        <a href="https://github.com/suryavamsi6/wcleaner/blob/main/docs/help/browser-extension-review.md"><h3>Browser extensions <svg aria-hidden="true"><use href="#external"/></svg></h3><p>Check installed extensions by browser and profile.</p></a>
+      </div>
+    </section>
+    <section class="wrap section faq" id="faq" aria-labelledby="faq-title">
+      <div><span class="eyebrow">FAQ</span><h2 id="faq-title">Common questions.</h2></div>
+      <div>
+        <details><summary>Is WCleaner free?</summary><p>Yes. WCleaner is open source under the <a href="https://github.com/suryavamsi6/wcleaner/blob/main/LICENSE">MIT license</a>. There’s no trial period, subscription or activation key.</p></details>
+        <details><summary>What does WCleaner do after an uninstall?</summary><p>Windows programs can leave settings, cache files and registry entries behind. WCleaner shows you possible matches and why they’re associated with the app, so you can review them before cleanup.</p></details>
+        <details><summary>Can I restore deleted files?</summary><p>You can <a href="https://github.com/suryavamsi6/wcleaner/blob/main/docs/help/selective-restore.md">restore selected items</a> from a verified cleanup backup. This doesn’t reinstall an app or undo changes made by its own uninstaller. Permanent erasure is separate and can’t be reversed.</p></details>
+        <details><summary>Does WCleaner work offline?</summary><p>Yes. You can browse installed apps and review leftovers locally without creating an account. Downloading builds and fetching updates requires a connection.</p></details>
+      </div>
+    </section>
+    <section class="wrap section download" id="download" aria-labelledby="download-title">
+      <div><span class="eyebrow">Windows x64</span><h2 id="download-title">Get WCleaner.</h2></div>
+      <div>
+        <p>Get the Windows installer from GitHub or build WCleaner from source. The desktop app and command-line tools are included together.</p>
+        <div class="actions">
+          <a class="button primary" href="https://github.com/suryavamsi6/wcleaner/actions/workflows/windows-setup-preview.yml?query=branch%3Amain+status%3Asuccess"><svg aria-hidden="true"><use href="#github"/></svg>Windows builds <svg aria-hidden="true" class="arrow"><use href="#external"/></svg></a>
+          <a class="button" href="https://github.com/suryavamsi6/wcleaner#build-and-test">Build from source <svg aria-hidden="true" class="arrow"><use href="#external"/></svg></a>
+        </div>
+        <p class="build-note">For the unsigned test installer, sign in to GitHub, open a successful run and download the Setup ZIP under Artifacts. Keep Windows security checks enabled.</p>
+      </div>
+    </section>
+  </main>
+  <footer><div class="wrap bar">
+    <a class="logo" href="#top"><img width="30" height="30" src="assets/wcleaner.png" alt="">WCleaner</a>
+    <a href="https://github.com/suryavamsi6/wcleaner/issues">Report an issue</a>
+    <a href="https://github.com/suryavamsi6/wcleaner/blob/main/LICENSE">MIT license</a>
+  </div></footer>
+</body>
+</html>

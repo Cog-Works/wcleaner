@@ -1,0 +1,16 @@
+[
+  {"frame":0,"kind":"action","label":"Uninstall Orbit Editor","feature":"Uninstall","sample":27},
+  {"frame":30,"kind":"effect","label":"App dissolves into four leftovers","line":"App uninstalled.","motion":"disperse","carry":"Orbit Editor","readable":61,"read_until":131},
+  {"frame":143,"kind":"copy","label":"Label the four items","line":"What stayed behind?","carry":"four icons","readable":153,"read_until":220},
+  {"frame":230,"kind":"brand","label":"Scan the items","line":"WCleaner · Windows uninstaller","carry":"four icons","readable":241,"read_until":348},
+  {"frame":360,"kind":"product","label":"Orbit Editor cleanup preview","carry":"file types","motion":"rows","readable":407},
+  {"frame":440,"kind":"action","label":"Select setup.log","feature":"Leftover review","carry":"setup log","sample":510},
+  {"frame":588,"kind":"result","label":"Shield the shared library","line":"Shared files stay put.","readable":623,"read_until":696,"carry":"shared library"},
+  {"frame":706,"kind":"action","label":"Review three selected items","carry":"selection","sample":749},
+  {"frame":761,"kind":"result","label":"The plan excludes the shared library","readable":807,"carry":"32.45 MB"},
+  {"frame":840,"kind":"effect","label":"Make a verified backup","line":"Back up before cleanup.","readable":852,"read_until":983,"carry":"three selected items"},
+  {"frame":996,"kind":"result","label":"Bring back the setup log","line":"Restore a single file.","readable":1011,"read_until":1128,"carry":"setup.log"},
+  {"frame":1140,"kind":"copy","label":"Return to the bin","line":"Uninstall apps.","readable":1152,"read_until":1194,"carry":"file icons"},
+  {"frame":1202,"kind":"copy","label":"Pay off the selection","line":"Keep control.","readable":1213,"read_until":1258,"carry":"bin"},
+  {"frame":1284,"kind":"brand","label":"Lock the mark","line":"WCleaner · Free & open source for Windows","readable":1365,"read_until":1440,"carry":"orange pixels"}
+]
