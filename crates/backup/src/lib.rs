@@ -315,15 +315,21 @@ pub fn preflight_junk_file(path: &Path) -> Result<(), BackupError> {
         }
     }
     let mut options = fs::OpenOptions::new();
+    #[cfg(not(windows))]
     options.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        // Deny sharing only for this non-mutating probe. Do not close another
-        // process's handles, change permissions, or schedule delayed removal.
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        // Test the access quarantine removal actually needs without deleting
+        // or denying other readers. Shared readers that also allow deletion
+        // are not locks; a process holding the file against deletion is.
         options
-            .share_mode(0)
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
@@ -2185,6 +2191,80 @@ mod tests {
         drop(handle);
         preflight_junk_file(&source).unwrap();
         assert_eq!(fs::read(&source).unwrap(), b"busy");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_reader_that_permits_delete_is_not_misreported_as_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("shared.tmp");
+        fs::write(&source, b"shared content").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&source)
+            .unwrap();
+        preflight_junk_file(&source).unwrap();
+        let vault = temp.path().join("vault");
+        let manifest = remove_recoverably(
+            &source,
+            &target(&source),
+            RecoverableRemovalContext {
+                vault: &vault,
+                operation_id: "op-shared",
+                now_epoch_seconds: 1,
+                disk_space_probe: &AllowSpaceProbe,
+                security_io: None,
+                recycle_bin: None,
+            },
+        )
+        .unwrap();
+        let RecoverableRemoval::Vault { manifest: removed } = manifest else {
+            panic!("expected a verified vault removal");
+        };
+        assert_eq!(removed.original_path, source.display().to_string());
+        drop(held);
+        assert!(!source.exists());
+        restore_backup(&vault, &removed.backup_id, None).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"shared content");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reader_without_delete_sharing_is_classified_in_use_before_mutation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("reader.tmp");
+        fs::write(&source, b"reader held").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&source)
+            .unwrap();
+        assert!(
+            matches!(preflight_junk_file(&source), Err(BackupError::Io(e)) if e.raw_os_error() == Some(32))
+        );
+        let vault = temp.path().join("vault");
+        let result = remove_recoverably(
+            &source,
+            &target(&source),
+            RecoverableRemovalContext {
+                vault: &vault,
+                operation_id: "op-reader",
+                now_epoch_seconds: 1,
+                disk_space_probe: &AllowSpaceProbe,
+                security_io: None,
+                recycle_bin: None,
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"reader held");
+        drop(held);
     }
 
     #[test]

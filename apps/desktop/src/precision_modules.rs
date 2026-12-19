@@ -288,20 +288,21 @@ fn notice(glyph: &str, ink: u32, label: impl Into<String>) -> View {
 // The four shades also index the corresponding sectors in the sweep.
 fn swatch(index: usize) -> (u32, u32) {
     let c = colors();
+    let index = index % 4;
     let (ink, shade) = [
         (c.accent, 0x3b2722),
         (c.peach, 0x382d26),
         (c.lavender, 0x2e283f),
         (c.blue, 0x222d45),
-    ][index % 4];
-    (
-        ink,
-        if c.canvas == 0x101115 {
-            shade
-        } else {
-            c.elevated
-        },
-    )
+    ][index];
+    let shade = if c.canvas == 0x101115 {
+        shade
+    } else if c.contrast() {
+        c.elevated
+    } else {
+        [c.accent_soft, 0xfef0e2, 0xefe8ff, 0xe5efff][index]
+    };
+    (ink, shade)
 }
 
 fn glyph_tile(glyph: &str, index: usize, edge: f32) -> View {

@@ -253,6 +253,37 @@ struct DesktopDataLoad {
     trace_logs_error: Option<String>,
 
     privacy_rows: Vec<BrowserPrivacyRow>,
+
+    secondary_pending: bool,
+}
+
+#[derive(Default)]
+struct DesktopSecondaryLoad {
+    tools: Vec<wcleaner_windows::WindowsToolStatus>,
+
+    tools_error: Option<String>,
+
+    autoruns: Vec<wcleaner_windows::StartupEntry>,
+
+    services: Vec<wcleaner_windows::ServiceEntry>,
+
+    scheduled_tasks: Vec<wcleaner_windows::ScheduledTaskEntry>,
+
+    browser_inventory: wcleaner_browser::BrowserInventoryReport,
+
+    backup_rows: Vec<BackupRow>,
+
+    junk_inventory: JunkInventory,
+
+    windows_apps: Vec<wcleaner_windows::StoreAppEntry>,
+
+    operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
+
+    trace_logs: Vec<wcleaner_trace_library::TraceLogSummary>,
+
+    trace_logs_error: Option<String>,
+
+    privacy_rows: Vec<BrowserPrivacyRow>,
 }
 
 enum DesktopLoadOutcome {
@@ -369,13 +400,13 @@ fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     // startup items, junk, Store apps, window titles or operation history).
     fixture::inventory(
         fixture::current(),
-        || load_live_desktop_data(cancel),
+        || load_primary_live_desktop_data(cancel),
         |rows| DesktopLoadOutcome::Loaded(Box::new(fixture_inventory(rows))),
     )
     .unwrap_or(DesktopLoadOutcome::Cancelled)
 }
 
-fn load_live_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
+fn load_primary_live_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     let (entries, inventory_error) = inventory_entries();
     let Some(entries_metadata) = inventory_entries_metadata(&entries, &cancel) else {
         return DesktopLoadOutcome::Cancelled;
@@ -391,16 +422,27 @@ fn load_live_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
         return DesktopLoadOutcome::Cancelled;
     }
 
+    DesktopLoadOutcome::Loaded(Box::new(DesktopDataLoad {
+        entries,
+        entries_metadata,
+        inventory_error,
+        hunter_windows,
+        secondary_pending: true,
+        ..Default::default()
+    }))
+}
+
+fn load_secondary_live_desktop_data(cancel: Arc<AtomicBool>) -> Option<DesktopSecondaryLoad> {
     let (tools, tools_error) = wcleaner_windows::windows_tools_status_or_builtin();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
 
     let autoruns = wcleaner_windows::enumerate_startup_entries();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
 
     let (services, scheduled_tasks) = if std::env::args().any(|arg| arg == "--smoke-test") {
@@ -410,84 +452,64 @@ fn load_live_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     };
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
 
     let browser_inventory = wcleaner_windows::browser_inventory_for_current_user();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
 
     let backup_rows = load_backup_rows();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
 
     let junk_inventory = load_junk_inventory(cancel.clone());
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
 
     let windows_apps = wcleaner_windows::discover_store_apps().unwrap_or_default();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
 
     let operation_history = load_operation_history();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
 
     let (trace_logs, trace_logs_error) = load_trace_log_summaries();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
 
     let privacy_rows = load_browser_privacy_rows(cancel.clone());
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return None;
     }
-    DesktopLoadOutcome::Loaded(Box::new(DesktopDataLoad {
+    Some(DesktopSecondaryLoad {
         tools,
-
         tools_error,
-
         autoruns,
-
         services,
-
         scheduled_tasks,
-
         browser_inventory,
-
         backup_rows,
-
         junk_inventory,
-
         windows_apps,
-
         operation_history,
-
         trace_logs,
-
         trace_logs_error,
-
-        hunter_windows,
-
-        entries,
-
-        entries_metadata,
-
-        inventory_error,
-
         privacy_rows,
-    }))
+    })
 }
 
 impl DesktopData {
@@ -555,6 +577,30 @@ impl DesktopData {
             trace_logs_error: loaded.trace_logs_error,
         }
     }
+
+    fn with_secondary(&self, secondary: DesktopSecondaryLoad, revision: u64) -> Self {
+        Self {
+            revision,
+            entries: Rc::clone(&self.entries),
+            entries_metadata: Rc::clone(&self.entries_metadata),
+            inventory_error: self.inventory_error.clone(),
+            inventory_merge: self.inventory_merge,
+            tools: Rc::new(secondary.tools),
+            tools_error: secondary.tools_error,
+            autoruns: Rc::new(secondary.autoruns),
+            services: Rc::new(secondary.services),
+            scheduled_tasks: Rc::new(secondary.scheduled_tasks),
+            browser_inventory: Rc::new(secondary.browser_inventory),
+            backup_rows: Rc::new(secondary.backup_rows),
+            junk_inventory: Rc::new(secondary.junk_inventory),
+            hunter_windows: Rc::clone(&self.hunter_windows),
+            windows_apps: Rc::new(secondary.windows_apps),
+            privacy_rows: Rc::new(secondary.privacy_rows),
+            operation_history: Rc::new(secondary.operation_history),
+            trace_logs: Rc::new(secondary.trace_logs),
+            trace_logs_error: secondary.trace_logs_error,
+        }
+    }
 }
 
 fn combine_operation_refresh_status(
@@ -619,6 +665,10 @@ fn start_desktop_inventory_load_with_operation_status(
 
     scan_running.set(true);
 
+    if let Some(previous) = cancel_state.borrow_mut().take() {
+        previous.store(true, Ordering::Release);
+    }
+
     let language = fixture::live(wcleaner_core::settings::load_settings).language;
 
     inventory_status.set(combine_operation_refresh_status(
@@ -645,6 +695,10 @@ fn start_desktop_inventory_load_with_operation_status(
             let completion_state = cancel_state.clone();
 
             let view_state_result = inventory_view.clone();
+
+            let secondary_pool = pool.clone();
+
+            let secondary_tasks = tasks.clone();
 
             tasks.spawn(async move {
                 let outcome = job.await;
@@ -677,6 +731,7 @@ fn start_desktop_inventory_load_with_operation_status(
 
                 match outcome {
                     Ok(DesktopLoadOutcome::Loaded(loaded)) => {
+                        let secondary_pending = loaded.secondary_pending;
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
@@ -730,6 +785,46 @@ fn start_desktop_inventory_load_with_operation_status(
                                 "Inventory refreshed incrementally: +{} added, ~{} changed, -{} removed, {} unchanged",
                                 summary.added, summary.changed, summary.removed, summary.unchanged
                             )));
+                        }
+                        if secondary_pending {
+                            let secondary_cancel = Arc::new(AtomicBool::new(false));
+                            *completion_state.borrow_mut() = Some(secondary_cancel.clone());
+                            let worker_cancel = secondary_cancel.clone();
+                            match secondary_pool
+                                .spawn(move || load_secondary_live_desktop_data(worker_cancel))
+                            {
+                                Ok(secondary_job) => {
+                                    let secondary_data = data_result.clone();
+                                    let secondary_state = completion_state.clone();
+                                    let secondary_generation = secondary_cancel.clone();
+                                    secondary_tasks.spawn(async move {
+                                        let outcome = secondary_job.await;
+                                        let is_current = secondary_state
+                                            .borrow()
+                                            .as_ref()
+                                            .is_some_and(|active| {
+                                                Arc::ptr_eq(active, &secondary_generation)
+                                            });
+                                        if !is_current {
+                                            return;
+                                        }
+                                        secondary_state.borrow_mut().take();
+                                        if secondary_generation.load(Ordering::Acquire) {
+                                            return;
+                                        }
+                                        if let Ok(Some(secondary)) = outcome {
+                                            let next = secondary_data.with_untracked(|data| {
+                                                let revision = data.revision.wrapping_add(1);
+                                                data.with_secondary(secondary, revision)
+                                            });
+                                            secondary_data.set(next);
+                                        }
+                                    });
+                                }
+                                Err(_) => {
+                                    completion_state.borrow_mut().take();
+                                }
+                            }
                         }
                     }
 
@@ -927,6 +1022,9 @@ fn spawn_desktop_report<R: Send + 'static>(
     }
     exec.running.set(true);
     exec.status.set(in_progress);
+    if let Some(previous) = exec.cancel_state.borrow_mut().take() {
+        previous.store(true, Ordering::Release);
+    }
     let generation = Arc::new(AtomicBool::new(false));
     *exec.cancel_state.borrow_mut() = Some(generation.clone());
     match exec.pool.spawn(operation) {
@@ -3701,6 +3799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 help_open: help_open.clone(),
                 pattern: pattern.clone(),
                 search: search_handle.clone(),
+                inventory_view: inventory_view_state.clone(),
                 synthetic,
                 elevated: fixture::live(wcleaner_windows::current_process_is_elevated),
             };
@@ -4264,14 +4363,23 @@ async fn measure_scrolling_frames(
     }
 }
 
-fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
+pub(crate) fn default_junk_scan_roots() -> Vec<std::path::PathBuf> {
     let mut roots = Vec::new();
-
     if let Some(temp) = std::env::var_os("TEMP") {
-        roots.push(std::path::PathBuf::from(temp));
+        let temp = std::path::PathBuf::from(temp);
+        if !temp.as_os_str().is_empty() {
+            roots.push(temp);
+        }
     }
+    let windows_temp = std::path::PathBuf::from(r"C:\Windows\Temp");
+    if !roots.contains(&windows_temp) {
+        roots.push(windows_temp);
+    }
+    roots
+}
 
-    roots.push(std::path::PathBuf::from(r"C:\Windows\Temp"));
+fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
+    let roots = default_junk_scan_roots();
 
     let scan_roots = roots
         .into_iter()
@@ -4382,6 +4490,15 @@ fn fixture_inventory(rows: usize) -> DesktopDataLoad {
             .collect(),
         ..DesktopDataLoad::default()
     }
+}
+
+#[test]
+fn secondary_inventory_merge_preserves_primary_program_snapshot() {
+    let loaded = DesktopData::loaded(Box::new(fixture_inventory(2)), 1, &[], &BTreeMap::new());
+    assert_eq!(loaded.entries.len(), 2);
+    let merged = loaded.with_secondary(DesktopSecondaryLoad::default(), 2);
+    assert_eq!(merged.revision, 2);
+    assert_eq!(merged.entries.len(), 2);
 }
 
 #[test]
