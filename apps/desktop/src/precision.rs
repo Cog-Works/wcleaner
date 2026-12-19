@@ -122,22 +122,22 @@ const DARK: Colors = Colors {
     danger_soft: 0x3d252b,
 };
 const LIGHT: Colors = Colors {
-    canvas: 0xf5f7fa,
-    sidebar: 0xedf1f6,
+    canvas: 0xedf1f6,
+    sidebar: 0xe3e9f1,
     surface: 0xffffff,
-    elevated: 0xf8fafc,
-    hover: 0xe8edf4,
-    active: 0xffe6da,
-    border: 0xdce2eb,
-    strong: 0xc7cfdc,
-    soft: 0xe3e6ee,
-    selected: 0xdae0e9,
+    elevated: 0xf6f8fb,
+    hover: 0xdce4ef,
+    active: 0xffe3d5,
+    border: 0xbcc8d8,
+    strong: 0x8796ab,
+    soft: 0xcfd9e5,
+    selected: 0xc8d4e3,
     peach: 0x984516,
     lavender: 0x7043bd,
     blue: 0x345abf,
-    primary: 0x0f172a,
-    secondary: 0x475569,
-    muted: 0x5d6e86,
+    primary: 0x0a1220,
+    secondary: 0x334155,
+    muted: 0x4b5b72,
     accent: 0xb83f14,
     safe: 0x047857,
     caution: 0xa35105,
@@ -449,7 +449,9 @@ mod tests {
                 check(c.accent, c.active, 4.5);
                 check(c.accent, c.selected, 3.);
                 check(c.accent, c.accent_soft, 4.5);
-                for fill in [c.sidebar, c.hover, c.active, c.selected] {
+                for fill in [
+                    c.canvas, c.surface, c.elevated, c.sidebar, c.hover, c.active, c.selected,
+                ] {
                     check(c.primary, fill, 4.5);
                     check(c.secondary, fill, 4.5);
                     check(c.muted, fill, 3.);
@@ -467,6 +469,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn light_theme_keeps_defined_surfaces_and_borders() {
+        let c = palette(Theme::Light, AccentColor::Orange);
+        assert!(
+            contrast_ratio(c.border, c.surface) >= 1.5,
+            "light border must separate cards from surfaces"
+        );
+        assert!(
+            contrast_ratio(c.border, c.canvas) >= 1.35,
+            "light border must separate surfaces from the canvas"
+        );
+        assert!(
+            contrast_ratio(c.primary, c.canvas) >= 12.,
+            "light theme ink must stay sharp, not washed out"
+        );
+        assert_ne!(c.canvas, c.surface);
     }
 
     #[test]

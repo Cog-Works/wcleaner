@@ -338,6 +338,65 @@ fn run_vendor_invocation(
     Err("vendor uninstaller process tree timed out after 30 minutes".into())
 }
 
+fn mark_vendor_uninstall_not_removed(result: &mut serde_json::Value, detail: String) {
+    result["success"] = serde_json::json!(false);
+    result["outcome"] = serde_json::json!("failed");
+    result["removal_verified"] = serde_json::json!(false);
+    result["detail"] = serde_json::json!(detail);
+}
+
+fn apply_vendor_removal_verification(
+    result: &mut serde_json::Value,
+    stable_id: &str,
+    inventory: Result<Vec<wcleaner_core::InstallEntry>, String>,
+) {
+    let completed = result.get("success").and_then(serde_json::Value::as_bool) == Some(true)
+        && result.get("outcome").and_then(serde_json::Value::as_str) == Some("completed");
+    if !completed {
+        return;
+    }
+    match inventory {
+        Ok(entries) if !entries.iter().any(|entry| entry.stable_id == stable_id) => {
+            result["removal_verified"] = serde_json::json!(true);
+        }
+        Ok(_) => mark_vendor_uninstall_not_removed(
+            result,
+            "vendor uninstaller exited successfully, but the approved program is still registered; cancellation or incomplete removal is not reported as completed"
+                .into(),
+        ),
+        Err(error) => mark_vendor_uninstall_not_removed(
+            result,
+            format!(
+                "vendor uninstaller exited successfully, but removal could not be verified because inventory revalidation failed: {error}"
+            ),
+        ),
+    }
+}
+
+fn confirm_vendor_uninstall_removed(result: &mut serde_json::Value, stable_id: &str) {
+    let completed = result.get("success").and_then(serde_json::Value::as_bool) == Some(true)
+        && result.get("outcome").and_then(serde_json::Value::as_str) == Some("completed");
+    if !completed {
+        return;
+    }
+    let mut inventory =
+        wcleaner_windows::discover_desktop_installs().map_err(|error| error.to_string());
+    for attempt in 0..4 {
+        if let Ok(entries) = &inventory
+            && !entries.iter().any(|entry| entry.stable_id == stable_id)
+        {
+            break;
+        }
+        if attempt == 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        inventory =
+            wcleaner_windows::discover_desktop_installs().map_err(|error| error.to_string());
+    }
+    apply_vendor_removal_verification(result, stable_id, inventory);
+}
+
 fn normalized_path_text(path: &std::path::Path) -> String {
     path.display()
         .to_string()
@@ -2190,7 +2249,8 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     if forced_msi {
                         validate_forced_msi_installation_context(&invocation)?;
                     }
-                    let result = run_vendor_invocation(&invocation)?;
+                    let mut result = run_vendor_invocation(&invocation)?;
+                    confirm_vendor_uninstall_removed(&mut result, &invocation.stable_id);
                     let failed = result
                         .get("success")
                         .and_then(serde_json::Value::as_bool)
@@ -3196,6 +3256,124 @@ mod tests {
                 .get("success")
                 .and_then(serde_json::Value::as_bool),
             Some(false)
+        );
+    }
+
+    fn fixture_install_entry(stable_id: &str) -> wcleaner_core::InstallEntry {
+        wcleaner_core::InstallEntry {
+            stable_id: stable_id.into(),
+            display_name: "Fixture Program".into(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: wcleaner_core::AccountScope::CurrentUser,
+            kind: wcleaner_core::InstallKind::Unknown,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn successful_exit_is_not_removal_when_the_program_stays_registered() {
+        let mut cancelled_wizard = serde_json::json!({
+            "success": true,
+            "outcome": "completed",
+            "exit_code": 0
+        });
+        apply_vendor_removal_verification(
+            &mut cancelled_wizard,
+            "target-app",
+            Ok(vec![fixture_install_entry("target-app")]),
+        );
+        assert_eq!(
+            cancelled_wizard
+                .get("success")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            cancelled_wizard
+                .get("outcome")
+                .and_then(serde_json::Value::as_str),
+            Some("failed")
+        );
+        assert_eq!(
+            cancelled_wizard
+                .get("removal_verified")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert!(
+            cancelled_wizard
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|detail| detail.contains("still registered"))
+        );
+
+        let mut removed = serde_json::json!({
+            "success": true,
+            "outcome": "completed",
+            "exit_code": 0
+        });
+        apply_vendor_removal_verification(
+            &mut removed,
+            "target-app",
+            Ok(vec![fixture_install_entry("other-app")]),
+        );
+        assert_eq!(
+            removed.get("success").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            removed
+                .get("removal_verified")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        let mut cancelled = serde_json::json!({
+            "success": false,
+            "outcome": "cancelled",
+            "exit_code": 1602
+        });
+        apply_vendor_removal_verification(
+            &mut cancelled,
+            "target-app",
+            Ok(vec![fixture_install_entry("target-app")]),
+        );
+        assert_eq!(
+            cancelled.get("outcome").and_then(serde_json::Value::as_str),
+            Some("cancelled")
+        );
+
+        let mut unverifiable = serde_json::json!({
+            "success": true,
+            "outcome": "completed",
+            "exit_code": 0
+        });
+        apply_vendor_removal_verification(
+            &mut unverifiable,
+            "target-app",
+            Err("registry discovery failed".into()),
+        );
+        assert_eq!(
+            unverifiable
+                .get("outcome")
+                .and_then(serde_json::Value::as_str),
+            Some("failed")
+        );
+        assert!(
+            unverifiable
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|detail| detail.contains("could not be verified"))
         );
     }
 }

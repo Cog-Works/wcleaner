@@ -11361,6 +11361,29 @@ fn append_tool_argument(line: &mut String, argument: &str) {
     line.push('"');
 }
 
+fn console_tool_command(invocation: &WindowsToolLaunchInvocation) -> (String, String) {
+    let mut inner = format!("\"{}\"", invocation.program);
+    for argument in &invocation.arguments {
+        append_tool_argument(&mut inner, argument);
+    }
+    let builtin = wcleaner_core::windows_tools::builtin_windows_tools_catalog()
+        .iter()
+        .any(|spec| spec.id == invocation.tool_id && spec.console_backed);
+    if !builtin {
+        return (invocation.program.clone(), inner);
+    }
+    // Built-in console tools like ipconfig exit immediately. Keep the new
+    // console alive with the fixed command shell so the user can read output
+    // instead of losing it with the window. Custom tools stay direct argv.
+    let cmd = system_tools_directory()
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32"))
+        .join("cmd.exe")
+        .display()
+        .to_string();
+    let line = format!("\"{cmd}\" /d /k \"{inner}\"");
+    (cmd, line)
+}
+
 fn start_console_tool(
     invocation: &WindowsToolLaunchInvocation,
     directory: Option<&str>,
@@ -11370,14 +11393,11 @@ fn start_console_tool(
         CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
     };
 
-    let mut line = format!("\"{}\"", invocation.program);
-    for argument in &invocation.arguments {
-        append_tool_argument(&mut line, argument);
-    }
+    let (program_path, line) = console_tool_command(invocation);
     if line.contains('\0') {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let program = wide_null(&invocation.program);
+    let program = wide_null(&program_path);
     let mut command = wide_null(&line);
     let directory = directory.map(wide_null);
     // Leave STARTF_USESTDHANDLES unset so Windows supplies the new console's
@@ -13242,6 +13262,46 @@ mod registry_encoding_tests {
     }
 
     #[test]
+    fn builtin_console_tools_keep_the_console_open_after_exit() {
+        let invocation = WindowsToolLaunchInvocation {
+            tool_id: "network-information".into(),
+            program: r"C:\Windows\System32\ipconfig.exe".into(),
+            arguments: vec!["/all".into()],
+            requires_elevation: false,
+            changes_system_state: false,
+            capability_changes_system_state: false,
+            confirmation_required: false,
+            console_backed: true,
+            repair_capable: false,
+            side_effect: String::new(),
+            completion_behavior: String::new(),
+            launch_is_completion: false,
+            check_disk_mode: wcleaner_core::windows_tools::CheckDiskMode::ReadOnly,
+            check_disk_volume: None,
+        };
+        let (program, line) = crate::console_tool_command(&invocation);
+        assert!(
+            program.to_ascii_lowercase().ends_with("cmd.exe"),
+            "{program}"
+        );
+        assert!(line.contains("/d /k"), "{line}");
+        assert!(
+            line.contains(r#""C:\Windows\System32\ipconfig.exe" /all"#),
+            "{line}"
+        );
+
+        let custom = WindowsToolLaunchInvocation {
+            tool_id: "fixture-tool".into(),
+            program: r"C:\Tools\fixture.exe".into(),
+            arguments: vec!["--read-only".into()],
+            ..invocation
+        };
+        let (program, line) = crate::console_tool_command(&custom);
+        assert_eq!(program, r"C:\Tools\fixture.exe");
+        assert_eq!(line, r#""C:\Tools\fixture.exe" --read-only"#);
+    }
+
+    #[test]
     fn console_windows_tools_get_a_visible_console() {
         let tools = windows_tools_catalog();
         for id in [
@@ -13291,6 +13351,20 @@ mod registry_encoding_tests {
         assert!(
             crate::hunter_matches_for_path(r"c:\program files\fixture-other\app.exe", &entries)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn hunter_matching_requires_install_location_evidence() {
+        let mut entry = resolved_identity_fixture();
+        entry.install_location = None;
+        let entries = vec![entry];
+        assert!(
+            crate::hunter_matches_for_path(
+                r"C:\Program Files\Steam\bin\cef\steamwebhelper.exe",
+                &entries
+            )
+            .is_empty()
         );
     }
 

@@ -29,6 +29,7 @@ pub(crate) struct Shell {
     pub help_open: Signal<bool>,
     pub pattern: Signal<Pattern>,
     pub search: ViewRef,
+    pub inventory_view: Signal<wcleaner_core::inventory_view::InventoryViewState>,
     pub synthetic: bool,
     pub elevated: Option<bool>,
 }
@@ -313,9 +314,20 @@ fn header(shell: &Shell, cancel: View, navigation_open: Signal<bool>) -> View {
         ))
 }
 
-fn module_count(module: &DesktopModule, data: &DesktopData) -> Option<usize> {
+fn module_count(
+    module: &DesktopModule,
+    data: &DesktopData,
+    view_state: &wcleaner_core::inventory_view::InventoryViewState,
+) -> Option<usize> {
     Some(match module {
-        DesktopModule::Programs => data.entries.len(),
+        DesktopModule::Programs => data
+            .entries
+            .iter()
+            .filter(|entry| {
+                (view_state.include_hidden || !entry.hidden)
+                    && (view_state.include_system || !entry.system_component)
+            })
+            .count(),
         DesktopModule::WindowsApps => data.windows_apps.len(),
         DesktopModule::JunkFiles => data.junk_inventory.rows.len(),
         DesktopModule::BrowserExtensions => data.browser_inventory.extensions.len(),
@@ -451,7 +463,13 @@ pub(crate) fn module_label(language: &str, id: &str) -> String {
     )
 }
 
-fn nav_item(shell: &Shell, item: &Item, active: &DesktopModule, data: &DesktopData) -> View {
+fn nav_item(
+    shell: &Shell,
+    item: &Item,
+    active: &DesktopModule,
+    data: &DesktopData,
+    view_state: &wcleaner_core::inventory_view::InventoryViewState,
+) -> View {
     let c = colors();
     let selected = active == &item.0;
     let module = item.0.clone();
@@ -502,7 +520,7 @@ fn nav_item(shell: &Shell, item: &Item, active: &DesktopModule, data: &DesktopDa
                 .truncate()
                 .when_container(compact(), |s| s.hidden()),
         );
-    if let Some(count) = module_count(&item.0, data) {
+    if let Some(count) = module_count(&item.0, data, view_state) {
         destination = destination.child(
             text(count.to_string())
                 .text_size(scaled_font(12.))
@@ -583,7 +601,13 @@ fn local_status(shell: &Shell) -> View {
         )
 }
 
-fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Signal<f32>) -> View {
+fn sidebar(
+    shell: &Shell,
+    active: DesktopModule,
+    data: DesktopData,
+    offset: Signal<f32>,
+    view_state: wcleaner_core::inventory_view::InventoryViewState,
+) -> View {
     let c = colors();
     let mut groups = column()
         .w_full()
@@ -610,7 +634,7 @@ fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Sign
                 );
                 visible = true;
             }
-            group = group.child(nav_item(shell, item, &active, &data));
+            group = group.child(nav_item(shell, item, &active, &data, &view_state));
         }
         if visible {
             groups = groups.child(group);
@@ -636,7 +660,7 @@ fn sidebar(shell: &Shell, active: DesktopModule, data: DesktopData, offset: Sign
                 .w_full()
                 .max_w(208.)
                 .gap(space::GROUP)
-                .child(nav_item(shell, &settings, &active, &data))
+                .child(nav_item(shell, &settings, &active, &data, &view_state))
                 .child(rule().when_container(compact(), |s| s.hidden()))
                 .child(local_status(shell)),
         );
@@ -748,10 +772,17 @@ pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View, help: 
         let rail = shell.clone();
         let rail_shell = shell.clone();
         let nav = switch_keeping_focus(
-            move || (rail.appearance(), rail.module.get(), rail.data.get()),
-            move |((theme, pattern, accent), active, data), _| {
+            move || {
+                (
+                    rail.appearance(),
+                    rail.module.get(),
+                    rail.data.get(),
+                    rail.inventory_view.get(),
+                )
+            },
+            move |((theme, pattern, accent), active, data, view_state), _| {
                 configure(theme, pattern, accent);
-                sidebar(&rail_shell, active, data, offset.clone())
+                sidebar(&rail_shell, active, data, offset.clone(), view_state)
             },
         );
         let phase = reveal.fraction.clone();
@@ -866,6 +897,7 @@ mod tests {
             help_open: ui.signal(false),
             pattern: ui.signal(Pattern::default()),
             search: ViewRef::default(),
+            inventory_view: ui.signal(wcleaner_core::inventory_view::InventoryViewState::default()),
             synthetic: true,
             elevated: None,
         };
@@ -969,6 +1001,8 @@ mod tests {
                 help_open: ui.signal(false),
                 pattern: ui.signal(Pattern::default()),
                 search: ViewRef::default(),
+                inventory_view: ui
+                    .signal(wcleaner_core::inventory_view::InventoryViewState::default()),
                 synthetic: false,
                 elevated: Some(false),
             };
@@ -1025,5 +1059,52 @@ mod tests {
             assert_eq!((clear.x, clear.width), (body.x, body.width));
             assert_eq!(clear.y, strip.y);
         }
+    }
+
+    #[test]
+    fn sidebar_program_count_matches_the_default_visible_list() {
+        let entry = |id: &str, hidden: bool, system: bool| {
+            Arc::new(wcleaner_core::InstallEntry {
+                stable_id: id.into(),
+                display_name: id.into(),
+                version: None,
+                publisher: None,
+                install_location: None,
+                uninstall_command: None,
+                quiet_uninstall_command: None,
+                registry_key: None,
+                product_id: None,
+                owner_sid: None,
+                registry_view: None,
+                account_scope: wcleaner_core::AccountScope::CurrentUser,
+                kind: wcleaner_core::InstallKind::Unknown,
+                size_bytes: None,
+                system_component: system,
+                hidden,
+            })
+        };
+        let mut data = DesktopData::empty();
+        data.entries = Rc::new(vec![
+            entry("visible", false, false),
+            entry("hidden", true, false),
+            entry("system", false, true),
+        ]);
+        assert_eq!(
+            module_count(
+                &DesktopModule::Programs,
+                &data,
+                &wcleaner_core::inventory_view::InventoryViewState::default(),
+            ),
+            Some(1)
+        );
+        let show_hidden = wcleaner_core::inventory_view::InventoryViewState {
+            include_hidden: true,
+            include_system: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            module_count(&DesktopModule::Programs, &data, &show_hidden),
+            Some(3)
+        );
     }
 }
